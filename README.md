@@ -5,7 +5,8 @@ lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
 Version 1.0.0 is in development: the compiler loads the modules of a program
-and finds what they declare; it does not check or build it yet.
+and finds what they declare and the types of that; it does not check or
+build it yet.
 
 ## Building
 
@@ -17,6 +18,7 @@ A `mete` that is already installed builds the compiler:
     build/mete dump manifest FILE
     build/mete dump modules FILE
     build/mete dump names FILE
+    build/mete dump types FILE
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
