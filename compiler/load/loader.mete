@@ -1,0 +1,754 @@
+// Loads the modules of a program: the entry file and every file it reaches
+// through `@import`, each once.
+//
+// What an import path means, the first that fits:
+//
+// - `builtin`: what the program is built for, made here from the profile;
+// - a path that ends in `.mete`: a file, from the importing one, inside its
+//   package. For the program's target it may be `name_<os>.mete` and the
+//   like (see `platform.mete`);
+// - `./x`, `../x`: a package folder inside the importing package;
+// - `std`: the standard library; `vendor/x`: a bundled C library;
+// - another name: a dependency of the importing package. `name/sub` is the
+//   package folder or the file `sub` inside it.
+//
+// Every program also has the prelude and the runtime, which nobody imports.
+//
+// A dependency's member that is an import (`pub const json :=
+// @import("json")`) is read only when some file names it: most of the
+// standard library is never read for a small program. The project's own
+// imports are always read, so that no mistake in them is hidden.
+
+const std := @import("std")
+const fs := std.fs
+const mem := std.mem
+const path := std.path
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
+const locate := @import("../project/locate.mete")
+const Project := locate.Project
+const manifest := @import("../project/manifest.mete")
+const places := @import("../project/places.mete")
+const platform := @import("../project/platform.mete")
+const Platform := platform.Platform
+const profile := @import("../project/profile.mete")
+const reason := @import("../session.mete").reason
+const Session := @import("../session.mete").Session
+const Span := @import("../source.mete").Span
+const lexer := @import("../syntax/lexer.mete")
+const parser := @import("../syntax/parser.mete")
+const Kind := @import("../syntax/token.mete").Kind
+const graph := @import("graph.mete")
+const Graph := graph.Graph
+const Module := graph.Module
+const ModuleId := graph.ModuleId
+const scan := @import("scan.mete")
+const Scan := scan.Scan
+const Written := scan.Written
+
+/// The root file of a package that is imported.
+const LIBRARY := "lib.mete"
+
+/// The place of `@import("builtin")` in the source map.
+const BUILTIN := "<builtin>.mete"
+
+type PackageId = u32
+
+struct Package {
+	root: str
+	/// The file that is the package's own module.
+	entry: str
+	/// What its modules' names begin with; empty for the project.
+	prefix: str
+	dependencies: [..]manifest.Dependency = []
+	is_std: bool = false
+	/// The project, or a package folder inside it.
+	is_own: bool = false
+}
+
+/// A file and the package it is in.
+struct Target {
+	file: str
+	package: PackageId
+}
+
+/// An import that is not read until something names the member.
+struct Waiting {
+	module: ModuleId
+	name: str
+	written: Written
+	/// The file it is written in, with its package.
+	from: Target
+}
+
+/// An import of a module, for finding circles.
+struct Edge {
+	to: ModuleId
+	span: Span
+}
+
+struct Loader {
+	platform: Platform
+	std_root: str
+	vendor_root: str
+	/// `[vendor.x]` of the project.
+	vendor: [..]manifest.Vendor
+	/// All of the standard library is read: the program is one of its files.
+	whole_std: bool
+	packages: [..]Package = []
+	out: Graph = Graph{}
+	by_path: map[str]ModuleId = {}
+	edges: [..][..]Edge = []
+	/// The names some file asks a module for.
+	named: map[str]bool = {}
+	/// Every name written after a `.`. They count as asked for when some
+	/// file binds an import where it may be the member of a type.
+	dotted: map[str]bool = {}
+	is_loose: bool = false
+	waiting: [..]Waiting = []
+	is_ok: bool = true
+
+	// --- Modules ---
+
+	// The program and what every program has.
+	fn program(mut self, s: mut Session, entry: Target) -> bool {
+		let library := self.library()
+		// What the program itself imports is read first: a name of the
+		// library's files is of the library.
+		if self.module(s, entry) == none {
+			return false
+		}
+		if self.module(s, Target{file: path.join([self.std_root, "prelude.mete"]), package: library}) == none {
+			return false
+		}
+		if self.module(s, Target{file: self.runtime(s), package: library}) == none {
+			return false
+		}
+		if self.needs_bare_math(s) {
+			let math := path.join([self.std_root, "rt/bare/cmath.mete"])
+			if self.module(s, Target{file: math, package: library}) == none {
+				return false
+			}
+		}
+		self.load_named(s)
+		self.explain_unread()
+		self.check_circles(s)
+		self.is_ok
+	}
+
+	fn library(mut self) -> PackageId {
+		self.add_package(Package{root: self.std_root, entry: path.join([self.std_root, LIBRARY]), prefix: "std", is_std: true})
+	}
+
+	fn add_package(mut self, p: own Package) -> PackageId {
+		self.packages.append(p)
+		(len(self.packages) - 1) as u32
+	}
+
+	// The runtime's root file: a target without a system has one of its own.
+	fn runtime(self, s: Session) -> str {
+		let root := path.join([self.std_root, "rt/lib.mete"])
+		for file in self.platform_of(s, root).candidates(root) {
+			if fs.is_file(file) {
+				return file
+			}
+		}
+		root
+	}
+
+	// Whether the program is for 64-bit Arm without a system, which has no
+	// math functions. They are not among the runtime's own imports: with
+	// `float = "none"` no code may name a float register.
+	fn needs_bare_math(self, s: Session) -> bool {
+		self.platform.os == "none" and self.platform.arch == "aarch64" and s.profile.float != profile.Float.None
+	}
+
+	// The module of a file, read with all it imports when it is new. None
+	// when the file cannot be read.
+	fn module(mut self, s: mut Session, at: Target) -> ?ModuleId {
+		if let known := self.by_path.get(at.file) {
+			return known
+		}
+		let file := s.load(at.file) else { return none }
+		let text := s.text(file)
+		let found := Scan{file: file, text: text, tokens: lexer.lex(file, text, s.sink)}
+		let written := found.imports()
+		let embeds := found.embeds()
+		let mut members: [..]scan.Member = []
+		if not self.reads_whole(s, at.package) {
+			members = found.members()
+		}
+		let unread := self.note_names(found, members, at.file == path.join([self.std_root, "prelude.mete"]))
+		let ast := parser.parse(file, text, found.tokens, s.sink)
+		let has_c_import := len(ast.c_imports) > 0
+		let p := at.package as i64
+		let id := len(self.out.modules) as u32
+		self.out.modules.append(Module{
+			path: at.file,
+			name: module_name(at.file, self.packages[p]),
+			file: file,
+			ast: ast,
+			is_std: self.packages[p].is_std,
+			is_own: self.packages[p].is_own,
+		})
+		self.by_path[at.file] = id
+		self.edges.append([])
+		if has_c_import {
+			let start := Span{file: file, start: 0, end: 0}
+			self.report(s, codes.NOT_SUPPORTED_YET, start, "`@cImport` is not supported yet", "this file has one", "")
+		}
+		for w in written {
+			let mut name := ""
+			for m in unread {
+				if m.path == w.span {
+					name = m.name
+				}
+			}
+			if name != "" {
+				self.waiting.append(Waiting{module: id, name: name, written: w, from: at})
+			} else {
+				self.import(s, id, w, at)
+			}
+		}
+		for w in embeds {
+			self.embed(s, id, w, at)
+		}
+		id
+	}
+
+	// Reads what `w`, written in module `id`, leads to.
+	fn import(mut self, s: mut Session, id: ModuleId, w: Written, from: Target) {
+		let mut to: ?ModuleId = none
+		if w.path == "builtin" {
+			to = self.builtin(s)
+		} else if let target := self.resolve(s, w, from) {
+			to = self.module(s, target)
+		}
+		if let module := to {
+			self.out.modules[id as i64].imports[w.path] = module
+			self.edges[id as i64].append(Edge{to: module, span: w.span})
+		} else {
+			self.is_ok = false
+		}
+	}
+
+	fn builtin(mut self, s: mut Session) -> ModuleId {
+		if let known := self.by_path.get(BUILTIN) {
+			return known
+		}
+		let text := profile.builtin_source(s.profile)
+		let file := s.sources.add(BUILTIN, text)
+		let ast := parser.parse(file, text, lexer.lex(file, text, s.sink), s.sink)
+		let id := len(self.out.modules) as u32
+		self.out.modules.append(Module{path: BUILTIN, name: "builtin", file: file, ast: ast, is_std: true})
+		self.by_path[BUILTIN] = id
+		self.edges.append([])
+		id
+	}
+
+	// --- Members that wait ---
+
+	// Whether every import of the package's files is read at once.
+	fn reads_whole(self, s: Session, package: PackageId) -> bool {
+		let p := package as i64
+		self.packages[p].is_own or (self.packages[p].is_std and self.whole_std) or s.options.load_all
+	}
+
+	// Notes the names a file asks modules for; returns those of its members
+	// that wait.
+	//
+	// A member is reached in two ways: `module.name` from anywhere, and the
+	// name alone in its own file, where it does not wait then. For the first
+	// way every name in a chain that starts at a module, or at an `@import`
+	// itself, is noted. Names are compared as spelled over all modules, which
+	// may read a member too many and never one too few. Where a module may be
+	// reached in a way that no chain shows, every name after a `.` counts.
+	fn note_names(mut self, f: Scan, members: []scan.Member, is_prelude: bool) -> [..]scan.Member {
+		let names := f.module_names()
+		// The prelude's names are seen in every file, so a module bound there
+		// would begin chains anywhere.
+		self.is_loose = self.is_loose or names.is_nested or (is_prelude and len(names.modules) > 0)
+		let mut used: map[str]bool = {}
+		let mut i := 0
+		while i < len(f.tokens.list) {
+			let mut from_module := true
+			let mut at := i + 1
+			if f.kind(i) == Kind.Ident {
+				let name := f.word(i)
+				if len(members) > 0 and not is_member_at(members, i) {
+					used[name] = true
+				}
+				if f.kind(at) == Kind.Dot {
+					from_module = names.is_opaque or name in names.modules
+				}
+			} else if f.is_import(i) {
+				// `@`, `import`, `(`, the path, `)`.
+				at = i + 5
+			} else {
+				i += 1
+				continue
+			}
+			while f.kind(at) == Kind.Dot and f.kind(at + 1) == Kind.Ident {
+				let name := f.word(at + 1)
+				self.dotted[name] = true
+				if from_module {
+					self.named[name] = true
+				}
+				at += 2
+			}
+			i = at
+		}
+		let mut unread: [..]scan.Member = []
+		for m in members {
+			if not (m.name in used) {
+				unread.append(m)
+			}
+		}
+		unread
+	}
+
+	// Reads the waiting members that are named, and goes on while what they
+	// bring names others.
+	fn load_named(mut self, s: mut Session) {
+		let mut at := 0
+		while at < len(self.waiting) {
+			let name := self.waiting[at].name
+			if name in self.named or (self.is_loose and name in self.dotted) {
+				let w := self.waiting[at]
+				self.waiting.remove(at)
+				self.import(s, w.module, w.written, w.from)
+				at = 0
+			} else {
+				at += 1
+			}
+		}
+	}
+
+	// Nothing can use a member without naming it, so a use of one that was
+	// not read is a mistake of this file and must not read as the user's.
+	fn explain_unread(mut self) {
+		for w in mem.take(self.waiting) {
+			self.out.modules[w.module as i64].notes[w.name] = "the member was not read: nothing named it when the program was loaded. This is a bug of the compiler; `METE_LOAD_ALL=1` builds without the rule"
+		}
+	}
+
+	// --- What a path means ---
+
+	fn resolve(mut self, s: mut Session, w: Written, from: Target) -> ?Target {
+		let is_file := w.path.ends_with(".mete")
+		if is_file or w.path.starts_with("./") or w.path.starts_with("../") {
+			let to := path.join([path.dir(from.file), w.path])
+			if not path.has_prefix(to, self.packages[from.package as i64].root) {
+				let help := if is_file { "`..` is allowed, but never outside the package root" } else { "a package elsewhere is a dependency: `name = \{ path = \"...\" \}` in mete.toml" }
+				self.wrong(s, w, "`{w.path}` is outside the package", "leads to {to}", help)
+				return none
+			}
+			if is_file {
+				let file := self.platform_file(s, w, to) else { return none }
+				return Target{file: file, package: from.package}
+			}
+			return self.package_at(s, w, to, from.package)
+		}
+		let mut name := w.path
+		let mut sub: ?str = none
+		if let parts := w.path.cut("/") {
+			name = parts.0
+			sub = parts.1
+		}
+		if name == "vendor" {
+			return self.vendor_package(s, w, sub else "")
+		}
+		let mut package: PackageId = 0
+		if name == "std" {
+			package = self.library()
+		} else if let found := self.dependency(s, w, name, from.package) {
+			package = found
+		} else {
+			return none
+		}
+		let inside := sub else {
+			let entry := self.packages[package as i64].entry
+			let file := self.existing_file(s, w, entry) else { return none }
+			return Target{file: file, package: package}
+		}
+		let root := self.packages[package as i64].root
+		let to := path.join([root, inside])
+		if not path.has_prefix(to, root) {
+			self.wrong(s, w, "`{w.path}` is outside the package `{name}`", "leads to {to}", "never outside the package root")
+			return none
+		}
+		// Without such a folder it is a file. A package inside the library
+		// imports the library's files so: `std` would import it back.
+		if not fs.is_dir(to) {
+			let file := path.with_ext(to, "mete")
+			if fs.is_file(file) {
+				return Target{file: file, package: package}
+			}
+		}
+		self.package_at(s, w, to, package)
+	}
+
+	// `vendor/x`. The folder of these libraries is no package itself.
+	fn vendor_package(mut self, s: mut Session, w: Written, name: str) -> ?Target {
+		if name == "" {
+			self.wrong(s, w, "`vendor` is not a package", "name a library in it", "import one of the libraries: `\"vendor/raylib\"`")
+			return none
+		}
+		let mut is_replaced := false
+		for v in self.vendor {
+			is_replaced = is_replaced or v.name == name
+		}
+		if is_replaced {
+			self.report(s, codes.NOT_SUPPORTED_YET, w.span, "`[vendor.{name}]` is not supported yet", "imported here", "")
+			return none
+		}
+		let root := path.join([self.vendor_root, name])
+		if root == self.vendor_root or not path.has_prefix(root, self.vendor_root) {
+			self.wrong(s, w, "`{w.path}` is outside the package `vendor`", "leads to {root}", "never outside the package root")
+			return none
+		}
+		if not fs.is_dir(root) {
+			self.wrong(s, w, "no vendor library `{name}`", "looked for the folder {root}", "the bundled libraries are the folders of lib/vendor")
+			return none
+		}
+		if not self.has_bindings(s, w, name, root) {
+			return none
+		}
+		let parent := self.add_package(Package{root: self.vendor_root, entry: self.vendor_root, prefix: "vendor"})
+		self.package_at(s, w, root, parent)
+	}
+
+	// Whether a library's bindings are there for the program's target; a
+	// library without files for single targets claims nothing.
+	fn has_bindings(mut self, s: mut Session, w: Written, name: str, root: str) -> bool {
+		let raw := path.join([root, "c.mete"])
+		let mut has: [..]str = []
+		let mut has_bare := false
+		for file in platform.variants(raw) {
+			let target := path.stem(file)[2..]
+			has.append(target)
+			has_bare = has_bare or target == "none" or target.starts_with("none_")
+		}
+		if len(has) == 0 {
+			return true
+		}
+		if s.profile.os == profile.Os.None or self.platform.os == "none" {
+			if not has_bare {
+				self.wrong(s, w, "`vendor/{name}` needs an operating system, and this build has none (profile `{s.profile.name}`)", "imported here", "a vendor library wraps a C library made for an OS ({has.join(", ")}); on bare metal, call C code of your own through `[c]` (15)")
+			}
+			return has_bare
+		}
+		for file in self.platform.candidates(raw) {
+			if fs.is_file(file) {
+				return true
+			}
+		}
+		self.wrong(s, w, "`vendor/{name}` has no bindings for {self.platform.os} on {self.platform.arch}", "imported here", "it has them for: {has.join(", ")}; add the target to its `[bindings] targets` and run `mete bind`")
+		false
+	}
+
+	// The package in the folder `root`, inside the package `parent`.
+	fn package_at(mut self, s: mut Session, w: Written, root: str, parent: PackageId) -> ?Target {
+		if not fs.is_dir(root) {
+			self.wrong(s, w, "cannot find `{w.path}`", "looked for the folder {root}", "paths are relative to the importing file")
+			return none
+		}
+		let at := path.join([root, "mete.toml"])
+		if not fs.is_file(at) {
+			self.wrong(s, w, "`{w.path}` is a folder, not a package", "there is no mete.toml in it", "add a mete.toml to make it a package, or import a file in it: `\"folder/file.mete\"`")
+			return none
+		}
+		let file := s.load(at) else { return none }
+		let text := s.text(file)
+		let m := manifest.parse(file, text, s.sink) else {
+			self.wrong(s, w, "the package `{w.path}` has a broken mete.toml", "imported here", "see the errors in its mete.toml")
+			return none
+		}
+		self.keep_c(root, m.c)
+		let entry := path.join([root, LIBRARY])
+		let p := parent as i64
+		let package := self.add_package(Package{
+			root: root,
+			entry: entry,
+			prefix: name_below(self.packages[p].prefix, self.packages[p].root, root),
+			dependencies: m.dependencies.clone(),
+			is_std: self.packages[p].is_std,
+			is_own: self.packages[p].is_own,
+		})
+		if not fs.is_file(entry) {
+			self.wrong(s, w, "the package `{w.path}` has no {LIBRARY}", "looked for {entry}", "the root file of an imported package is `lib.mete`")
+			return none
+		}
+		Target{file: entry, package: package}
+	}
+
+	// Keeps a package's `[c]` for the build, once: a package is reached by
+	// every file that imports it.
+	fn keep_c(mut self, root: str, c: manifest.CTable) {
+		if c.is_empty() {
+			return
+		}
+		for p in self.out.packages {
+			if p.root == root {
+				return
+			}
+		}
+		self.out.packages.append(graph.PackageC{root: root, table: c.clone()})
+	}
+
+	// The dependency a package imports by this name.
+	fn dependency(mut self, s: mut Session, w: Written, name: str, package: PackageId) -> ?PackageId {
+		let mut source: ?manifest.Source = none
+		for d in self.packages[package as i64].dependencies {
+			if d.name == name {
+				source = d.source
+			}
+		}
+		let from := source else {
+			self.wrong(s, w, "no dependency `{name}`", "not in `[dependencies]` of mete.toml", "a path to a file ends in `.mete`; a package is listed in mete.toml")
+			return none
+		}
+		let folder := match from {
+			Path(folder) => folder
+			Git(_, _, _) => {
+				self.report(s, codes.NOT_SUPPORTED_YET, w.span, "a dependency from Git is not supported yet", "imported here", "")
+				return none
+			}
+			Version(_) => {
+				self.wrong(s, w, "the dependency `{name}` names a version", "there is no package registry: a dependency is a `path` or a `git` repository", "`name = \{ path = \"../name\" \}` or `name = \{ git = \"URL\", tag = \"v1\" \}`")
+				return none
+			}
+		}
+		let root := places.below(self.packages[package as i64].root, folder)
+		// It is inside no other package.
+		let parent := self.add_package(Package{root: root, entry: root, prefix: ""})
+		let found := self.package_at(s, w, root, parent) else { return none }
+		self.packages[found.package as i64].prefix = name
+		found.package
+	}
+
+	// --- Files ---
+
+	// The platform whose version of a file is taken: the target's, but for
+	// two parts of the library.
+	fn platform_of(self, s: Session, file: str) -> Platform {
+		// The tests of a `web` program run as a command with WASI's runtime.
+		if s.options.testing and self.platform.os == "web" and path.has_prefix(file, path.join([self.std_root, "rt"])) {
+			return Platform{os: "wasi", arch: self.platform.arch}
+		}
+		// With Vulkan asked for, macOS draws as Linux does.
+		if s.options.gpu_vulkan and self.platform.os == "macos" and file == path.join([self.std_root, "gpu/backend.mete"]) {
+			return Platform{os: "linux", arch: self.platform.arch}
+		}
+		self.platform
+	}
+
+	// The version of the file for the program's target.
+	fn platform_file(mut self, s: mut Session, w: Written, file: str) -> ?str {
+		for found in self.platform_of(s, file).candidates(file) {
+			if fs.is_file(found) {
+				return found
+			}
+		}
+		let others := platform.variants(file)
+		if len(others) == 0 or fs.exists(file) {
+			return self.existing_file(s, w, file)
+		}
+		self.wrong(s, w, "no `{w.path}` for {self.platform.os} on {self.platform.arch}", "there are only: {others.join(", ")}", "a target-specific file is `name_<os>_<arch>.mete`, `name_<os>.mete`, `name_unix.mete` / `name_bsd.mete` or `name.mete`; `--target` picks the target")
+		none
+	}
+
+	fn existing_file(mut self, s: mut Session, w: Written, file: str) -> ?str {
+		if fs.is_file(file) {
+			return file
+		}
+		if fs.is_dir(file) {
+			self.wrong(s, w, "`{w.path}` is a folder", "a module is one file", "import a file in it: `\"folder/file.mete\"`")
+		} else {
+			self.wrong(s, w, "cannot find `{w.path}`", "looked for {file}", "paths are relative to the importing file")
+		}
+		none
+	}
+
+	// Reads a file that module `id` builds into the program.
+	fn embed(mut self, s: mut Session, id: ModuleId, w: Written, from: Target) {
+		if w.path in self.out.modules[id as i64].embeds {
+			return
+		}
+		let mut file := path.join([path.dir(from.file), w.path])
+		let mut root := self.packages[from.package as i64].root
+		let mut place := "the package"
+		// Without such a file it may be one of another package, by its name.
+		if not fs.is_file(file) {
+			if let parts := w.path.cut("/") {
+				let mut package: ?PackageId = none
+				if parts.0 == "std" {
+					package = self.library()
+				} else if self.has_dependency(from.package, parts.0) {
+					package = self.dependency(s, w, parts.0, from.package)
+					if package == none {
+						return
+					}
+				}
+				if let p := package {
+					root = self.packages[p as i64].root
+					file = path.join([root, parts.1])
+					place = "the package `{parts.0}`"
+				}
+			}
+		}
+		// Messages name the file from the package's root, so that they do not
+		// depend on where the project is.
+		let inside := path.strip_prefix(file, root) else {
+			self.report(s, codes.BAD_EMBED, w.span, "`{w.path}` is outside {place}", "leads above the package's folder", "an embedded file is inside the package, like an imported one")
+			return
+		}
+		if fs.is_dir(file) {
+			self.report(s, codes.BAD_EMBED, w.span, "`{w.path}` is a folder", "`{inside}` in {place} is a folder", "name a file in it: `\"folder/file.txt\"`")
+			return
+		}
+		match fs.read_file(file) {
+			ok(bytes) => self.out.modules[id as i64].embeds[w.path] = bytes
+			NotFound(_) => self.report(s, codes.BAD_EMBED, w.span, "cannot find `{w.path}`", "looked for `{inside}` in {place}", "paths are relative to the file that writes `@embed`")
+			err(e) => self.report(s, codes.BAD_EMBED, w.span, "cannot read `{w.path}`: {reason(e)}", "`{inside}` in {place}", "the file must be readable when the program is compiled")
+		}
+	}
+
+	fn has_dependency(self, package: PackageId, name: str) -> bool {
+		for d in self.packages[package as i64].dependencies {
+			if d.name == name {
+				return true
+			}
+		}
+		false
+	}
+
+	// --- Circles ---
+
+	// Reports imports that go round in a circle.
+	fn check_circles(mut self, s: mut Session) {
+		let mut state: [..]State = []
+		state.resize(len(self.out.modules), State.New)
+		let mut open: [..]ModuleId = []
+		self.visit(s, 0, state, open)
+	}
+
+	// Depth first: an import of a module that is still open closes a circle.
+	fn visit(mut self, s: mut Session, id: ModuleId, state: mut [..]State, open: mut [..]ModuleId) {
+		state[id as i64] = State.Open
+		open.append(id)
+		for i in 0..len(self.edges[id as i64]) {
+			let edge := self.edges[id as i64][i]
+			match state[edge.to as i64] {
+				New => self.visit(s, edge.to, state, open)
+				Open => {
+					let mut names: [..]str = []
+					for m in open {
+						if m == edge.to or len(names) > 0 {
+							names.append(self.file_name(m))
+						}
+					}
+					names.append(self.file_name(edge.to))
+					let help := self.own_version(id, edge.to) else "move what both modules need into a third one"
+					self.report(s, codes.CIRCULAR_IMPORT, edge.span, "circular import: {names.join(" -> ")}", "closes the circle", help)
+				}
+				Done => {}
+			}
+		}
+		open.pop()
+		state[id as i64] = State.Done
+	}
+
+	fn file_name(self, id: ModuleId) -> str {
+		path.base(self.out.modules[id as i64].path)
+	}
+
+	// `name_linux.mete` is the version of `name.mete` for Linux, so an import
+	// of `name.mete` written in it finds the file itself there. A third
+	// module does not help then.
+	fn own_version(self, from: ModuleId, to: ModuleId) -> ?str {
+		if from != to {
+			return none
+		}
+		let file := self.file_name(from)
+		for written, target in self.out.modules[from as i64].imports {
+			let name := path.base(written)
+			if target == to and name != file {
+				return "`{file}` is the version of `{name}` for this target, so the import finds this file itself; give this file a name that does not end with a target's name"
+			}
+		}
+		none
+	}
+
+	// --- Messages ---
+
+	fn wrong(mut self, s: mut Session, w: Written, message: str, label: str, help: str) {
+		self.report(s, codes.BAD_IMPORT, w.span, message, label, help)
+	}
+
+	fn report(mut self, s: mut Session, code: str, span: Span, message: str, label: str, help: str) {
+		let mut d := Diagnostic.new_error(code, message)
+		d.label(span, label)
+		d.help = help
+		s.sink.emit(d)
+		self.is_ok = false
+	}
+}
+
+/// How far the search for circles is with a module.
+enum State {
+	New
+	Open
+	Done
+}
+
+/// Loads the program of `project`; none when it cannot be built, which is
+/// reported.
+pub fn load(s: mut Session, project: Project) -> ?Graph {
+	let std_root := places.std_dir()
+	let is_std := path.has_prefix(project.entry, std_root)
+	let mut l := Loader{
+		platform: s.profile.platform(),
+		std_root: std_root,
+		vendor_root: places.vendor_dir(),
+		vendor: project.vendor.clone(),
+		whole_std: is_std,
+	}
+	// A file of the library is the library's module, not the project's:
+	// what it imports would be there twice otherwise.
+	let package := if is_std {
+		l.library()
+	} else {
+		l.add_package(Package{root: project.root, entry: project.entry, prefix: "", dependencies: project.dependencies.clone(), is_own: true})
+	}
+	if l.program(s, Target{file: project.entry, package: package}) { l.out } else { none }
+}
+
+fn is_member_at(members: []scan.Member, token: i64) -> bool {
+	for m in members {
+		if m.at == token {
+			return true
+		}
+	}
+	false
+}
+
+// What a module's items are called by: the package's prefix, and for a file
+// that is not the package's own module the path to it.
+fn module_name(file: str, package: Package) -> str {
+	if file == package.entry { package.prefix } else { name_below(package.prefix, package.root, path.with_ext(file, "")) }
+}
+
+// `std` and `encoding/json` in it: `std.encoding.json`.
+fn name_below(prefix: str, root: str, inside: str) -> str {
+	let mut names: [..]str = []
+	if prefix != "" {
+		names.append(prefix)
+	}
+	for part in path.components(path.strip_prefix(inside, root) else inside) {
+		if part != path.SEP {
+			names.append(part)
+		}
+	}
+	names.join(".")
+}
