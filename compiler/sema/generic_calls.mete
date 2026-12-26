@@ -1,0 +1,860 @@
+// Calls of what has compile-time parameters: they are written in `[...]`, or
+// found from the values, from what the call is there for, and from defaults.
+
+const mem := @import("std").mem
+const codes := @import("../diag/codes.mete")
+const Sink := @import("../diag/diagnostic.mete").Sink
+const Graph := @import("../load/graph.mete").Graph
+const Span := @import("../source.mete").Span
+const ast := @import("../syntax/ast.mete")
+const Ident := ast.Ident
+const bounds := @import("bounds.mete")
+const calls := @import("calls.mete")
+const checker := @import("checker.mete")
+const Checker := checker.Checker
+const Place := checker.Place
+const convert := @import("convert.mete")
+const facts := @import("facts.mete")
+const fn_instances := @import("fn_instances.mete")
+const hir := @import("hir.mete")
+const ExprId := hir.ExprId
+const ExprKind := hir.ExprKind
+const inference := @import("inference.mete")
+const Unknowns := inference.Unknowns
+const instances := @import("instances.mete")
+const literals := @import("literals.mete")
+const names := @import("names.mete")
+const passing := @import("passing.mete")
+const program := @import("program.mete")
+const resolve := @import("resolve.mete")
+const types := @import("types.mete")
+const Ty := types.Ty
+const TyId := types.TyId
+const values := @import("values.mete")
+
+fn declared(c: Checker, g: Graph, id: program.GenericFnId) -> ast.FnDecl {
+	let f := c.p.generic_fns[id as i64]
+	g.modules[f.module as i64].ast.fns[f.index as i64]
+}
+
+fn name_of(c: Checker, g: Graph, id: program.GenericFnId) -> str {
+	g.name(c.p.generic_fns[id as i64].module, declared(c, g, id).name)
+}
+
+fn unknowns_of(c: mut Checker, g: Graph, id: program.GenericFnId) -> Unknowns {
+	let f := c.p.generic_fns[id as i64]
+	let at := if let owner := f.owner { instances.inside(c, g, owner) } else { Place{module: f.module} }
+	inference.unknowns(c, g, at, declared(c, g, id).generics)
+}
+
+fn param(g: Graph, u: Unknowns, sig: ast.Sig, i: i64) -> ast.Param {
+	g.modules[u.at.module as i64].ast.params[sig.params.start as i64 + i]
+}
+
+fn unchecked(c: mut Checker, g: Graph, at: Place, args: []ast.Arg) {
+	for a in args {
+		c.expr(g, at, a.value, none)
+	}
+}
+
+/// The arguments of a call as they are written.
+pub fn written_args(g: Graph, at: Place, l: ast.List) -> [..]ast.Arg {
+	let mut all: [..]ast.Arg = []
+	for i in l.start..l.start + l.len {
+		all.append(g.modules[at.module as i64].ast.args[i as i64])
+	}
+	all
+}
+
+/// `f[written](args)` of a generic function; `receiver` is the `self` of a
+/// method, as it takes it. `want`: the type that is expected.
+pub fn call(c: mut Checker, g: Graph, at: Place, id: program.GenericFnId, written: []ast.GenericArg, receiver: ?ExprId, args: ast.List, span: Span, want: ?TyId) -> ExprId {
+	let wanted := if want != none { want } else { wish_at(c, span) }
+	let decl := declared(c, g, id)
+	let name := name_of(c, g, id)
+	let mut u := unknowns_of(c, g, id)
+	let given := written_args(g, at, args)
+	if len(written) > len(u.params) {
+		c.sink.report(codes.WRONG_ARGUMENT_COUNT, "`{name}` takes {len(u.params)} compile-time argument(s), but {len(written)} were given", span, "too many in `[...]`", "")
+		unchecked(c, g, at, given)
+		return c.wrong(span)
+	}
+	for i, a in written {
+		u.found[i] = resolve.argument(c, g, at, a, u.kinds[i])
+		if u.found[i] == none {
+			unchecked(c, g, at, given)
+			return c.wrong(span)
+		}
+	}
+	// `a.sum(axis: 0)` for `fn sum[axis: i64 = -1](self)`.
+	let mut rest: [..]ast.Arg = []
+	for a in given {
+		let mut target: ?i64 = none
+		if let n := a.name {
+			target = u.index(g.name(at.module, n))
+		}
+		if let i := target {
+			u.found[i] = resolve.argument(c, g, at, ast.GenericArg.Value(a.value), u.kinds[i])
+			if u.found[i] == none {
+				unchecked(c, g, at, given)
+				return c.wrong(span)
+			}
+		} else {
+			rest.append(a)
+		}
+	}
+	let slots := by_param(c, g, at, u.at, decl.sig, name, rest, span) else {
+		unchecked(c, g, at, rest)
+		return c.wrong(span)
+	}
+	let made := arguments(c, g, at, u, decl.sig, slots, wanted, want, span) else { return c.wrong(span) }
+	if made.no_number {
+		inference.from_result(c, g, u, decl.sig.ret, want, span)
+	}
+	if not u.are_known() {
+		inference.from_result(c, g, u, decl.sig.ret, wanted, span)
+	}
+	finish(c, g, id, u, receiver, made.values, slots.order, span)
+}
+
+// --- The arguments ---
+
+/// What each parameter gets.
+struct Slots {
+	/// The expression in the call; none for a default.
+	pub exprs: [..]?ast.ExprId
+	/// The parameters as their arguments are written.
+	pub order: [..]i64
+}
+
+fn by_param(c: mut Checker, g: Graph, at: Place, of: Place, sig: ast.Sig, name: str, args: []ast.Arg, span: Span) -> ?Slots {
+	let m := of.module as i64
+	let mut s := Slots{exprs: [], order: []}
+	for _ in 0..sig.params.len {
+		s.exprs.append(none)
+	}
+	let mut position := 0
+	for a in args {
+		let mut target := position
+		if let ident := a.name {
+			let text := g.name(at.module, ident)
+			let mut found: ?i64 = none
+			for i in 0..sig.params.len as i64 {
+				if found == none and g.name(of.module, g.modules[m].ast.params[sig.params.start as i64 + i].name) == text {
+					found = i
+				}
+			}
+			target = found else {
+				c.sink.report(codes.ARGUMENT_RULES, "`{name}` has no parameter `{text}`", ident.span, "not a parameter", "")
+				return none
+			}
+			if s.exprs[target] != none {
+				c.sink.report(codes.ARGUMENT_RULES, "`{text}` is given twice", ident.span, "again here", "")
+				return none
+			}
+		} else {
+			position += 1
+			if target >= sig.params.len as i64 or g.modules[m].ast.params[sig.params.start as i64 + target].default != none {
+				c.sink.report(codes.ARGUMENT_RULES, "`{name}` takes no more arguments by position", g.expr(at.module, a.value).span, "one too many", "parameters with a default are passed by name")
+				return none
+			}
+		}
+		s.exprs[target] = a.value
+		s.order.append(target)
+	}
+	for i in 0..sig.params.len as i64 {
+		let p := g.modules[m].ast.params[sig.params.start as i64 + i]
+		if s.exprs[i] == none and p.default == none {
+			let missing := g.name(of.module, p.name)
+			c.sink.report(codes.WRONG_ARGUMENT_COUNT, "missing argument `{missing}` in the call of `{name}`", span, "`{missing}` has no default", "")
+			return none
+		}
+	}
+	s
+}
+
+struct Checked {
+	pub values: [..]ExprId
+	/// No argument is a number, so what the call is there for was not asked.
+	pub no_number: bool
+}
+
+// Checks each argument and finds what is unknown from it. Only the written
+// compile-time arguments give an argument its type, so `max(1, 2.5)` converts
+// nothing. But a number takes the type that the others found: they come first,
+// then the numbers, then each `none`.
+fn arguments(c: mut Checker, g: Graph, at: Place, u: mut Unknowns, sig: ast.Sig, slots: Slots, wanted: ?TyId, want: ?TyId, span: Span) -> ?Checked {
+	let mut order: [..]i64 = []
+	for turn in [Turn.Other, Turn.Untyped, Turn.None] {
+		for i in 0..len(slots.exprs) {
+			if turn_of(g, at, u, sig, slots, i) == turn {
+				order.append(i)
+			}
+		}
+	}
+	let written := u.found.clone()
+	let mut others := written.clone()
+	let mut no_number := true
+	let mut all: [..]?ExprId = []
+	for _ in slots.exprs {
+		all.append(none)
+	}
+	for i in order {
+		let p := param(g, u, sig, i)
+		let mut known := written.clone()
+		match turn_of(g, at, u, sig, slots, i) {
+			Other => {}
+			Untyped => {
+				if no_number {
+					inference.from_result(c, g, u, sig.ret, want, span)
+					others = u.found.clone()
+					no_number = false
+				}
+				known = others.clone()
+			}
+			None => {
+				inference.from_result(c, g, u, sig.ret, want, span)
+				with_defaults(c, g, u)
+				known = u.found.clone()
+			}
+		}
+		let expected := inference.type_of(c, g, u, known, p.ty)
+		let mut hint := expected
+		if let e := slots.exprs[i] {
+			if expected == none {
+				if not items_agree(c, g, at, u, e, p.ty) {
+					return none
+				}
+				hint = array_hint(c, g, at, u, known, e, p.ty)
+			}
+		}
+		let mut v := if let e := slots.exprs[i] {
+			let before := len(c.wishes)
+			if hint == none and holds_call(g, at, e) {
+				wish_argument(c, g, at, u, sig, e, p.ty, wanted, span)
+			}
+			let v := c.expr(g, at, e, hint)
+			c.wishes.truncate(before)
+			v
+		} else {
+			default_of(c, g, u, known, p, hint, span)
+		}
+		if c.p.hir.get(v).ty == types.ERROR {
+			return none
+		}
+		if expected == none {
+			v = as_iterator(c, g, u, p.ty, v)
+			let e := c.p.hir.get(v)
+			if e.ty == types.ERROR or not inference.unify(c, g, u, p.ty, e.ty, e.span) {
+				return none
+			}
+		}
+		all[i] = v
+	}
+	let mut done: [..]ExprId = []
+	for v in all {
+		done.append(v else { return none })
+	}
+	Checked{values: done, no_number: no_number}
+}
+
+enum Turn {
+	Other
+	/// A number, `[]`, `\{\}`.
+	Untyped
+	None
+}
+
+fn turn_of(g: Graph, at: Place, u: Unknowns, sig: ast.Sig, slots: Slots, i: i64) -> Turn {
+	let mut place := at.module
+	let mut e: ast.ExprId = 0
+	if let given := slots.exprs[i] {
+		e = given
+	} else {
+		place = u.at.module
+		e = param(g, u, sig, i).default else { return Turn.Other }
+	}
+	let of := Place{module: place}
+	if inference.is_none(g, of, e) {
+		Turn.None
+	} else if inference.is_untyped(g, of, e) {
+		Turn.Untyped
+	} else {
+		Turn.Other
+	}
+}
+
+// The default of a parameter that the call leaves out: the names in it are
+// those of the function's module.
+fn default_of(c: mut Checker, g: Graph, u: Unknowns, known: []?program.Arg, p: ast.Param, want: ?TyId, span: Span) -> ExprId {
+	let e := p.default else { return c.wrong(span) }
+	let of := want else types.STR
+	if let place := values.caller_place(c, g, u.at.module, e, of) {
+		return match place {
+			Is(v) => c.p.hir.at(v, span)
+			_ => c.wrong(span)
+		}
+	}
+	let at := inference.inside(g, u, known)
+	let mut kept := mem.take(c.sink)
+	let v := values.value(c, g, at, e, want, g.name(at.module, p.name), false)
+	let found := mem.take(c.sink)
+	c.sink = mem.take(kept)
+	fn_instances.explain_default(c, found)
+	v else c.wrong(span)
+}
+
+// What is still unknown takes its default.
+fn with_defaults(c: mut Checker, g: Graph, u: mut Unknowns) {
+	for i, p in u.params.clone() {
+		if u.found[i] == none {
+			if let d := p.default {
+				u.found[i] = resolve.argument(c, g, Place{module: u.at.module}, d, u.kinds[i])
+			}
+		}
+	}
+}
+
+// An array literal of simple items for a `[]T`: each item gives `T`, so mixed
+// ones are told by themselves.
+fn items_agree(c: mut Checker, g: Graph, at: Place, u: Unknowns, e: ast.ExprId, t: ast.TypeId) -> bool {
+	let item := item_of(g, u, t) else { return true }
+	let items := match g.expr(at.module, e).kind {
+		Array(items, _) => items
+		_ => return true
+	}
+	if items.len < 2 {
+		return true
+	}
+	for i in 0..items.len {
+		match g.expr(at.module, g.at(at.module, items, i)).kind {
+			Struct(_, _), Name(_), Int(_), Float(_), Str(_), Char(_), Bool(_) => {}
+			_ => return true
+		}
+	}
+	let all := item_types(c, g, at, u, items, item)
+	let mut trial := u.clone()
+	for v in all {
+		let e := c.p.hir.get(v)
+		if e.ty == types.ERROR {
+			return true
+		}
+		let before := len(c.sink.list)
+		if not inference.unify(c, g, trial, item, e.ty, e.span) {
+			for i in before..len(c.sink.list) {
+				c.sink.list[i].help = "one type for every item; for mixed types use an interface value, e.g. `[..]mem.Box[Shape]`"
+			}
+			return false
+		}
+	}
+	true
+}
+
+// The `T` of `[]T` and `[N]T`.
+fn item_of(g: Graph, u: Unknowns, t: ast.TypeId) -> ?ast.TypeId {
+	match g.ty(u.at.module, t).kind {
+		Slice(_, item) => item
+		Array(_, item) => item
+		_ => none
+	}
+}
+
+// The items, only to look at their types. A number takes the type that the
+// others give, when it fits.
+fn item_types(c: mut Checker, g: Graph, at: Place, u: Unknowns, items: ast.List, item: ast.TypeId) -> [..]ExprId {
+	let mut kept := begin_trial(c)
+	let mut trial := u.clone()
+	let mut all: [..]?ExprId = []
+	for i in 0..items.len {
+		let id := g.at(at.module, items, i)
+		if inference.is_number(g, at, id) {
+			all.append(none)
+			continue
+		}
+		let v := c.expr(g, at, id, none)
+		let e := c.p.hir.get(v)
+		if e.ty != types.ERROR {
+			inference.unify(c, g, trial, item, e.ty, e.span)
+		}
+		all.append(v)
+	}
+	let want := inference.type_of(c, g, trial, trial.found, item)
+	let mut out: [..]ExprId = []
+	for i, v in all {
+		if let v := v {
+			out.append(v)
+			continue
+		}
+		let id := g.at(at.module, items, i as u32)
+		let mut v := c.expr(g, at, id, want)
+		if c.p.hir.get(v).ty == types.ERROR and want != none {
+			v = c.expr(g, at, id, none)
+		}
+		out.append(v)
+	}
+	end_trial(c, kept)
+	out
+}
+
+// The type of a literal for `[N]T` when only `N` is unknown.
+fn array_hint(c: mut Checker, g: Graph, at: Place, u: Unknowns, known: []?program.Arg, e: ast.ExprId, t: ast.TypeId) -> ?TyId {
+	let count := match g.expr(at.module, e).kind {
+		Array(items, is_dynamic) => if is_dynamic or items.len == 0 { return none } else { items.len }
+		_ => return none
+	}
+	let item := match g.ty(u.at.module, t).kind {
+		Array(_, item) => item
+		_ => return none
+	}
+	let of := inference.type_of(c, g, u, known, item) else { return none }
+	if of == types.ERROR { none } else { c.p.types.id(Ty.Array(of, count as u64, false)) }
+}
+
+// --- Trials ---
+
+/// What a trial sets aside: expressions are checked only to know their types,
+/// and once more when these are known.
+struct Trial {
+	pub sink: Sink
+	pub locals: i64
+	pub globals: i64
+	pub loops: u32
+	pub queue: i64
+}
+
+fn begin_trial(c: mut Checker) -> Trial {
+	Trial{sink: mem.take(c.sink), locals: len(c.f.locals), globals: len(c.f.globals), loops: c.f.loop_count, queue: len(c.queue)}
+}
+
+fn end_trial(c: mut Checker, t: mut Trial) {
+	c.sink = mem.take(t.sink)
+	c.f.locals.truncate(t.locals)
+	c.f.globals.truncate(t.globals)
+	c.f.loop_count = t.loops
+	// The bodies that only the trial needs are not checked.
+	for id in c.queue[t.queue..] {
+		c.queued.remove(id)
+	}
+	c.queue.truncate(t.queue)
+}
+
+// --- What calls inside of an argument are there for ---
+
+fn wish_at(c: Checker, span: Span) -> ?TyId {
+	let mut i := len(c.wishes)
+	while i > 0 {
+		i -= 1
+		if c.wishes[i].span == span {
+			return c.wishes[i].ty
+		}
+	}
+	none
+}
+
+fn holds_call(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	match g.expr(at.module, id).kind {
+		Call(_, _) => true
+		Paren(inner) => holds_call(g, at, inner)
+		Array(items, _) => any_call(g, at, items)
+		Tuple(items) => any_call(g, at, items)
+		_ => false
+	}
+}
+
+fn any_call(g: Graph, at: Place, items: ast.List) -> bool {
+	for i in 0..items.len {
+		if holds_call(g, at, g.at(at.module, items, i)) {
+			return true
+		}
+	}
+	false
+}
+
+// Notes what the calls in an argument are there for, when that follows from
+// what this call is: `let r: E[Msg] = take([..][text("a")])`.
+fn wish_argument(c: mut Checker, g: Graph, at: Place, u: Unknowns, sig: ast.Sig, e: ast.ExprId, t: ast.TypeId, wanted: ?TyId, span: Span) {
+	if wanted == none {
+		return
+	}
+	let mut trial := u.clone()
+	inference.from_result(c, g, trial, sig.ret, wanted, span)
+	let mut kept := mem.take(c.sink)
+	let ty := inference.type_of(c, g, trial, trial.found, t)
+	c.sink = mem.take(kept)
+	wish_calls(c, g, at, e, ty else { return })
+}
+
+fn wish_calls(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, ty: TyId) {
+	let e := g.expr(at.module, id)
+	match e.kind {
+		Call(_, _) => c.wishes.append(checker.Wish{span: e.span, ty: ty})
+		Paren(inner) => wish_calls(c, g, at, inner, ty)
+		Array(items, _) => if let of := facts.element_of(c.p, ty) {
+			for i in 0..items.len {
+				wish_calls(c, g, at, g.at(at.module, items, i), of)
+			}
+		}
+		Tuple(items) => match c.p.types.get(ty) {
+			Tuple(parts) => if items.len == parts.len {
+				for i in 0..items.len {
+					wish_calls(c, g, at, g.at(at.module, items, i), c.p.types.item(parts, i as i64))
+				}
+			}
+			_ => {}
+		}
+		_ => {}
+	}
+}
+
+// --- Iterators ---
+
+// An array, a map, a range or text where an `Iterator` is asked: what the
+// prelude has to walk over it.
+fn as_iterator(c: mut Checker, g: Graph, u: Unknowns, t: ast.TypeId, v: ExprId) -> ExprId {
+	let name := match g.ty(u.at.module, t).kind {
+		Named(name) => g.name(u.at.module, name)
+		_ => return v
+	}
+	let i := u.index(name) else { return v }
+	if not bounds.is_iterator(c, g, u.at, u.params[i]) {
+		return v
+	}
+	let e := c.p.hir.get(v)
+	match c.p.types.get(e.ty) {
+		Range(of) => over(c, fn_instances.of_prelude(c, g, "iter_range", [types.FIRST_INT + of as u32], e.span), v, e.span)
+		Array(item, _, is_vector) => if is_vector { v } else { over_items(c, g, v, item, e.span) }
+		DynArray(item) => over_items(c, g, v, item, e.span)
+		Slice(item, _) => over_items(c, g, v, item, e.span)
+		Str => over(c, prelude_fn(c, "iter_chars"), v, e.span)
+		Map(key, value) => {
+			// Its keys, copied once.
+			let made := fn_instances.of_prelude(c, g, "map_keys", [key, value], e.span)
+			let keys := over(c, made, v, e.span)
+			over_items(c, g, keys, key, e.span)
+		}
+		_ => v
+	}
+}
+
+fn over_items(c: mut Checker, g: Graph, v: ExprId, item: TyId, span: Span) -> ExprId {
+	let view := convert.to(c, v, c.p.types.id(Ty.Slice(item, false)))
+	over(c, fn_instances.of_prelude(c, g, "iter_items", [item], span), view, span)
+}
+
+fn over(c: mut Checker, f: ?program.FnId, v: ExprId, span: Span) -> ExprId {
+	let id := f else { return v }
+	let list := c.p.hir.list([v])
+	c.p.hir.add(ExprKind.Call(id, list, hir.List{}), c.p.fns[id as i64].sig.ret, span)
+}
+
+fn prelude_fn(c: Checker, name: str) -> ?program.FnId {
+	let m := c.p.prelude else { return none }
+	let n := c.p.scopes[m as i64].names.get(name) else { return none }
+	match n.entity {
+		Fn(id) => id
+		_ => none
+	}
+}
+
+// --- The call ---
+
+// Defaults for what no value gave, the bounds, and the call of the instance.
+fn finish(c: mut Checker, g: Graph, id: program.GenericFnId, u: mut Unknowns, receiver: ?ExprId, given: []ExprId, order: []i64, span: Span) -> ExprId {
+	let name := name_of(c, g, id)
+	let args := all_found(c, g, u, name, "{name}[...](...)", "not known from the arguments", span) else { return c.wrong(span) }
+	if not bounds.are_met(c, g, inference.inside(g, u, u.found), u.params, args, name, span) {
+		return c.wrong(span)
+	}
+	let made := fn_instances.make(c, g, id, args, span) else { return c.wrong(span) }
+	let params := c.p.fns[made as i64].sig.params.clone()
+	let mut all: [..]ExprId = []
+	if let r := receiver {
+		all.append(r)
+	}
+	for i, v in given {
+		all.append(calls.argument(c, v, params[i], name) else { return c.wrong(span) })
+	}
+	let list := c.p.hir.list(all)
+	let written := passing.in_order(c, order, len(params), receiver != none)
+	c.p.hir.add(ExprKind.Call(made, list, written), c.p.fns[made as i64].sig.ret, span)
+}
+
+// The arguments, when all are known; one that is not is reported.
+fn all_found(c: mut Checker, g: Graph, u: mut Unknowns, name: str, form: str, why: str, span: Span) -> ?[..]program.Arg {
+	let mut args: [..]program.Arg = []
+	for i, p in u.params.clone() {
+		if u.found[i] == none {
+			let d := p.default else {
+				c.sink.report(codes.TYPE_MISMATCH, "cannot infer `{u.names[i]}` for `{name}`", span, why, "write it: `{form}`")
+				return none
+			}
+			u.found[i] = resolve.argument(c, g, Place{module: u.at.module}, d, u.kinds[i])
+		}
+		args.append(u.found[i] else { return none })
+	}
+	args
+}
+
+/// `f[written]` as a value.
+pub fn value(c: mut Checker, g: Graph, at: Place, id: program.GenericFnId, written: []ast.GenericArg, span: Span) -> ExprId {
+	let u := unknowns_of(c, g, id)
+	let name := name_of(c, g, id)
+	let mut args: [..]program.Arg = []
+	for i, p in u.params {
+		let found := if i < len(written) {
+			resolve.argument(c, g, at, written[i], u.kinds[i])
+		} else {
+			let d := p.default else {
+				c.sink.report(codes.TYPE_MISMATCH, "`{name}` needs `{u.names[i]}` here", span, "a compile-time argument is missing", "")
+				return c.wrong(span)
+			}
+			resolve.argument(c, g, Place{module: u.at.module}, d, u.kinds[i])
+		}
+		args.append(found else { return c.wrong(span) })
+	}
+	let made := fn_instances.make(c, g, id, args, span) else { return c.wrong(span) }
+	names.function(c, made, name, span, span)
+}
+
+// --- Operators ---
+
+/// `receiver op value` by a function of the receiver's type that has
+/// compile-time parameters.
+pub fn operator(c: mut Checker, g: Graph, id: program.GenericFnId, receiver: ExprId, v: ExprId, span: Span) -> ExprId {
+	let decl := declared(c, g, id)
+	if decl.sig.params.len == 0 {
+		return power(c, g, id, receiver, v, span)
+	}
+	let mut u := unknowns_of(c, g, id)
+	if decl.sig.params.len != 1 {
+		c.sink.report(codes.WRONG_ARGUMENT_COUNT, "`{name_of(c, g, id)}` takes {decl.sig.params.len} argument(s) as an operator", span, "here", "")
+		return c.wrong(span)
+	}
+	let e := c.p.hir.get(v)
+	if not inference.unify(c, g, u, param(g, u, decl.sig, 0).ty, e.ty, e.span) {
+		return c.wrong(span)
+	}
+	finish(c, g, id, u, receiver, [v], [0], span)
+}
+
+// `x ** 2` with `fn pow[e: i64](self)`: the exponent decides the type of the
+// result.
+fn power(c: mut Checker, g: Graph, id: program.GenericFnId, receiver: ExprId, exponent: ExprId, span: Span) -> ExprId {
+	let mut u := unknowns_of(c, g, id)
+	let e := c.p.hir.get(exponent)
+	if len(u.kinds) == 1 {
+		match u.kinds[0] {
+			Int(of) => if let n := literal(c, e) {
+				u.found[0] = program.Arg.Int(types.int_pattern(of, n, c.pointer))
+				return finish(c, g, id, u, receiver, [], [], span)
+			}
+			_ => {}
+		}
+	}
+	c.sink.report(codes.DEFAULT_NOT_CONSTANT, "`**` on `{facts.text(c.p, c.p.hir.get(receiver).ty)}` needs an integer literal exponent", e.span, "not a literal", "the exponent decides the result's type, so the compiler must see it")
+	c.wrong(span)
+}
+
+fn literal(c: Checker, e: hir.Expr) -> ?i128 {
+	match e.kind {
+		Int(n) => match c.p.types.get(e.ty) {
+			Int(of) => types.int_value(of, n, c.pointer)
+			_ => none
+		}
+		Unary(op, inner) => if op == ast.UnaryOp.Neg { -(literal(c, c.p.hir.get(inner)) else { return none }) } else { none }
+		_ => none
+	}
+}
+
+// --- Generic types ---
+
+fn unknowns_of_type(c: mut Checker, g: Graph, id: program.GenericTypeId) -> Unknowns {
+	let m := c.p.generic_types[id as i64].module
+	inference.unknowns(c, g, Place{module: m}, instances.generics_of(g, m, g.item(m, c.p.generic_types[id as i64].item).kind))
+}
+
+/// The instance that a literal without compile-time arguments is of, and the
+/// values of its fields.
+pub struct Literal {
+	pub ty: program.NamedId
+	/// One for each field that is written; none when it is to be checked.
+	pub ready: [..]?ExprId = []
+}
+
+/// `Pair\{first: 1, second: true\}`: the fields give the arguments.
+pub fn literal_of(c: mut Checker, g: Graph, at: Place, id: program.GenericTypeId, fields: ast.List, span: Span) -> ?Literal {
+	let m := c.p.generic_types[id as i64].module
+	let decl := match g.item(m, c.p.generic_types[id as i64].item).kind {
+		Struct(i) => g.modules[m as i64].ast.structs[i as i64]
+		_ => {
+			c.sink.report(codes.TYPE_MISMATCH, "a struct literal needs a struct type", span, "an enum", "")
+			return none
+		}
+	}
+	if let here := at.instance {
+		if c.p.named[here as i64].generic == id {
+			return Literal{ty: here}
+		}
+	}
+	let mut u := unknowns_of_type(c, g, id)
+	let nothing := u.found.clone()
+	let given := written_args(g, at, fields)
+	let mut ready: [..]?ExprId = []
+	for _ in given {
+		ready.append(none)
+	}
+	// What has no type of its own comes last, and takes the one the others
+	// gave.
+	for is_last in [false, true] {
+		for i, a in given {
+			if takes_type(g, at, a.value) != is_last {
+				continue
+			}
+			let field := field_type(g, m, decl, if let n := a.name { g.name(at.module, n) } else { "" })
+			let mut want: ?TyId = none
+			if let t := field {
+				want = quiet_type(c, g, u, if is_last { u.found } else { nothing }, t)
+			}
+			let mut v := c.expr(g, at, a.value, want)
+			if c.p.hir.get(v).ty == types.ERROR {
+				return none
+			}
+			if let t := want {
+				if is_last {
+					v = convert.to(c, v, t)
+				}
+			}
+			ready[i] = v
+			if want != none and not is_last {
+				continue
+			}
+			if let t := field {
+				let e := c.p.hir.get(v)
+				if not inference.unify(c, g, u, t, e.ty, e.span) {
+					return none
+				}
+			}
+		}
+	}
+	let name := instances.name_of(c.p, g, id)
+	let args := all_found(c, g, u, name, "{name}[...]\{...\}", "not known from the fields", span) else { return none }
+	let ty := instances.with_found(c, g, id, args, span)
+	Literal{ty: facts.named_of(c.p, ty) else { return none }, ready: ready}
+}
+
+fn field_type(g: Graph, m: u32, s: ast.StructDecl, name: str) -> ?ast.TypeId {
+	for i in s.fields.start..s.fields.start + s.fields.len {
+		let f := g.modules[m as i64].ast.fields[i as i64]
+		if g.name(m, f.name) == name {
+			return f.ty
+		}
+	}
+	none
+}
+
+fn quiet_type(c: mut Checker, g: Graph, u: Unknowns, found: []?program.Arg, t: ast.TypeId) -> ?TyId {
+	let mut kept := mem.take(c.sink)
+	let ty := inference.type_of(c, g, u, found, t)
+	c.sink = mem.take(kept)
+	if ty == types.ERROR { none } else { ty }
+}
+
+// A literal whose type comes from where it stands.
+fn takes_type(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	fixes_nothing(g, at, id) or literals.is_untyped(g, at.module, id)
+}
+
+fn fixes_nothing(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	match g.expr(at.module, literals.bare(g, at.module, id)).kind {
+		None => true
+		Array(items, _) => items.len == 0
+		Map(entries) => entries.len == 0
+		_ => false
+	}
+}
+
+/// The type that `name` is called on in `Stack.new(args)`, whose arguments
+/// give those of the type. The call itself checks them once more.
+pub fn type_of_call(c: mut Checker, g: Graph, at: Place, id: program.GenericTypeId, name: Ident, args: ast.List, span: Span, want: ?TyId) -> ?TyId {
+	let wanted := if want != none { want } else { wish_at(c, span) }
+	let of := instances.name_of(c.p, g, id)
+	let text := g.name(at.module, name)
+	let given := written_args(g, at, args)
+	let f := function_of(c, g, id, text) else {
+		resolve.needs_arguments(c, of, span)
+		unchecked(c, g, at, given)
+		return none
+	}
+	let mut u := unknowns_of_type(c, g, id)
+	let slots := by_param(c, g, at, u.at, f.sig, text, given, span) else {
+		unchecked(c, g, at, given)
+		return none
+	}
+	let mut kept := begin_trial(c)
+	let mut has_wrong := false
+	for is_last in [false, true] {
+		for i in 0..len(slots.exprs) {
+			let e := slots.exprs[i] else continue
+			let t := param(g, u, f.sig, i).ty
+			if takes_type(g, at, e) != is_last or (is_last and (fixes_nothing(g, at, e) or not inference.is_open(g, u, u.found, t))) {
+				continue
+			}
+			let made := c.expr(g, at, e, none)
+			let v := c.p.hir.get(made)
+			if v.ty != types.ERROR {
+				inference.unify(c, g, u, t, v.ty, v.span)
+			} else {
+				has_wrong = true
+			}
+		}
+	}
+	if not u.are_known() {
+		if let t := wanted {
+			if let ret := f.sig.ret {
+				let mut trial := u.clone()
+				if inference.unify(c, g, trial, ret, t, span) {
+					u = trial
+				}
+			}
+		}
+	}
+	end_trial(c, kept)
+	// What is wrong with an argument is said, not what it leaves unknown.
+	let mut mute := if has_wrong { mem.take(c.sink) } else { Sink{} }
+	let all := all_found(c, g, u, "{of}.{text}", "{of}[...].{text}(...)", "not known from the arguments", span)
+	if has_wrong {
+		c.sink = mem.take(mute)
+	}
+	let found := all else {
+		unchecked(c, g, at, given)
+		return none
+	}
+	let ty := instances.with_found(c, g, id, found, span)
+	if ty == types.ERROR {
+		unchecked(c, g, at, given)
+		return none
+	}
+	ty
+}
+
+// The function of a generic type that is called on the type itself.
+fn function_of(c: Checker, g: Graph, id: program.GenericTypeId, name: str) -> ?ast.FnDecl {
+	let m := c.p.generic_types[id as i64].module
+	let members := match g.item(m, c.p.generic_types[id as i64].item).kind {
+		Struct(i) => g.modules[m as i64].ast.structs[i as i64].members
+		Enum(i) => g.modules[m as i64].ast.enums[i as i64].members
+		_ => return none
+	}
+	for i in 0..members.len {
+		match g.item(m, g.at(m, members, i)).kind {
+			Fn(k) => {
+				let f := g.modules[m as i64].ast.fns[k as i64]
+				if g.name(m, f.name) == name and f.sig.receiver == none {
+					return f
+				}
+			}
+			_ => {}
+		}
+	}
+	none
+}
