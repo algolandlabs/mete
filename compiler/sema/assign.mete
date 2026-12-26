@@ -1,0 +1,718 @@
+// Assignments: to a variable, to a part of one, to an entry of a map.
+
+const ast := @import("../syntax/ast.mete")
+const BinaryOp := ast.BinaryOp
+const codes := @import("../diag/codes.mete")
+const diagnostic := @import("../diag/diagnostic.mete")
+const Graph := @import("../load/graph.mete").Graph
+const Span := @import("../source.mete").Span
+const checker := @import("checker.mete")
+const Checker := checker.Checker
+const Place := checker.Place
+const convert := @import("convert.mete")
+const facts := @import("facts.mete")
+const frame := @import("frame.mete")
+const hir := @import("hir.mete")
+const ExprId := hir.ExprId
+const ExprKind := hir.ExprKind
+const Into := hir.Into
+const LocalId := hir.LocalId
+const Stmt := hir.Stmt
+const literals := @import("literals.mete")
+const locals := @import("locals.mete")
+const moves := @import("moves.mete")
+const places := @import("places.mete")
+const resolve := @import("resolve.mete")
+const skipped := @import("skipped.mete")
+const types := @import("types.mete")
+const TyId := types.TyId
+
+/// Reports "2 names but 1 value".
+pub fn counts_differ(c: mut Checker, span: Span, left: i64, what: str, values: i64) {
+	c.sink.report(codes.COUNT_MISMATCH, "{count(left, what)} but {count(values, "value")}", span, "counts differ", "give one value per name")
+}
+
+fn count(n: i64, one: str) -> str {
+	if n == 1 { "1 {one}" } else { "{n} {one}s" }
+}
+
+fn push(c: mut Checker, s: Stmt, out: mut [..]hir.StmtId) {
+	out.append(c.p.hir.add_stmt(s))
+}
+
+// A block of its own, for statements that came out of one.
+fn push_block(c: mut Checker, stmts: []hir.StmtId, span: Span, out: mut [..]hir.StmtId) {
+	let b := c.p.hir.add_block(stmts, none, span)
+	let v := c.p.hir.add(ExprKind.Block(b), types.UNIT, span)
+	push(c, Stmt.Expr(v), out)
+}
+
+/// `a = v`, `a, b = v, w`.
+pub fn assign(c: mut Checker, g: Graph, at: Place, targets: []ast.ExprId, values: []ast.ExprId, span: Span, out: mut [..]hir.StmtId) {
+	if len(targets) == 1 and len(values) == 1 {
+		let target := literals.bare(g, at.module, targets[0])
+		if is_context(c, g, at, targets[0]) {
+			c.not_yet(span, "`context.allocator`")
+			return
+		}
+		if is_of_call(g, at, target) {
+			let known := len(c.f.known)
+			c.f.open()
+			let mut stmts: [..]hir.StmtId = []
+			if pointer_first(c, g, at, target, stmts) {
+				to_part(c, g, at, target, values[0], none, span, stmts)
+				push_block(c, stmts, span, out)
+			} else {
+				c.expr(g, at, values[0], none)
+			}
+			c.f.close()
+			c.f.known.truncate(known)
+			return
+		}
+		if is_part(c, g, at, target) {
+			to_part(c, g, at, target, values[0], none, span, out)
+			return
+		}
+	} else {
+		for t in targets {
+			if is_part(c, g, at, literals.bare(g, at.module, t)) {
+				to_parts(c, g, at, targets, values, span, out)
+				return
+			}
+		}
+	}
+	to_variables(c, g, at, targets, values, span, out)
+}
+
+/// `a op= v`.
+pub fn update(c: mut Checker, g: Graph, at: Place, op: BinaryOp, target: ast.ExprId, value: ast.ExprId, span: Span, out: mut [..]hir.StmtId) {
+	let bare := literals.bare(g, at.module, target)
+	let is_of_call := is_of_call(g, at, bare)
+	if is_of_call or (is_part(c, g, at, bare) and works_first(c, g, at, bare)) {
+		// The pointer, or the indexes that do something, are worked out once.
+		let known := len(c.f.known)
+		c.f.open()
+		let mut stmts: [..]hir.StmtId = []
+		if not is_of_call {
+			indexes_first(c, g, at, bare, stmts)
+			to_part(c, g, at, bare, value, op, span, stmts)
+			push_block(c, stmts, span, out)
+		} else if pointer_first(c, g, at, bare, stmts) {
+			if works_first(c, g, at, bare) {
+				let mut inner: [..]hir.StmtId = []
+				c.f.open()
+				indexes_first(c, g, at, bare, inner)
+				to_part(c, g, at, bare, value, op, span, inner)
+				c.f.close()
+				push_block(c, inner, span, stmts)
+			} else {
+				to_part(c, g, at, bare, value, op, span, stmts)
+			}
+			push_block(c, stmts, span, out)
+		} else {
+			c.expr(g, at, value, none)
+		}
+		c.f.close()
+		c.f.known.truncate(known)
+		return
+	}
+	if is_part(c, g, at, bare) {
+		to_part(c, g, at, bare, value, op, span, out)
+		return
+	}
+	let local := variable(c, g, at, target) else { return }
+	let ty := c.f.local(local).ty
+	if op == BinaryOp.MatMul and facts.named_of(c.p, ty) == none {
+		c.not_yet(span, "`@=` on built-in types")
+		return
+	}
+	let v := combined(c, g, at, op, target, value, span, ty)
+	store_in(c, [local], [v], out)
+}
+
+// `target op value`, as a value for the target.
+fn combined(c: mut Checker, g: Graph, at: Place, op: BinaryOp, target: ast.ExprId, value: ast.ExprId, span: Span, ty: TyId) -> ExprId {
+	let binary := c.binary_of.clone() else {
+		panic("no check of operators is set")
+	}
+	let v := binary(c, g, at, op, target, value, span, ty)
+	convert.to(c, v, ty)
+}
+
+fn store_in(c: mut Checker, targets: []LocalId, values: []ExprId, out: mut [..]hir.StmtId) {
+	let to := c.p.hir.list(targets)
+	let from := c.p.hir.list(values)
+	push(c, Stmt.Assign(to, from), out)
+}
+
+/// Whether an expression is a part of the program's `context`.
+pub fn is_context(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let base := match g.expr(at.module, id).kind {
+		Field(base, _) => base
+		_ => return false
+	}
+	match g.expr(at.module, base).kind {
+		Name(n) => g.modules[at.module as i64].ast.names[n as i64] == "context" and not (at.in_body and c.f.meaning("context") != none)
+		_ => false
+	}
+}
+
+// --- Variables ---
+
+fn to_variables(c: mut Checker, g: Graph, at: Place, targets: []ast.ExprId, values: []ast.ExprId, span: Span, out: mut [..]hir.StmtId) {
+	if len(targets) != len(values) {
+		counts_differ(c, span, len(targets), "target", len(values))
+	}
+	let mut found: [..]?LocalId = []
+	let mut to: [..]LocalId = []
+	for t in targets {
+		let l := variable(c, g, at, t)
+		found.append(l)
+		if let l := l {
+			to.append(l)
+		}
+	}
+	let mut all: [..]ExprId = []
+	for i, value in values {
+		let target: ?LocalId = if i < len(found) { found[i] } else { none }
+		if let l := target {
+			let ty := c.f.local(l).ty
+			let name := c.f.local(l).name
+			let v := c.expr(g, at, value, ty)
+			moves.store(c, v, Into.Variable(name))
+			moves.name_holder(c, v, name)
+			all.append(convert.to(c, v, ty))
+		} else {
+			all.append(c.expr(g, at, value, none))
+		}
+	}
+	if len(to) == len(targets) and len(targets) == len(values) {
+		store_in(c, to, all, out)
+	}
+}
+
+// The variable that a target names. None when it cannot be assigned, which is
+// reported.
+fn variable(c: mut Checker, g: Graph, at: Place, target: ast.ExprId) -> ?LocalId {
+	let id := literals.bare(g, at.module, target)
+	let e := g.expr(at.module, id)
+	match e.kind {
+		Index(base, _) => {
+			let v := c.expr(g, at, base, none)
+			if c.p.hir.get(v).ty == types.STR {
+				c.sink.report(codes.INVALID_ASSIGN_TARGET, "`str` is immutable", e.span, "cannot change a byte of a string", "build a new string instead, e.g. with interpolation: \"O\{rest\}\"")
+				return none
+			}
+		}
+		_ => {}
+	}
+	let name := match e.kind {
+		Name(n) => g.modules[at.module as i64].ast.names[n as i64]
+		Error => return none
+		_ => {
+			c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to this expression", e.span, "not a variable", "only variables can be assigned")
+			return none
+		}
+	}
+	if let m := c.f.meaning(name) {
+		match m {
+			Local(l) => return if places.is_variable_read_around(c, l, e.span) { none } else { l }
+			_ => {
+				is_constant(c, name, e.span)
+				return none
+			}
+		}
+	}
+	if at.param(name) != none or c.p.scopes[at.module as i64].values.get(name) != none {
+		is_constant(c, name, e.span)
+		return none
+	}
+	if is_function(c, at, name) {
+		c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to function `{name}`", e.span, "a function, not a variable", "")
+		return none
+	}
+	if is_global(c, at, name) {
+		c.sink.report(codes.ASSIGN_TO_IMMUTABLE, "`{name}` is a global: it cannot change", e.span, "the binding of a global never changes", "only types made for sharing change inside a global: `atomic.Atomic[T]`")
+		return none
+	}
+	c.sink.report(codes.UNKNOWN_NAME, "`{name}` is not declared", e.span, "not declared", "declare it first: `let {name} := ...`")
+	none
+}
+
+fn is_constant(c: mut Checker, name: str, span: Span) {
+	c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to constant `{name}`", span, "a constant never changes", "use `let mut` for a value that changes")
+}
+
+fn is_function(c: Checker, at: Place, name: str) -> bool {
+	if skipped.BUILTINS.contains(name) {
+		return true
+	}
+	let e := resolve.find(c, at.module, name) else { return false }
+	match e {
+		Fn(id) => {
+			let n := c.p.scopes[at.module as i64].names.get(name) else { return false }
+			not n.is_alias
+		}
+		_ => false
+	}
+}
+
+fn is_global(c: Checker, at: Place, name: str) -> bool {
+	let global := c.p.scopes[at.module as i64].globals.get(name) else { return false }
+	match global {
+		Is(_) => true
+		_ => false
+	}
+}
+
+// --- Parts of a variable ---
+
+// What the target `id` is a part of; none for anything that is no part.
+fn base_of(g: Graph, at: Place, id: ast.ExprId) -> ?ast.ExprId {
+	match g.expr(at.module, id).kind {
+		Index(base, _) => literals.bare(g, at.module, base)
+		Generic(base, _) => literals.bare(g, at.module, base)
+		Field(base, _) => literals.bare(g, at.module, base)
+		Deref(base) => literals.bare(g, at.module, base)
+		// `@field(v, name)` is a field of `v`.
+		Builtin(name, args) => if g.name(at.module, name) == "field" and args.len == 2 {
+			literals.bare(g, at.module, g.at(at.module, args, 0))
+		} else {
+			none
+		}
+		_ => none
+	}
+}
+
+// Whether a target is a part of something: `a[i]`, `p.x`, `p.*`. A byte of
+// text is none.
+fn is_part(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> bool {
+	if base_of(g, at, id) == none {
+		return false
+	}
+	let l := root(c, g, at, id) else { return true }
+	c.f.local(l).ty != types.STR
+}
+
+// The variable that the target `id` is a part of.
+fn root(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> ?LocalId {
+	let mut node := id
+	while true {
+		if let l := c.f.known_as(node) {
+			return l
+		}
+		node = base_of(g, at, node) else { break }
+	}
+	match g.expr(at.module, node).kind {
+		Name(n) => locals.local(c, at, g.modules[at.module as i64].ast.names[n as i64])
+		_ => none
+	}
+}
+
+// Whether a variable of this type has parts that can change; reported when it
+// has none.
+fn has_parts(c: mut Checker, g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let l := root(c, g, at, id) else { return true }
+	let ty := c.f.local(l).ty
+	let ok := match c.p.types.get(ty) {
+		Array(_, _, _), Slice(_, _), DynArray(_), Map(_, _), Pointer(_), Box(_), Shared(_), Guard(_, _), Error => true
+		Named(n) => match c.p.named[n as i64].kind {
+			Struct(_) => true
+			_ => false
+		}
+		// Its items are reached by their place alone: `t.0`.
+		Tuple(_) => not is_indexed(g, at, id)
+		_ => false
+	}
+	if not ok {
+		c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to an item of `{facts.text(c.p, ty)}`", g.expr(at.module, id).span, "has no items to change", "")
+	}
+	ok
+}
+
+// Whether the first step from the variable is an index.
+fn is_indexed(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let base := base_of(g, at, id) else { return false }
+	match g.expr(at.module, base).kind {
+		Name(_) => match g.expr(at.module, id).kind {
+			Index(_, _), Generic(_, _) => true
+			_ => false
+		}
+		_ => is_indexed(g, at, base)
+	}
+}
+
+// `target = value`, or `target op= value`, of a part.
+fn to_part(c: mut Checker, g: Graph, at: Place, target: ast.ExprId, value: ast.ExprId, op: ?BinaryOp, span: Span, out: mut [..]hir.StmtId) {
+	let written := g.expr(at.module, target)
+	match written.kind {
+		Generic(_, _) => {
+			c.not_yet(span, "an index of a type of its own")
+			return
+		}
+		Index(base, index) => {
+			if is_struct_indexed(c, g, at, base) {
+				c.not_yet(span, "an index of a type of its own")
+				return
+			}
+			if to_entry(c, g, at, target, base, index, value, op, span, out) {
+				return
+			}
+		}
+		_ => {}
+	}
+	if not has_parts(c, g, at, target) {
+		return
+	}
+	let place := c.expr(g, at, target, none)
+	let ty := c.p.hir.get(place).ty
+	if ty == types.ERROR {
+		c.expr(g, at, value, none)
+		return
+	}
+	let r := places.root(c, place) else {
+		c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to this expression", written.span, "not a part of a variable", "assign to an item or a field of a variable: `a[i] = v`, `p.x = v`")
+		return
+	}
+	if not places.writable(c, place, r, "changes {part_text(c, place)}", none) {
+		return
+	}
+	let v := new_value(c, g, at, target, value, op, span, ty, c.f.local(r.local).name)
+	push(c, Stmt.Store(place, v), out)
+}
+
+fn part_text(c: Checker, place: ExprId) -> str {
+	match c.p.hir.get(place).kind {
+		Field(_, _) => "a field"
+		_ => "an item"
+	}
+}
+
+fn new_value(c: mut Checker, g: Graph, at: Place, target: ast.ExprId, value: ast.ExprId, op: ?BinaryOp, span: Span, ty: TyId, holder: str) -> ExprId {
+	if let op := op {
+		return combined(c, g, at, op, target, value, span, ty)
+	}
+	let v := c.expr(g, at, value, ty)
+	moves.store(c, v, Into.Holder(holder))
+	convert.to(c, v, ty)
+}
+
+// `a, p.x = v, w`: every value is worked out into a variable of its own
+// first.
+fn to_parts(c: mut Checker, g: Graph, at: Place, targets: []ast.ExprId, values: []ast.ExprId, span: Span, out: mut [..]hir.StmtId) {
+	if len(targets) != len(values) {
+		counts_differ(c, span, len(targets), "target", len(values))
+		return
+	}
+	let mut to: [..]?ExprId = []
+	for t in targets {
+		to.append(target_place(c, g, at, t))
+	}
+	let mut kept: [..]LocalId = []
+	for i, value in values {
+		let mut v: ExprId = 0
+		if let place := to[i] {
+			let ty := c.p.hir.get(place).ty
+			v = c.expr(g, at, value, ty)
+			let holder := if let l := hir.root_of(c.p.hir, place) { c.f.local(l).name } else { "" }
+			moves.store(c, v, Into.Holder(holder))
+			v = convert.to(c, v, ty)
+		} else {
+			v = c.expr(g, at, value, none)
+		}
+		let e := c.p.hir.get(v)
+		let l := c.f.add(hir.Local{name: "%v{i}", ty: e.ty, span: e.span})
+		push(c, Stmt.Let(l, v), out)
+		kept.append(l)
+	}
+	for i in 0..len(to) {
+		let place := to[i] else { continue }
+		let v := c.p.hir.add(ExprKind.Local(kept[i]), c.f.local(kept[i]).ty, c.p.hir.get(place).span)
+		moves.store(c, v, Into.Variable(""))
+		push(c, Stmt.Store(place, v), out)
+	}
+}
+
+fn target_place(c: mut Checker, g: Graph, at: Place, target: ast.ExprId) -> ?ExprId {
+	let bare := literals.bare(g, at.module, target)
+	let span := g.expr(at.module, bare).span
+	if not is_part(c, g, at, bare) {
+		let l := variable(c, g, at, target) else { return none }
+		return c.p.hir.add(ExprKind.Local(l), c.f.local(l).ty, span)
+	}
+	if not has_parts(c, g, at, bare) {
+		return none
+	}
+	let place := c.expr(g, at, bare, none)
+	let e := c.p.hir.get(place)
+	if e.ty == types.ERROR {
+		return none
+	}
+	match e.kind {
+		MapItem(_, _) => {
+			c.sink.report(codes.INVALID_ASSIGN_TARGET, "a map entry is assigned on its own: `m[k] = v`", span, "in a list of targets", "")
+			return none
+		}
+		_ => {}
+	}
+	let r := places.root(c, place) else {
+		c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to this expression", span, "not a part of a variable", "")
+		return none
+	}
+	if places.writable(c, place, r, "changes {part_text(c, place)}", none) { place } else { none }
+}
+
+// --- Entries of a map ---
+
+// `m[k] = v` puts an entry into the map. False when the target is no entry.
+fn to_entry(c: mut Checker, g: Graph, at: Place, target: ast.ExprId, base: ast.ExprId, index: ast.ExprId, value: ast.ExprId, op: ?BinaryOp, span: Span, out: mut [..]hir.StmtId) -> bool {
+	let ty := quiet_place_type(c, g, at, base) else { return false }
+	let target_span := g.expr(at.module, target).span
+	let bare := literals.bare(g, at.module, base)
+	let is_variable := match g.expr(at.module, bare).kind {
+		Name(_) => c.f.known_as(bare) == none
+		_ => false
+	}
+	let mut key_ty := types.ERROR
+	let mut value_ty := types.ERROR
+	let mut is_guard := false
+	match c.p.types.get(ty) {
+		Map(k, v) => {
+			key_ty = k
+			value_ty = v
+		}
+		Guard(inner, is_read) => match c.p.types.get(inner) {
+			Map(k, v) => {
+				if not is_variable {
+					return false
+				}
+				if is_read {
+					c.sink.report(codes.ASSIGN_TO_IMMUTABLE, "cannot change a value through a `task.ReadGuard`", target_span, "other tasks may be reading it: read-only", "take the lock for writing: `let mut w := lock.write()`")
+					return true
+				}
+				key_ty = k
+				value_ty = v
+				is_guard = true
+			}
+			_ => return false
+		}
+		_ => return false
+	}
+	let mut map := c.expr(g, at, base, none)
+	if c.p.hir.get(map).ty == types.ERROR {
+		return true
+	}
+	if is_guard {
+		map = convert.through_holder(c, map)
+	}
+	let r := places.root(c, map) else { return false }
+	if is_variable {
+		if not is_variable_changed(c, r.local, target_span) {
+			return true
+		}
+	} else {
+		if not places.writable(c, map, r, "changes an entry", none) {
+			return true
+		}
+		// The loops around may walk any part of the variable.
+		let locks := c.f.locks.clone()
+		c.f.locks.clear()
+		let is_read := places.is_variable_read_around(c, r.local, target_span)
+		c.f.locks = locks
+		if is_read {
+			return true
+		}
+	}
+	let k := c.expr(g, at, index, key_ty)
+	let key := convert.to(c, k, key_ty)
+	let v := new_value(c, g, at, target, value, op, span, value_ty, c.f.local(r.local).name)
+	push(c, Stmt.Put(map, key, v), out)
+	true
+}
+
+fn is_variable_changed(c: mut Checker, l: LocalId, span: Span) -> bool {
+	if places.is_variable_read_around(c, l, span) {
+		return false
+	}
+	let local := c.f.local(l)
+	if local.is_mut {
+		return true
+	}
+	let mut d := diagnostic.Diagnostic.new_error(codes.ASSIGN_TO_IMMUTABLE, "`{local.name}` is immutable")
+	d.label(span, "changes an entry")
+	d.secondary(local.span, "declared without `mut`")
+	d.help = "declare it with `let mut {local.name}` to change its entries"
+	c.sink.emit(d)
+	false
+}
+
+// The type of a place, found without checking it: nothing is reported. None
+// for anything that is no place.
+fn quiet_place_type(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> ?TyId {
+	if let l := c.f.known_as(id) {
+		return c.f.local(l).ty
+	}
+	let e := g.expr(at.module, id)
+	match e.kind {
+		Paren(inner) => quiet_place_type(c, g, at, inner)
+		Name(n) => {
+			let l := locals.local(c, at, g.modules[at.module as i64].ast.names[n as i64]) else { return none }
+			c.f.local(l).ty
+		}
+		Field(base, name) => {
+			let t := through(c, quiet_place_type(c, g, at, base) else { return none })
+			let text := g.name(at.module, name)
+			match c.p.types.get(t) {
+				Tuple(items) => {
+					for i in 0..items.len as i64 {
+						if text == "{i}" {
+							return c.p.types.item(items, i)
+						}
+					}
+					none
+				}
+				Named(id) => {
+					for f in c.p.named[id as i64].fields {
+						if f.name == text {
+							return f.ty
+						}
+					}
+					none
+				}
+				_ => none
+			}
+		}
+		Deref(inner) => {
+			let t := quiet_place_type(c, g, at, inner) else { return none }
+			let to := through(c, t)
+			if to == t { none } else { to }
+		}
+		Index(base, _) => {
+			let t := quiet_place_type(c, g, at, base) else { return none }
+			let holds := match c.p.types.get(t) {
+				Guard(inner, _) => inner
+				Shared(inner) => inner
+				_ => t
+			}
+			match c.p.types.get(holds) {
+				Map(_, v) => v
+				_ => facts.item_of(c.p, holds)
+			}
+		}
+		_ => none
+	}
+}
+
+fn through(c: Checker, t: TyId) -> TyId {
+	match c.p.types.get(t) {
+		Pointer(inner) => inner
+		Box(inner) => inner
+		Shared(inner) => inner
+		Guard(inner, _) => inner
+		_ => t
+	}
+}
+
+fn is_struct_indexed(c: Checker, g: Graph, at: Place, base: ast.ExprId) -> bool {
+	let t := quiet_place_type(c, g, at, base) else { return false }
+	facts.named_of(c.p, t) != none
+}
+
+// --- What is worked out first ---
+
+// Whether an expression may do more than give its value.
+fn does_something(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> bool {
+	if c.f.known_as(id) != none {
+		return false
+	}
+	match g.expr(at.module, id).kind {
+		Name(_), Int(_), Float(_), Char(_), Bool(_), Str(_) => false
+		Paren(inner) => does_something(c, g, at, inner)
+		Unary(_, inner) => does_something(c, g, at, inner)
+		Cast(inner, _) => does_something(c, g, at, inner)
+		Field(base, _) => does_something(c, g, at, base)
+		Deref(inner) => does_something(c, g, at, inner)
+		Binary(_, left, right) => does_something(c, g, at, left) or does_something(c, g, at, right)
+		Index(base, index) => does_something(c, g, at, base) or does_something(c, g, at, index)
+		_ => true
+	}
+}
+
+// Whether an index of a target does something, and so may run only once.
+fn works_first(c: Checker, g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let bare := literals.bare(g, at.module, id)
+	match g.expr(at.module, bare).kind {
+		Index(base, index) => does_something(c, g, at, index) or works_first(c, g, at, base)
+		Field(base, _) => works_first(c, g, at, base)
+		Deref(base) => works_first(c, g, at, base)
+		_ => false
+	}
+}
+
+// Works out these indexes into variables, from the root on.
+fn indexes_first(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, stmts: mut [..]hir.StmtId) {
+	let bare := literals.bare(g, at.module, id)
+	match g.expr(at.module, bare).kind {
+		Index(base, index) => {
+			indexes_first(c, g, at, base, stmts)
+			if does_something(c, g, at, index) {
+				keep(c, g, at, index, "#index{len(stmts)}", stmts)
+			}
+		}
+		Field(base, _) => indexes_first(c, g, at, base, stmts)
+		Deref(base) => indexes_first(c, g, at, base, stmts)
+		_ => {}
+	}
+}
+
+fn keep(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, name: str, stmts: mut [..]hir.StmtId) {
+	let v := c.expr(g, at, id, none)
+	let ty := c.p.hir.get(v).ty
+	keep_value(c, id, v, ty, name, g.expr(at.module, id).span, stmts)
+}
+
+fn keep_value(c: mut Checker, id: ast.ExprId, v: ExprId, ty: TyId, name: str, span: Span, stmts: mut [..]hir.StmtId) {
+	let l := c.f.add(hir.Local{name: name, ty: ty, span: span})
+	locals.declare(c, name, span, frame.Meaning.Local(l))
+	push(c, Stmt.Let(l, v), stmts)
+	c.f.known.append(frame.Known{expr: id, local: l})
+}
+
+// Whether a target is a part of what a call gives: `p.offset(i).x`.
+fn is_of_call(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let mut node := id
+	let mut steps := 0
+	while true {
+		match g.expr(at.module, node).kind {
+			Field(base, _) => node = literals.bare(g, at.module, base)
+			Index(base, _) => node = literals.bare(g, at.module, base)
+			Deref(base) => node = literals.bare(g, at.module, base)
+			Call(_, _) => return steps > 0
+			_ => return false
+		}
+		steps += 1
+	}
+	false
+}
+
+// Works out the call a target begins with into a variable. False when it
+// gives no pointer: a part of any other value is lost.
+fn pointer_first(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, stmts: mut [..]hir.StmtId) -> bool {
+	let mut node := id
+	while base_of(g, at, node) != none {
+		node = base_of(g, at, node) else node
+	}
+	let v := c.expr(g, at, node, none)
+	let ty := c.p.hir.get(v).ty
+	let span := g.expr(at.module, node).span
+	match c.p.types.get(ty) {
+		Pointer(_) => {}
+		Error => return false
+		_ => {
+			c.sink.report(codes.INVALID_ASSIGN_TARGET, "cannot assign to this expression", span, "a `{facts.text(c.p, ty)}` that a call gives, not a part of a variable", "store the value in a `let mut` variable first, or have the function give a pointer")
+			return false
+		}
+	}
+	keep_value(c, node, v, ty, "#ptr{len(stmts)}", span, stmts)
+	true
+}
