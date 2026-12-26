@@ -1,0 +1,285 @@
+// Statements that give names: `let`, `let a, b := ...`, `const`.
+
+const codes := @import("../diag/codes.mete")
+const ast := @import("../syntax/ast.mete")
+const Graph := @import("../load/graph.mete").Graph
+const Span := @import("../source.mete").Span
+const assign := @import("assign.mete")
+const checker := @import("checker.mete")
+const Checker := checker.Checker
+const Place := checker.Place
+const convert := @import("convert.mete")
+const facts := @import("facts.mete")
+const frame := @import("frame.mete")
+const Meaning := frame.Meaning
+const hir := @import("hir.mete")
+const ExprId := hir.ExprId
+const ExprKind := hir.ExprKind
+const Into := hir.Into
+const Stmt := hir.Stmt
+const literals := @import("literals.mete")
+const locals := @import("locals.mete")
+const moves := @import("moves.mete")
+const paths := @import("paths.mete")
+const places := @import("places.mete")
+const probe := @import("probe.mete")
+const resolve := @import("resolve.mete")
+const rules := @import("rules.mete")
+const types := @import("types.mete")
+const TyId := types.TyId
+
+pub fn variables(c: mut Checker, g: Graph, at: Place, index: u32, span: Span, out: mut [..]hir.StmtId) {
+	let l := g.modules[at.module as i64].ast.lets[index as i64]
+	if is_reflected(g, at, l) {
+		c.not_yet(span, "`@typeInfo`")
+		return
+	}
+	let mut written: ?TyId = none
+	if let t := l.ty {
+		written = resolve.resolve(c, g, at, t)
+	}
+	if l.names.len > 1 and l.values.len == 1 {
+		unpack(c, g, at, l, written, out)
+		return
+	}
+	if l.values.len > 0 and l.values.len != l.names.len {
+		assign.counts_differ(c, span, l.names.len as i64, "name", l.values.len as i64)
+	}
+	let mut made: [..]hir.Local = []
+	let mut values: [..]?ExprId = []
+	for i in 0..l.names.len {
+		let ident := g.modules[at.module as i64].ast.idents[(l.names.start + i) as i64]
+		let name := g.name(at.module, ident)
+		let mut start := hir.Start.Value
+		let mut value: ?ExprId = none
+		if l.values.len == 0 {
+			start = hir.Start.Later
+		} else if i < l.values.len {
+			let id := g.at(at.module, l.values, i)
+			let e := g.expr(at.module, id)
+			let is_undefined := match e.kind {
+				Undefined => true
+				_ => false
+			}
+			if is_undefined {
+				no_value_yet(c, l.is_mut, written != none, e.span)
+				start = hir.Start.Undefined
+			} else {
+				// `let m := mutex.lock()` keeps a guard.
+				c.f.kept_guard = if l.names.len == 1 and name != "_" { e.span } else { none }
+				value = first_value(c, g, at, id, written, name, span)
+				c.f.kept_guard = none
+			}
+		}
+		let ty := if let t := written {
+			t
+		} else if let v := value {
+			rules.stored_type(c, v)
+		} else {
+			types.ERROR
+		}
+		if start == hir.Start.Later and l.is_mut {
+			if let part := facts.without_zero(c.p, ty) {
+				rules.no_zero(c, ty, part, span)
+			}
+		}
+		made.append(hir.Local{name: name, ty: ty, span: ident.span, is_mut: l.is_mut, start: start})
+		values.append(value)
+	}
+	for i in 0..len(made) {
+		let value := values[i]
+		if made[i].name == "_" {
+			if let v := value {
+				out.append(c.p.hir.add_stmt(Stmt.Expr(v)))
+			}
+			continue
+		}
+		let is_guard := match c.p.types.get(made[i].ty) {
+			Guard(_, _) => true
+			_ => false
+		}
+		let id := c.f.add(made[i])
+		locals.declare(c, made[i].name, made[i].span, Meaning.Local(id))
+		out.append(c.p.hir.add_stmt(Stmt.Let(id, value)))
+		if is_guard {
+			out.append(unlocked(c, id, made[i].ty, made[i].span))
+		}
+	}
+}
+
+// The end of the block unlocks what a guard keeps, as a `defer` right after
+// the `let` would.
+fn unlocked(c: mut Checker, id: hir.LocalId, ty: TyId, span: Span) -> hir.StmtId {
+	let guard := c.p.hir.add(ExprKind.Local(id), ty, span)
+	let args := c.p.hir.list([guard])
+	let unlock := c.p.hir.add(ExprKind.Intrinsic(hir.Op.MutexUnlock, none, args), types.UNIT, span)
+	let only := c.p.hir.add_stmt(Stmt.Expr(unlock))
+	let b := c.p.hir.add_block([only], none, span)
+	c.p.hir.add_stmt(Stmt.Defer(b))
+}
+
+// `let info := @typeInfo(T)`: a name for something that is no value.
+fn is_reflected(g: Graph, at: Place, l: ast.Let) -> bool {
+	if l.values.len != 1 {
+		return false
+	}
+	match g.expr(at.module, literals.bare(g, at.module, g.at(at.module, l.values, 0))).kind {
+		Builtin(name, _) => g.name(at.module, name) == "typeInfo"
+		_ => false
+	}
+}
+
+// The value a variable begins with. A probe that is all of it has the name of
+// the variable.
+fn first_value(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, want: ?TyId, name: str, span: Span) -> ExprId {
+	let e := g.expr(at.module, id)
+	let v := match e.kind {
+		Probe(inner) => probe.probe(c, g, at, inner, e.span, want, name, span)
+		_ => c.expr(g, at, id, want)
+	}
+	// An array where a view is written is looked at, not moved.
+	if let t := want {
+		if is_slice(c, t) and is_array(c, c.p.hir.get(v).ty) and places.root(c, v) != none {
+			return convert.to(c, v, t)
+		}
+	}
+	moves.store(c, v, Into.Variable(name))
+	moves.name_holder(c, v, name)
+	if let t := want { convert.to(c, v, t) } else { v }
+}
+
+fn is_slice(c: Checker, t: TyId) -> bool {
+	match c.p.types.get(t) {
+		Slice(_, _) => true
+		_ => false
+	}
+}
+
+fn is_array(c: Checker, t: TyId) -> bool {
+	match c.p.types.get(t) {
+		Array(_, _, _), DynArray(_) => true
+		_ => false
+	}
+}
+
+fn no_value_yet(c: mut Checker, is_mut: bool, has_type: bool, span: Span) {
+	if not is_mut {
+		c.sink.report(codes.UNDEFINED_NEEDS_MUT, "`undefined` needs `let mut`", span, "an immutable variable must get its value once, not stay undefined", "write `let mut x: T = undefined`, or give the variable its value")
+	} else if not has_type {
+		c.sink.report(codes.UNDEFINED_NEEDS_MUT, "`undefined` needs a written type", span, "no type to leave undefined", "write `let mut x: T = undefined`")
+	}
+}
+
+// `let a, b := t`.
+fn unpack(c: mut Checker, g: Graph, at: Place, l: ast.Let, written: ?TyId, out: mut [..]hir.StmtId) {
+	let n := l.names.len as i64
+	let mut want: ?TyId = none
+	if let t := written {
+		let mut all: [..]TyId = []
+		for _ in 0..n {
+			all.append(t)
+		}
+		want = c.p.types.tuple(all)
+	}
+	let v := c.expr(g, at, g.at(at.module, l.values, 0), want)
+	let e := c.p.hir.get(v)
+	let first := g.modules[at.module as i64].ast.idents[l.names.start as i64]
+	// A variable keeps the parts that have a destructor, and the names only
+	// look at them. Any other value moves in.
+	let mut whole: ?str = none
+	if facts.destructor_in(c.p, e.ty) != none {
+		let is_variable := match e.kind {
+			Local(_) => true
+			_ => false
+		}
+		if is_variable and not l.is_mut {
+			whole = c.snippet(e.span)
+		} else {
+			moves.store(c, v, Into.Variable(g.name(at.module, first)))
+		}
+	}
+	let mut parts := types.TyList{}
+	match c.p.types.get(e.ty) {
+		Error => {}
+		Tuple(items) => {
+			if items.len as i64 == n {
+				parts = items
+			} else {
+				c.sink.report(codes.COUNT_MISMATCH, "{n} names but the tuple has {items.len} values", e.span, "a `{facts.text(c.p, e.ty)}`", "give one name per element; `_` discards one")
+			}
+		}
+		_ => assign.counts_differ(c, e.span, n, "name", 1)
+	}
+	let mut made: [..]hir.LocalId = []
+	for i in 0..n {
+		let ident := g.modules[at.module as i64].ast.idents[l.names.start as i64 + i]
+		let name := g.name(at.module, ident)
+		if name == "_" {
+			made.append(hir.NO_LOCAL)
+			continue
+		}
+		let mut ty := if parts.len > 0 { c.p.types.item(parts, i) } else { types.ERROR }
+		if let t := written {
+			if ty != t and ty != types.ERROR and t != types.ERROR {
+				let found := facts.text(c.p, ty)
+				c.sink.report(codes.TYPE_MISMATCH, "expected `{facts.text(c.p, t)}`, found `{found}`", ident.span, "this element is `{found}`", "")
+			}
+			ty = t
+		}
+		made.append(c.f.add(hir.Local{name: name, ty: ty, span: ident.span, is_mut: l.is_mut}))
+	}
+	for id in made {
+		if id == hir.NO_LOCAL {
+			continue
+		}
+		let of := c.f.local(id)
+		locals.declare(c, of.name, of.span, Meaning.Local(id))
+		if let text := whole {
+			c.f.looks.append(frame.Look{local: id, whole: text, sort: frame.LookSort.Part})
+		}
+	}
+	let list := c.p.hir.list(made)
+	out.append(c.p.hir.add_stmt(Stmt.Unpack(list, v)))
+}
+
+// A constant in a function: a value, or another name for a type, a module or
+// a function.
+pub fn constant(c: mut Checker, g: Graph, at: Place, index: u32) {
+	let d := g.modules[at.module as i64].ast.consts[index as i64]
+	let name := g.name(at.module, d.name)
+	let mut meaning := Meaning.Value(0)
+	if let found := other_name(c, g, at, d) {
+		meaning = found
+	} else {
+		let value := c.constant_of.clone() else {
+			panic("no check of constants is set")
+		}
+		let v := value(c, g, at, d)
+		meaning = Meaning.Value(if let v := v { v } else { c.p.hir.wrong(types.ERROR, d.name.span) })
+	}
+	if name != "_" {
+		locals.declare(c, name, d.name.span, meaning)
+	}
+}
+
+fn other_name(c: mut Checker, g: Graph, at: Place, d: ast.ConstDecl) -> ?Meaning {
+	if d.ty != none or not paths.is_path_like(g, at.module, d.value) {
+		return none
+	}
+	let e := g.expr(at.module, d.value)
+	match e.kind {
+		Builtin(name, _) => if g.name(at.module, name) == "typeOf" {
+			c.not_yet(e.span, "a `@typeOf` type")
+			return Meaning.Value(c.p.hir.wrong(types.ERROR, e.span))
+		}
+		_ => {}
+	}
+	match paths.entity_of(c, g, at, d.value, false) {
+		Nothing => none
+		Wrong => Meaning.Value(c.p.hir.wrong(types.ERROR, e.span))
+		Is(e) => match e {
+			Value(v) => Meaning.Value(v)
+			_ => Meaning.Other(e)
+		}
+	}
+}

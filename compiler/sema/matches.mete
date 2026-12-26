@@ -1,0 +1,803 @@
+// `match` and `if let`: the patterns are looked at first, then whether they
+// take every value, then the code of the arms.
+
+const codes := @import("../diag/codes.mete")
+const diagnostic := @import("../diag/diagnostic.mete")
+const Graph := @import("../load/graph.mete").Graph
+const Span := @import("../source.mete").Span
+const ast := @import("../syntax/ast.mete")
+const PatternId := ast.PatternId
+const branches := @import("branches.mete")
+const checker := @import("checker.mete")
+const Checker := checker.Checker
+const Place := checker.Place
+const convert := @import("convert.mete")
+const coverage := @import("coverage.mete")
+const error_sets := @import("error_sets.mete")
+const facts := @import("facts.mete")
+const frame := @import("frame.mete")
+const Use := frame.Use
+const hir := @import("hir.mete")
+const ExprId := hir.ExprId
+const ExprKind := hir.ExprKind
+const Test := hir.Test
+const locals := @import("locals.mete")
+const patterns := @import("patterns.mete")
+const Bind := patterns.Bind
+const places := @import("places.mete")
+const program := @import("program.mete")
+const stmts := @import("stmts.mete")
+const types := @import("types.mete")
+const TyId := types.TyId
+
+// An arm whose patterns are checked.
+struct Arm {
+	tests: [..]Test = []
+	binds: [..]Bind = []
+	/// The variables of the names, without those of `mut` ones.
+	names: [..]Name = []
+	in_place: [..]InPlace = []
+	/// The matched value, when a part of it is bound in place.
+	lock: ?ExprId = none
+}
+
+struct Name {
+	field: u32
+	local: hir.LocalId
+	name: str
+	span: Span
+}
+
+// A `mut` name, which stands for the field in the matched value.
+struct InPlace {
+	name: str
+	span: Span
+	value: ExprId
+}
+
+/// The `match` that the expression `id` is.
+pub fn match_of(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, use: Use) -> ExprId {
+	let is_tail := c.f.is_tail and not stmts.is_value(use)
+	c.f.is_tail = false
+	let e := g.expr(at.module, id)
+	let mut arms: [..]ast.Arm = []
+	let value := match e.kind {
+		Match(value, l) => {
+			arms = g.modules[at.module as i64].ast.arms[l.start as i64..(l.start + l.len) as i64].clone()
+			c.expr(g, at, value, none)
+		}
+		_ => return c.wrong(e.span)
+	}
+	let ty := c.p.hir.get(value).ty
+	let mut ok := true
+	let mut done: [..]Arm = []
+	match c.p.types.get(ty) {
+		Named(n) => match c.p.named[n as i64].kind {
+			Struct(_) => not_matched(c, value)
+			_ => of_enum(c, g, at, value, n, arms, done)
+		}
+		Optional(inner) => ok = of_optional(c, g, at, value, inner, arms, done)
+		Fails(_, inner) => ok = of_result(c, g, at, value, inner, arms, done)
+		Collects(_, inner) => ok = of_result(c, g, at, value, inner, arms, done)
+		Int(_), Char, Bool => of_plain(c, g, at, value, arms, done)
+		Str => of_text(c, g, at, value, arms, done)
+		Error => {
+			for a in arms {
+				let mut arm := Arm{}
+				for p in ids(g, at, a.patterns) {
+					patterns.names_of_error(g, at, p, false, arm.binds)
+				}
+				variables(c, arm, value)
+				done.append(arm)
+			}
+		}
+		_ => not_matched(c, value)
+	}
+	while len(done) < len(arms) {
+		done.append(Arm{})
+	}
+	let mut bodies: [..]ExprId = []
+	let result := bodies_of(c, g, at, arms, done, use, is_tail, bodies)
+	if not ok {
+		return c.p.hir.wrong(result, e.span)
+	}
+	let mut made: [..]hir.Arm = []
+	for i, a in done {
+		made.append(hir.Arm{tests: a.tests.clone(), binds: if ty == types.ERROR { [] } else { kept(a) }, body: bodies[i]})
+	}
+	let list := c.p.hir.add_arms(made)
+	c.p.hir.add(ExprKind.Match(value, list), result, e.span)
+}
+
+fn ids(g: Graph, at: Place, l: ast.List) -> [..]PatternId {
+	stmts.members(g, at.module, l)
+}
+
+fn kept(a: Arm) -> [..]hir.Bind {
+	let mut all: [..]hir.Bind = []
+	for n in a.names {
+		all.append(hir.Bind{field: n.field, local: n.local})
+	}
+	all
+}
+
+fn not_matched(c: mut Checker, value: ExprId) {
+	let e := c.p.hir.get(value)
+	let name := facts.text(c.p, e.ty)
+	let mut d := diagnostic.Diagnostic.new_error(codes.TYPE_MISMATCH, "cannot `match` on `{name}`")
+	match c.p.types.get(e.ty) {
+		Float(_) => {
+			d.label(e.span, "`{name}` may hold an error")
+			d.help = "compare with `if` instead: exact float equality is unreliable"
+		}
+		_ => {
+			d.label(e.span, "this is `{name}`")
+			d.notes.append("`match` works on integers, chars, `bool`, strings and enums")
+		}
+	}
+	c.sink.emit(d)
+}
+
+// --- The names of an arm ---
+
+// Makes the variables of the names that are no `mut` ones of an enum.
+fn variables(c: mut Checker, a: mut Arm, value: ExprId) {
+	for b in a.binds {
+		let l := c.f.add(hir.Local{name: b.name, ty: b.ty, span: b.span, is_mut: b.is_mut})
+		note_part(c, l, b.ty, value)
+		a.names.append(Name{field: b.field, local: l, name: b.name, span: b.span})
+	}
+}
+
+// A name for a part of a variable, when that has a destructor: the variable
+// keeps it.
+fn note_part(c: mut Checker, l: hir.LocalId, ty: TyId, value: ExprId) {
+	let e := c.p.hir.get(value)
+	let is_part := match e.kind {
+		Field(_, _), Index(_, _), MapItem(_, _), VariantField(_, _, _) => true
+		_ => false
+	}
+	if is_part and facts.destructor_in(c.p, ty) != none {
+		c.f.looks.append(frame.Look{local: l, whole: c.snippet(e.span), sort: frame.LookSort.Bound})
+	}
+}
+
+// Whether the value that a `mut` name is bound in may change, and is the same
+// place each time the name is used. Reported when not.
+fn is_bound_in(c: mut Checker, value: ExprId, b: Bind) -> bool {
+	let e := c.p.hir.get(value)
+	if let index := changing_index(c, value) {
+		let mut d := diagnostic.Diagnostic.new_error(codes.ASSIGN_TO_IMMUTABLE, "cannot bind `{b.name}` as `mut`: the matched item's index is worked out again at each use")
+		d.label(index, "not a constant or a variable without `mut`")
+		d.label(b.span, "bound in place here")
+		d.help = "put the index in a variable first: `let i := ...`, then `match xs[i]`"
+		c.sink.emit(d)
+		return false
+	}
+	let mut r: ?places.Root = none
+	if is_in_variable(c, value) {
+		r = places.root(c, value)
+	}
+	let root := r else {
+		let mut d := diagnostic.Diagnostic.new_error(codes.ASSIGN_TO_IMMUTABLE, "cannot bind `{b.name}` as `mut`: the matched value is not a variable")
+		d.label(e.span, "a computed value")
+		d.label(b.span, "bound in place here")
+		d.help = "match a variable, a field or an item of one (`match self`, `match doc.root`, `match xs[i]`), or bind without `mut`"
+		c.sink.emit(d)
+		return false
+	}
+	places.writable(c, value, root, "binds `{b.name}` in place, which changes it", none)
+}
+
+// Where an index on the way to a place is that may be another one the next
+// time.
+fn changing_index(c: Checker, id: ExprId) -> ?Span {
+	let mut index: ExprId = 0
+	let base := match c.p.hir.get(id).kind {
+		Index(base, i) => {
+			index = i
+			base
+		}
+		MapItem(map, key) => {
+			index = key
+			map
+		}
+		Field(base, _) => return changing_index(c, base)
+		VariantField(base, _, _) => return changing_index(c, base)
+		Deref(base) => return changing_index(c, base)
+		_ => return none
+	}
+	let is_fixed := match c.p.hir.get(index).kind {
+		Local(l) => not c.f.local(l).is_mut
+		_ => hir.is_literal(c.p.hir, c.p.types, index)
+	}
+	if is_fixed { changing_index(c, base) } else { c.p.hir.get(index).span }
+}
+
+// Whether a place is in a variable itself, not behind a pointer.
+fn is_in_variable(c: Checker, id: ExprId) -> bool {
+	match c.p.hir.get(id).kind {
+		Local(_) => true
+		Field(base, _) => is_in_variable(c, base)
+		VariantField(base, _, _) => is_in_variable(c, base)
+		Index(base, _) => is_in_variable(c, base)
+		MapItem(map, _) => is_in_variable(c, map)
+		Deref(base) => match c.p.types.get(c.p.hir.get(base).ty) {
+			Box(_) => is_in_variable(c, base)
+			_ => false
+		}
+		_ => false
+	}
+}
+
+fn in_place(c: mut Checker, value: ExprId, b: Bind, is_ok: bool) -> InPlace {
+	let v := if is_ok and b.field != patterns.UNKNOWN {
+		c.p.hir.add(ExprKind.VariantField(value, b.variant, b.field), b.ty, b.span)
+	} else {
+		c.wrong(b.span)
+	}
+	InPlace{name: b.name, span: b.span, value: v}
+}
+
+// --- Patterns by the type of the value ---
+
+// An arm that takes nothing the ones above it left.
+fn is_never_reached(c: mut Checker, g: Graph, at: Place, a: ast.Arm, what: str) {
+	let all := ids(g, at, a.patterns)
+	if len(all) == 0 {
+		return
+	}
+	let mut d := diagnostic.Diagnostic.new_warning(codes.UNREACHABLE_ARM, "unreachable `match` arm")
+	d.label(patterns.written(g, at, all[0]).span.to(patterns.written(g, at, all[len(all) - 1]).span), "never matches")
+	d.help = "the arms above already match all of these {what}"
+	c.sink.emit(d)
+}
+
+fn of_enum(c: mut Checker, g: Graph, at: Place, value: ExprId, id: program.NamedId, arms: []ast.Arm, out: mut [..]Arm) {
+	let count := len(c.p.named[id as i64].variants)
+	let mut taken: [..]bool = []
+	for _ in 0..count {
+		taken.append(false)
+	}
+	let mut has_any := false
+	let mut ok := true
+	for a in arms {
+		let mut arm := Arm{}
+		let mut adds := false
+		let all := ids(g, at, a.patterns)
+		for p in all {
+			match patterns.of_enum(c, g, at, id, p) {
+				Wrong => {
+					arm.binds.append_all(patterns.names_of_wrong(g, at, p))
+					ok = false
+				}
+				Any => {
+					adds = adds or (not has_any and taken.contains(false))
+					has_any = true
+					arm.tests.append(Test.Any)
+				}
+				One(i, binds) => {
+					adds = adds or (not has_any and not taken[i])
+					taken[i] = true
+					arm.tests.append(Test.Value(facts.variant_tag(c.p, id, i)))
+					arm.binds.append_all(binds)
+				}
+			}
+		}
+		if len(all) > 1 and len(arm.binds) > 0 {
+			c.sink.report(codes.TYPE_MISMATCH, "an arm with several variants cannot bind fields", arm.binds[0].span, "binds a field", "use `_` for the fields, or one arm per variant")
+			arm.binds = without_types(arm.binds)
+			ok = false
+		}
+		if ok and not adds {
+			is_never_reached(c, g, at, a, "variants")
+		}
+		out.append(arm)
+	}
+	if ok and not has_any {
+		let mut missing: [..]str = []
+		for i in 0..count {
+			if not taken[i] {
+				missing.append("`{c.p.named[id as i64].variants[i].name}`")
+			}
+		}
+		if len(missing) > 0 {
+			c.sink.report(codes.NON_EXHAUSTIVE_MATCH, "match not exhaustive: missing {missing.join(", ")}", c.p.hir.get(value).span, "`{c.p.named[id as i64].name}` has more variants", "add an arm for each missing variant, or a `_ => ...` arm")
+		}
+	}
+	// The value is looked at once, for the first `mut` name.
+	let mut is_ok: ?bool = none
+	for i in 0..len(out) {
+		for b in out[i].binds.clone() {
+			if b.is_mut {
+				let can := is_ok else is_bound_in(c, value, b)
+				is_ok = can
+				out[i].in_place.append(in_place(c, value, b, can))
+				out[i].lock = if can { value } else { none }
+			}
+		}
+	}
+	for i in 0..len(out) {
+		let mut plain: [..]Bind = []
+		for b in out[i].binds {
+			if not b.is_mut {
+				plain.append(b)
+			}
+		}
+		out[i].binds = plain
+		variables(c, out[i], value)
+	}
+}
+
+// Each name once, of the type of an error.
+fn without_types(binds: []Bind) -> [..]Bind {
+	let mut seen: [..]str = []
+	let mut all: [..]Bind = []
+	for b in binds {
+		if not seen.contains(b.name) {
+			seen.append(b.name)
+			let mut one := b
+			one.field = patterns.UNKNOWN
+			one.ty = types.ERROR
+			all.append(one)
+		}
+	}
+	all
+}
+
+fn of_plain(c: mut Checker, g: Graph, at: Place, value: ExprId, arms: []ast.Arm, out: mut [..]Arm) {
+	let e := c.p.hir.get(value)
+	let mut ok := true
+	for a in arms {
+		let mut arm := Arm{}
+		for p in ids(g, at, a.patterns) {
+			if let t := patterns.of_plain(c, g, at, e.ty, p) {
+				arm.tests.append(t)
+			} else {
+				ok = false
+			}
+		}
+		out.append(arm)
+	}
+	if not ok {
+		return
+	}
+	let all := coverage.all_keys(c.p, e.ty, c.pointer)
+	let mut taken := coverage.Taken{}
+	for i, a in arms {
+		let mut runs: [..]coverage.Run = []
+		for t in out[i].tests {
+			match t {
+				Any => runs.append_all(all)
+				Value(n) => {
+					let k := coverage.key(c.p, e.ty, n, c.pointer)
+					runs.append(coverage.Run{first: k, last: k})
+				}
+				Range(start, end) => runs.append(coverage.Run{first: coverage.key(c.p, e.ty, start, c.pointer), last: coverage.key(c.p, e.ty, end, c.pointer) - 1})
+				Text(_) => {}
+			}
+		}
+		let mut adds := false
+		for r in runs {
+			adds = adds or not taken.holds(r)
+		}
+		if not adds {
+			is_never_reached(c, g, at, a, "values")
+		}
+		for r in runs {
+			taken.add(r)
+		}
+	}
+	if let k := taken.missing(all, coverage.key(c.p, e.ty, 0, c.pointer)) {
+		let n := coverage.from_key(c.p, e.ty, k, c.pointer)
+		c.sink.report(codes.NON_EXHAUSTIVE_MATCH, "`match` is not exhaustive", e.span, "`{coverage.describe(c.p, e.ty, n, c.pointer)}` is not covered", "add a `_ => ...` arm for the values not listed")
+	}
+}
+
+fn of_text(c: mut Checker, g: Graph, at: Place, value: ExprId, arms: []ast.Arm, out: mut [..]Arm) {
+	let mut seen: [..]str = []
+	let mut has_any := false
+	let mut ok := true
+	for a in arms {
+		let mut arm := Arm{}
+		let mut adds := false
+		for p in ids(g, at, a.patterns) {
+			let t := patterns.of_plain(c, g, at, types.STR, p) else {
+				ok = false
+				continue
+			}
+			match t {
+				Text(s) => {
+					adds = adds or (not has_any and not seen.contains(s))
+					seen.append(s)
+				}
+				_ => {
+					adds = adds or not has_any
+					has_any = true
+				}
+			}
+			arm.tests.append(t)
+		}
+		if ok and not adds {
+			is_never_reached(c, g, at, a, "values")
+		}
+		out.append(arm)
+	}
+	if ok and not has_any {
+		c.sink.report(codes.NON_EXHAUSTIVE_MATCH, "`match` is not exhaustive", c.p.hir.get(value).span, "a `str` can be any text", "add a `_ => ...` arm for the strings not listed")
+	}
+}
+
+// False when a pattern is wrong.
+fn of_optional(c: mut Checker, g: Graph, at: Place, value: ExprId, inner: TyId, arms: []ast.Arm, out: mut [..]Arm) -> bool {
+	let e := c.p.hir.get(value)
+	let mut has_any := false
+	let mut tags: [..]u128 = []
+	let mut ok := true
+	for a in arms {
+		let mut arm := Arm{}
+		for p in ids(g, at, a.patterns) {
+			let found := patterns.of_optional(c, g, at, e.ty, inner, p) else {
+				ok = false
+				continue
+			}
+			match found.test {
+				Value(n) => tags.append(n)
+				_ => has_any = true
+			}
+			arm.tests.append(found.test)
+			arm.binds.append_all(found.binds)
+		}
+		out.append(arm)
+	}
+	if ok and not has_any {
+		let mut missing: [..]str = []
+		if not tags.contains(1) {
+			missing.append("`some(_)`")
+		}
+		if not tags.contains(0) {
+			missing.append("`none`")
+		}
+		error_sets.not_covered(c, missing, e.span)
+	}
+	names_of_values(c, g, at, value, arms, out) and ok
+}
+
+fn of_result(c: mut Checker, g: Graph, at: Place, value: ExprId, inner: TyId, arms: []ast.Arm, out: mut [..]Arm) -> bool {
+	let e := c.p.hir.get(value)
+	let mut has_any := false
+	let mut has_every_error := false
+	let mut tags: [..]u128 = []
+	let mut ok := true
+	for a in arms {
+		let mut arm := Arm{}
+		for p in ids(g, at, a.patterns) {
+			let found := patterns.of_result(c, g, at, e.ty, inner, p) else {
+				ok = false
+				continue
+			}
+			match found.test {
+				Value(n) => tags.append(n)
+				Range(_, _) => has_every_error = true
+				_ => has_any = true
+			}
+			arm.tests.append(found.test)
+			arm.binds.append_all(found.binds)
+		}
+		out.append(arm)
+	}
+	if ok and not has_any {
+		let mut missing: [..]str = []
+		if not tags.contains(0) {
+			missing.append("`ok(_)`")
+		}
+		match c.p.types.get(e.ty) {
+			Fails(id, _) => if not has_every_error {
+				for i, v in c.p.named[id as i64].variants {
+					if not tags.contains(facts.error_tag(c.p, id, i)) {
+						missing.append("`{v.name}`")
+					}
+				}
+			}
+			Collects(set, _) => if not has_every_error {
+				c.waiting.append(checker.Waiting.Covered(set, tags, e.span))
+			}
+			_ => {}
+		}
+		error_sets.not_covered(c, missing, e.span)
+	}
+	names_of_values(c, g, at, value, arms, out) and ok
+}
+
+// The variables of the arms of an optional or a result. False when an arm with
+// several patterns has some.
+fn names_of_values(c: mut Checker, g: Graph, at: Place, value: ExprId, arms: []ast.Arm, out: mut [..]Arm) -> bool {
+	let mut ok := true
+	for i, a in arms {
+		if a.patterns.len > 1 and len(out[i].binds) > 0 {
+			c.sink.report(codes.TYPE_MISMATCH, "an arm with several patterns cannot bind names", out[i].binds[0].span, "binds a name", "use `_`, or one arm per pattern")
+			ok = false
+			for j in 0..len(out[i].binds) {
+				out[i].binds[j].ty = types.ERROR
+			}
+		}
+		for b in out[i].binds.clone() {
+			let l := c.f.add(hir.Local{name: b.name, ty: b.ty, span: b.span})
+			out[i].names.append(Name{field: b.field, local: l, name: b.name, span: b.span})
+		}
+	}
+	ok
+}
+
+// --- The code of the arms ---
+
+// Checks what the arms do, and gives the type of the `match`.
+fn bodies_of(c: mut Checker, g: Graph, at: Place, arms: []ast.Arm, done: []Arm, use: Use, is_tail: bool, out: mut [..]ExprId) -> TyId {
+	let want := match use {
+		Value(want) => want
+		Run => {
+			for i, a in arms {
+				out.append(body(c, g, at, a.body, done[i], use, is_tail))
+			}
+			return types.UNIT
+		}
+	}
+	// An arm of literals takes its type from the others, so it comes later.
+	let mut order: [..]i64 = []
+	for is_literal in [false, true] {
+		for i, a in arms {
+			if gives_literal(g, at, a.body) == is_literal {
+				order.append(i)
+			}
+		}
+	}
+	for _ in arms {
+		out.append(0)
+	}
+	if len(arms) == 0 {
+		return types.NEVER
+	}
+	let mut into: ?TyId = none
+	if let t := want {
+		if convert.is_of_branches(c.p, t) {
+			into = t
+		}
+	}
+	let mut ty: ?TyId = none
+	let mut first := g.expr(at.module, arms[0].body).span
+	let mut ok := true
+	for i in order {
+		let span := g.expr(at.module, arms[i].body).span
+		if assigns(g, at, arms[i].body) {
+			c.sink.report(codes.TYPE_MISMATCH, "an assignment gives no value for this `match`", span, "this arm assigns", "in a `match` used as a value every arm is an expression; use the `match` as a statement to assign in its arms")
+			out[i] = body(c, g, at, arms[i].body, done[i], Use.Run, false)
+			ok = false
+			continue
+		}
+		let mut hint := want
+		if into == none {
+			if let t := ty {
+				hint = t
+			}
+		}
+		let mut v := body(c, g, at, arms[i].body, done[i], Use.Value(hint), false)
+		if let t := into {
+			v = convert.to(c, v, t)
+		}
+		out[i] = v
+		let e := c.p.hir.get(v)
+		if e.ty == types.NEVER {
+			continue
+		}
+		if e.ty == types.ERROR {
+			ok = false
+			continue
+		}
+		let one := ty else {
+			ty = e.ty
+			first = e.span
+			continue
+		}
+		if e.ty != one {
+			let a := facts.text(c.p, one)
+			let b := facts.text(c.p, e.ty)
+			let mut d := diagnostic.Diagnostic.new_error(codes.TYPE_MISMATCH, "`match` arms have different types: `{a}` and `{b}`")
+			d.label(e.span, "this is `{b}`")
+			d.secondary(first, "this is `{a}`")
+			d.help = "all arms of a `match` used as a value must have the same type"
+			c.sink.emit(d)
+			ok = false
+		}
+	}
+	if ok { ty else types.NEVER } else { types.ERROR }
+}
+
+fn gives_literal(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	match g.expr(at.module, id).kind {
+		Block(b) => branches.ends_in_literal(g, at, b)
+		_ => branches.is_of_literals(g, at.module, id)
+	}
+}
+
+// Whether an arm is `pattern => x = v`, which is a block of that alone.
+fn assigns(g: Graph, at: Place, id: ast.ExprId) -> bool {
+	let b := match g.expr(at.module, id).kind {
+		Block(b) => g.modules[at.module as i64].ast.blocks[b as i64]
+		_ => return false
+	}
+	if b.stmts.len != 1 {
+		return false
+	}
+	let s := g.modules[at.module as i64].ast.stmts[g.at(at.module, b.stmts, 0) as i64]
+	match s.kind {
+		Assign(_, _), Update(_, _, _) => s.span == b.span
+		_ => false
+	}
+}
+
+// What an arm does, where its names are known.
+fn body(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, a: Arm, use: Use, is_tail: bool) -> ExprId {
+	open(c, a)
+	c.f.is_tail = is_tail and match g.expr(at.module, id).kind {
+		If(_), Match(_, _), Block(_) => true
+		_ => false
+	}
+	let v := stmts.branch_value(c, g, at, id, use)
+	c.f.is_tail = false
+	close(c, a)
+	v
+}
+
+fn open(c: mut Checker, a: Arm) {
+	c.f.open()
+	for n in a.names {
+		locals.declare(c, n.name, n.span, frame.Meaning.Local(n.local))
+	}
+	for p in a.in_place {
+		locals.declare(c, p.name, p.span, frame.Meaning.InPlace(p.value))
+	}
+	if let place := a.lock {
+		c.f.locks.append(frame.Lock{place: place, method: none})
+	}
+}
+
+fn close(c: mut Checker, a: Arm) {
+	if a.lock != none {
+		c.f.locks.pop()
+	}
+	c.f.close()
+}
+
+// --- `if let` ---
+
+/// `if let pattern := value { } else { }`: a `match` with that pattern and
+/// `_`.
+fn if_let(c: mut Checker, g: Graph, at: Place, index: u32, span: Span, use: Use) -> ExprId {
+	let i := g.modules[at.module as i64].ast.ifs[index as i64]
+	let p := i.pattern else { return c.wrong(span) }
+	let value := c.expr(g, at, i.cond, none)
+	let ty := c.p.hir.get(value).ty
+	let mut a := Arm{}
+	let test := tested(c, g, at, ty, p, a.binds)
+	for b in a.binds {
+		if b.is_mut {
+			if a.lock == none and is_bound_in(c, value, b) {
+				a.lock = value
+			}
+			a.in_place.append(in_place(c, value, b, a.lock != none))
+		}
+	}
+	let mut plain: [..]Bind = []
+	for b in a.binds {
+		if not b.is_mut {
+			plain.append(b)
+		}
+	}
+	a.binds = plain
+	if ty == types.ERROR {
+		patterns.names_of_error(g, at, p, true, a.binds)
+	}
+	variables(c, a, value)
+	let has_other := branches.has_other(i)
+	open(c, a)
+	let then := stmts.block(c, g, at, i.then, if has_other { use } else { Use.Run })
+	close(c, a)
+	let mut result := types.UNIT
+	let mut other: hir.BlockId = 0
+	match use {
+		Run => other = branches.other_branch(c, g, at, i.other, use) else c.p.hir.add_block([], none, c.p.hir.block(then).span)
+		Value(want) => {
+			let mut into: ?TyId = none
+			if let t := want {
+				if convert.is_of_branches(c.p, t) {
+					into = t
+				}
+			}
+			let hint := if into != none { into } else { branches.hint_from(c, then, want) }
+			let found := branches.other_branch(c, g, at, i.other, Use.Value(hint)) else {
+				c.sink.report(codes.MISSING_ELSE, "`if let` used as a value needs an `else`", span, "has no value when the pattern does not match", "")
+				return c.wrong(span)
+			}
+			other = found
+			result = if let t := into { branches.both_to(c, then, other, t) } else { branches.one_type(c, then, other) }
+		}
+	}
+	let fits := test else { return c.p.hir.wrong(result, span) }
+	let made := [
+		hir.Arm{tests: [fits], binds: kept(a), body: of_block(c, then, use)},
+		hir.Arm{tests: [Test.Any], body: of_block(c, other, use)},
+	]
+	let list := c.p.hir.add_arms(made)
+	c.p.hir.add(ExprKind.Match(value, list), result, span)
+}
+
+fn of_block(c: mut Checker, id: hir.BlockId, use: Use) -> ExprId {
+	let ty := if stmts.is_value(use) { stmts.type_of_block(c, id) } else { types.UNIT }
+	c.p.hir.add(ExprKind.Block(id), ty, c.p.hir.block(id).span)
+}
+
+// What the pattern of an `if let` tests, and its names; none when it is wrong.
+fn tested(c: mut Checker, g: Graph, at: Place, ty: TyId, p: PatternId, binds: mut [..]Bind) -> ?Test {
+	let w := patterns.written(g, at, p)
+	let name := patterns.only_name(g, at, p)
+	let is_any := match w.kind {
+		Any => true
+		_ => false
+	}
+	let of := facts.text(c.p, ty)
+	let mut inner := types.UNIT
+	let mut tag: u128 = 0
+	match c.p.types.get(ty) {
+		Error => return none
+		Optional(t) => {
+			inner = t
+			tag = 1
+		}
+		Fails(_, t) => inner = t
+		Collects(_, t) => inner = t
+		_ => {
+			if let id := enum_of(c, ty) {
+				match patterns.of_enum(c, g, at, id, p) {
+					One(i, found) => {
+						binds.append_all(found)
+						return Test.Value(facts.variant_tag(c.p, id, i))
+					}
+					_ => return none
+				}
+			}
+			c.sink.report(codes.TYPE_MISMATCH, "`if let` needs an optional, an error or an enum, found `{of}`", w.span, "nothing to test", "use a plain `if` with a condition")
+			return none
+		}
+	}
+	if is_any {
+		return Test.Value(tag)
+	}
+	let has_value := tag == 1 or inner != types.UNIT
+	if let n := name {
+		if has_value {
+			binds.append(Bind{field: 0, name: g.name(at.module, n), span: n.span, ty: inner})
+			return Test.Value(tag)
+		}
+	}
+	let label := if has_value { "not a name" } else { "it holds no value" }
+	let help := if has_value { "write `if let v := x \{ \}`" } else { "there is no value: write `match x \{ ok => \{ \}, err(e) => \{ \} \}`" }
+	c.sink.report(codes.TYPE_MISMATCH, "expected a name for the value of `{of}`", w.span, label, help)
+	none
+}
+
+fn enum_of(c: Checker, t: TyId) -> ?program.NamedId {
+	let id := facts.named_of(c.p, t) else { return none }
+	match c.p.named[id as i64].kind {
+		Struct(_) => none
+		_ => id
+	}
+}
+
+/// The `if` or the `if let` of an index into `Ast.ifs`.
+pub fn if_of(c: mut Checker, g: Graph, at: Place, index: u32, span: Span, use: Use) -> ExprId {
+	if g.modules[at.module as i64].ast.ifs[index as i64].pattern != none {
+		if_let(c, g, at, index, span, use)
+	} else {
+		branches.branch(c, g, at, index, span, use)
+	}
+}
