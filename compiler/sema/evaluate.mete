@@ -1,0 +1,1231 @@
+// Runs code of the program while its types are checked: a type may depend on
+// what a function gives (`-> Out(T, D)`, `Quantity[T, D.plus(E)]`).
+//
+// No code is made yet at that point, so this walks the syntax tree of the
+// functions it calls. It takes a part of the language that depends on nothing
+// outside: numbers, `bool`, `str`, structs and types; `let`, assignments,
+// `if`, loops over ranges, calls. A run has a number of steps, so that one
+// without end is an error.
+//
+// A constant is worked out from its source each time. So it does not matter
+// whether its module has its values yet.
+
+const std := @import("std")
+const math := std.math
+const mem := std.mem
+const codes := @import("../diag/codes.mete")
+const Graph := @import("../load/graph.mete").Graph
+const ModuleId := @import("../load/graph.mete").ModuleId
+const Span := @import("../source.mete").Span
+const ast := @import("../syntax/ast.mete")
+const Ident := ast.Ident
+const bindings := @import("bindings.mete")
+const checker := @import("checker.mete")
+const Checker := checker.Checker
+const Place := checker.Place
+const facts := @import("facts.mete")
+const known := @import("known.mete")
+const Value := known.Value
+const paths := @import("paths.mete")
+const program := @import("program.mete")
+const NamedId := program.NamedId
+const resolve := @import("resolve.mete")
+const shapes := @import("shapes.mete")
+const types := @import("types.mete")
+const IntTy := types.IntTy
+const TyId := types.TyId
+
+/// How many calls may be inside of each other.
+const MOST_CALLS := 200
+
+// What ends an expression or a statement before its end.
+error Stop {
+	/// The compiler cannot run this.
+	Cannot(message: str, span: Span)
+	/// `@compileError`.
+	Asked(message: str, span: Span)
+	/// It is wrong, which is reported.
+	Said
+	/// `return`; the value is in `Run.result`.
+	Return
+	Break(label: str)
+	Continue(label: str)
+}
+
+struct Run {
+	steps: i64
+	/// The calls that are open, the innermost last.
+	frames: [..]Frame
+	result: Value = Value.Nothing
+}
+
+struct Frame {
+	at: Place
+	/// The innermost last.
+	vars: [..]Variable = []
+	/// What the parameters were at the start, for `@old`; only while an
+	/// `@ensures` is looked at.
+	before: ?[..]Variable = none
+}
+
+struct Variable {
+	name: str
+	value: Value
+}
+
+/// The value of an expression in at most so many steps; none when it has none
+/// now, which is reported.
+pub fn run(c: mut Checker, g: Graph, at: Place, id: ast.ExprId, steps: i64) -> ?Value {
+	let mut r := Run{steps: steps, frames: [Frame{at: at.clone()}]}
+	match expr(c, g, r, id) {
+		ok(v) => v
+		err(e) => {
+			report(c, e, g.expr(at.module, id).span)
+			none
+		}
+	}
+}
+
+/// The name that an instance gives itself: `fn type_name() -> str` among its
+/// members. None without one, or when it cannot run.
+pub fn own_name(c: mut Checker, g: Graph, at: Place, members: ast.List) -> ?str {
+	for i in 0..members.len {
+		let f := match g.item(at.module, g.at(at.module, members, i)).kind {
+			Fn(k) => g.modules[at.module as i64].ast.fns[k as i64]
+			_ => continue
+		}
+		if g.name(at.module, f.name) != "type_name" or f.sig.receiver != none or f.sig.params.len > 0 or f.generics.len > 0 {
+			continue
+		}
+		let mut r := Run{steps: 100_000, frames: []}
+		let mut kept := mem.take(c.sink)
+		let v := call(c, g, r, Callee{at: at.clone(), decl: f}, none, [], f.name.span) else Value.Nothing
+		c.sink = mem.take(kept)
+		return match v {
+			Str(s) => if s == "" { none } else { s }
+			_ => none
+		}
+	}
+	none
+}
+
+fn report(c: mut Checker, e: Stop, span: Span) {
+	match e {
+		Cannot(message, at) => c.sink.report(codes.DEFAULT_NOT_CONSTANT, message, at, "while checking types", "")
+		Asked(message, at) => c.sink.report(codes.COMPILE_ERROR, message, at, "`@compileError` here", "")
+		Said => {}
+		_ => c.sink.report(codes.DEFAULT_NOT_CONSTANT, "`return`, `break` and `continue` have nothing to leave here", span, "while checking types", "")
+	}
+}
+
+/// As a message calls it: "a `str`", "the type `f64`".
+pub fn described(c: mut Checker, v: Value) -> str {
+	match v {
+		Type(t) => "the type `{facts.text(c.p, t)}`"
+		_ => {
+			let of := known.type_of(c.p, v) else types.ERROR
+			"a `{facts.text(c.p, of)}`"
+		}
+	}
+}
+
+// --- Names and types ---
+
+// Where the innermost call is, its variables among the compile-time
+// parameters: a type may name them.
+fn place(c: mut Checker, r: Run) -> Place {
+	let k := len(r.frames) - 1
+	let mut at := r.frames[k].at.clone()
+	if len(r.frames[k].vars) == 0 {
+		return at
+	}
+	let mut params: [..]checker.Bound = []
+	let mut i := len(r.frames[k].vars)
+	while i > 0 {
+		i -= 1
+		if let a := known.to_arg(c.p, r.frames[k].vars[i].value, c.pointer) {
+			params.append(checker.Bound{name: r.frames[k].vars[i].name, arg: a})
+		}
+	}
+	params.append_all(at.params[..])
+	at.params = params
+	at
+}
+
+fn module_of(r: Run) -> ModuleId {
+	r.frames[len(r.frames) - 1].at.module
+}
+
+fn variable(r: Run, name: str) -> ?i64 {
+	let k := len(r.frames) - 1
+	let mut i := len(r.frames[k].vars)
+	while i > 0 {
+		i -= 1
+		if r.frames[k].vars[i].name == name {
+			return i
+		}
+	}
+	none
+}
+
+// A type that is written in the code.
+fn written_type(c: mut Checker, g: Graph, r: Run, t: ast.TypeId) -> Stop!TyId {
+	let at := place(c, r)
+	let ty := resolve.resolve(c, g, at, t)
+	if ty == types.ERROR {
+		return Stop.Said
+	}
+	ty
+}
+
+// An expression that names a type.
+fn named_type(c: mut Checker, g: Graph, r: Run, id: ast.ExprId) -> Stop!Value {
+	let at := place(c, r)
+	let ty := resolve.type_written(c, g, at, id) else types.ERROR
+	if ty == types.ERROR {
+		return Stop.Said
+	}
+	Value.Type(ty)
+}
+
+// A variable, a compile-time parameter, a constant or a type.
+fn name_value(c: mut Checker, g: Graph, r: mut Run, name: str, span: Span) -> Stop!Value {
+	if let i := variable(r, name) {
+		return r.frames[len(r.frames) - 1].vars[i].value.clone()
+	}
+	let at := r.frames[len(r.frames) - 1].at.clone()
+	if at.in_body {
+		if let m := c.f.meaning(name) {
+			match m {
+				Value(v) => {
+					if c.p.hir.get(v).ty == types.ERROR {
+						return Stop.Said
+					}
+					return known.of_hir(c.p, v, c.pointer) else {
+						return Stop.Cannot("this constant is computed when the program is built, not while checking types", span)
+					}
+				}
+				Other(e) => return entity(c, g, r, at.module, e, name, span)
+				_ => return unknown(name, span)
+			}
+		}
+	}
+	if let b := at.param(name) {
+		return known.of_arg(c.p, b.arg, c.pointer)
+	}
+	if let t := types.built_in(name) {
+		return Value.Type(t)
+	}
+	let e := paths.find(c, at.module, name) else { return unknown(name, span) }
+	let is_own := c.p.scopes[at.module as i64].names.get(name) != none
+	entity(c, g, r, if is_own { at.module } else { c.p.prelude else at.module }, e, name, span)
+}
+
+fn unknown(name: str, span: Span) -> Stop!Value {
+	Stop.Cannot("`{name}` is not known at compile time", span)
+}
+
+// What a name of module `m` stands for.
+fn entity(c: mut Checker, g: Graph, r: mut Run, m: ModuleId, e: program.Entity, name: str, span: Span) -> Stop!Value {
+	match e {
+		Named(n) => Value.Type(c.p.types.id(types.Ty.Named(n)))
+		Type(t) => Value.Type(t)
+		Value(v) => known.of_hir(c.p, v, c.pointer) else {
+			return Stop.Cannot("this constant is computed when the program is built, not while checking types", span)
+		}
+		Const(i) => {
+			if c.p.scopes[m as i64].wrong_values.get(name) != none {
+				return Stop.Said
+			}
+			constant(c, g, r, Place{module: m}, g.modules[m as i64].ast.consts[i as i64], span)
+		}
+		TypeOf(_) => {
+			c.type_waits(name, span)
+			Stop.Said
+		}
+		_ => unknown(name, span)
+	}
+}
+
+// The value of a constant, from its source.
+fn constant(c: mut Checker, g: Graph, r: mut Run, at: Place, d: ast.ConstDecl, span: Span) -> Stop!Value {
+	if len(r.frames) > MOST_CALLS {
+		return Stop.Cannot("too many nested calls at compile time", span)
+	}
+	r.frames.append(Frame{at: at.clone()})
+	let v := constant_value(c, g, r, d)
+	r.frames.pop()
+	v
+}
+
+fn constant_value(c: mut Checker, g: Graph, r: mut Run, d: ast.ConstDecl) -> Stop!Value {
+	let v := try expr(c, g, r, d.value)
+	let t := d.ty else { return v }
+	let ty := try written_type(c, g, r, t)
+	converted(c, v, ty, d.name.span)
+}
+
+// --- Expressions ---
+
+fn expr(c: mut Checker, g: Graph, r: mut Run, id: ast.ExprId) -> Stop!Value {
+	let m := module_of(r)
+	let e := g.expr(m, id)
+	if r.steps == 0 {
+		return Stop.Cannot("the computation takes too long to run at compile time", e.span)
+	}
+	r.steps -= 1
+	match e.kind {
+		Int(i) => {
+			let n := g.modules[m as i64].ast.ints[i as i64]
+			if n >> 127 != 0 {
+				return Stop.Cannot("{n} does not fit in `i64`", e.span)
+			}
+			Value.Int(n as i128, IntTy.I64)
+		}
+		Float(i) => Value.Float(g.modules[m as i64].ast.floats[i as i64])
+		Bool(b) => Value.Bool(b)
+		Str(i) => Value.Str(g.modules[m as i64].ast.strings[i as i64])
+		Interp(parts) => text(c, g, r, parts, e.span)
+		Paren(inner) => expr(c, g, r, inner)
+		Name(name) => name_value(c, g, r, g.modules[m as i64].ast.names[name as i64], e.span)
+		Field(base, name) => field(c, g, r, base, name)
+		Unary(op, inner) => {
+			let v := try expr(c, g, r, inner)
+			unary(c, op, v, e.span)
+		}
+		Binary(op, left, right) => binary(c, g, r, op, left, right, e.span)
+		Cast(inner, ty) => {
+			let v := try expr(c, g, r, inner)
+			let to := try written_type(c, g, r, ty)
+			cast(c, v, to, e.span)
+		}
+		Struct(ty, fields) => struct_value(c, g, r, ty, fields, e.span)
+		If(i) => if_value(c, g, r, i)
+		Block(b) => block(c, g, r, b)
+		Return(value) => {
+			r.result = if let v := value { try expr(c, g, r, v) } else { Value.Nothing }
+			Stop.Return
+		}
+		Break(label) => Stop.Break(if let l := label { g.name(m, l) } else { "" })
+		Continue(label) => Stop.Continue(if let l := label { g.name(m, l) } else { "" })
+		Call(callee, args) => called(c, g, r, callee, args, e.span)
+		Builtin(name, args) => builtin(c, g, r, g.name(m, name), args, id, e.span)
+		// `Quantity[T, D]`.
+		Index(base, _) => with_arguments(c, g, r, id, base, e.span)
+		Generic(base, _) => with_arguments(c, g, r, id, base, e.span)
+		_ => Stop.Cannot("cannot run this at compile time (a pure subset of Mete)", e.span)
+	}
+}
+
+fn with_arguments(c: mut Checker, g: Graph, r: Run, id: ast.ExprId, base: ast.ExprId, span: Span) -> Stop!Value {
+	let m := module_of(r)
+	match g.expr(m, base).kind {
+		Name(name) => {
+			let text := g.modules[m as i64].ast.names[name as i64]
+			if variable(r, text) != none or is_value(c, r, text) {
+				return Stop.Cannot("cannot index a value at compile time", span)
+			}
+		}
+		Field(_, _) => {}
+		_ => return Stop.Cannot("cannot run this at compile time", span)
+	}
+	named_type(c, g, r, id)
+}
+
+// Whether a name is a variable or a constant of the function that is checked.
+fn is_value(c: Checker, r: Run, name: str) -> bool {
+	if not r.frames[len(r.frames) - 1].at.in_body {
+		return false
+	}
+	match c.f.meaning(name) else { return false } {
+		Other(_) => false
+		_ => true
+	}
+}
+
+fn bool_of(c: mut Checker, g: Graph, r: mut Run, id: ast.ExprId) -> Stop!bool {
+	match try expr(c, g, r, id) {
+		Bool(b) => b
+		_ => Stop.Cannot("expected a `bool`", g.expr(module_of(r), id).span)
+	}
+}
+
+// `"a {b}"`.
+fn text(c: mut Checker, g: Graph, r: mut Run, parts: ast.List, span: Span) -> Stop!Value {
+	let m := module_of(r) as i64
+	let mut out := ""
+	for i in parts.start..parts.start + parts.len {
+		match g.modules[m].ast.interp_parts[i as i64] {
+			Text(t) => out = "{out}{g.modules[m].ast.strings[t as i64]}"
+			Value(id, spec) => {
+				if let s := spec {
+					return Stop.Cannot("a format cannot run at compile time", s)
+				}
+				let v := try expr(c, g, r, id)
+				out = "{out}{try text_of(c, g, r, v, span)}"
+			}
+		}
+	}
+	Value.Str(out)
+}
+
+fn text_of(c: mut Checker, g: Graph, r: mut Run, v: Value, span: Span) -> Stop!str {
+	match v {
+		Nothing => ""
+		Int(n, _) => "{n}"
+		Float(x) => "{x}"
+		Bool(b) => "{b}"
+		Str(s) => s
+		Type(t) => facts.text(c.p, t)
+		Struct(n, fields) => {
+			if let f := method(c, g, n, "format") {
+				return match try call(c, g, r, f, v, [], span) {
+					Str(s) => s
+					_ => Stop.Cannot("`format` gives a `str`", span)
+				}
+			}
+			// As the program prints one.
+			let mut parts: [..]str = []
+			for i, f in fields {
+				let shown := match f {
+					Str(s) => "\"{s}\""
+					_ => try text_of(c, g, r, f, span)
+				}
+				parts.append("{c.p.named[n as i64].fields[i].name}: {shown}")
+			}
+			"{c.p.named[n as i64].name}\{{parts.join(", ")}\}"
+		}
+	}
+}
+
+// A field of a struct, a constant of a type or of a module.
+fn field(c: mut Checker, g: Graph, r: mut Run, base: ast.ExprId, name: Ident) -> Stop!Value {
+	let m := module_of(r)
+	let text := g.name(m, name)
+	if let target := module_named(c, g, r, base) {
+		let n := c.p.scopes[target as i64].names.get(text) else { return unknown(text, name.span) }
+		if not n.is_pub and target != m {
+			paths.is_private(c, g, target, name.span, text)
+			return Stop.Said
+		}
+		return entity(c, g, r, target, n.entity, text, name.span)
+	}
+	let v := try expr(c, g, r, base)
+	match v {
+		Struct(n, fields) => {
+			for i, f in c.p.named[n as i64].fields {
+				if f.name == text {
+					return fields[i].clone()
+				}
+			}
+			Stop.Cannot("`{c.p.named[n as i64].name}` has no field `{text}`", name.span)
+		}
+		Type(t) => {
+			if let n := facts.named_of(c.p, t) {
+				if let d := constant_of(c, g, n, text) {
+					return constant(c, g, r, bindings.inside(c, g, n), d, name.span)
+				}
+			}
+			Stop.Cannot("`{facts.text(c.p, t)}` has no constant `{text}`", name.span)
+		}
+		_ => Stop.Cannot("{described(c, v)} has no field `{text}`", name.span)
+	}
+}
+
+// The module that an expression names.
+fn module_named(c: mut Checker, g: Graph, r: Run, id: ast.ExprId) -> ?ModuleId {
+	let m := module_of(r)
+	match g.expr(m, id).kind {
+		Name(name) => if variable(r, g.modules[m as i64].ast.names[name as i64]) != none {
+			return none
+		}
+		Field(_, _) => {}
+		_ => return none
+	}
+	let at := r.frames[len(r.frames) - 1].at.clone()
+	match paths.entity_of(c, g, at, id, false) {
+		Is(e) => match e {
+			Module(target) => target
+			_ => none
+		}
+		_ => none
+	}
+}
+
+fn constant_of(c: Checker, g: Graph, n: NamedId, name: str) -> ?ast.ConstDecl {
+	let m := c.p.named[n as i64].module
+	let members := bindings.members_of(c, g, n)
+	for i in 0..members.len {
+		match g.item(m, g.at(m, members, i)).kind {
+			Const(k) => {
+				let d := g.modules[m as i64].ast.consts[k as i64]
+				if g.name(m, d.name) == name {
+					return d
+				}
+			}
+			_ => {}
+		}
+	}
+	none
+}
+
+fn unary(c: mut Checker, op: ast.UnaryOp, v: Value, span: Span) -> Stop!Value {
+	match op {
+		Neg => match v {
+			Int(n, of) => return in_range(-n, of, span, c.pointer)
+			Float(x) => return Value.Float(-x)
+			_ => {}
+		}
+		Not => match v {
+			Bool(b) => return Value.Bool(not b)
+			_ => {}
+		}
+		BitNot => {}
+	}
+	Stop.Cannot("cannot apply this operator to {described(c, v)}", span)
+}
+
+fn fits(n: i128, of: IntTy, pointer: u32) -> bool {
+	let size := if n < 0 { ~(n as u128) + 1 } else { n as u128 }
+	types.int_fits(of, size, n < 0, pointer)
+}
+
+fn in_range(n: i128, of: IntTy, span: Span, pointer: u32) -> Stop!Value {
+	if not fits(n, of, pointer) {
+		return Stop.Cannot("{n} does not fit in `{types.int_name(of)}`", span)
+	}
+	Value.Int(n, of)
+}
+
+fn binary(c: mut Checker, g: Graph, r: mut Run, op: ast.BinaryOp, left: ast.ExprId, right: ast.ExprId, span: Span) -> Stop!Value {
+	if op == ast.BinaryOp.And or op == ast.BinaryOp.Or {
+		let a := try bool_of(c, g, r, left)
+		// The left one may decide it alone.
+		if a == (op == ast.BinaryOp.Or) {
+			return Value.Bool(a)
+		}
+		return Value.Bool(try bool_of(c, g, r, right))
+	}
+	let a := try expr(c, g, r, left)
+	let b := try expr(c, g, r, right)
+	match op {
+		Eq => return Value.Bool(known.is_same(a, b))
+		Ne => return Value.Bool(not known.is_same(a, b))
+		_ => {}
+	}
+	match a {
+		Int(x, s) => match b {
+			// A literal is an `i64` until it meets another type.
+			Int(y, t) => return integers(op, x, y, if s == IntTy.I64 { t } else { s }, span, c.pointer)
+			_ => {}
+		}
+		Float(x) => match b {
+			Float(y) => return floats(op, x, y, span)
+			_ => {}
+		}
+		_ => {}
+	}
+	Stop.Cannot("cannot combine {described(c, a)} and {described(c, b)} here", span)
+}
+
+fn integers(op: ast.BinaryOp, x: i128, y: i128, of: IntTy, span: Span, pointer: u32) -> Stop!Value {
+	let n := match op {
+		Add => math.checked_add(x, y)
+		Sub => math.checked_sub(x, y)
+		Mul => math.checked_mul(x, y)
+		Div => if y == 0 { none } else if y == -1 { math.checked_mul(x, y) } else { x / y }
+		Rem => if y == 0 { none } else if y == -1 { 0 } else { x % y }
+		Lt => return Value.Bool(x < y)
+		Le => return Value.Bool(x <= y)
+		Gt => return Value.Bool(x > y)
+		Ge => return Value.Bool(x >= y)
+		_ => none
+	}
+	let value := n else { return Stop.Cannot("this integer operation fails at compile time", span) }
+	in_range(value, of, span, pointer)
+}
+
+fn floats(op: ast.BinaryOp, x: f64, y: f64, span: Span) -> Stop!Value {
+	match op {
+		Add => Value.Float(x + y)
+		Sub => Value.Float(x - y)
+		Mul => Value.Float(x * y)
+		Div => Value.Float(x / y)
+		Pow => Value.Float(x ** y)
+		Lt => Value.Bool(x < y)
+		Le => Value.Bool(x <= y)
+		Gt => Value.Bool(x > y)
+		Ge => Value.Bool(x >= y)
+		_ => Stop.Cannot("this float operation is not available at compile time", span)
+	}
+}
+
+// `v as ty`: an integer keeps the bits that fit, a float loses its fraction.
+fn cast(c: mut Checker, v: Value, ty: TyId, span: Span) -> Stop!Value {
+	match c.p.types.get(ty) {
+		Int(of) => match v {
+			Int(n, _) => return Value.Int(types.int_value(of, types.int_pattern(of, n, c.pointer), c.pointer), of)
+			Float(x) => return Value.Int(whole(x, of, c.pointer), of)
+			_ => {}
+		}
+		Float(of) => match v {
+			Int(n, _) => return Value.Float(rounded(n as f64, of))
+			Float(x) => return Value.Float(rounded(x, of))
+			_ => {}
+		}
+		_ => if known.type_of(c.p, v) == ty {
+			return v.clone()
+		}
+	}
+	Stop.Cannot("cannot convert {described(c, v)} to `{facts.text(c.p, ty)}` at compile time", span)
+}
+
+// A number too large for the type is its largest, and what is no number is 0.
+fn whole(x: f64, of: IntTy, pointer: u32) -> i128 {
+	let n := x as i128
+	if fits(n, of, pointer) {
+		return n
+	}
+	if n < 0 { -(types.int_min(of, pointer) as i128) } else { types.int_max(of, pointer) as i128 }
+}
+
+fn rounded(x: f64, of: types.FloatTy) -> f64 {
+	if of == types.FloatTy.F32 { x as f32 as f64 } else { x }
+}
+
+// A value where this type is expected: a literal takes it.
+fn converted(c: mut Checker, v: Value, ty: TyId, span: Span) -> Stop!Value {
+	match c.p.types.get(ty) {
+		Int(of) => match v {
+			Int(n, _) => return in_range(n, of, span, c.pointer)
+			_ => {}
+		}
+		Float(of) => match v {
+			Int(n, _) => return Value.Float(rounded(n as f64, of))
+			Float(x) => return Value.Float(rounded(x, of))
+			_ => {}
+		}
+		_ => {}
+	}
+	if known.type_of(c.p, v) == ty {
+		return v.clone()
+	}
+	Stop.Cannot("expected `{facts.text(c.p, ty)}`, found {described(c, v)}", span)
+}
+
+// `Dim{length: 1}`: what is not written has its default.
+fn struct_value(c: mut Checker, g: Graph, r: mut Run, ty: ast.ExprId, written: ast.List, span: Span) -> Stop!Value {
+	let t := match try named_type(c, g, r, ty) {
+		Type(t) => t
+		_ => types.ERROR
+	}
+	let index := if let n := facts.named_of(c.p, t) {
+		match c.p.named[n as i64].kind {
+			Struct(i) => i
+			_ => return no_struct(c, t, span)
+		}
+	} else {
+		return no_struct(c, t, span)
+	}
+	let n := facts.named_of(c.p, t) else { return Stop.Said }
+	let of := c.p.named[n as i64].module
+	if len(c.p.named[n as i64].fields) == 0 and c.p.named[n as i64].generic == none {
+		// The type of a field asks for this value (`x: Q[Dim{length: 1}]`)
+		// before the fields of all types are there. What is wrong with them is
+		// said when they are.
+		let mut kept := mem.take(c.sink)
+		let all := shapes.fields(c, g, Place{module: of}, g.modules[of as i64].ast.structs[index as i64], true)
+		c.sink = mem.take(kept)
+		c.p.named[n as i64].fields = all
+	}
+	let m := module_of(r)
+	let args := g.modules[m as i64].ast.args[written.start as i64..(written.start + written.len) as i64].clone()
+	for a in args {
+		if let name := a.name {
+			if not has_field(c.p, n, g.name(m, name)) {
+				return Stop.Cannot("`{c.p.named[n as i64].name}` has no field `{g.name(m, name)}`", name.span)
+			}
+		}
+	}
+	let mut values: [..]Value = []
+	for i, f in c.p.named[n as i64].fields.clone() {
+		if f.ty == types.ERROR {
+			return Stop.Said
+		}
+		let mut given: ?ast.ExprId = none
+		for a in args {
+			if let name := a.name {
+				if g.name(m, name) == f.name {
+					given = a.value
+				}
+			}
+		}
+		if let id := given {
+			let v := try expr(c, g, r, id)
+			values.append(try converted(c, v, f.ty, g.expr(m, id).span))
+			continue
+		}
+		let d := default_of(g, of, index, f.name) else {
+			return Stop.Cannot("field `{f.name}` has no value", span)
+		}
+		values.append(try outside(c, g, r, bindings.inside(c, g, n), d, f.ty, span))
+	}
+	let v := Value.Struct(n, values)
+	try holds(c, g, r, n, v, span)
+	v
+}
+
+fn no_struct(c: Checker, t: TyId, span: Span) -> Stop!Value {
+	Stop.Cannot("`{facts.text(c.p, t)}` is not a struct", span)
+}
+
+fn has_field(p: program.Program, n: NamedId, name: str) -> bool {
+	for f in p.named[n as i64].fields {
+		if f.name == name {
+			return true
+		}
+	}
+	false
+}
+
+// The default that is written for a field.
+fn default_of(g: Graph, m: ModuleId, index: u32, name: str) -> ?ast.ExprId {
+	let l := g.modules[m as i64].ast.structs[index as i64].fields
+	for i in l.start..l.start + l.len {
+		let f := g.modules[m as i64].ast.fields[i as i64]
+		if g.name(m, f.name) == name {
+			return f.default
+		}
+	}
+	none
+}
+
+// A default, which is written elsewhere, as a value of its type.
+fn outside(c: mut Checker, g: Graph, r: mut Run, at: Place, id: ast.ExprId, ty: TyId, span: Span) -> Stop!Value {
+	if len(r.frames) > MOST_CALLS {
+		return Stop.Cannot("too many nested calls at compile time", span)
+	}
+	r.frames.append(Frame{at: at.clone()})
+	let v := expr(c, g, r, id)
+	r.frames.pop()
+	converted(c, try v, ty, span)
+}
+
+// What each `@invariant` of a struct says of a new value.
+fn holds(c: mut Checker, g: Graph, r: mut Run, n: NamedId, v: Value, span: Span) -> Stop! {
+	let m := c.p.named[n as i64].module
+	let members := bindings.members_of(c, g, n)
+	for i in 0..members.len {
+		let f := match g.item(m, g.at(m, members, i)).kind {
+			Fn(k) => g.modules[m as i64].ast.fns[k as i64]
+			_ => continue
+		}
+		if not g.name(m, f.name).starts_with("@invariant") {
+			continue
+		}
+		try call(c, g, r, Callee{at: bindings.inside(c, g, n), decl: f}, v, [], span)
+	}
+}
+
+// --- Statements ---
+
+fn if_value(c: mut Checker, g: Graph, r: mut Run, index: u32) -> Stop!Value {
+	let i := g.modules[module_of(r) as i64].ast.ifs[index as i64]
+	if i.pattern != none {
+		return Stop.Cannot("`if let` cannot run at compile time", i.span)
+	}
+	if try bool_of(c, g, r, i.cond) {
+		return block(c, g, r, i.then)
+	}
+	match i.other {
+		Nothing => Value.Nothing
+		Block(b) => block(c, g, r, b)
+		If(other) => if_value(c, g, r, other)
+	}
+}
+
+// The value of the last statement; the variables of a block end with it.
+fn block(c: mut Checker, g: Graph, r: mut Run, id: ast.BlockId) -> Stop!Value {
+	let f := len(r.frames) - 1
+	let before := len(r.frames[f].vars)
+	let v := statements(c, g, r, id)
+	r.frames[f].vars.truncate(before)
+	v
+}
+
+fn statements(c: mut Checker, g: Graph, r: mut Run, id: ast.BlockId) -> Stop!Value {
+	let m := module_of(r)
+	let l := g.modules[m as i64].ast.blocks[id as i64].stmts
+	let mut last := Value.Nothing
+	for i in 0..l.len {
+		last = try stmt(c, g, r, g.at(m, l, i))
+	}
+	last
+}
+
+fn stmt(c: mut Checker, g: Graph, r: mut Run, id: ast.StmtId) -> Stop!Value {
+	let m := module_of(r)
+	let s := g.modules[m as i64].ast.stmts[id as i64]
+	match s.kind {
+		Expr(e) => return expr(c, g, r, e)
+		Let(i) => try declare(c, g, r, g.modules[m as i64].ast.lets[i as i64])
+		Assign(targets, values) => {
+			if targets.len != 1 or values.len != 1 {
+				return Stop.Cannot("this statement cannot run at compile time", s.span)
+			}
+			let v := try expr(c, g, r, g.at(m, values, 0))
+			try assign(c, g, r, g.at(m, targets, 0), v)
+		}
+		Update(op, target, value) => {
+			let v := try binary(c, g, r, op, target, value, s.span)
+			try assign(c, g, r, target, v)
+		}
+		Block(b) => return block(c, g, r, b)
+		While(label, cond, body) => {
+			let name := if let l := label { g.name(m, l) } else { "" }
+			while try bool_of(c, g, r, cond) {
+				if not try goes_on(c, g, r, body, name) {
+					break
+				}
+			}
+		}
+		ForIn(i) => try over_range(c, g, r, g.modules[m as i64].ast.for_ins[i as i64])
+		_ => return Stop.Cannot("this statement cannot run at compile time", s.span)
+	}
+	Value.Nothing
+}
+
+fn declare(c: mut Checker, g: Graph, r: mut Run, l: ast.Let) -> Stop! {
+	let m := module_of(r)
+	for i in 0..l.names.len {
+		let name := g.modules[m as i64].ast.idents[(l.names.start + i) as i64]
+		if i >= l.values.len {
+			return Stop.Cannot("a variable needs a value at compile time", name.span)
+		}
+		let mut v := try expr(c, g, r, g.at(m, l.values, i))
+		if let t := l.ty {
+			let ty := try written_type(c, g, r, t)
+			v = try converted(c, v, ty, name.span)
+		}
+		r.frames[len(r.frames) - 1].vars.append(Variable{name: g.name(m, name), value: v})
+	}
+}
+
+// One turn of a loop; whether another one may follow.
+fn goes_on(c: mut Checker, g: Graph, r: mut Run, body: ast.BlockId, label: str) -> Stop!bool {
+	match block(c, g, r, body) {
+		ok(_) => true
+		err(e) => match e {
+			Break(to) => if to == "" or to == label { false } else { e }
+			Continue(to) => if to == "" or to == label { true } else { e }
+			_ => e
+		}
+	}
+}
+
+// `for i in a..b`.
+fn over_range(c: mut Checker, g: Graph, r: mut Run, f: ast.ForIn) -> Stop! {
+	let m := module_of(r)
+	let iter := g.expr(m, f.iter)
+	let span := iter.span
+	if f.index != none {
+		return Stop.Cannot("only `for x in a..b` runs at compile time", span)
+	}
+	let mut first: ast.ExprId = 0
+	let mut last: ast.ExprId = 0
+	match iter.kind {
+		Range(a, b) => {
+			first = a
+			last = b
+		}
+		_ => return Stop.Cannot("only `for x in a..b` runs at compile time", span)
+	}
+	let mut of := IntTy.I64
+	let start := match try expr(c, g, r, first) {
+		Int(n, t) => {
+			of = t
+			n
+		}
+		_ => return Stop.Cannot("a range of integers", span)
+	}
+	let end := match try expr(c, g, r, last) {
+		Int(n, t) => {
+			if of == IntTy.I64 {
+				of = t
+			}
+			n
+		}
+		_ => return Stop.Cannot("a range of integers", span)
+	}
+	let name := if let l := f.label { g.name(m, l) } else { "" }
+	let frame := len(r.frames) - 1
+	let before := len(r.frames[frame].vars)
+	let mut i := start
+	while i < end {
+		// A turn without a step counts as well.
+		if r.steps == 0 {
+			return Stop.Cannot("the computation takes too long to run at compile time", span)
+		}
+		r.steps -= 1
+		r.frames[frame].vars.append(Variable{name: g.name(m, f.item), value: Value.Int(i, of)})
+		let more := goes_on(c, g, r, f.body, name)
+		r.frames[frame].vars.truncate(before)
+		if not try more {
+			break
+		}
+		i += 1
+	}
+}
+
+// `x = v`, `x.a.b = v`.
+fn assign(c: mut Checker, g: Graph, r: mut Run, target: ast.ExprId, v: Value) -> Stop! {
+	let m := module_of(r)
+	let span := g.expr(m, target).span
+	let mut names: [..]Ident = []
+	let mut at := target
+	let mut root := ""
+	while true {
+		match g.expr(m, at).kind {
+			Name(name) => {
+				root = g.modules[m as i64].ast.names[name as i64]
+				break
+			}
+			Field(base, name) => {
+				names.append(name)
+				at = base
+			}
+			Paren(inner) => at = inner
+			_ => return Stop.Cannot("only a variable or its field can be assigned at compile time", span)
+		}
+	}
+	let i := variable(r, root) else {
+		return Stop.Cannot("`{root}` is not a variable of this computation", g.expr(m, at).span)
+	}
+	let old := r.frames[len(r.frames) - 1].vars[i].value.clone()
+	let new := try changed(c, g, m, old, names, v, span)
+	r.frames[len(r.frames) - 1].vars[i].value = new
+}
+
+// `old` with another value in the field that `names` lead to, the outermost
+// last.
+fn changed(c: mut Checker, g: Graph, m: ModuleId, old: Value, names: []Ident, v: Value, span: Span) -> Stop!Value {
+	if len(names) == 0 {
+		return match known.type_of(c.p, old) {
+			some(t) => converted(c, v, t, span)
+			none => v.clone()
+		}
+	}
+	let name := names[len(names) - 1]
+	match old {
+		Struct(n, fields) => {
+			for i, f in c.p.named[n as i64].fields.clone() {
+				if f.name == g.name(m, name) {
+					let mut all := fields.clone()
+					all[i] = try changed(c, g, m, fields[i], names[..len(names) - 1], v, span)
+					return Value.Struct(n, all)
+				}
+			}
+			Stop.Cannot("`{c.p.named[n as i64].name}` has no field `{g.name(m, name)}`", name.span)
+		}
+		_ => Stop.Cannot("not a struct", name.span)
+	}
+}
+
+// --- Calls ---
+
+struct Callee {
+	at: Place
+	decl: ast.FnDecl
+}
+
+/// An argument that is worked out.
+struct Given {
+	name: str
+	value: Value
+}
+
+fn called(c: mut Checker, g: Graph, r: mut Run, callee: ast.ExprId, args: ast.List, span: Span) -> Stop!Value {
+	let m := module_of(r)
+	let mut given: [..]Given = []
+	for i in args.start..args.start + args.len {
+		let a := g.modules[m as i64].ast.args[i as i64]
+		let v := try expr(c, g, r, a.value)
+		given.append(Given{name: if let n := a.name { g.name(m, n) } else { "" }, value: v})
+	}
+	let to := g.expr(m, callee)
+	match to.kind {
+		Name(name) => {
+			let text := g.modules[m as i64].ast.names[name as i64]
+			if (text == "max" or text == "min") and len(given) == 2 {
+				return larger(given[0].value, given[1].value, text == "max", span)
+			}
+			let f := function(c, g, m, text) else {
+				return Stop.Cannot("`{text}` cannot run at compile time", to.span)
+			}
+			call(c, g, r, f, none, given, span)
+		}
+		Field(base, name) => {
+			let text := g.name(m, name)
+			if let target := module_named(c, g, r, base) {
+				let n := c.p.scopes[target as i64].names.get(text) else { return unknown(text, name.span) }
+				if not n.is_pub and target != m {
+					paths.is_private(c, g, target, name.span, text)
+					return Stop.Said
+				}
+				let f := function(c, g, target, text) else {
+					return Stop.Cannot("`{text}` cannot run at compile time", name.span)
+				}
+				return call(c, g, r, f, none, given, span)
+			}
+			let receiver := try expr(c, g, r, base)
+			let mut me: ?Value = none
+			let mut owner: ?NamedId = none
+			match receiver {
+				Struct(n, _) => {
+					me = receiver.clone()
+					owner = n
+				}
+				Type(t) => owner = facts.named_of(c.p, t)
+				_ => return Stop.Cannot("{described(c, receiver)} has no methods", name.span)
+			}
+			if let n := owner {
+				if let f := method(c, g, n, text) {
+					return call(c, g, r, f, me, given, span)
+				}
+			}
+			let of := match receiver {
+				Type(t) => t
+				_ => known.type_of(c.p, receiver) else types.ERROR
+			}
+			Stop.Cannot("`{facts.text(c.p, of)}.{text}` cannot run at compile time", name.span)
+		}
+		_ => Stop.Cannot("this call cannot run at compile time", to.span)
+	}
+}
+
+fn larger(a: Value, b: Value, want_larger: bool, span: Span) -> Stop!Value {
+	let is_first := match a {
+		Int(x, _) => match b {
+			Int(y, _) => (x >= y) == want_larger
+			_ => return Stop.Cannot("`max` / `min` of numbers", span)
+		}
+		Float(x) => match b {
+			Float(y) => (x >= y) == want_larger
+			_ => return Stop.Cannot("`max` / `min` of numbers", span)
+		}
+		_ => return Stop.Cannot("`max` / `min` of numbers", span)
+	}
+	if is_first { a.clone() } else { b.clone() }
+}
+
+// The function that a name of a module stands for, one without compile-time
+// parameters.
+fn function(c: Checker, g: Graph, m: ModuleId, name: str) -> ?Callee {
+	let e := paths.find(c, m, name) else { return none }
+	match e {
+		TypeFn(i) => Callee{at: Place{module: m}, decl: g.modules[m as i64].ast.fns[i as i64]}
+		Fn(id) => of_function(c, g, id, Place{module: c.p.fns[id as i64].module})
+		_ => none
+	}
+}
+
+fn of_function(c: Checker, g: Graph, id: program.FnId, at: Place) -> ?Callee {
+	match c.p.fns[id as i64].body {
+		Mete(i) => Callee{at: at.clone(), decl: g.modules[at.module as i64].ast.fns[i as i64]}
+		_ => none
+	}
+}
+
+fn method(c: Checker, g: Graph, n: NamedId, name: str) -> ?Callee {
+	let member := c.p.named[n as i64].members.get(name) else { return none }
+	match member.entity {
+		Fn(id) => of_function(c, g, id, bindings.inside(c, g, n))
+		_ => none
+	}
+}
+
+fn call(c: mut Checker, g: Graph, r: mut Run, f: Callee, receiver: ?Value, given: []Given, span: Span) -> Stop!Value {
+	let m := f.at.module
+	let name := g.name(m, f.decl.name)
+	if len(r.frames) > MOST_CALLS {
+		return Stop.Cannot("too many nested calls at compile time", span)
+	}
+	r.frames.append(Frame{at: f.at.clone()})
+	let v := body(c, g, r, f, receiver, given, name, span)
+	r.frames.pop()
+	v
+}
+
+// The body of a function in a frame of its own.
+fn body(c: mut Checker, g: Graph, r: mut Run, f: Callee, receiver: ?Value, given: []Given, name: str, span: Span) -> Stop!Value {
+	let m := f.at.module
+	let here := len(r.frames) - 1
+	if let v := receiver {
+		r.frames[here].vars.append(Variable{name: "self", value: v})
+	}
+	let params := f.decl.sig.params
+	if len(given) > params.len as i64 {
+		return Stop.Cannot("`{name}` takes {params.len} argument(s)", span)
+	}
+	for k, a in given {
+		if not has_own_param(g, m, params, given, k) {
+			let shown := if a.name == "" { "{k + 1}" } else { "`{a.name}`" }
+			return Stop.Cannot("argument {shown} of `{name}` has no parameter of its own", span)
+		}
+	}
+	for i in 0..params.len as i64 {
+		let p := g.modules[m as i64].ast.params[params.start as i64 + i]
+		let text := g.name(m, p.name)
+		let mut value: ?Value = none
+		for k, a in given {
+			if is_for(a, k, text, i) {
+				value = a.value.clone()
+			}
+		}
+		if value == none {
+			if let d := p.default {
+				value = try expr(c, g, r, d)
+			}
+		}
+		let v := value else { return Stop.Cannot("`{name}` takes {params.len} argument(s)", span) }
+		let taken := try as_param(c, g, r, p.ty, v, span)
+		r.frames[here].vars.append(Variable{name: text, value: taken})
+	}
+	let before := r.frames[here].vars.clone()
+	let mut v := match block(c, g, r, f.decl.body) {
+		ok(v) => v
+		err(e) => match e {
+			Return => r.result.clone()
+			Break(_), Continue(_) => return Stop.Cannot("`break` or `continue` outside a loop", span)
+			_ => return e
+		}
+	}
+	if let t := f.decl.sig.ret {
+		match v {
+			Int(_, _) => if not is_type_word(g, m, t) {
+				v = try as_param(c, g, r, t, v, span)
+			}
+			_ => {}
+		}
+	}
+	try ensured(c, g, r, f.decl.body, before, v, span)
+	v
+}
+
+fn is_type_word(g: Graph, m: ModuleId, t: ast.TypeId) -> bool {
+	match g.ty(m, t).kind {
+		Named(name) => g.name(m, name) == "type"
+		_ => false
+	}
+}
+
+// Whether an argument is for a parameter that no earlier one is for.
+fn has_own_param(g: Graph, m: ModuleId, params: ast.List, given: []Given, k: i64) -> bool {
+	for i in 0..params.len as i64 {
+		let text := g.name(m, g.modules[m as i64].ast.params[params.start as i64 + i].name)
+		if not is_for(given[k], k, text, i) {
+			continue
+		}
+		for before in 0..k {
+			if is_for(given[before], before, text, i) {
+				return false
+			}
+		}
+		return true
+	}
+	false
+}
+
+fn is_for(a: Given, at: i64, name: str, param: i64) -> bool {
+	if a.name == "" { at == param } else { a.name == name }
+}
+
+// `T: type` takes a type, any other parameter a value of its type.
+fn as_param(c: mut Checker, g: Graph, r: Run, t: ast.TypeId, v: Value, span: Span) -> Stop!Value {
+	if is_type_word(g, module_of(r), t) {
+		return match v {
+			Type(_) => v.clone()
+			_ => Stop.Cannot("expected a type, found {described(c, v)}", span)
+		}
+	}
+	let ty := try written_type(c, g, r, t)
+	converted(c, v, ty, span)
+}
+
+// The `@ensures` lines at the start of a function, which has given `v`.
+fn ensured(c: mut Checker, g: Graph, r: mut Run, id: ast.BlockId, before: []Variable, v: Value, span: Span) -> Stop! {
+	let m := module_of(r)
+	let here := len(r.frames) - 1
+	let l := g.modules[m as i64].ast.blocks[id as i64].stmts
+	for i in 0..l.len {
+		let e := match g.modules[m as i64].ast.stmts[g.at(m, l, i) as i64].kind {
+			Expr(e) => g.expr(m, e)
+			_ => return
+		}
+		let mut cond: ?ast.ExprId = none
+		match e.kind {
+			Builtin(name, args) => if g.name(m, name) == "ensures" and args.len == 1 {
+				cond = g.at(m, args, 0)
+			}
+			_ => return
+		}
+		let test := cond else { continue }
+		r.frames[here].before = before.clone()
+		r.frames[here].vars.append(Variable{name: "@result", value: v.clone()})
+		let held := bool_of(c, g, r, test)
+		r.frames[here].vars.pop()
+		r.frames[here].before = none
+		if not try held {
+			return Stop.Cannot("an `@ensures` of the function is false for this call", span)
+		}
+	}
+}
+
+fn builtin(c: mut Checker, g: Graph, r: mut Run, name: str, args: ast.List, id: ast.ExprId, span: Span) -> Stop!Value {
+	let m := module_of(r)
+	let here := len(r.frames) - 1
+	if args.len == 1 {
+		let arg := g.at(m, args, 0)
+		match name {
+			"requires", "invariant" => {
+				if try bool_of(c, g, r, arg) {
+					return Value.Nothing
+				}
+				return Stop.Cannot(if name == "invariant" { "this `@invariant` is false" } else { "this `@requires` is false for the call" }, span)
+			}
+			// Looked at when the function has given its value. A run has its
+			// own limit of steps.
+			"ensures", "decreases" => return Value.Nothing
+			"old" => {
+				let before := r.frames[here].before.clone() else {
+					return Stop.Cannot("`@old(...)` is known only in an `@ensures`", span)
+				}
+				let vars := mem.take(r.frames[here].vars)
+				r.frames[here].vars = before
+				let v := expr(c, g, r, arg)
+				r.frames[here].vars = vars
+				return v
+			}
+			"compileError" => {
+				let v := try expr(c, g, r, arg)
+				return Stop.Asked(try text_of(c, g, r, v, span), span)
+			}
+			"typeName" => {
+				let v := try expr(c, g, r, arg)
+				return match v {
+					Type(t) => Value.Str(facts.text(c.p, t))
+					_ => Stop.Cannot("expected a type, found {described(c, v)}", g.expr(m, arg).span)
+				}
+			}
+			"typeOf", "elemOf" => return named_type(c, g, r, id)
+			_ => {}
+		}
+	}
+	if name == "result" and args.len == 0 {
+		if let i := variable(r, "@result") {
+			return r.frames[here].vars[i].value.clone()
+		}
+		return Stop.Cannot("`@result` is known only in an `@ensures`", span)
+	}
+	Stop.Cannot("`@{name}` cannot run at compile time", span)
+}
