@@ -1,0 +1,217 @@
+// Whether a variable is used after its value went elsewhere.
+//
+// For the start of each block it is found which move may have taken the value
+// of a variable on some way there, and whether one did on every way. A
+// variable has a value again when it gets one, or when its `let` runs again.
+
+const mem := @import("std").mem
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
+const Sink := @import("../diag/diagnostic.mete").Sink
+const Span := @import("../source.mete").Span
+const SourceMap := @import("../source.mete").SourceMap
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const flow := @import("flow.mete")
+const mir := @import("mir.mete")
+const LocalId := mir.LocalId
+
+struct Move {
+	span: Span
+	into: hir.Into
+}
+
+// By moved variable. `by`: the move that may have taken it, as its number and
+// 1, or 0.
+struct State {
+	by: [..]u32
+	every: [..]bool
+
+	fn give(mut self, i: i64) {
+		if i >= 0 {
+			self.by[i] = 0
+			self.every[i] = false
+		}
+	}
+
+	// Another way comes to the same block; whether that says more.
+	fn meet(mut self, other: State) -> bool {
+		let mut is_new := false
+		for i, x in other.by {
+			if self.by[i] == 0 and x != 0 {
+				self.by[i] = x
+				is_new = true
+			}
+			if self.every[i] and not other.every[i] {
+				self.every[i] = false
+				is_new = true
+			}
+		}
+		is_new
+	}
+}
+
+pub fn check(p: Program, sources: SourceMap, body: mir.Body, sink: mut Sink) {
+	let mut moves: [..]Move = []
+	// The number of the first move of each block.
+	let mut firsts: [..]u32 = []
+	// The moved variables get numbers of their own; -1 for any other.
+	let mut numbers: [..]i64 = []
+	numbers.resize(len(body.locals), -1)
+	let mut count := 0
+	for x in body.blocks {
+		firsts.append(len(moves) as u32)
+		for s in x.stmts {
+			match s.kind {
+				Moved(l, into) => {
+					moves.append(Move{span: s.span, into: into})
+					if numbers[l as i64] < 0 {
+						numbers[l as i64] = count
+						count += 1
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	if len(moves) == 0 {
+		return
+	}
+	borrowed(p, body, sink)
+	let starts := at_starts(body, numbers, firsts, count)
+	let mut said: [..]bool = []
+	said.resize(count, false)
+	for i, x in body.blocks {
+		let mut now := starts[i].clone() else continue
+		let mut next := firsts[i]
+		for s in x.stmts {
+			for r in flow.reads(s) {
+				used(p, sources, body, r, numbers, moves, now, said, sink)
+			}
+			apply(s, numbers, next, now)
+		}
+		for r in flow.reads_at_end(x.end) {
+			used(p, sources, body, r, numbers, moves, now, said, sink)
+		}
+	}
+}
+
+fn at_starts(body: mir.Body, numbers: []i64, firsts: []u32, count: i64) -> [..]?State {
+	let mut starts: [..]?State = []
+	starts.resize(len(body.blocks), none)
+	let mut first := State{by: [], every: []}
+	first.by.resize(count, 0)
+	first.every.resize(count, false)
+	starts[0] = first
+	let mut has_changed := true
+	while has_changed {
+		has_changed = false
+		for i, x in body.blocks {
+			let mut now := starts[i].clone() else continue
+			let mut next := firsts[i]
+			for s in x.stmts {
+				apply(s, numbers, next, now)
+			}
+			for to in flow.next_blocks(x.end) {
+				let mut old := mem.take(starts[to]) else {
+					starts[to] = now.clone()
+					has_changed = true
+					continue
+				}
+				let is_new := old.meet(now)
+				has_changed = has_changed or is_new
+				starts[to] = old
+			}
+		}
+	}
+	starts
+}
+
+// `next`: the number of the next move.
+fn apply(s: mir.Stmt, numbers: []i64, next: mut u32, now: mut State) {
+	match s.kind {
+		Declare(l) => now.give(numbers[l as i64])
+		Set(l, _) => now.give(numbers[l as i64])
+		Change(_, _, _, result) => if let l := result {
+			now.give(numbers[l as i64])
+		}
+		Moved(l, _) => {
+			next += 1
+			now.by[numbers[l as i64]] = next
+			now.every[numbers[l as i64]] = true
+		}
+		_ => {}
+	}
+}
+
+// One mistake is reported once, not at each use that follows.
+fn used(p: Program, sources: SourceMap, body: mir.Body, r: flow.Read, numbers: []i64, moves: []Move, now: State, said: mut [..]bool, sink: mut Sink) {
+	let i := numbers[r.local as i64]
+	if i < 0 or now.by[i] == 0 or said[i] {
+		return
+	}
+	let local := body.locals[r.local as i64]
+	let name := local.name else return
+	said[i] = true
+	let by := moves[now.by[i] as i64 - 1]
+	let line := sources.line_col(by.span).line
+	// The move itself runs again.
+	let is_loop := by.span == r.span
+	let message := if is_loop {
+		"`{name}` was moved in an earlier pass of the loop"
+	} else if now.every[i] {
+		"`{name}` was moved {where_to(by.into)} on line {line}"
+	} else {
+		"`{name}` may have been moved (line {line})"
+	}
+	let mut d := Diagnostic.new_error(codes.USE_AFTER_MOVE, message)
+	d.label(r.span, if is_loop { "moved here, in every pass" } else if now.every[i] { "used here after the move" } else { "used here; moved on some paths" })
+	if not is_loop {
+		d.secondary(by.span, "moved here")
+	}
+	// A value with a destructor cannot be copied.
+	d.help = if let part := facts.destructor_in(p, local.ty) {
+		"`{facts.text(p, part)}` has a destructor, so its value has one owner: use `{name}` before it moves"
+	} else {
+		"use `{name}.clone()` where it moves to keep both"
+	}
+	sink.emit(d)
+}
+
+fn where_to(into: hir.Into) -> str {
+	match into {
+		// The compiler's own name for what a `for` goes over.
+		Variable(to) => if to.starts_with("%") { "into the loop" } else { "to `{to}`" }
+		Holder(to) => "into `{to}`"
+		Value(what) => "into {what}"
+		Return => "out of the function"
+		Call(f) => "into `{f}`"
+		Closure => "into a closure"
+	}
+}
+
+// A name in a `match` that moves a value with a destructor out of a parameter
+// of the caller's. Any other move of one is an error of the types.
+fn borrowed(p: Program, body: mir.Body, sink: mut Sink) {
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Moved(l, into) => {
+					let local := body.locals[l as i64]
+					let name := local.name else continue
+					if local.origin != hir.Origin.Param and not local.is_address() {
+						continue
+					}
+					let part := match into {
+						Variable(to) => to
+						_ => "a part"
+					}
+					sink.report(codes.USE_AFTER_MOVE, "cannot move `{part}` out of the parameter `{name}`", s.span, "moved on here", "it holds a value with a destructor, which has one owner: the caller; take the parameter as `{name}: own {facts.text(p, local.ty)}`")
+				}
+				_ => {}
+			}
+		}
+	}
+}

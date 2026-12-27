@@ -1,0 +1,1212 @@
+// A view (`[]T`, an interface value, a closure that reads the variables around
+// it) never outlives what it looks at. The program says nothing about
+// lifetimes; they are worked out from the code.
+//
+// For each function two things are found:
+// - what every view looks into, the *sources*, at the start of each block: a
+//   slice of `a` looks into `a`, a slice of a view into what that one looks
+//   into, and the result of a call into the arguments that the function
+//   returns views of. A parameter is a source of its own;
+// - which views are read again later: those *live* at the end of each block.
+//
+// It is an error when a source changes, moves or ends while a live view looks
+// into it, and when a function returns a view of something that ends with it.
+//
+// Which arguments the result of a function looks into depends on the functions
+// it calls, so that is worked out for the whole program first, again until
+// nothing changes. Only functions that have views are looked at.
+
+const mem := @import("std").mem
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
+const Sink := @import("../diag/diagnostic.mete").Sink
+const Span := @import("../source.mete").Span
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const Origin := hir.Origin
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const types := @import("../sema/types.mete")
+const TyId := types.TyId
+const flow := @import("flow.mete")
+const Bits := flow.Bits
+const Change := flow.Change
+const mir := @import("mir.mete")
+const Body := mir.Body
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const Value := mir.Value
+
+/// What the views of a function look into, by the numbers of its places,
+/// smallest first. Most look into one or two of thousands.
+type Set = [..]u32
+
+// By view, the number of its set. A state is kept for every block, so it has
+// to be small: a set of bits for each view would take most of the time.
+type State = [..]u32
+
+// Each set once, by number; 0 is the empty one.
+struct Sets {
+	all: [..]Set = [[]]
+	/// The numbers of the sets with a hash.
+	found: map[u64][..]u32 = {}
+	/// The unions made so far.
+	unions: map[(u32, u32)]u32 = {}
+
+	fn number(mut self, s: own Set) -> u32 {
+		if len(s) == 0 {
+			return 0
+		}
+		let mut hash: u64 = 14695981039346656037
+		for x in s {
+			hash = (hash ^ x as u64) % 0xFFFF_FFFF_FFFF * 65521 % 0xFFFF_FFFF_FFFB
+		}
+		if let same := self.found.get(hash) {
+			for i in same {
+				if self.all[i as i64] == s {
+					return i
+				}
+			}
+		}
+		let id := len(self.all) as u32
+		self.all.append(s)
+		if hash in self.found {
+			self.found[hash].append(id)
+		} else {
+			self.found[hash] = [id]
+		}
+		id
+	}
+
+	// The first one itself when the second has nothing new.
+	fn both(mut self, a: u32, b: u32) -> u32 {
+		if a == b or b == 0 {
+			return a
+		}
+		if a == 0 {
+			return b
+		}
+		if let known := self.unions.get((a, b)) {
+			return known
+		}
+		let mut s := self.all[a as i64].clone()
+		add_all(s, self.all[b as i64])
+		let id := self.number(s)
+		self.unions[(a, b)] = id
+		id
+	}
+}
+
+fn add(s: mut Set, x: u32) {
+	let mut at := len(s)
+	while at > 0 and s[at - 1] >= x {
+		if s[at - 1] == x {
+			return
+		}
+		at -= 1
+	}
+	s.insert(at, x)
+}
+
+fn add_all(s: mut Set, other: []u32) {
+	for x in other {
+		add(s, x)
+	}
+}
+
+// A variable and fields of it.
+struct Path {
+	local: LocalId
+	fields: [..]u32
+}
+
+// The places that a view can look into: every variable, by its number, and
+// then the paths of fields that the function names. A change of `self.a`
+// leaves a view of `self.b` alone.
+struct Paths {
+	count: i64
+	fields: [..]Path = []
+	/// By variable, its paths in `fields`.
+	of_local: [..][..]u32 = []
+
+	// A path that the function does not name counts as the whole variable.
+	fn number(self, l: LocalId, fields: []u32) -> u32 {
+		if len(fields) > 0 {
+			for i in self.of_local[l as i64] {
+				if self.fields[i as i64].fields[..] == fields {
+					return self.count as u32 + i
+				}
+			}
+		}
+		l
+	}
+
+	fn add(mut self, of: Place) {
+		let fields := flow.first_fields(of)
+		if len(fields) > 0 and self.number(of.local, fields) == of.local {
+			self.of_local[of.local as i64].append(len(self.fields) as u32)
+			self.fields.append(Path{local: of.local, fields: fields})
+		}
+	}
+
+	fn get(self, number: u32) -> Path {
+		if number as i64 < self.count { Path{local: number, fields: []} } else { self.fields[number as i64 - self.count].clone() }
+	}
+
+	// Whether a change of a path touches what a number stands for.
+	fn touches(self, number: u32, l: LocalId, fields: []u32) -> bool {
+		if number as i64 < self.count {
+			return number == l
+		}
+		let i := number as i64 - self.count
+		self.fields[i].local == l and flow.touch(self.fields[i].fields, fields)
+	}
+}
+
+/// What the check knows of the whole program.
+struct Known {
+	/// By type, whether a value of it looks at something.
+	looks: [..]bool
+	/// By function, the parameters that its result may look into.
+	results: [..][..]i64
+}
+
+struct Analysis {
+	/// Which closure the function is.
+	closure: ?u32
+	/// By variable, its number among the views, or -1.
+	numbers: [..]i64
+	views: [..]LocalId
+	paths: Paths
+	/// By variable: a copy of text of a variable that does not change, which
+	/// shares its bytes, and where that is.
+	texts: [..]?Path
+	/// By variable: a value of the compiler that is a copy of a place, and
+	/// where that is. The copy shares the arrays in it.
+	copies: [..]?Path
+	/// By variable: a closure that borrows reads it where it is.
+	captured: [..]bool
+	starts: [..]?State = []
+	ends: [..]Bits = []
+}
+
+/// Checks all functions of the program. `closures`: by function, which closure
+/// it is.
+pub fn check(p: Program, all: []Body, closures: []?u32, sink: mut Sink) {
+	let mut k := Known{looks: which_look(p, all), results: []}
+	k.results.resize(len(all), [])
+	work_out_results(p, all, closures, k)
+	for i, body in all {
+		if len(body.blocks) == 0 {
+			continue
+		}
+		let mut sets := Sets{}
+		let a := analyze(p, all, k, body, closures[i], sets) else continue
+		report(p, all, k, a, body, sets, sink)
+	}
+}
+
+fn which_look(p: Program, all: []Body) -> [..]bool {
+	let mut seen: [..]bool = []
+	seen.resize(len(p.types.all), false)
+	let mut out := seen.clone()
+	for body in all {
+		for l in body.locals {
+			if not seen[l.ty as i64] {
+				seen[l.ty as i64] = true
+				out[l.ty as i64] = facts.holds_view(p, l.ty) or holds_function(p, l.ty)
+			}
+		}
+	}
+	out
+}
+
+// A function may be a closure that borrows variables.
+fn holds_function(p: Program, t: TyId) -> bool {
+	match p.types.get(t) {
+		Tuple(items) => {
+			for i in 0..items.len as i64 {
+				if holds_function(p, p.types.item(items, i)) {
+					return true
+				}
+			}
+			false
+		}
+		_ => is_function(p, t)
+	}
+}
+
+// A function or an optional one. One of C has no variables around it.
+fn is_function(p: Program, t: TyId) -> bool {
+	match p.types.get(t) {
+		Fn(index) => not p.types.fns[index as i64].is_extern
+		Optional(inner) => match p.types.get(inner) {
+			Fn(index) => not p.types.fns[index as i64].is_extern
+			_ => false
+		}
+		_ => false
+	}
+}
+
+fn work_out_results(p: Program, all: []Body, closures: []?u32, k: mut Known) {
+	let mut callers: map[u32][..]i64 = {}
+	let mut waits: [..]bool = []
+	let mut left: [..]i64 = []
+	for i, body in all {
+		let looks := if let r := body.result { len(body.blocks) > 0 and k.looks[body.locals[r as i64].ty as i64] } else { false }
+		waits.append(looks)
+		if not looks {
+			continue
+		}
+		left.append(i)
+		for x in body.blocks {
+			match x.end {
+				Call(c) => match c.callee {
+					Fn(id) => if id in callers {
+						if not callers[id].contains(i) {
+							callers[id].append(i)
+						}
+					} else {
+						callers[id] = [i]
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	let mut next := 0
+	while next < len(left) {
+		let i := left[next]
+		next += 1
+		waits[i] = false
+		let mut sets := Sets{}
+		let found := if let a := analyze(p, all, k, all[i], closures[i], sets) { result_of(p, all, k, a, all[i], sets) } else { [] }
+		if found == k.results[i] {
+			continue
+		}
+		k.results[i] = found
+		for j in callers.get(i as u32) else [] {
+			if not waits[j] {
+				waits[j] = true
+				left.append(j)
+			}
+		}
+	}
+}
+
+// None for a function without views.
+fn analyze(p: Program, all: []Body, k: Known, body: Body, closure: ?u32, sets: mut Sets) -> ?Analysis {
+	let mut numbers: [..]i64 = []
+	let mut views: [..]LocalId = []
+	for i, l in body.locals {
+		if k.looks[l.ty as i64] {
+			numbers.append(len(views))
+			views.append(i as LocalId)
+		} else {
+			numbers.append(-1)
+		}
+	}
+	if len(views) == 0 {
+		return none
+	}
+	let copies, texts := copies_of(p, body)
+	let mut a := Analysis{
+		closure: closure,
+		numbers: numbers,
+		views: views,
+		paths: paths_of(body),
+		texts: texts_of(body, texts),
+		copies: copies,
+		captured: captured_in(p, body),
+	}
+	a.starts = at_starts(p, all, k, a, body, sets)
+	a.ends = at_ends(a, body)
+	a
+}
+
+fn paths_of(body: Body) -> Paths {
+	let mut out := Paths{count: len(body.locals)}
+	out.of_local.resize(len(body.locals), [])
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Store(to, _) => out.add(to)
+				Change(_, to, _, _) => out.add(to)
+				PutEntry(to, _, _) => out.add(to)
+				RemoveEntry(to, _) => out.add(to)
+				Set(_, v) => match v {
+					Take(_) => {}
+					_ => if let of := flow.place_in(v) {
+						out.add(of)
+					}
+				}
+				_ => {}
+			}
+		}
+		match x.end {
+			Call(c) => {
+				for g in c.args {
+					match g {
+						Address(of, _) => out.add(of)
+						Value(_) => {}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	out
+}
+
+// For each value of the compiler that is set once: the place it is a copy of;
+// and for text also the variable.
+fn copies_of(p: Program, body: Body) -> ([..]?Path, [..]?Path) {
+	let mut places: [..]?Path = []
+	let mut texts: [..]?Path = []
+	let mut sets: [..]u32 = []
+	places.resize(len(body.locals), none)
+	texts.resize(len(body.locals), none)
+	sets.resize(len(body.locals), 0)
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(l, v) => {
+					let i := l as i64
+					sets[i] += 1
+					if body.locals[i].name != none {
+						continue
+					}
+					let is_text := body.locals[i].ty == types.STR
+					match v {
+						Read(of) => {
+							let from := Path{local: of.local, fields: flow.first_fields(of)}
+							if of.local != l {
+								places[i] = from.clone()
+							}
+							if is_text {
+								texts[i] = from
+							}
+						}
+						Use(o) => match o {
+							Local(from, _) => if is_text {
+								texts[i] = Path{local: from, fields: []}
+							}
+							Const(_) => {}
+						}
+						_ => {}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	for i, n in sets {
+		if n != 1 {
+			places[i] = none
+			texts[i] = none
+		}
+	}
+	(places, texts)
+}
+
+// Follows copies of copies to a variable. One that can change is not taken: a
+// view of `self.text` would end at any call of a method that changes `self`.
+fn texts_of(body: Body, from: []?Path) -> [..]?Path {
+	let mut out: [..]?Path = []
+	for i in 0..len(from) {
+		let mut at := from[i].clone() else {
+			out.append(none)
+			continue
+		}
+		let mut steps := 0
+		while len(at.fields) == 0 and steps < len(from) {
+			at = from[at.local as i64].clone() else break
+			steps += 1
+		}
+		let l := body.locals[at.local as i64]
+		out.append(if l.name != none and not l.is_mut and not l.is_address() { at } else { none })
+	}
+	out
+}
+
+fn captured_in(p: Program, body: Body) -> [..]bool {
+	let mut out: [..]bool = []
+	out.resize(len(body.locals), false)
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(_, v) => match v {
+					Closure(_, index, all) => if not p.hir.closures[index as i64].is_kept {
+						for o in all {
+							match o {
+								Local(l, _) => out[l as i64] = true
+								Const(_) => {}
+							}
+						}
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+// --- What a view looks into ---
+
+fn is_param(l: mir.Local) -> bool {
+	l.origin == Origin.Param or l.origin == Origin.MutParam or l.origin == Origin.OwnParam
+}
+
+// The caller keeps it, so a view of it may be returned.
+fn is_of_caller(l: mir.Local) -> bool {
+	l.origin == Origin.Param or l.origin == Origin.MutParam
+}
+
+// A view stands for what it looks into, anything else for itself.
+fn add_path(a: Analysis, body: Body, sets: Sets, now: State, l: LocalId, fields: []u32, out: mut Set) {
+	// Data of the program lives as long as it.
+	if body.locals[l as i64].is_static {
+		return
+	}
+	let v := a.numbers[l as i64]
+	if v >= 0 and not is_param(body.locals[l as i64]) {
+		add_all(out, sets.all[now[v] as i64])
+	} else {
+		add(out, a.paths.number(l, fields))
+	}
+}
+
+fn sources(p: Program, a: Analysis, body: Body, sets: Sets, now: State, value: Value) -> Set {
+	let mut out: Set = []
+	match value {
+		Read(of) => {
+			// A function that this one owns looks into nothing.
+			if len(of.steps) > 0 or not is_owned_function(p, a, body, of.local) {
+				add_path(a, body, sets, now, of.local, flow.first_fields(of), out)
+			}
+			return out
+		}
+		Slice(of, _, _, _) => {
+			add_path(a, body, sets, now, of.local, flow.first_fields(of), out)
+			return out
+		}
+		Interface(of, _) => {
+			add_path(a, body, sets, now, of.local, flow.first_fields(of), out)
+			return out
+		}
+		InBox(of) => {
+			add_path(a, body, sets, now, of.local, flow.first_fields(of), out)
+			return out
+		}
+		Bytes(o) => match o {
+			Local(l, _) => {
+				if let from := a.texts[l as i64] {
+					add_path(a, body, sets, now, from.local, from.fields, out)
+				} else {
+					add_path(a, body, sets, now, l, [], out)
+				}
+				return out
+			}
+			Const(_) => {}
+		}
+		Closure(_, index, all) => {
+			of_closure(p, a, body, sets, now, index, all, out)
+			return out
+		}
+		// Another user of a function that owns what it uses.
+		Clone(o) => match o {
+			Local(l, _) => if is_kept_function(p, a, body, l, 4) {
+				return out
+			}
+			Const(_) => {}
+		}
+		_ => {}
+	}
+	let is_copy := match value {
+		Use(_), Some(_, _), Tuple(_) => true
+		_ => false
+	}
+	for o in flow.operands(value) {
+		match o {
+			Local(l, _) => if a.numbers[l as i64] >= 0 and not (is_copy and is_owned_function(p, a, body, l)) {
+				add_path(a, body, sets, now, l, [], out)
+			}
+			Const(_) => {}
+		}
+	}
+	out
+}
+
+fn of_closure(p: Program, a: Analysis, body: Body, sets: Sets, now: State, index: u32, all: []Operand, out: mut Set) {
+	let of := p.hir.closures[index as i64].clone()
+	for i, o in all {
+		let l := match o {
+			Local(l, _) => l
+			Const(_) => continue
+		}
+		if not of.is_kept {
+			// It reads the variable itself, so also a view that it uses may
+			// not end before it.
+			add_path(a, body, sets, now, l, [], out)
+			add(out, l)
+			continue
+		}
+		// The wait at the end of a `task.scope` keeps what its tasks have in
+		// place.
+		if a.numbers[l as i64] < 0 or of.in_place.contains(of.captures[i]) or is_owned_function(p, a, body, l) {
+			continue
+		}
+		let mut found: Set = []
+		add_path(a, body, sets, now, l, [], found)
+		for x in found {
+			// What is around the block of the scope outlives every task.
+			if not of.is_task or not body.locals[a.paths.get(x).local as i64].is_address() {
+				add(out, x)
+			}
+		}
+	}
+}
+
+// The arguments that the function returns views of; all of them for a function
+// that is not known here.
+fn of_call(k: Known, a: Analysis, body: Body, sets: Sets, now: State, c: mir.Call) -> Set {
+	let mut out: Set = []
+	let known: ?[..]i64 = match c.callee {
+		Fn(id) => k.results[id as i64].clone()
+		_ => none
+	}
+	for i, g in c.args {
+		if let some := known {
+			if not some.contains(i) {
+				continue
+			}
+		}
+		let from := match g {
+			Address(of, _) => Path{local: of.local, fields: flow.first_fields(of)}
+			Value(o) => match o {
+				Local(l, _) => Path{local: l, fields: []}
+				Const(_) => continue
+			}
+		}
+		add_path(a, body, sets, now, from.local, from.fields, out)
+		if len(from.fields) == 0 {
+			if let place := a.copies[from.local as i64] {
+				add_path(a, body, sets, now, place.local, place.fields, out)
+			}
+		}
+	}
+	out
+}
+
+fn apply(p: Program, a: Analysis, body: Body, sets: mut Sets, s: mir.Stmt, now: mut State) {
+	match s.kind {
+		Declare(l) => if a.numbers[l as i64] >= 0 {
+			now[a.numbers[l as i64]] = 0
+		}
+		Set(l, value) => if a.numbers[l as i64] >= 0 {
+			let found := sources(p, a, body, sets, now, value)
+			now[a.numbers[l as i64]] = sets.number(found)
+		}
+		_ => {}
+	}
+}
+
+fn at_starts(p: Program, all: []Body, k: Known, a: Analysis, body: Body, sets: mut Sets) -> [..]?State {
+	let mut starts: [..]?State = []
+	starts.resize(len(body.blocks), none)
+	let mut first: State = []
+	first.resize(len(a.views), 0)
+	starts[0] = first
+	let mut waits: [..]bool = []
+	waits.resize(len(body.blocks), false)
+	let mut left: [..]i64 = [0]
+	let mut next := 0
+	while next < len(left) {
+		let i := left[next]
+		next += 1
+		waits[i] = false
+		let mut now := starts[i].clone() else continue
+		for s in body.blocks[i].stmts {
+			apply(p, a, body, sets, s, now)
+		}
+		match body.blocks[i].end {
+			Call(c) => if let r := c.result {
+				if a.numbers[r as i64] >= 0 {
+					let found := of_call(k, a, body, sets, now, c)
+					now[a.numbers[r as i64]] = sets.number(found)
+				}
+			}
+			_ => {}
+		}
+		for to in flow.next_blocks(body.blocks[i].end) {
+			let mut has_changed := false
+			if starts[to] != none {
+				let mut old := mem.take(starts[to]) else []
+				for v, x in now {
+					let both := sets.both(old[v], x)
+					if both != old[v] {
+						old[v] = both
+						has_changed = true
+					}
+				}
+				starts[to] = old
+			} else {
+				starts[to] = now.clone()
+				has_changed = true
+			}
+			if has_changed and not waits[to] {
+				waits[to] = true
+				left.append(to)
+			}
+		}
+	}
+	starts
+}
+
+// --- Which views are read later ---
+
+// Goes back over a statement.
+fn before(a: Analysis, s: mir.Stmt, live: mut Bits) {
+	match s.kind {
+		Declare(l) => forget(a, l, live)
+		Set(l, _) => forget(a, l, live)
+		_ => {}
+	}
+	for r in flow.reads(s) {
+		remember(a, r.local, live)
+	}
+}
+
+fn before_end(a: Analysis, body: Body, e: mir.End, live: mut Bits) {
+	match e {
+		Call(c) => if let r := c.result {
+			forget(a, r, live)
+		}
+		// The caller gets the result.
+		Return => if let r := body.result {
+			remember(a, r, live)
+		}
+		_ => {}
+	}
+	for r in flow.reads_at_end(e) {
+		remember(a, r.local, live)
+	}
+}
+
+fn forget(a: Analysis, l: LocalId, live: mut Bits) {
+	if a.numbers[l as i64] >= 0 {
+		live.remove(a.numbers[l as i64])
+	}
+}
+
+fn remember(a: Analysis, l: LocalId, live: mut Bits) {
+	if a.numbers[l as i64] >= 0 {
+		live.add(a.numbers[l as i64])
+	}
+}
+
+fn at_ends(a: Analysis, body: Body) -> [..]Bits {
+	let empty := Bits.new(len(a.views))
+	let mut from: [..][..]i64 = []
+	let mut starts: [..]Bits = []
+	let mut waits: [..]bool = []
+	from.resize(len(body.blocks), [])
+	starts.resize(len(body.blocks), empty)
+	waits.resize(len(body.blocks), true)
+	let mut ends := starts.clone()
+	let mut left: [..]i64 = []
+	for i, x in body.blocks {
+		for to in flow.next_blocks(x.end) {
+			from[to].append(i)
+		}
+		left.append(len(body.blocks) - 1 - i)
+	}
+	let mut next := 0
+	while next < len(left) {
+		let i := left[next]
+		next += 1
+		waits[i] = false
+		let mut live := empty.clone()
+		for to in flow.next_blocks(body.blocks[i].end) {
+			let _ := live.add_all(starts[to])
+		}
+		let _ := ends[i].add_all(live)
+		before_end(a, body, body.blocks[i].end, live)
+		let mut n := len(body.blocks[i].stmts)
+		while n > 0 {
+			n -= 1
+			before(a, body.blocks[i].stmts[n], live)
+		}
+		if starts[i].add_all(live) {
+			for b in from[i] {
+				if not waits[b] {
+					waits[b] = true
+					left.append(b)
+				}
+			}
+		}
+	}
+	ends
+}
+
+// The views that are read after each statement of a block.
+fn live_after(a: Analysis, body: Body, block: i64) -> [..]Bits {
+	let mut live := a.ends[block].clone()
+	before_end(a, body, body.blocks[block].end, live)
+	let mut n := len(body.blocks[block].stmts)
+	let mut out: [..]Bits = []
+	out.resize(n, live)
+	while n > 0 {
+		n -= 1
+		out[n] = live.clone()
+		before(a, body.blocks[block].stmts[n], live)
+	}
+	out
+}
+
+// --- What is returned ---
+
+struct Returned {
+	span: Span
+	sources: Set
+}
+
+// The sources of the result at each way out, with the place of the value.
+fn returned(p: Program, a: Analysis, body: Body, sets: mut Sets) -> [..]Returned {
+	let mut out: [..]Returned = []
+	let r := body.result else { return out }
+	if a.numbers[r as i64] < 0 {
+		return out
+	}
+	for i, x in body.blocks {
+		match x.end {
+			Return => {}
+			_ => continue
+		}
+		let mut now := a.starts[i].clone() else continue
+		let mut span := body.locals[r as i64].span
+		for s in x.stmts {
+			apply(p, a, body, sets, s, now)
+			match s.kind {
+				Set(l, value) => if l == r {
+					span = s.span
+					match value {
+						Use(o) => span = place_of(o, s.span)
+						Move(o) => span = place_of(o, s.span)
+						_ => {}
+					}
+				}
+				_ => {}
+			}
+		}
+		out.append(Returned{span: span, sources: sets.all[now[a.numbers[r as i64]] as i64].clone()})
+	}
+	out
+}
+
+fn place_of(o: Operand, other: Span) -> Span {
+	match o {
+		Local(_, span) => span
+		Const(_) => other
+	}
+}
+
+fn result_of(p: Program, all: []Body, k: Known, a: Analysis, body: Body, sets: mut Sets) -> [..]i64 {
+	let mut out: [..]i64 = []
+	for r in returned(p, a, body, sets) {
+		for x in r.sources {
+			let l := a.paths.get(x).local
+			for i, param in body.params {
+				if param == l and not out.contains(i) {
+					out.append(i)
+				}
+			}
+		}
+	}
+	out.sort()
+	out
+}
+
+// --- Functions as values ---
+
+// Whether a variable has a function that owns what it uses: one that was in a
+// field or an item, where only such a one can be, or that was handed over.
+// `depth`: how far copies are followed.
+fn is_kept_function(p: Program, a: Analysis, body: Body, l: LocalId, depth: i64) -> bool {
+	if not is_function(p, body.locals[l as i64].ty) {
+		return false
+	}
+	if is_owned_function(p, a, body, l) {
+		return true
+	}
+	if depth == 0 {
+		return false
+	}
+	let mut is_found := false
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(to, value) => {
+					if to != l {
+						continue
+					}
+					let is_kept := match value {
+						Read(of) => len(of.steps) > 0
+						Use(o) => is_kept_operand(p, a, body, o, depth)
+						Clone(o) => is_kept_operand(p, a, body, o, depth)
+						Unwrap(o) => is_kept_operand(p, a, body, o, depth)
+						Move(o) => is_kept_operand(p, a, body, o, depth)
+						_ => false
+					}
+					if not is_kept {
+						return false
+					}
+					is_found = true
+				}
+				_ => {}
+			}
+		}
+	}
+	is_found
+}
+
+fn is_kept_operand(p: Program, a: Analysis, body: Body, o: Operand, depth: i64) -> bool {
+	match o {
+		Local(l, _) => is_kept_function(p, a, body, l, depth - 1)
+		Const(_) => false
+	}
+}
+
+// Whether a variable is a function that was handed over, or was taken out of
+// an optional one that was.
+fn is_owned_function(p: Program, a: Analysis, body: Body, l: LocalId) -> bool {
+	if is_handed_over(p, a, body, l) {
+		return true
+	}
+	match p.types.get(body.locals[l as i64].ty) {
+		Fn(_) => {}
+		_ => return false
+	}
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(to, value) => match value {
+					Unwrap(o) => match o {
+						Local(from, _) => if to == l and is_handed_over(p, a, body, from) {
+							return true
+						}
+						Const(_) => {}
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	false
+}
+
+// An `own` parameter, or what a kept closure owns.
+fn is_handed_over(p: Program, a: Analysis, body: Body, l: LocalId) -> bool {
+	if not is_function(p, body.locals[l as i64].ty) {
+		return false
+	}
+	if let index := a.closure {
+		let of := p.hir.closures[index as i64].clone()
+		if of.is_kept and of.captures.contains(l) and not of.in_place.contains(l) {
+			return true
+		}
+	}
+	body.locals[l as i64].origin == Origin.OwnParam
+}
+
+// --- What is wrong ---
+
+fn report(p: Program, all: []Body, k: Known, a: Analysis, body: Body, sets: mut Sets, sink: mut Sink) {
+	let mut kept: [..]bool = []
+	kept.resize(len(body.locals), false)
+	// What a returned view looks into is reported as that, not at its end.
+	let mut said := kept.clone()
+	let results := returned(p, a, body, sets)
+	for r in results {
+		for x in r.sources {
+			let l := a.paths.get(x).local as i64
+			said[l] = said[l] or not is_of_caller(body.locals[l])
+		}
+	}
+	for i, x in body.blocks {
+		let mut now := a.starts[i].clone() else continue
+		let after := live_after(a, body, i)
+		for n, s in x.stmts {
+			for o in stored(p, s) {
+				keep(p, a, body, sets, now, o.0, o.1, kept, sink)
+			}
+			for c in flow.changes(body.locals, s) {
+				conflict(p, a, body, sets, now, c, after[n], said, sink)
+			}
+			// A `let` in a loop makes another variable. What closures of the
+			// turn before read has ended, and that is reported there.
+			let is_new := n > 0 and is_declared(x.stmts[n - 1], s)
+			if not is_new {
+				stored_in_itself(p, a, body, sets, now, s, said, sink)
+			}
+			apply(p, a, body, sets, s, now)
+		}
+		match x.end {
+			Call(c) => {
+				for o in handed_over(all, c) {
+					keep(p, a, body, sets, now, o.0, o.1, kept, sink)
+				}
+				let mut live := a.ends[i].clone()
+				for r in flow.reads_at_end(x.end) {
+					remember(a, r.local, live)
+				}
+				// The old value of the result ends here.
+				if let r := c.result {
+					forget(a, r, live)
+				}
+				for g in c.args {
+					match g {
+						Address(of, span) => {
+							let change := flow.Changed{local: of.local, fields: flow.first_fields(of), span: span, what: Change.Changed}
+							conflict(p, a, body, sets, now, change, live, said, sink)
+						}
+						Value(_) => {}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	report_returned(p, a, body, results, sink)
+}
+
+fn is_declared(first: mir.Stmt, then: mir.Stmt) -> bool {
+	match first.kind {
+		Declare(d) => match then.kind {
+			Set(l, _) => l == d
+			_ => false
+		}
+		_ => false
+	}
+}
+
+// The values that a statement puts into a struct, a variant, a box or a
+// collection, with their places.
+fn stored(p: Program, s: mir.Stmt) -> [..](Operand, Span) {
+	let all: [..]Operand = match s.kind {
+		Store(_, v) => [v]
+		PutEntry(_, _, v) => [v]
+		// `sort_by` only calls the function, and `append_all` copies what is in
+		// the view.
+		Change(op, _, args, _) => if op == hir.ArrayOp.SortBy or op == hir.ArrayOp.AppendAll { [] } else { args.clone() }
+		Set(_, v) => match v {
+			// One that is a view itself looks into what it holds.
+			Struct(items, t) => if facts.holds_view(p, t) { [] } else { items.clone() }
+			Array(items, t) => match p.types.get(t) {
+				DynArray(_) => items.clone()
+				_ => []
+			}
+			Boxed(o, _) => [o]
+			Variant(_, fields, _) => fields.clone()
+			Map(entries, _) => {
+				let mut values: [..]Operand = []
+				for e in entries {
+					values.append(e.1)
+				}
+				values
+			}
+			_ => []
+		}
+		_ => []
+	}
+	let mut out: [..](Operand, Span) = []
+	for o in all {
+		out.append((o, place_of(o, s.span)))
+	}
+	out
+}
+
+// The arguments that a function takes to own.
+fn handed_over(all: []Body, c: mir.Call) -> [..](Operand, Span) {
+	let mut out: [..](Operand, Span) = []
+	let id := match c.callee {
+		Fn(id) => id as i64
+		_ => return out
+	}
+	for i, l in all[id].params {
+		if all[id].locals[l as i64].origin != Origin.OwnParam or i >= len(c.args) {
+			continue
+		}
+		match c.args[i] {
+			Value(o) => out.append((o, place_of(o, all[id].locals[l as i64].span)))
+			Address(_, _) => {}
+		}
+	}
+	out
+}
+
+// A closure that borrows variables goes where it could outlive them.
+fn keep(p: Program, a: Analysis, body: Body, sets: Sets, now: State, o: Operand, span: Span, kept: mut [..]bool, sink: mut Sink) {
+	let l := match o {
+		Local(l, _) => l
+		Const(_) => return
+	}
+	let v := a.numbers[l as i64]
+	if v < 0 or kept[l as i64] or is_kept_function(p, a, body, l, 4) {
+		return
+	}
+	let is_plain := match p.types.get(body.locals[l as i64].ty) {
+		Fn(index) => not p.types.fns[index as i64].is_extern
+		_ => false
+	}
+	// The caller may have written the closure in the call, and its variables
+	// end with the caller.
+	if is_plain and is_of_caller(body.locals[l as i64]) {
+		kept[l as i64] = true
+		let what := if let n := body.locals[l as i64].name { "`{n}`" } else { "this function" }
+		sink.report(codes.VIEW_CONFLICT, "{what} may read its caller's variables and cannot be kept here", span, "kept here, where it could outlive the call", "take it with `own`: `f: own fn(...)`; the caller's closure then keeps its own copy of what it uses")
+		return
+	}
+	let from := sets.all[now[v] as i64].clone()
+	if len(from) == 0 {
+		return
+	}
+	kept[l as i64] = true
+	let what := if let n := body.locals[l as i64].name { "`{n}`" } else { "this closure" }
+	sink.report(codes.VIEW_CONFLICT, "{what} borrows {source_text(path_text(p, a, body, from[0]))} and cannot be kept here", span, "kept here, where it could outlive what it borrows", "write the closure where it is stored, so it keeps its own copy of what it uses")
+}
+
+// `live`: the views that are read later.
+fn conflict(p: Program, a: Analysis, body: Body, sets: Sets, now: State, c: flow.Changed, live: Bits, said: mut [..]bool, sink: mut Sink) {
+	let i := c.local as i64
+	// Only a closure that captures a view looks into it.
+	if said[i] or (a.numbers[i] >= 0 and not a.captured[i]) {
+		return
+	}
+	let mut view: ?LocalId = none
+	let mut touched: u32 = 0
+	for v in live.members() {
+		// The result has a check of its own.
+		if a.views[v] == body.result {
+			continue
+		}
+		for x in sets.all[now[v] as i64] {
+			if a.paths.touches(x, c.local, c.fields) {
+				view = a.views[v]
+				touched = x
+				break
+			}
+		}
+		if view != none {
+			break
+		}
+	}
+	let by := view else return
+	said[i] = true
+	// Named as the view sees it or as it changes, whichever says more.
+	let name := path_text(p, a, body, if len(a.paths.get(touched).fields) > len(c.fields) { touched } else { a.paths.number(c.local, c.fields) })
+	let source := source_text(name)
+	let shown := body.locals[by as i64]
+	let message := if let v := shown.name {
+		"{source} is viewed by `{v}`"
+	} else {
+		let does := match c.what {
+			Changed => "changes"
+			Moved => "moves"
+			Dropped => "goes away"
+		}
+		"{source} {does} while a view of it is still used"
+	}
+	let does := match c.what {
+		Changed => "changed here"
+		Moved => "moved here"
+		Dropped => "goes away at the end of its block"
+	}
+	let mut d := Diagnostic.new_error(codes.VIEW_CONFLICT, message)
+	d.label(c.span, if let v := shown.name { "{does} while `{v}` is still used" } else { does })
+	d.secondary(shown.span, if holds_function(p, shown.ty) { "the closure" } else { "the view" })
+	// A copy of a closure reads the same variables.
+	d.help = if a.captured[i] {
+		"a closure that lives on must own what it uses: make it in a function that takes those values (`own`) and returns it"
+	} else {
+		"finish using the view first, or keep an owned copy with `.clone()`"
+	}
+	sink.emit(d)
+}
+
+// `f = fn(x: i64) -> i64 { f(x) + 1 }`: the closure reads the variable, which
+// has the closure itself from here on.
+fn stored_in_itself(p: Program, a: Analysis, body: Body, sets: Sets, now: State, s: mir.Stmt, said: mut [..]bool, sink: mut Sink) {
+	match s.kind {
+		Set(l, value) => {
+			let i := l as i64
+			if a.numbers[i] < 0 or not a.captured[i] or said[i] {
+				return
+			}
+			let mut is_inside := false
+			for x in sources(p, a, body, sets, now, value) {
+				is_inside = is_inside or a.paths.touches(x, l, [])
+			}
+			if not is_inside {
+				return
+			}
+			said[i] = true
+			let name := if let n := body.locals[i].name { "`{n}`" } else { "this variable" }
+			sink.report(codes.VIEW_CONFLICT, "a closure stored in {name} cannot read {name}", s.span, "it would read itself, not what {name} held before", "to call the function before it, make the closure in a function that takes that one (`own`) and returns the new one; for recursion, write a named function")
+		}
+		_ => {}
+	}
+}
+
+fn report_returned(p: Program, a: Analysis, body: Body, results: []Returned, sink: mut Sink) {
+	let r := body.result else return
+	let t := body.locals[r as i64].ty
+	let what := if holds_function(p, t) and not facts.holds_view(p, t) { "a closure that borrows" } else { "a view of" }
+	let mut said: map[LocalId]bool = {}
+	for x in results {
+		for number in x.sources {
+			let l := a.paths.get(number).local
+			let local := body.locals[l as i64]
+			if is_of_caller(local) or l in said {
+				continue
+			}
+			said[l] = true
+			let mut d := Diagnostic.new_error(codes.VIEW_CONFLICT, if let n := local.name { "returns {what} `{n}`, which ends with the function" } else { "returns {what} a temporary value" })
+			d.label(x.span, "this view is returned")
+			d.secondary(local.span, "it looks into this")
+			d.help = "a returned view must come from a parameter; return an owned value instead"
+			sink.emit(d)
+		}
+	}
+}
+
+fn source_text(name: ?str) -> str {
+	if let n := name { "`{n}`" } else { "a temporary value" }
+}
+
+// A place as the program writes it: `self.items`.
+fn path_text(p: Program, a: Analysis, body: Body, number: u32) -> ?str {
+	let of := a.paths.get(number)
+	let mut out := body.locals[of.local as i64].name else { return none }
+	let mut t := body.locals[of.local as i64].ty
+	for i in of.fields {
+		match p.types.get(t) {
+			Named(id) => {
+				let f := p.named[id as i64].fields[i as i64]
+				out = "{out}.{f.name}"
+				t = f.ty
+			}
+			Tuple(items) => {
+				out = "{out}.{i}"
+				t = p.types.item(items, i as i64)
+			}
+			_ => break
+		}
+	}
+	out
+}
