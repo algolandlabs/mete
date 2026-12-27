@@ -1,0 +1,719 @@
+// Writes the checked code of a function as blocks.
+
+const Span := @import("../source.mete").Span
+const SourceMap := @import("../source.mete").SourceMap
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const invariants := @import("../sema/invariants.mete")
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const types := @import("../sema/types.mete")
+const TyId := types.TyId
+const ast := @import("../syntax/ast.mete")
+const Mode := ast.Mode
+const BinaryOp := ast.BinaryOp
+const builder := @import("builder.mete")
+const Builder := builder.Builder
+const loops := @import("loops.mete")
+const mir := @import("mir.mete")
+const Callee := mir.Callee
+const Const := mir.Const
+const End := mir.End
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const StmtKind := mir.StmtKind
+const Value := mir.Value
+const has_value := mir.has_value
+const operators := @import("operators.mete")
+
+/// A writer of functions. One is enough for all of a program's.
+pub fn new_builder(options: builder.Options, sources: own SourceMap) -> Builder {
+	Builder.new(options, sources, block, expr)
+}
+
+/// A function that is checked, in `Builder.body`; `Builder.missing` says when
+/// this version of the compiler cannot write it yet.
+pub fn function(b: mut Builder, p: Program, id: program.FnId) {
+	let first := p.checked[id].block
+	let written := p.hir.block(first)
+	b.begin()
+	b.block_end = written.span.end
+	b.now = written.span
+	for l in p.checked[id].locals {
+		b.body.locals.append(mir.Local{name: l.name, ty: l.ty, span: l.span, is_mut: l.is_mut, start: l.start, origin: l.origin})
+		if is_param(l.origin) {
+			b.body.params += 1
+		}
+	}
+	let ret := p.fns[id as i64].sig.ret
+	if has_value(ret) {
+		b.body.result = b.new_local_in(p, ret, written.span, -1)
+	}
+	if id in p.contracts or has_invariants_around(p, id) {
+		b.later("contracts")
+	}
+	if p.checked[id].is_naked {
+		b.later("naked functions")
+	}
+	// The function drops what it was given to own, unless that moved on.
+	b.open()
+	for i in 0..b.body.params {
+		if b.body.locals[i as i64].origin == hir.Origin.OwnParam {
+			b.drop_at_end(p, i)
+		}
+	}
+	let value := block(b, p, first, b.body.result)
+	leave(b, p, value, written.span)
+	b.close()
+}
+
+fn is_param(o: hir.Origin) -> bool {
+	o == hir.Origin.Param or o == hir.Origin.MutParam or o == hir.Origin.OwnParam
+}
+
+fn has_invariants_around(p: Program, id: program.FnId) -> bool {
+	let owner := p.fns[id as i64].owner else { return false }
+	invariants.has_invariants(p, owner)
+}
+
+fn has_invariants(p: Program, ty: TyId) -> bool {
+	let id := facts.struct_of(p, ty) else { return false }
+	invariants.has_invariants(p, id)
+}
+
+// The end of the function with its result: that is stored first, because the
+// work of the scopes may free what it was made of.
+fn leave(b: mut Builder, p: Program, value: ?Operand, span: Span) {
+	if let v := value {
+		if let result := b.body.result {
+			finish_in(b, p, result, v, span)
+		}
+	}
+	b.clean_up(p, 0)
+	b.end(p, End.Return)
+}
+
+// Puts a value that is worked out where it is wanted. A number worked out just
+// now goes there at once.
+fn finish_in(b: mut Builder, p: Program, to: LocalId, value: Operand, span: Span) {
+	match value {
+		Local(id, _) => if id == to {
+			return
+		}
+		_ => {}
+	}
+	if not b.needs_drop(p, b.body.locals[to as i64].ty) and b.retarget(value, to, none) {
+		return
+	}
+	b.set(to, Value.Use(value), span)
+}
+
+// --- Blocks and statements ---
+
+/// A block in a scope of its own; its value, which may be written into `into`.
+pub fn block(b: mut Builder, p: Program, id: hir.BlockId, into: ?LocalId) -> ?Operand {
+	let written := p.hir.block(id)
+	b.open()
+	let outer_end := b.block_end
+	// These last to the end of the block that says them.
+	let checks_off := b.checks_off
+	let fuse_off := b.fuse_off
+	b.block_end = written.span.end
+	for i in 0..written.stmts.len as i64 {
+		stmt(b, p, p.hir.item(written.stmts, i))
+	}
+	let mut value: ?Operand = none
+	if let v := written.value {
+		b.wanted_in = into
+		value = b.expr(p, v)
+		b.wanted_in = none
+	}
+	// The block drops what is its own; a value that goes on is copied out of
+	// it first.
+	if let v := value {
+		match v {
+			Local(local, span) => if into != local and b.is_owned_here(local) {
+				let ty := b.body.locals[local as i64].ty
+				let kept := b.new_local_in(p, ty, span, b.depth() - 2)
+				b.set(kept, Value.Use(v), span)
+				value = Operand.Local(kept, span)
+			}
+			_ => {}
+		}
+	}
+	b.clean_up(p, b.depth() - 1)
+	b.close()
+	b.block_end = outer_end
+	b.checks_off = checks_off
+	b.fuse_off = fuse_off
+	value
+}
+
+fn stmt(b: mut Builder, p: Program, id: hir.StmtId) {
+	if b.missing != none {
+		return
+	}
+	match p.hir.stmts[id as i64] {
+		Expr(e) => run(b, p, e)
+		Drop(e) => run(b, p, e)
+		Let(local, value) => let_stmt(b, p, local, value)
+		Assign(targets, values) => {
+			// The target may go on looking into a value made here.
+			let mut looks := false
+			for v in p.hir.items(values) {
+				looks = looks or facts.holds_view(p, p.hir.get(v).ty)
+			}
+			if looks {
+				assign(b, p, targets, values)
+			} else {
+				b.open()
+				assign(b, p, targets, values)
+				close_statement(b, p)
+			}
+		}
+		Defer(body) => b.defer_block(p, body)
+		While(loop_id, cond, body, step) => loops.while_loop(b, p, loop_id, cond, body, step, stmt)
+		For(loop_id, _, item, over, body) => match p.types.get(p.hir.get(over).ty) {
+			Range(_) => loops.over_range(b, p, loop_id, item, over, body)
+			_ => b.later("a `for` over items")
+		}
+		Unpack(_, _) => b.later("`let a, b`")
+		Store(_, _), Put(_, _, _) => b.later("places")
+	}
+}
+
+// What a statement makes for itself ends with it.
+fn run(b: mut Builder, p: Program, e: hir.ExprId) {
+	b.open()
+	b.expr(p, e)
+	close_statement(b, p)
+}
+
+fn close_statement(b: mut Builder, p: Program) {
+	b.clean_up(p, b.depth() - 1)
+	b.close()
+}
+
+fn let_stmt(b: mut Builder, p: Program, id: LocalId, value: ?hir.ExprId) {
+	let l := b.body.locals[id as i64].clone()
+	let mut from := l.span.end
+	let mut v: ?Operand = none
+	let mut read: ?Value = none
+	if let e := value {
+		from = p.hir.get(e).span.end
+		v = b.expr(p, e)
+		// A part of something is read into the variable itself.
+		if let o := v {
+			read = b.take_read(o, l.ty)
+		}
+	}
+	b.declare(p, id, from, b.block_end)
+	if l.start == hir.Start.Undefined and b.options.dev_checks {
+		let no := b.constant(Const.Bool(false))
+		let flag := b.new_local(p, types.BOOL, l.span)
+		b.set(flag, Value.Use(no), l.span)
+		b.flags[id] = flag
+	}
+	if let r := read {
+		b.set(id, r, l.span)
+	} else if let o := v {
+		b.set(id, b.kept(o), l.span)
+	} else if value == none and l.is_mut and l.start == hir.Start.Later {
+		if let zero := zero(b, p, l.ty, l.span) {
+			b.set(id, zero, l.span)
+			if has_invariants(p, l.ty) {
+				b.later("contracts")
+			}
+		}
+	}
+}
+
+// What a `let mut x: T` without a value begins with; none for a type without
+// such a value.
+fn zero(b: mut Builder, p: Program, ty: TyId, span: Span) -> ?Value {
+	match p.types.get(ty) {
+		Int(of) => Value.Use(b.int(0, of))
+		Float(of) => Value.Use(b.constant(Const.Float(0.0, of)))
+		Bool => Value.Use(b.constant(Const.Bool(false)))
+		Char => Value.Use(b.constant(Const.Char('\0')))
+		Str => Value.Use(b.constant(Const.Str("")))
+		Tuple(items) => {
+			let mut all: [..]Operand = []
+			for i in 0..items.len as i64 {
+				let item := p.types.item(items, i)
+				let v := zero(b, p, item, span) else { return none }
+				all.append(b.temp(p, item, v, span))
+			}
+			Value.Tuple(all)
+		}
+		Array(_, _, _), DynArray(_), Map(_, _), Named(_), Optional(_), Fails(_, _), Collects(_, _) => Value.Zero(ty)
+		_ => none
+	}
+}
+
+// Every value is worked out before the first variable changes, so
+// `p, q = q, p` swaps.
+fn assign(b: mut Builder, p: Program, targets: hir.List, values: hir.List) {
+	let to := p.hir.items(targets)
+	let from := p.hir.items(values)
+	// A single number is worked out in the variable itself.
+	let mut direct: ?LocalId = none
+	if let first := hir.root_of(p.hir, to[0]) {
+		if len(to) == 1 and not b.needs_drop(p, b.body.locals[first as i64].ty) {
+			direct = first
+		}
+	}
+	let mut ready: [..]Operand = []
+	for e in from {
+		b.wanted_in = direct
+		let v := b.expr(p, e)
+		b.wanted_in = none
+		if let v := v {
+			let x := p.hir.get(e)
+			ready.append(if len(to) > 1 { b.temp(p, x.ty, Value.Use(v), x.span) } else { v })
+		}
+	}
+	for i, v in ready {
+		let local := hir.root_of(p.hir, to[i]) else continue
+		let span := p.hir.get(to[i]).span
+		if direct == none or not b.retarget(v, local, span) {
+			b.set(local, Value.Use(v), span)
+		}
+		if let flag := b.flags.get(local) {
+			let yes := b.constant(Const.Bool(true))
+			b.set(flag, Value.Use(yes), span)
+		}
+	}
+}
+
+// --- Expressions ---
+
+/// The value of an expression, if it has one.
+pub fn expr(b: mut Builder, p: Program, id: hir.ExprId) -> ?Operand {
+	if b.missing != none {
+		return none
+	}
+	let e := p.hir.get(id)
+	let outer := b.now
+	b.now = e.span
+	let wanted := b.wanted_in
+	b.wanted_in = none
+	// A failed `assert` cannot show what runs only on some ways.
+	let recording := if may_not_run(e.kind) { b.recording.clone() } else { none }
+	if recording != none {
+		b.recording = none
+	}
+	let value := kind(b, p, e, wanted)
+	if recording != none {
+		b.recording = recording.clone()
+	}
+	b.now = outer
+	if let v := value {
+		record(b, p, e, v)
+	}
+	value
+}
+
+fn may_not_run(k: hir.ExprKind) -> bool {
+	match k {
+		If(_, _, _), Match(_, _), Block(_), Else(_, _), Closure(_, _) => true
+		_ => false
+	}
+}
+
+// Notes a value inside the condition of an `assert`, for the message.
+fn record(b: mut Builder, p: Program, e: hir.Expr, value: Operand) {
+	let is_shown := match e.kind {
+		Call(_, _, _), CallValue(_, _), CallInterface(_, _, _, _), Local(_) => facts.is_printable(p, e.ty)
+		_ => false
+	}
+	if not is_shown {
+		return
+	}
+	let mut r := b.recording.clone() else return
+	let text := b.sources.snippet(e.span)
+	if e.span == r.cond or r.texts.contains(text) {
+		return
+	}
+	r.texts.append(text)
+	r.values.append(value)
+	b.recording = r.clone()
+}
+
+fn kind(b: mut Builder, p: Program, e: hir.Expr, wanted: ?LocalId) -> ?Operand {
+	match e.kind {
+		Int(bits) => match p.types.get(e.ty) {
+			Int(of) => b.int(bits, of)
+			_ => panic("an integer has an integer's type")
+		}
+		Float(x) => match p.types.get(e.ty) {
+			Float(of) => b.constant(Const.Float(x, of))
+			_ => panic("a float has a float's type")
+		}
+		Bool(x) => b.constant(Const.Bool(x))
+		Char(x) => b.constant(Const.Char(x))
+		Str(s) => b.constant(Const.Str(s))
+		Embed(m, path) => b.constant(Const.Embed(mir.Embedded{module: m, path: path}, e.ty))
+		CallerPlace => b.constant(Const.Str(if b.options.dev_checks { b.sources.location(e.span) } else { "" }))
+		Fn(id) => {
+			if id in p.contracts {
+				b.later("contracts")
+			}
+			b.constant(Const.Fn(id, e.ty))
+		}
+		None => b.temp(p, e.ty, Value.Zero(e.ty), e.span)
+		Local(id) => read(b, p, id, e.span)
+		// The variable is empty only after its value is out of it: another
+		// use of it in the same expression comes too late.
+		Move(id, into) => {
+			let v := read(b, p, id, e.span)
+			let taken := b.temp(p, e.ty, Value.Move(v), e.span)
+			b.push(StmtKind.Moved(id, into), e.span)
+			taken
+		}
+		Unary(op, inner) => {
+			let v := b.value(p, inner)
+			operators.unary(b, p, op, v, e.ty, e.span)
+		}
+		Binary(op, left, right) => binary(b, p, op, left, right, e)
+		Cast(inner) => operators.cast(b, p, inner, e.ty, e.span)
+		Tuple(items) => {
+			let all := operands(b, p, items)
+			b.temp(p, e.ty, Value.Tuple(all), e.span)
+		}
+		Range(start, end) => {
+			let from := b.value(p, start)
+			let to := b.value(p, end)
+			b.temp(p, e.ty, Value.Range(from, to), e.span)
+		}
+		Text(l) => {
+			let parts := text_parts(b, p, l)
+			b.temp(p, e.ty, Value.Text(parts), e.span)
+		}
+		Len(inner) => if p.hir.get(inner).ty == types.STR {
+			let v := b.value(p, inner)
+			b.temp(p, e.ty, Value.TextLen(v), e.span)
+		} else {
+			later(b, "arrays")
+		}
+		Call(id, args, order) => call(b, p, e, id, args, order)
+		CallValue(callee, args) => {
+			let f := b.value(p, callee)
+			let modes := match p.types.get(p.hir.get(callee).ty) {
+				Fn(index) => p.types.fns[index as i64]
+				_ => panic("only a function is called")
+			}
+			let mut given: [..]mir.Arg = []
+			for i in 0..args.len as i64 {
+				given.append(argument(b, p, p.hir.item(args, i), p.types.mode_at(modes, i) == types.OWN))
+			}
+			finish_call(b, p, Callee.Value(f), given, e)
+		}
+		Intrinsic(op, of, args) => intrinsic(b, p, e, op, of, args)
+		Print(args) => print(b, p, args, e.span)
+		Breakpoint => {
+			if b.options.dev_checks {
+				b.call(p, Callee.Breakpoint, [], none, e.span)
+			}
+			none
+		}
+		Keep(inner) => {
+			let v := b.value(p, inner)
+			b.call(p, Callee.Keep, [mir.Arg.Value(v)], none, e.span)
+			none
+		}
+		Panic(message) => {
+			let v := b.value(p, message)
+			let place := b.constant(Const.Str(b.sources.location(e.span)))
+			b.call_last(p, Callee.Panic, [mir.Arg.Value(v), mir.Arg.Value(place)], e.span)
+			b.begin_dead()
+			none
+		}
+		Assert(cond, text) => check(b, p, cond, "assert({text}) failed", e.span)
+		Invariant(cond, text) => check(b, p, cond, "@invariant({text}) failed", e.span)
+		If(cond, then, other) => if_expr(b, p, e, cond, then, other, wanted)
+		Block(id) => block(b, p, id, wanted)
+		Return(value) => {
+			let v := if let x := value { b.expr(p, x) } else { none }
+			leave(b, p, v, e.span)
+			b.begin_dead()
+			none
+		}
+		Break(id) => {
+			b.jump(p, id, true)
+			none
+		}
+		Continue(id) => {
+			b.jump(p, id, false)
+			none
+		}
+		_ => later(b, "{e.kind}")
+	}
+}
+
+fn later(b: mut Builder, what: str) -> ?Operand {
+	b.later(what)
+	none
+}
+
+fn operands(b: mut Builder, p: Program, l: hir.List) -> [..]Operand {
+	let mut all: [..]Operand = []
+	for i in 0..l.len as i64 {
+		all.append(b.value(p, p.hir.item(l, i)))
+	}
+	all
+}
+
+// The value of a variable. A development build checks that an `undefined` one
+// has got its value.
+fn read(b: mut Builder, p: Program, id: LocalId, span: Span) -> Operand {
+	if let flag := b.flags.get(id) {
+		let missing := b.temp(p, types.BOOL, Value.Unary(ast.UnaryOp.Not, Operand.Local(flag, span)), span)
+		let name := b.body.locals[id as i64].name else ""
+		b.panic_if(p, missing, "`{name}` was read before it got a value (declared `undefined`)", span)
+	}
+	Operand.Local(id, span)
+}
+
+fn binary(b: mut Builder, p: Program, op: BinaryOp, left: hir.ExprId, right: hir.ExprId, e: hir.Expr) -> ?Operand {
+	if op == BinaryOp.And or op == BinaryOp.Or {
+		return operators.short_circuit(b, p, op, left, right, e.span)
+	}
+	if op == BinaryOp.Pow {
+		return operators.power(b, p, left, right, e.ty, e.span)
+	}
+	if op == BinaryOp.Eq or op == BinaryOp.Ne {
+		if is_none(p, right) {
+			return operators.is_none(b, p, op, left, e.span)
+		}
+		if is_none(p, left) {
+			return operators.is_none(b, p, op, right, e.span)
+		}
+	}
+	let x := b.value(p, left)
+	let y := b.value(p, right)
+	operators.binary(b, p, op, x, y, e.ty, e.span)
+}
+
+fn is_none(p: Program, id: hir.ExprId) -> bool {
+	match p.hir.get(id).kind {
+		None => true
+		_ => false
+	}
+}
+
+fn text_parts(b: mut Builder, p: Program, l: hir.List) -> [..]mir.Part {
+	let mut parts: [..]mir.Part = []
+	for i in l.start as i64..(l.start + l.len) as i64 {
+		match p.hir.parts[i] {
+			Text(s) => parts.append(mir.Part.Text(s))
+			Value(x, spec) => {
+				let v := b.value(p, x)
+				check_view(b, p, v)
+				parts.append(mir.Part.Value(v, spec))
+			}
+		}
+	}
+	parts
+}
+
+// A development build checks that the array a slice looks into is where it
+// was.
+fn check_view(b: mut Builder, p: Program, v: Operand) {
+	match p.types.get(b.type_of(v)) {
+		Slice(_, _) => if b.options.dev_checks {
+			b.later("slices")
+		}
+		_ => {}
+	}
+}
+
+/// `print(x)`. The parts of a text are written one by one, without making the
+/// text first.
+fn print(b: mut Builder, p: Program, args: hir.List, span: Span) -> ?Operand {
+	if args.len == 1 {
+		match p.hir.get(p.hir.item(args, 0)).kind {
+			Text(l) => {
+				let parts := text_parts(b, p, l)
+				b.push(StmtKind.Print(parts), span)
+				return none
+			}
+			_ => {}
+		}
+	}
+	let mut given: [..]mir.Arg = []
+	for v in operands(b, p, args) {
+		check_view(b, p, v)
+		given.append(mir.Arg.Value(v))
+	}
+	b.call(p, Callee.Print, given, none, span)
+	none
+}
+
+// `assert` and `@invariant`: a failure in a development build shows the calls
+// and variables in the condition with their values.
+fn check(b: mut Builder, p: Program, cond: hir.ExprId, message: str, span: Span) -> ?Operand {
+	if not b.options.dev_reports {
+		let v := b.value(p, cond)
+		b.panic_unless(p, v, message, span)
+		return none
+	}
+	let outer := b.recording.clone()
+	b.recording = builder.Recording{cond: p.hir.get(cond).span}
+	let v := b.value(p, cond)
+	let seen := b.recording.clone() else builder.Recording{cond: span}
+	b.recording = outer.clone()
+	let ok := b.new_block()
+	let fail := b.new_block()
+	b.end(p, End.Branch(v, ok, fail))
+	b.go_on_in(fail)
+	let mut args: [..]mir.Arg = []
+	for x in seen.values {
+		args.append(mir.Arg.Value(x))
+	}
+	b.call_last(p, Callee.AssertFailed(message, seen.texts.clone()), args, span)
+	b.go_on_in(ok)
+	none
+}
+
+fn if_expr(b: mut Builder, p: Program, e: hir.Expr, cond: hir.ExprId, then: hir.BlockId, other: ?hir.BlockId, wanted: ?LocalId) -> ?Operand {
+	let c := b.value(p, cond)
+	let result := result_in(b, p, e, wanted)
+	let inside := b.new_block()
+	let join := b.new_block()
+	let after := if other != none { b.new_block() } else { join }
+	b.end(p, End.Branch(c, inside, after))
+	b.go_on_in(inside)
+	branch(b, p, then, result, join, e.span)
+	if let o := other {
+		b.go_on_in(after)
+		branch(b, p, o, result, join, e.span)
+	}
+	b.go_on_in(join)
+	if let r := result { Operand.Local(r, e.span) } else { none }
+}
+
+// Where the value of an `if` goes: where it is wanted, if that fits.
+fn result_in(b: mut Builder, p: Program, e: hir.Expr, wanted: ?LocalId) -> ?LocalId {
+	if not has_value(e.ty) {
+		return none
+	}
+	if let w := wanted {
+		if b.body.locals[w as i64].ty == e.ty {
+			return w
+		}
+	}
+	b.new_local(p, e.ty, e.span)
+}
+
+fn branch(b: mut Builder, p: Program, id: hir.BlockId, result: ?LocalId, join: mir.BlockId, span: Span) {
+	let value := block(b, p, id, result)
+	if let r := result {
+		if let v := value {
+			finish_in(b, p, r, v, span)
+		}
+	}
+	b.end(p, End.Goto(join))
+}
+
+// --- Calls ---
+
+fn call(b: mut Builder, p: Program, e: hir.Expr, id: program.FnId, args: hir.List, order: hir.List) -> ?Operand {
+	if id in p.contracts or has_invariants(p, e.ty) or has_invariants_around(p, id) {
+		return later(b, "contracts")
+	}
+	let count := args.len as i64
+	let mut given: [..]?mir.Arg = []
+	for _ in 0..count {
+		given.append(none)
+	}
+	// They are worked out as they are written, and given as the function
+	// takes them.
+	for k in 0..count {
+		let i := if order.len > 0 { p.hir.item(order, k) as i64 } else { k }
+		given[i] = argument(b, p, p.hir.item(args, i), is_owned(p, id, i))
+	}
+	let mut all: [..]mir.Arg = []
+	for x in given {
+		if let x := x {
+			all.append(x)
+		}
+	}
+	finish_call(b, p, Callee.Fn(id), all, e)
+}
+
+// Whether a function owns its argument at a place, the receiver first.
+fn is_owned(p: Program, id: program.FnId, i: i64) -> bool {
+	let mut at := i
+	if let receiver := p.fns[id as i64].sig.receiver {
+		if i == 0 {
+			return receiver == Mode.Own
+		}
+		at -= 1
+	}
+	at < len(p.fns[id as i64].sig.params) and p.fns[id as i64].sig.params[at].mode == Mode.Own
+}
+
+fn argument(b: mut Builder, p: Program, id: hir.ExprId, is_owned: bool) -> mir.Arg {
+	let e := p.hir.get(id)
+	match e.kind {
+		Ref(place) => match p.hir.get(place).kind {
+			Local(local) => return mir.Arg.Address(local, e.span)
+			_ => b.later("places")
+		}
+		_ => {}
+	}
+	let v := b.value(p, id)
+	mir.Arg.Value(if is_owned { b.hand_over(p, v, e.ty, e.span) } else { v })
+}
+
+// The call, whose arguments are ready, and its result.
+fn finish_call(b: mut Builder, p: Program, callee: own Callee, args: own [..]mir.Arg, e: hir.Expr) -> ?Operand {
+	let result: ?LocalId = if has_value(e.ty) { b.new_local(p, e.ty, e.span) } else { none }
+	b.call(p, callee, args, result, e.span)
+	if e.ty == types.NEVER {
+		// Nothing follows it.
+		b.end(p, End.Unreachable)
+		b.begin_dead()
+	}
+	if let r := result { Operand.Local(r, e.span) } else { none }
+}
+
+fn intrinsic(b: mut Builder, p: Program, e: hir.Expr, op: hir.Op, of: ?TyId, args: hir.List) -> ?Operand {
+	if op == hir.Op.Checks or op == hir.Op.Fuse {
+		let is_off := match p.hir.get(p.hir.item(args, 0)).kind {
+			Bool(on) => not on
+			_ => false
+		}
+		if op == hir.Op.Checks {
+			b.checks_off = is_off
+		} else {
+			b.fuse_off = is_off
+		}
+		return none
+	}
+	let mut all: [..]Operand = []
+	for i in 0..args.len as i64 {
+		let id := p.hir.item(args, i)
+		let v := b.value(p, id)
+		all.append(if keeps_argument(op, i) { b.hand_over(p, v, p.hir.get(id).ty, p.hir.get(id).span) } else { v })
+	}
+	if has_value(e.ty) {
+		return b.temp(p, e.ty, Value.Intrinsic(op, of, all), e.span)
+	}
+	let mut given: [..]mir.Arg = []
+	for v in all {
+		given.append(mir.Arg.Value(v))
+	}
+	b.call(p, Callee.Intrinsic(op, of), given, none, e.span)
+	none
+}
+
+// Whether the runtime goes on owning an argument of an intrinsic.
+fn keeps_argument(op: hir.Op, i: i64) -> bool {
+	match op {
+		ChanSend, ChanTrySend, PtrWrite => i == 1
+		MutexNew, StrTakeBytes => i == 0
+		_ => false
+	}
+}

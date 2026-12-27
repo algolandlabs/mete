@@ -4,9 +4,8 @@ A statically typed, compiled programming language: ownership without
 lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
-Version 1.0.0 is in development: the compiler loads the modules of a program
-and finds what they declare, the types of that and the values of constants;
-it does not check or build it yet.
+Version 1.0.0 is in development: the compiler checks a program; it does not
+build one yet.
 
 ## Building
 
@@ -21,6 +20,7 @@ A `mete` that is already installed builds the compiler:
     build/mete dump types FILE
     build/mete dump consts FILE
     build/mete dump bodies FILE
+    build/mete dump lowered FILE
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
@@ -34,3 +34,4 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/project/` | `mete.toml`, profiles and targets |
 | `compiler/load/` | the modules a program is made of |
 | `compiler/sema/` | the checker: what the names of a program stand for |
+| `compiler/mir/` | checked code to blocks of simple statements |
