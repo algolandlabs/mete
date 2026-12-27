@@ -1,0 +1,669 @@
+// Copies of small functions in place of their calls, so that the passes after
+// it see the checks of the called function beside what the caller knows.
+//
+// Only a function that calls nothing is copied, whose code can be anywhere:
+// nothing in it is dropped, no panic has work to do there, and its statements
+// are plain ones. A check in the copy still names its own line, and a panic
+// there does the work of the caller. A development build keeps its calls for
+// the debugger; there only the conditions of contracts are copied, which are a
+// fact only where they stand in the caller.
+
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const Inlining := @import("../sema/program.mete").Inlining
+const Program := @import("../sema/program.mete").Program
+const types := @import("../sema/types.mete")
+const Code := @import("code.mete").Code
+const flow := @import("flow.mete")
+const mir := @import("mir.mete")
+const Block := mir.Block
+const BlockId := mir.BlockId
+const Body := mir.Body
+const End := mir.End
+const FnId := mir.FnId
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const Span := @import("../source.mete").Span
+const Step := mir.Step
+const Stmt := mir.Stmt
+const StmtKind := mir.StmtKind
+const Value := mir.Value
+
+/// How much a function may have and still be copied; a condition of a contract
+/// four times as much.
+const STMTS := 32
+const BLOCKS := 8
+const FOR_CONDITIONS := 4
+/// A function with so many blocks takes no more copies.
+const FULL := 20_000
+
+// A function that is copied.
+struct Small {
+	body: Body
+	place: Span
+	is_condition: bool
+	/// By parameter, whether its values are to be dropped.
+	is_owner: [..]bool = []
+}
+
+/// `only_conditions`: of all functions only the conditions of contracts.
+pub fn run(p: Program, code: mut Code, only_conditions: bool) {
+	let mut small: map[FnId]Small = {}
+	for i in 0..len(code.bodies) {
+		let id := i as FnId
+		if only_conditions and not code.is_condition[i] {
+			continue
+		}
+		if not may_copy(p, code, id, code.bodies[i]) {
+			continue
+		}
+		let body := if code.is_condition[i] { without_idle_ways(p, code.bodies[i]) } else { code.bodies[i].clone() }
+		if is_plain(p, body, code.is_condition[i]) {
+			let mut s := Small{body: body, place: code.places[i], is_condition: code.is_condition[i]}
+			for l in s.body.params {
+				s.is_owner.append(facts.needs_drop(p, s.body.locals[l as i64].ty))
+			}
+			small[id] = s
+		}
+	}
+	if len(small) == 0 {
+		return
+	}
+	for i in 0..len(code.bodies) {
+		if i as FnId in p.kernels or code.bodies[i].is_naked or not calls_one(code.bodies[i], small) {
+			continue
+		}
+		copy_all(code, i, small)
+	}
+}
+
+// Whether the size of a function, and what it is, allow a copy.
+fn may_copy(p: Program, code: Code, id: FnId, body: Body) -> bool {
+	let i := id as i64
+	if len(body.blocks) == 0 or code.closures[i] != none or code.is_computed(id) or id in p.kernels or body.is_naked {
+		return false
+	}
+	let mut asked := Inlining.Free
+	if i < len(p.fns) {
+		asked = p.fns[i].inlining
+		if p.fns[i].sig.ret == types.NEVER {
+			return false
+		}
+	}
+	let times := match asked {
+		Never => return false
+		Always => return true
+		Free => if code.is_condition[i] { FOR_CONDITIONS } else { 1 }
+	}
+	let mut stmts := 0
+	for x in body.blocks {
+		stmts += len(x.stmts)
+	}
+	len(body.blocks) <= BLOCKS * times and stmts <= STMTS * times
+}
+
+fn calls_one(body: Body, small: map[FnId]Small) -> bool {
+	for x in body.blocks {
+		if called(x.end, small) != none {
+			return true
+		}
+	}
+	false
+}
+
+fn called(e: End, small: map[FnId]Small) -> ?FnId {
+	match e {
+		Call(c) => match c.callee {
+			Fn(id) => if id in small { id } else { none }
+			_ => none
+		}
+		_ => none
+	}
+}
+
+// --- What can be copied ---
+
+/// A condition without the ways of a panic that nothing takes. To read a
+/// `self.items` for its length makes a value that is dropped, and a block with
+/// one has a way for a panic; but a block of reads and comparisons has none.
+fn without_idle_ways(p: Program, body: Body) -> Body {
+	let mut has_way := false
+	for x in body.blocks {
+		if x.unwind == none {
+			continue
+		}
+		has_way = true
+		if may_panic(p, body, x) {
+			return body.clone()
+		}
+	}
+	let mut out := body.clone()
+	if not has_way {
+		return out
+	}
+	for i in 0..len(out.blocks) {
+		out.blocks[i].unwind = none
+	}
+	let mut runs: [..]bool = []
+	runs.resize(len(out.blocks), false)
+	let mut left: [..]i64 = [0]
+	while len(left) > 0 {
+		let b := left.pop()
+		if not runs[b] {
+			runs[b] = true
+			left.append_all(flow.next_blocks(out.blocks[b].end))
+		}
+	}
+	for i, r in runs {
+		if not r {
+			out.blocks[i] = Block{}
+		}
+	}
+	out
+}
+
+fn may_panic(p: Program, body: Body, x: Block) -> bool {
+	match x.end {
+		Call(_), PanicIf(_, _, _, _) => return true
+		_ => {}
+	}
+	for s in x.stmts {
+		let may := match s.kind {
+			Declare(_), Moved(_, _) => false
+			Drop(l) => facts.destructor_in(p, body.locals[l as i64].ty) != none
+			Set(_, v) => match v {
+				Use(_), Move(_), Struct(_, _), Tuple(_), Field(_, _), Read(_), Variant(_, _, _), Some(_, _), Ok(_, _), Err(_, _) => false
+				Zero(_), Address(_), HasValue(_), Tag(_), Len(_), Binary(_, _, _), Cast(_, _) => false
+				_ => true
+			}
+			_ => true
+		}
+		if may {
+			return true
+		}
+	}
+	false
+}
+
+fn is_plain(p: Program, body: Body, is_condition: bool) -> bool {
+	for x in body.blocks {
+		if x.unwind != none or x.is_landing or not is_plain_end(x.end) {
+			return false
+		}
+		for s in x.stmts {
+			if not is_plain_stmt(s) {
+				return false
+			}
+		}
+	}
+	let named := named_locals(body)
+	for i, l in body.locals {
+		if l.is_static {
+			return false
+		}
+		// The variables of a condition are all those of its function.
+		if not named[i] {
+			continue
+		}
+		if l.is_address() or l.origin == hir.Origin.OwnParam {
+			return false
+		}
+		let id := i as LocalId
+		if facts.needs_drop(p, l.ty) and not is_length_only(body, id) and not (is_condition and is_looked_into(p, body, id)) {
+			return false
+		}
+	}
+	true
+}
+
+fn is_plain_end(e: End) -> bool {
+	match e {
+		Return, Goto(_), Branch(_, _, _), PanicIf(_, _, _, _), Known(_, _, _, _), Switch(_, _, _), Unreachable => true
+		Call(_), Resume => false
+	}
+}
+
+fn is_plain_stmt(s: Stmt) -> bool {
+	match s.kind {
+		Declare(_), Drop(_) => true
+		Set(_, v) => is_plain_value(v)
+		Store(to, _) => is_plain_place(to)
+		_ => false
+	}
+}
+
+fn is_plain_place(of: Place) -> bool {
+	for s in of.steps {
+		match s {
+			Deref, Entry(_) => return false
+			_ => {}
+		}
+	}
+	true
+}
+
+// The values that `value` below writes.
+fn is_plain_value(v: Value) -> bool {
+	match v {
+		Use(_), Unary(_, _), Cast(_, _), Sqrt(_), Field(_, _), Some(_, _), HasValue(_), Unwrap(_), Tag(_), Len(_) => true
+		BadChar(_), BadShift(_, _), IsStale(_), Zero(_) => true
+		Binary(_, _, _), Exact(_, _, _), Overflows(_, _, _), Checked(_, _, _, _), InBounds(_, _, _) => true
+		Tuple(_), Struct(_, _), Intrinsic(_, _, _) => true
+		Read(of) => is_plain_place(of)
+		_ => false
+	}
+}
+
+// What a statement names: what it reads, and the variable it is about.
+fn names(s: Stmt) -> [..]LocalId {
+	let mut out: [..]LocalId = []
+	for r in flow.reads(s) {
+		out.append(r.local)
+	}
+	match s.kind {
+		Declare(l) => out.append(l)
+		Drop(l) => out.append(l)
+		Set(l, _) => out.append(l)
+		_ => {}
+	}
+	out
+}
+
+fn named_locals(body: Body) -> [..]bool {
+	let mut out: [..]bool = []
+	out.resize(len(body.locals), false)
+	for l in body.params {
+		out[l as i64] = true
+	}
+	if let r := body.result {
+		out[r as i64] = true
+	}
+	for x in body.blocks {
+		for s in x.stmts {
+			for l in names(s) {
+				out[l as i64] = true
+			}
+		}
+		for r in flow.reads_at_end(x.end) {
+			out[r.local as i64] = true
+		}
+	}
+	out
+}
+
+// Whether a parameter is read for its length only. In a copy it is the
+// caller's variable, so nothing that is to be dropped is copied.
+fn is_length_only(body: Body, l: LocalId) -> bool {
+	if not body.params.contains(l) {
+		return false
+	}
+	for x in body.blocks {
+		for s in x.stmts {
+			if names(s).contains(l) and not reads_length(s, l) {
+				return false
+			}
+		}
+		if is_read_at_end(x.end, l) {
+			return false
+		}
+	}
+	true
+}
+
+fn reads_length(s: Stmt, l: LocalId) -> bool {
+	match s.kind {
+		Set(to, v) => match v {
+			Len(o) => is_local(o, l) and to != l
+			_ => false
+		}
+		_ => false
+	}
+}
+
+fn is_read_at_end(e: End, l: LocalId) -> bool {
+	for r in flow.reads_at_end(e) {
+		if r.local == l {
+			return true
+		}
+	}
+	false
+}
+
+fn is_local(o: Operand, l: LocalId) -> bool {
+	match o {
+		Local(x, _) => x == l
+		Const(_) => false
+	}
+}
+
+// Whether of a value that is to be dropped a condition only reads fields and
+// lengths: a parameter, which in a copy is the caller's variable, or a value of
+// its own that one of those fields is read into and that it drops.
+fn is_looked_into(p: Program, body: Body, l: LocalId) -> bool {
+	let is_param := body.params.contains(l)
+	if body.result == l or not is_param and facts.destructor_in(p, body.locals[l as i64].ty) != none {
+		return false
+	}
+	for x in body.blocks {
+		for s in x.stmts {
+			let is_fine := match s.kind {
+				Drop(of) => of != l or not is_param
+				Set(to, v) => if to == l {
+					not is_param and is_part(v, l)
+				} else {
+					count(names(s), l) <= if looks_into(v, l) { 1 } else { 0 }
+				}
+				_ => not names(s).contains(l)
+			}
+			if not is_fine {
+				return false
+			}
+		}
+		if is_read_at_end(x.end, l) {
+			return false
+		}
+	}
+	true
+}
+
+fn count(all: []LocalId, l: LocalId) -> i64 {
+	let mut n := 0
+	for x in all {
+		if x == l {
+			n += 1
+		}
+	}
+	n
+}
+
+// A field of another variable.
+fn is_part(v: Value, l: LocalId) -> bool {
+	match v {
+		Field(o, _) => match o {
+			Local(from, _) => from != l
+			Const(_) => false
+		}
+		Read(of) => of.local != l and is_fields(of)
+		_ => false
+	}
+}
+
+fn looks_into(v: Value, l: LocalId) -> bool {
+	match v {
+		Len(o) => is_local(o, l)
+		Field(o, _) => is_local(o, l)
+		Read(of) => of.local == l and is_fields(of)
+		_ => false
+	}
+}
+
+fn is_fields(of: Place) -> bool {
+	for s in of.steps {
+		match s {
+			Field(_) => {}
+			_ => return false
+		}
+	}
+	true
+}
+
+// --- The copy ---
+
+// What the names of a copied function are in the caller.
+struct Names {
+	locals: [..]LocalId = []
+	first_block: BlockId
+	first_const: mir.ConstId
+}
+
+fn copy_all(code: mut Code, i: i64, small: map[FnId]Small) {
+	let mut into := code.bodies[i].clone()
+	// How many blocks go to each one.
+	let mut entries: [..]i64 = []
+	entries.resize(len(into.blocks), 0)
+	count_entries(into, 0, entries)
+	let mut b := 0
+	while b < len(into.blocks) and len(into.blocks) < FULL {
+		if let id := called(into.blocks[b].end, small) {
+			let c := match into.blocks[b].end {
+				Call(c) => c.clone()
+				_ => panic("it is a call")
+			}
+			if let args := values_only(c.args) {
+				if fits(into.locals, small[id], args) {
+					copy(into, b, small[id], small[id].body, c, args)
+					let first := len(entries)
+					entries.resize(len(into.blocks), 0)
+					entries[c.next as i64] -= 1
+					entries[first] += 1
+					count_entries(into, first, entries)
+					join(into, first, c.next as i64, entries)
+				}
+			}
+		}
+		b += 1
+	}
+	code.bodies[i] = into
+}
+
+fn count_entries(body: Body, from: i64, entries: mut [..]i64) {
+	for x in body.blocks[from..] {
+		let next := flow.next_blocks(x.end)
+		for i, to in next {
+			if not next[..i].contains(to) {
+				entries[to] += 1
+			}
+		}
+	}
+}
+
+fn values_only(args: []mir.Arg) -> ?[..]Operand {
+	let mut out: [..]Operand = []
+	for a in args {
+		match a {
+			Value(o) => out.append(o)
+			Address(_, _) => return none
+		}
+	}
+	out
+}
+
+// Whether each parameter that is to be dropped is a variable of the caller.
+fn fits(locals: []mir.Local, of: Small, args: []Operand) -> bool {
+	if len(args) != len(of.body.params) {
+		return false
+	}
+	for i, l in of.body.params {
+		if of.is_owner[i] and not is_same(locals, args[i], of.body.locals[l as i64]) {
+			return false
+		}
+	}
+	true
+}
+
+fn is_same(locals: []mir.Local, arg: Operand, param: mir.Local) -> bool {
+	match arg {
+		Local(l, _) => locals[l as i64].ty == param.ty
+		Const(_) => false
+	}
+}
+
+// Puts the blocks of `of` in place of the call at the end of block `at`. A
+// parameter never changes, so one whose argument is a variable of its type is
+// that variable; the others are set as a `let` is.
+fn copy(into: mut Body, at: i64, small: Small, of: Body, c: mir.Call, args: []Operand) {
+	let mut n := Names{first_block: len(into.blocks) as BlockId, first_const: len(into.consts) as mir.ConstId}
+	for i, l in of.locals {
+		n.locals.append((len(into.locals) + i) as LocalId)
+	}
+	let span := small.place
+	let mut set: [..]Stmt = []
+	for i, l in of.params {
+		match args[i] {
+			Local(a, _) => if into.locals[a as i64].ty == of.locals[l as i64].ty {
+				n.locals[l as i64] = a
+				continue
+			}
+			Const(_) => {}
+		}
+		set.append(Stmt{kind: StmtKind.Declare(n.locals[l as i64]), span: span})
+		set.append(Stmt{kind: StmtKind.Set(n.locals[l as i64], Value.Use(args[i])), span: span})
+	}
+	for l in of.locals {
+		let mut l := l.clone()
+		if l.origin == hir.Origin.Param {
+			l.origin = hir.Origin.Let
+		}
+		into.locals.append(l)
+	}
+	into.consts.append_all(of.consts)
+	into.blocks[at].stmts.append_all(set)
+	into.blocks[at].end = End.Goto(n.first_block)
+	// The sums in a condition that is known to hold passed their checks.
+	let is_known := match into.blocks[c.next as i64].end {
+		Known(_, _, _, _) => small.is_condition
+		_ => false
+	}
+	for l in of.right_sums {
+		into.right_sums.append(n.locals[l as i64])
+	}
+	let unwind := into.blocks[at].unwind
+	for x in of.blocks {
+		let mut out := Block{unwind: unwind}
+		for s in x.stmts {
+			if is_known {
+				match s.kind {
+					Set(l, v) => match v {
+						Checked(_, _, _, _) => into.right_sums.append(n.locals[l as i64])
+						_ => {}
+					}
+					_ => {}
+				}
+			}
+			out.stmts.append(stmt(n, s))
+		}
+		match x.end {
+			Return => {
+				if let to := c.result {
+					if let r := of.result {
+						out.stmts.append(Stmt{kind: StmtKind.Set(to, Value.Use(Operand.Local(n.locals[r as i64], span))), span: span})
+					}
+				}
+				out.end = End.Goto(c.next)
+			}
+			_ => out.end = end(n, x.end)
+		}
+		into.blocks.append(out)
+	}
+}
+
+// The block after the call goes to the end of the copy when nothing else leads
+// to it: a condition `a and b` that is copied where it is checked is then one,
+// as if it stood there.
+fn join(into: mut Body, first: i64, next: i64, entries: mut [..]i64) {
+	if entries[next] != 1 or into.blocks[next].is_landing {
+		return
+	}
+	for b in first..len(into.blocks) {
+		let is_it := match into.blocks[b].end {
+			Goto(to) => to as i64 == next
+			_ => false
+		}
+		if is_it {
+			if into.blocks[b].unwind == into.blocks[next].unwind {
+				let after := into.blocks[next].clone()
+				into.blocks[next] = Block{}
+				into.blocks[b].stmts.append_all(after.stmts)
+				into.blocks[b].end = after.end
+				entries[next] = 0
+			}
+			return
+		}
+	}
+}
+
+fn stmt(n: Names, s: Stmt) -> Stmt {
+	let kind := match s.kind {
+		Declare(l) => StmtKind.Declare(n.locals[l as i64])
+		Drop(l) => StmtKind.Drop(n.locals[l as i64])
+		Set(l, v) => StmtKind.Set(n.locals[l as i64], value(n, v))
+		Store(to, v) => StmtKind.Store(place(n, to), operand(n, v))
+		_ => panic("only plain statements are copied")
+	}
+	Stmt{kind: kind, span: s.span}
+}
+
+fn end(n: Names, e: End) -> End {
+	let b := n.first_block
+	match e {
+		Unreachable => End.Unreachable
+		Goto(to) => End.Goto(to + b)
+		Branch(cond, then, other) => End.Branch(operand(n, cond), then + b, other + b)
+		Switch(v, cases, other) => {
+			let mut all: [..]mir.Case = []
+			for c in cases {
+				all.append(mir.Case{value: c.value, to: c.to + b})
+			}
+			End.Switch(operand(n, v), all, other + b)
+		}
+		PanicIf(cond, message, at, next) => End.PanicIf(operand(n, cond), message, at, next + b)
+		Known(cond, of, at, next) => End.Known(operand(n, cond), of, at, next + b)
+		Return, Resume, Call(_) => panic("only plain ends are copied")
+	}
+}
+
+fn operand(n: Names, o: Operand) -> Operand {
+	match o {
+		Local(l, span) => Operand.Local(n.locals[l as i64], span)
+		Const(c) => Operand.Const(c + n.first_const)
+	}
+}
+
+fn operands(n: Names, all: []Operand) -> [..]Operand {
+	let mut out: [..]Operand = []
+	for o in all {
+		out.append(operand(n, o))
+	}
+	out
+}
+
+fn place(n: Names, of: Place) -> Place {
+	let mut steps: [..]Step = []
+	for s in of.steps {
+		steps.append(match s {
+			Index(o) => Step.Index(operand(n, o))
+			_ => s.clone()
+		})
+	}
+	Place{local: n.locals[of.local as i64], steps: steps}
+}
+
+fn value(n: Names, v: Value) -> Value {
+	match v {
+		Use(x) => Value.Use(operand(n, x))
+		Unary(op, x) => Value.Unary(op, operand(n, x))
+		Binary(op, x, y) => Value.Binary(op, operand(n, x), operand(n, y))
+		Checked(op, x, y, at) => Value.Checked(op, operand(n, x), operand(n, y), at)
+		Exact(op, x, y) => Value.Exact(op, operand(n, x), operand(n, y))
+		Overflows(op, x, y) => Value.Overflows(op, operand(n, x), operand(n, y))
+		BadShift(x, bits) => Value.BadShift(operand(n, x), bits)
+		BadChar(x) => Value.BadChar(operand(n, x))
+		Sqrt(x) => Value.Sqrt(operand(n, x))
+		Cast(x, to) => Value.Cast(operand(n, x), to)
+		Tag(x) => Value.Tag(operand(n, x))
+		Zero(ty) => Value.Zero(ty)
+		HasValue(x) => Value.HasValue(operand(n, x))
+		Unwrap(x) => Value.Unwrap(operand(n, x))
+		Some(x, ty) => Value.Some(operand(n, x), ty)
+		Struct(all, ty) => Value.Struct(operands(n, all), ty)
+		Read(of) => Value.Read(place(n, of))
+		Tuple(all) => Value.Tuple(operands(n, all))
+		Len(x) => Value.Len(operand(n, x))
+		InBounds(x, y, is_checked) => Value.InBounds(operand(n, x), operand(n, y), is_checked)
+		IsStale(x) => Value.IsStale(operand(n, x))
+		Field(x, i) => Value.Field(operand(n, x), i)
+		Intrinsic(op, ty, all) => Value.Intrinsic(op, ty, operands(n, all))
+		_ => panic("only plain values are copied")
+	}
+}

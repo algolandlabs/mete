@@ -1,0 +1,493 @@
+// Which `@invariant`s are facts.
+//
+// Where a value of a struct comes in from outside of a function, its invariant
+// is noted (`End.Known` with the struct). That is true only when nothing can
+// leave a value broken outside of the struct's own methods: the invariant is
+// checked after a literal and when a `pub` method that changes `self` returns,
+// nothing more. Here the whole program is looked through, and the facts of a
+// struct stay when all of this holds:
+//
+// - its fields are changed only through the `self` of its methods that change
+//   it. A pointer to an item of an array in a field is fine when no invariant
+//   reads items: nothing it says is behind the pointer;
+// - its private methods that change `self` are called only by such methods, on
+//   `self`;
+// - in them, `self` as a whole goes only to methods of the struct as their
+//   `self`, is printed, or read by a line of a contract. The same in methods
+//   that these run on their `self`. Any other method has a whole `self`;
+// - no value of it is used after a panic was taken (`unwinding.mete`).
+//
+// What runs while a panic goes up has no such fact of any struct.
+
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const hir := @import("../sema/hir.mete")
+const types := @import("../sema/types.mete")
+const TyId := types.TyId
+const Code := @import("code.mete").Code
+const code_of := @import("code.mete")
+const flow := @import("flow.mete")
+const made := @import("made.mete")
+const mir := @import("mir.mete")
+const Body := mir.Body
+const End := mir.End
+const FnId := mir.FnId
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const unwinding := @import("unwinding.mete")
+
+/// The methods of a struct.
+struct Methods {
+	all: map[FnId]bool = {}
+	/// Those that change `self`, and of them those that check nothing when
+	/// they return.
+	changing: map[FnId]bool = {}
+	private: map[FnId]bool = {}
+	/// Those whose `self` may be broken: they change it, or one that does runs
+	/// them on its `self`.
+	on_broken: map[FnId]bool = {}
+	/// The invariants read fields and lengths, no items.
+	is_plain: bool = true
+}
+
+type ByStruct = map[TyId]Methods
+
+/// Keeps the facts of the structs that keep their invariants, and takes the
+/// others away.
+pub fn settle(p: Program, code: mut Code, table: made.Table) {
+	if len(table.structs) == 0 {
+		return
+	}
+	let all := methods(p, code, table)
+	let mut lines: map[FnId]bool = {}
+	for _, k in table.contracts {
+		for id in k.made() {
+			lines[id] = true
+		}
+	}
+	let mut changed: map[TyId]bool = {}
+	for ty, m in all {
+		if len(m.changing) > 0 {
+			changed[ty] = true
+		}
+	}
+	let mut broken := unwinding.survivors(p, code, changed)
+	// Without these facts: the lines of contracts that read a `self` which may
+	// be broken, and what they call.
+	let mut left: [..]FnId = []
+	for i, body in code.bodies {
+		breaks(p, body, i as FnId, all, lines, broken)
+		lines_on_self(body, i as FnId, all, lines, left)
+	}
+	let mut without := unwinding.functions(p, code)
+	let mut seen: map[FnId]bool = {}
+	while len(left) > 0 {
+		let id := left.pop()
+		if id in seen {
+			continue
+		}
+		seen[id] = true
+		without[id as i64] = true
+		for x in code.bodies[id as i64].blocks {
+			if let c := code_of.called(x.end) {
+				left.append(c.0)
+			}
+		}
+	}
+	for i in 0..len(code.bodies) {
+		if has_facts(code.bodies[i]) {
+			settle_in(code, i, without[i], broken)
+		}
+	}
+}
+
+fn has_facts(body: Body) -> bool {
+	for x in body.blocks {
+		match x.end {
+			Known(_, of, _, _) => if of != none {
+				return true
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+fn settle_in(code: mut Code, i: i64, has_none: bool, broken: map[TyId]bool) {
+	let pads := unwinding.pads(code.bodies[i])
+	let mut gone: map[mir.BlockId]bool = {}
+	for b in 0..len(code.bodies[i].blocks) {
+		match code.bodies[i].blocks[b].end.clone() {
+			Known(cond, of, at, next) => if let ty := of {
+				if has_none or pads[b] or ty in broken {
+					code.bodies[i].blocks[b].end = End.Goto(next)
+					gone[b as mir.BlockId] = true
+				} else {
+					code.bodies[i].blocks[b].end = End.Known(cond, none, at, next)
+				}
+			}
+			_ => {}
+		}
+	}
+	// Nor is the condition of one that is gone worked out: of a broken value a
+	// sum in it may not fit, and nobody asked for that panic.
+	for b in 0..len(code.bodies[i].blocks) {
+		let c := match code.bodies[i].blocks[b].end {
+			Call(c) => c.clone()
+			_ => continue
+		}
+		let result := c.result else continue
+		let is_test := match c.callee {
+			Fn(id) => code.is_condition[id as i64]
+			_ => false
+		}
+		if is_test and c.next in gone {
+			let yes := code.bodies[i].add_const(mir.Const.Bool(true))
+			code.bodies[i].blocks[b].stmts.append(mir.Stmt{kind: mir.StmtKind.Set(result, mir.Value.Use(yes)), span: c.span})
+			code.bodies[i].blocks[b].end = End.Goto(c.next)
+		}
+	}
+}
+
+// --- The methods ---
+
+fn methods(p: Program, code: Code, table: made.Table) -> ByStruct {
+	let mut out: ByStruct = {}
+	let mut of_named: map[program.NamedId]TyId = {}
+	for id, k in table.structs {
+		let mut m := Methods{}
+		for l in k.requires {
+			m.is_plain = m.is_plain and reads_no_items(code.bodies[l.test as i64])
+		}
+		let ty := p.types.find(types.Ty.Named(id)) else continue
+		of_named[id] = ty
+		out[ty] = m
+	}
+	for i, f in p.fns {
+		let owner := f.owner else continue
+		let ty := of_named.get(owner) else continue
+		let id := i as FnId
+		let mut ids: [..]FnId = [id]
+		if let k := table.contracts.get(id) {
+			if let checked := k.checked {
+				ids.append(checked)
+			}
+		}
+		let mut m := out[ty].clone()
+		for x in ids {
+			m.all[x] = true
+			if changes_self(code.bodies[x as i64], ty) {
+				m.changing[x] = true
+				if x != id or made.keeps(p, id) == none {
+					m.private[x] = true
+				}
+			}
+		}
+		out[ty] = m
+	}
+	for _, ty in of_named {
+		let mut m := out[ty].clone()
+		m.on_broken = run_on_broken(code, m)
+		out[ty] = m
+	}
+	out
+}
+
+fn changes_self(body: Body, ty: TyId) -> bool {
+	if len(body.params) == 0 {
+		return false
+	}
+	let l := body.locals[body.params[0] as i64]
+	l.ty == ty and l.origin == hir.Origin.MutParam
+}
+
+fn run_on_broken(code: Code, m: Methods) -> map[FnId]bool {
+	let mut out: map[FnId]bool = {}
+	let mut left: [..]FnId = []
+	for id, _ in m.changing {
+		left.append(id)
+	}
+	while len(left) > 0 {
+		let id := left.pop()
+		if id in out {
+			continue
+		}
+		out[id] = true
+		given_self(code.bodies[id as i64], m.all, left)
+	}
+	out
+}
+
+// The functions among `these` that a function calls with its first parameter.
+fn given_self(body: Body, these: map[FnId]bool, out: mut [..]FnId) {
+	if len(body.params) == 0 {
+		return
+	}
+	for x in body.blocks {
+		if let called := gives(x.end, body.params[0]) {
+			if called in these {
+				out.append(called)
+			}
+		}
+	}
+}
+
+// The function that a block calls with a variable or a part of it.
+fn gives(e: End, me: LocalId) -> ?FnId {
+	let called := code_of.called(e) else { return none }
+	match e {
+		Call(c) => {
+			for a in c.args {
+				let is_it := match a {
+					Value(o) => is_local(o, me)
+					Address(of, _) => of.local == me
+				}
+				if is_it {
+					return called.0
+				}
+			}
+		}
+		_ => {}
+	}
+	none
+}
+
+fn is_local(o: Operand, l: LocalId) -> bool {
+	match o {
+		Local(x, _) => x == l
+		Const(_) => false
+	}
+}
+
+// The lines of contracts that a method gives its own `self`.
+fn lines_on_self(body: Body, id: FnId, all: ByStruct, lines: map[FnId]bool, out: mut [..]FnId) {
+	if len(body.params) == 0 {
+		return
+	}
+	let m := all.get(body.locals[body.params[0] as i64].ty) else { return }
+	if id in m.all {
+		given_self(body, lines, out)
+	}
+}
+
+// --- What breaks one ---
+
+struct Look {
+	id: FnId
+	me: ?LocalId
+}
+
+fn breaks(p: Program, body: Body, id: FnId, all: ByStruct, lines: map[FnId]bool, broken: mut map[TyId]bool) {
+	let me: ?LocalId = if len(body.params) > 0 { body.params[0] } else { none }
+	let l := Look{id: id, me: me}
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Store(to, _) => written(p, body, l, to, all, broken)
+				Change(_, to, _, _) => written(p, body, l, to, all, broken)
+				PutEntry(to, _, _) => written(p, body, l, to, all, broken)
+				RemoveEntry(to, _) => written(p, body, l, to, all, broken)
+				Set(_, v) => match v {
+					Address(of) => if not is_outside(p, body, of, all) {
+						written(p, body, l, of, all, broken)
+					}
+					Take(of) => written(p, body, l, of, all, broken)
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+		let c := match x.end {
+			Call(c) => c.clone()
+			_ => continue
+		}
+		for a in c.args {
+			match a {
+				Address(to, _) => if len(to.steps) > 0 {
+					written(p, body, l, to, all, broken)
+				} else {
+					lent(body, l, c, to.local, all, broken)
+				}
+				Value(_) => {}
+			}
+		}
+	}
+	let mine := me else { return }
+	let ty := body.locals[mine as i64].ty
+	let m := all.get(ty) else { return }
+	if id in m.on_broken and escapes(p, body, mine, m, lines) {
+		broken[ty] = true
+	}
+}
+
+// A whole variable that a call may change.
+fn lent(body: Body, l: Look, c: mir.Call, local: LocalId, all: ByStruct, broken: mut map[TyId]bool) {
+	let ty := body.locals[local as i64].ty
+	let m := all.get(ty) else { return }
+	let is_private := match c.callee {
+		Fn(id) => id in m.private
+		_ => false
+	}
+	if is_private and not (l.me == local and l.id in m.changing) {
+		broken[ty] = true
+	}
+}
+
+// A place that is written: the structs whose fields it goes through.
+fn written(p: Program, body: Body, l: Look, to: Place, all: ByStruct, broken: mut map[TyId]bool) {
+	let mut ty := body.locals[to.local as i64].ty
+	for i, s in to.steps {
+		match s {
+			Field(_) => if let m := all.get(ty) {
+				if not (i == 0 and l.me == to.local and l.id in m.changing) {
+					broken[ty] = true
+				}
+			}
+			_ => {}
+		}
+		ty = code_of.after_step(p, ty, s)
+	}
+}
+
+// Whether a place is an item in the own memory of an array, reached through
+// fields of structs whose invariants read no items.
+fn is_outside(p: Program, body: Body, of: Place, all: ByStruct) -> bool {
+	let mut ty := body.locals[of.local as i64].ty
+	let mut is_item := false
+	for s in of.steps {
+		match s {
+			Field(_) => if let m := all.get(ty) {
+				if not m.is_plain {
+					return false
+				}
+			}
+			Index(_) => if not is_item {
+				match p.types.get(ty) {
+					DynArray(_), Slice(_, _) => is_item = true
+					_ => return false
+				}
+			}
+			_ => if not is_item {
+				return false
+			}
+		}
+		ty = code_of.after_step(p, ty, s)
+	}
+	is_item
+}
+
+// Whether `self` is read as a whole where it may be seen broken.
+fn escapes(p: Program, body: Body, me: LocalId, m: Methods, lines: map[FnId]bool) -> bool {
+	for x in body.blocks {
+		for s in x.stmts {
+			let is_out := match s.kind {
+				// The text is made, the value stays.
+				Print(_) => false
+				Set(_, v) => match v {
+					Text(_) => false
+					_ => is_whole_in(v, me)
+				}
+				_ => gives_away(s, me)
+			}
+			if is_out {
+				return true
+			}
+		}
+		match x.end {
+			Call(c) => if passes(p, body, c, me, m, lines) {
+				return true
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+fn is_whole(of: Place, me: LocalId) -> bool {
+	of.local == me and len(of.steps) == 0
+}
+
+fn is_whole_in(v: mir.Value, me: LocalId) -> bool {
+	if let of := flow.place_in(v) {
+		if is_whole(of, me) {
+			return true
+		}
+	}
+	for o in flow.operands(v) {
+		if is_local(o, me) {
+			return true
+		}
+	}
+	false
+}
+
+fn gives_away(s: mir.Stmt, me: LocalId) -> bool {
+	for o in flow.operands_of(s) {
+		if is_local(o, me) {
+			return true
+		}
+	}
+	false
+}
+
+// Whether a call gives `self` to anything but a method of the struct as its
+// `self`, or what only looks at it.
+fn passes(p: Program, body: Body, c: mir.Call, me: LocalId, m: Methods, lines: map[FnId]bool) -> bool {
+	let mut is_passed := false
+	let mut is_receiver := true
+	for i, a in c.args {
+		let is_it := match a {
+			Value(o) => is_local(o, me)
+			Address(of, _) => is_whole(of, me)
+		}
+		is_passed = is_passed or is_it
+		is_receiver = is_receiver and (i == 0 or not is_it)
+	}
+	if not is_passed {
+		return false
+	}
+	match c.callee {
+		Print, AssertFailed(_, _) => false
+		Fn(id) => {
+			if id in m.all and is_receiver {
+				return false
+			}
+			// A line gives a `bool` or a number. An `@old(self)` is a value of
+			// its own, which may be broken.
+			let r := c.result else { return true }
+			let is_number := match p.types.get(body.locals[r as i64].ty) {
+				Bool, Int(_) => true
+				_ => false
+			}
+			not (id in lines and is_number)
+		}
+		_ => true
+	}
+}
+
+// Whether the test of an invariant is made of fields, lengths and sums only.
+fn reads_no_items(body: Body) -> bool {
+	for x in body.blocks {
+		for s in x.stmts {
+			let is_plain := match s.kind {
+				Declare(_), Drop(_), Forget(_) => true
+				Set(_, v) => match v {
+					Use(_), Unary(_, _), Binary(_, _, _), Overflows(_, _, _), Checked(_, _, _, _), Cast(_, _), Field(_, _), Len(_), BadShift(_, _) => true
+					InBounds(_, _, is_checked) => not is_checked
+					Read(of) => len(flow.first_fields(of)) == len(of.steps)
+					_ => false
+				}
+				_ => false
+			}
+			if not is_plain {
+				return false
+			}
+		}
+		match x.end {
+			Call(_), Switch(_, _, _), Known(_, _, _, _) => return false
+			_ => {}
+		}
+	}
+	true
+}
