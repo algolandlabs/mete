@@ -1,0 +1,417 @@
+// What a `@gpu fn` may do: everything that it reaches has to be something a
+// shader can do.
+//
+// The functions that a kernel calls have no mark, so the check begins at each
+// kernel and follows its calls. A mistake in the kernel is reported at its
+// line; one further down at the call of the kernel that leads to it, with the
+// way down, so that both the line to change and the reason are there. A
+// function that calls itself is a mistake too: a shader has no stack.
+//
+// The width of a number that no variable has is not looked at: `len(s)` is an
+// `i64` that a kernel makes narrow at once.
+
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
+const Sink := @import("../diag/diagnostic.mete").Sink
+const Graph := @import("../load/graph.mete").Graph
+const Span := @import("../source.mete").Span
+const SourceMap := @import("../source.mete").SourceMap
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const kernels := @import("../sema/kernels.mete")
+const Program := @import("../sema/program.mete").Program
+const types := @import("../sema/types.mete")
+const FloatTy := types.FloatTy
+const IntTy := types.IntTy
+const TyId := types.TyId
+const barriers := @import("barriers.mete")
+const Code := @import("code.mete").Code
+const code_of := @import("code.mete")
+const mir := @import("mir.mete")
+const Body := mir.Body
+const FnId := mir.FnId
+
+struct Fault {
+	/// The message when the kernel itself does it.
+	direct: str
+	/// The same as a reason about a function that a kernel calls: "it ...".
+	inside: str
+	span: Span
+}
+
+/// What a function does that a shader cannot, and the functions it calls.
+struct Facts {
+	faults: [..]Fault = []
+	calls: [..](FnId, Span) = []
+}
+
+/// Why a kernel cannot call a function.
+enum Problem {
+	Nothing
+	/// Found in the last function of the way down.
+	Found(way: [..]FnId, fault: Fault)
+	/// The calls come back to a function.
+	Repeats(id: FnId)
+}
+
+struct Check {
+	facts: map[FnId]Facts = {}
+	problems: map[FnId]Problem = {}
+}
+
+pub fn check(g: Graph, p: Program, code: Code, sources: SourceMap, sink: mut Sink) {
+	let mut c := Check{}
+	let mut all: [..]FnId = []
+	for id, _ in p.kernels {
+		if len(code.bodies[id as i64].blocks) > 0 {
+			all.append(id)
+		}
+	}
+	all.sort()
+	for id in all {
+		barriers.check(p, code, id, sink)
+		kernel(c, g, p, code, sources, id, sink)
+	}
+}
+
+// One mistake for each line: a `[..]f32` variable is both a type that the GPU
+// lacks and an allocation.
+fn kernel(c: mut Check, g: Graph, p: Program, code: Code, sources: SourceMap, id: FnId, sink: mut Sink) {
+	let name := code.names[id as i64]
+	if p.kernels[id].kind != hir.KernelKind.Fragment {
+		let mut seen: [..]FnId = []
+		if let x := for_fragments(code, id, seen) {
+			sink.report(codes.NOT_ON_GPU, "`{x.1}` is for a fragment kernel; `{name}` is not one", x.0, "a fragment's alone", "")
+		}
+	}
+	let f := facts_of(c, g, p, code, id)
+	let mut lines: map[str]bool = {}
+	for x in f.faults {
+		let line := code_of.line(sources, x.span)
+		if not line in lines {
+			lines[line] = true
+			sink.report(codes.NOT_ON_GPU, x.direct, x.span, "in a kernel", "")
+		}
+	}
+	for x in f.calls {
+		// That a kernel is called is a mistake that is reported before.
+		if x.0 in p.kernels {
+			continue
+		}
+		let mut stack: [..]FnId = [id]
+		let found := problem_of(c, g, p, code, x.0, stack)
+		let line := code_of.line(sources, x.1)
+		if is_nothing(found) or line in lines {
+			continue
+		}
+		lines[line] = true
+		sink.emit(through(code, sources, name, x.0, x.1, found))
+	}
+}
+
+fn is_nothing(x: Problem) -> bool {
+	match x {
+		Nothing => true
+		_ => false
+	}
+}
+
+// Where a function, or one that it calls, uses what only a fragment kernel
+// may: `gpu.discard()`, and `sample` and `compare` of a texture, whose mip
+// level comes from the pixels around.
+fn for_fragments(code: Code, id: FnId, seen: mut [..]FnId) -> ?(Span, str) {
+	if seen.contains(id) {
+		return none
+	}
+	seen.append(id)
+	for x in code.bodies[id as i64].blocks {
+		let called := code_of.called(x.end) else continue
+		let name := code.names[called.0 as i64]
+		if name == "std.gpu.kernel.discard" {
+			return (called.1, "gpu.discard()")
+		}
+		let of_device := "std.gpu.kernel."
+		if name.starts_with(of_device) and name.contains("Texture") and (name.ends_with(".sample") or name.ends_with(".compare")) {
+			return (called.1, name[len(of_device)..])
+		}
+		if let found := for_fragments(code, called.0, seen) {
+			return found
+		}
+	}
+	none
+}
+
+fn through(code: Code, sources: SourceMap, kernel: str, id: FnId, span: Span, found: Problem) -> Diagnostic {
+	let called := code.names[id as i64]
+	match found {
+		Found(way, fault) => {
+			let mut why := fault.inside
+			if len(way) > 1 {
+				let last := code.names[way[len(way) - 1] as i64]
+				why = "`{last}`, which it reaches, {if fault.inside.starts_with("it ") { fault.inside[3..] } else { fault.inside }}"
+			}
+			let mut d := Diagnostic.new_error(codes.NOT_ON_GPU, "`{called}` cannot run on the GPU: {why} (called from the kernel `{kernel}`)")
+			d.label(span, "this call")
+			let mut steps: [..]str = []
+			for f in way {
+				steps.append("`{code.names[f as i64]}` ({code_of.line(sources, code.places[f as i64])})")
+			}
+			steps.append("{fault.direct} ({code_of.line(sources, fault.span)})")
+			d.notes.append("the way down: {steps.join(" -> ")}")
+			d
+		}
+		Repeats(other) => {
+			let what := if other == id { "calls itself" } else { "reaches `{code.names[other as i64]}`, which calls itself" }
+			let mut d := Diagnostic.new_error(codes.NOT_ON_GPU, "`{called}` {what}: a kernel cannot recurse")
+			d.label(span, "called from the kernel `{kernel}`")
+			d.help = "a shader has no call stack to grow: write it as a loop"
+			d
+		}
+		Nothing => panic("there is a problem")
+	}
+}
+
+// The first problem of a call of `id`. `stack`: the functions on the way to it.
+fn problem_of(c: mut Check, g: Graph, p: Program, code: Code, id: FnId, stack: mut [..]FnId) -> Problem {
+	if let known := c.problems.get(id) {
+		return known.clone()
+	}
+	if stack.contains(id) {
+		// It is about this way down only, so it is not kept.
+		return Problem.Repeats(id)
+	}
+	let f := facts_of(c, g, p, code, id)
+	let mut found := Problem.Nothing
+	let mut is_own := true
+	if len(f.faults) > 0 {
+		found = Problem.Found([id], f.faults[0].clone())
+	} else {
+		stack.append(id)
+		for x in f.calls {
+			match problem_of(c, g, p, code, x.0, stack) {
+				Nothing => {}
+				Found(way, fault) => {
+					let mut whole: [..]FnId = [id]
+					whole.append_all(way)
+					found = Problem.Found(whole, fault.clone())
+					break
+				}
+				Repeats(other) => {
+					// One that only goes through this function is about those
+					// still on the stack: another way down asks again.
+					found = Problem.Repeats(other)
+					is_own = other == id
+					break
+				}
+			}
+		}
+		let _ := stack.pop()
+	}
+	if is_own {
+		c.problems[id] = found.clone()
+	}
+	found
+}
+
+fn facts_of(c: mut Check, g: Graph, p: Program, code: Code, id: FnId) -> Facts {
+	if let known := c.facts.get(id) {
+		return known.clone()
+	}
+	let f := find(g, p, code, id)
+	c.facts[id] = f.clone()
+	f
+}
+
+fn find(g: Graph, p: Program, code: Code, id: FnId) -> Facts {
+	let mut out := Facts{}
+	let name := code.names[id as i64]
+	if code.is_of_c[id as i64] {
+		out.faults.append(fault("the `extern` function `{name}` is not available in a kernel", "it is an `extern` function (`{name}`)", code.places[id as i64]))
+		return out
+	}
+	let body := code.bodies[id as i64].clone()
+	variables(out, g, p, body, id in p.kernels)
+	let runs := code_of.running(code, body)
+	for b, x in body.blocks {
+		if not runs[b] {
+			continue
+		}
+		for s in x.stmts {
+			if let f := in_stmt(p, body, s) {
+				out.faults.append(f)
+			}
+		}
+		at_end(out, body, x.end)
+	}
+	// In the order of the source, whatever the blocks have.
+	out.faults.sort_by(fn(a: Fault, b: Fault) -> Order { a.span.start.cmp(b.span.start) })
+	out
+}
+
+fn variables(out: mut Facts, g: Graph, p: Program, body: Body, is_kernel: bool) {
+	for l in body.locals {
+		// A texture or a sampler is a binding, not a value.
+		if kernels.resource(p, g, l.ty) != none {
+			continue
+		}
+		let name := l.name else {
+			if let f := missing(p, l.ty, l.ty, l.span, false) {
+				out.faults.append(f)
+			}
+			continue
+		}
+		let is_param := l.origin == hir.Origin.Param or l.origin == hir.Origin.MutParam or l.origin == hir.Origin.OwnParam
+		let mut ty := l.ty
+		match p.types.get(l.ty) {
+			Slice(item, _) => if is_param {
+				// A buffer: its items are looked at. A shader gives it to a
+				// function only as a pointer.
+				if not is_kernel {
+					let text := facts.text(p, l.ty)
+					out.faults.append(fault("a kernel cannot pass a buffer to a function yet: `{name}` is `{text}`", "it takes a buffer, `{name}: {text}` (pass an item or an index instead)", l.span))
+					continue
+				}
+				ty = item
+			}
+			_ => {}
+		}
+		if let f := missing(p, ty, l.ty, l.span, true) {
+			out.faults.append(f)
+		}
+	}
+}
+
+const POINTER := ("a kernel cannot take a pointer", "it uses a pointer")
+const FUNCTION := ("a kernel cannot use a function as a value", "it uses a function as a value")
+const INTERFACE := ("a kernel cannot use an interface value", "it uses an interface value")
+const PRINT := ("`print` is not available in a kernel", "it calls `print`")
+const RUNTIME := ("this needs the program's runtime, which a kernel does not have", "it needs the program's runtime")
+
+fn fault(direct: str, inside: str, span: Span) -> Fault {
+	Fault{direct: direct, inside: inside, span: span}
+}
+
+fn of(texts: (str, str), span: Span) -> Fault {
+	fault(texts.0, texts.1, span)
+}
+
+// Why a shader cannot have a value of a type: it has numbers of 32 bits and
+// `f16`, `bool`, and structs, tuples, arrays and enums without data of those.
+// `whole`: the type around it that the code names. `with_width`: whether a
+// number of 64 bits is a mistake.
+fn missing(p: Program, t: TyId, whole: TyId, span: Span, with_width: bool) -> ?Fault {
+	let text := facts.text(p, t)
+	let inside := if t == whole { "" } else { " (in `{facts.text(p, whole)}`)" }
+	match p.types.get(t) {
+		Int(i) => if with_width and i != IntTy.I32 and i != IntTy.U32 { number(text, "`i32` or `u32`", inside, span) } else { none }
+		Range(i) => if with_width and i != IntTy.I32 and i != IntTy.U32 { number(text, "`i32` or `u32`", inside, span) } else { none }
+		Float(f) => if with_width and f == FloatTy.F64 { number(text, "`f32`", inside, span) } else { none }
+		Bool, Unit, Never, Error => none
+		Array(item, _, _) => missing(p, item, whole, span, true)
+		Tuple(items) => {
+			for i in 0..items.len as i64 {
+				if let f := missing(p, p.types.item(items, i), whole, span, true) {
+					return f
+				}
+			}
+			none
+		}
+		Named(id) => {
+			let is_struct := match p.named[id as i64].kind {
+				Struct(_) => true
+				_ => false
+			}
+			if is_struct {
+				for x in p.named[id as i64].fields {
+					if let f := missing(p, x.ty, whole, span, true) {
+						return f
+					}
+				}
+				return none
+			}
+			let is_enum := match p.named[id as i64].kind {
+				Enum(_) => true
+				_ => false
+			}
+			if is_enum and facts.is_plain(p, id) { none } else { other(text, inside, span) }
+		}
+		DynArray(_), Map(_, _), Box(_), Shared(_) => fault("a kernel cannot allocate: `{text}` needs the heap{inside}", "it allocates (`{text}` needs the heap)", span)
+		Pointer(_) => of(POINTER, span)
+		Fn(_) => of(FUNCTION, span)
+		Interface(_, _) => of(INTERFACE, span)
+		Slice(_, _) => fault("a kernel cannot keep a view of a buffer: index the buffer where it is used", "it keeps a view of a buffer", span)
+		Char, Str, Handle, Guard(_, _), Optional(_), Fails(_, _), Collects(_, _) => other(text, inside, span)
+	}
+}
+
+fn number(text: str, instead: str, inside: str, span: Span) -> Fault {
+	fault("`{text}` does not exist on the GPU: use {instead}{inside}", "it uses `{text}`, which does not exist on the GPU", span)
+}
+
+fn other(text: str, inside: str, span: Span) -> Fault {
+	fault("`{text}` does not exist on the GPU{inside}", "it uses `{text}`, which does not exist on the GPU", span)
+}
+
+fn in_stmt(p: Program, body: Body, s: mir.Stmt) -> ?Fault {
+	match s.kind {
+		Print(_) => of(PRINT, s.span)
+		Asm(_, _, _) => fault("`@asm` is not available in a kernel", "it uses `@asm`", s.span)
+		Change(_, _, _, _), PutEntry(_, _, _), RemoveEntry(_, _), UpdateEntry(_, _, _, _, _, _, _) => fault("a kernel cannot change a `[..]` array or a map: they live on the heap", "it changes a `[..]` array or a map", s.span)
+		Set(_, v) => match v {
+			Use(_) => if code_of.function_value(body, v) != none { of(FUNCTION, s.span) } else { none }
+			Closure(_, _, _) => of(FUNCTION, s.span)
+			Address(_), Deref(_), Pointer(_), AddressOf(_), Alloc(_, _) => of(POINTER, s.span)
+			Text(_) => fault("a kernel cannot build a string", "it builds a string", s.span)
+			// `x as i64` asks for a number that the GPU lacks.
+			Cast(_, to) => missing(p, to, to, s.span, true)
+			Intrinsic(op, _, _) => if is_runtime(op) { of(RUNTIME, s.span) } else { none }
+			_ => none
+		}
+		_ => none
+	}
+}
+
+fn at_end(out: mut Facts, body: Body, e: mir.End) {
+	let c := match e {
+		Call(c) => c.clone()
+		_ => return
+	}
+	for a in c.args {
+		match a {
+			Value(o) => if code_of.function_in(body, o) != none {
+				out.faults.append(of(FUNCTION, c.span))
+				break
+			}
+			Address(_, _) => {}
+		}
+	}
+	let found: ?Fault = match c.callee {
+		Fn(id) => {
+			out.calls.append((id, c.span))
+			none
+		}
+		Print => of(PRINT, c.span)
+		Breakpoint => fault("`breakpoint` is not available in a kernel", "it calls `breakpoint`", c.span)
+		Value(_) => of(FUNCTION, c.span)
+		Slot(_) => of(INTERFACE, c.span)
+		Probe(_, _, _), Trace(_, _) => fault("the `?` probe is not available in a kernel", "it uses the `?` probe", c.span)
+		Intrinsic(op, _) => if is_runtime(op) { of(RUNTIME, c.span) } else { none }
+		Free, Keep => of(POINTER, c.span)
+		Panic, AssertFailed(_, _), MainFailed => none
+	}
+	if let f := found {
+		out.faults.append(f)
+	}
+}
+
+// Everything but arithmetic and the switches of the compiler.
+fn is_runtime(op: hir.Op) -> bool {
+	match op {
+		Sqrt, Sin, Cos, Log, Exp, Tan, Asin, Acos, Atan, Atan2, Floor, Ceil, Round, Trunc, Pow, Log2, Log10 => false
+		Popcount, LeadingZeros, TrailingZeros, RotateLeft, ByteSwap => false
+		SaturatingAdd, SaturatingSub, SaturatingMul, AddOverflows, SubOverflows, MulOverflows => false
+		SimdAdd, SimdSub, SimdMul, SimdDiv, SimdEq, SimdSum, SimdMin, SimdLanes => false
+		BitCast, Checks, Fuse => false
+		_ => true
+	}
+}
