@@ -1,0 +1,785 @@
+// The walk through a function that finds the checks which cannot fail.
+//
+// The blocks are visited from each one to those that it is the dominator of,
+// with one table of facts, and what a block added is taken back after it. When
+// a block begins there holds:
+// - after one block: what held at its end, and what the way says (`c` is true
+//   after `branch c` in one of the two);
+// - where ways join: what held at the end of the dominator, but for what
+//   changes on the ways between. In a loop that is what its turns change. The
+//   ranges at the ends of the ways are joined, when all of them were seen;
+// - a counter that only grows is still at least what it was before the loop;
+// - where a panic arrives: nothing. It may come from anywhere in the blocks
+//   that lead there.
+//
+// The result of `a and b` is set on two ways, and the join branches on it: the
+// side of the branch tells by which ways it can have come.
+
+const std := @import("std")
+const math := std.math
+const Program := @import("../sema/program.mete").Program
+const hir := @import("../sema/hir.mete")
+const types := @import("../sema/types.mete")
+const BinaryOp := @import("../syntax/ast.mete").BinaryOp
+const UnaryOp := @import("../syntax/ast.mete").UnaryOp
+const code := @import("../mir/code.mete")
+const flow := @import("../mir/flow.mete")
+const mir := @import("../mir/mir.mete")
+const Body := mir.Body
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Value := mir.Value
+const graph := @import("graph.mete")
+const Graph := graph.Graph
+const learn := @import("learn.mete")
+const ranges := @import("ranges.mete")
+const Range := ranges.Range
+const table := @import("table.mete")
+const LESS := table.LESS
+const MORE := table.MORE
+const Orders := table.Orders
+const SAME := table.SAME
+const Table := table.Table
+const TermId := table.TermId
+
+/// A way with more changes since the dominator is not kept.
+const LONG := 4096
+
+/// How often a function is walked again without the counters that turned out
+/// not to only grow; then it is walked without any.
+const TURNS := 8
+
+/// A statement of a block.
+pub struct Site {
+	pub block: i64
+	pub stmt: i64
+}
+
+/// The checks that cannot fail.
+pub struct Found {
+	/// Blocks that end with one.
+	pub ends: [..]i64 = []
+	/// Blocks that end with a branch whose condition is known to be true: a
+	/// check of a contract, or the choice of a copy of a loop without checks.
+	/// Any other branch stays as it is written.
+	pub branches: [..]i64 = []
+	pub stmts: [..]Site = []
+}
+
+/// What the join of some ways branches on: a variable as it is when the join
+/// begins, or the opposite of it.
+struct Choice {
+	local: LocalId
+	is_not: bool
+}
+
+/// What a way brings to a join: what is known at its end that was not at the
+/// end of the dominator.
+struct Way {
+	/// Whether what the join branches on may be true, and false. Both say
+	/// whether the way is ever taken where it branches on nothing.
+	can_be_true: bool
+	can_be_false: bool
+	ranges: map[TermId]Range = {}
+	orders: map[u64]Orders = {}
+	conds: map[LocalId]table.Cond = {}
+	sums: map[LocalId]table.Sum = {}
+}
+
+/// A counter that is taken to only grow, or only shrink, from a join on. The
+/// steps that wrap have to be proven not to.
+struct Counter {
+	join: i64
+	local: LocalId
+	steps: [..]Site
+}
+
+struct Step {
+	is_up: bool
+	by: i128
+	can_wrap: bool
+}
+
+struct Walk {
+	t: Table
+	/// By block; none for one that is no join or does more than to branch.
+	choices: [..]?Choice = []
+	/// The ways seen so far, by join and the block that the way ends with.
+	ways: [..]Way = []
+	way_of: map[u64]i64 = {}
+	/// By block, how many changes the table had at its end.
+	marks: [..]i64 = []
+	/// Blocks that no way leads to, by what is known.
+	is_dead: [..]bool = []
+	refused: map[u64]bool = {}
+	/// No counter is taken to only grow.
+	is_last: bool
+	counters: [..]Counter = []
+	/// The steps that were not proven to stay in their type.
+	wraps: map[u64]bool = {}
+	/// By variable, the one statement that sets it.
+	set_once: [..]?Site = []
+	found: Found = Found{}
+}
+
+/// Finds the checks of a function that cannot fail.
+pub fn find(p: Program, body: Body, kernel: ?hir.Kernel, pointer: u32) -> Found {
+	let g := graph.new(p, body)
+	let mut refused: map[u64]bool = {}
+	for turn in 0..TURNS + 1 {
+		let mut w := new(p, body, kernel, pointer, refused, turn == TURNS)
+		run(w, p, body, g)
+		let mut is_right := true
+		for c in w.counters {
+			for s in c.steps {
+				if site_key(s) in w.wraps {
+					refused[pair(c.join, c.local as i64)] = true
+					is_right = false
+				}
+			}
+		}
+		if is_right {
+			return w.found.clone()
+		}
+	}
+	// The last walk takes no counter, so it is right.
+	Found{}
+}
+
+fn pair(a: i64, b: i64) -> u64 {
+	(a as u64) << 32 | b as u64
+}
+
+fn site_key(s: Site) -> u64 {
+	pair(s.block, s.stmt)
+}
+
+fn new(p: Program, body: Body, kernel: ?hir.Kernel, pointer: u32, refused: map[u64]bool, is_last: bool) -> Walk {
+	let mut w := Walk{t: table.new(p, body, kernel, pointer), refused: refused.clone(), is_last: is_last}
+	let count := len(body.blocks)
+	w.choices.resize(count, none)
+	w.marks.resize(count, 0)
+	w.is_dead.resize(count, false)
+	w.set_once.resize(len(body.locals), none)
+	let mut times: [..]i64 = []
+	times.resize(len(body.locals), 0)
+	for b, x in body.blocks {
+		for i, s in x.stmts {
+			for l in graph.changed_by(p, body, s) {
+				times[l as i64] += 1
+			}
+			match s.kind {
+				Set(l, _) => w.set_once[l as i64] = Site{block: b, stmt: i}
+				_ => {}
+			}
+		}
+		match x.end {
+			Call(c) => if let l := c.result {
+				times[l as i64] += 1
+			}
+			_ => {}
+		}
+	}
+	for i, n in times {
+		if n != 1 {
+			w.set_once[i] = none
+		}
+	}
+	w
+}
+
+enum Visit {
+	Enter(block: i64)
+	Leave(mark: i64)
+}
+
+fn run(w: mut Walk, p: Program, body: Body, g: Graph) {
+	for b, before in g.before {
+		if len(before) > 1 {
+			w.choices[b] = choice_of(w.t, p, body, b)
+		}
+	}
+	let mut left := [..][Visit.Enter(0)]
+	while len(left) > 0 {
+		let b := match left.pop() {
+			Enter(b) => b
+			Leave(mark) => {
+				w.t.undo_to(mark)
+				continue
+			}
+		}
+		left.append(Visit.Leave(len(w.t.undo)))
+		enter(w, p, body, g, b)
+		statements(w, p, body, b)
+		end(w, body, g, b)
+		w.marks[b] = len(w.t.undo)
+		keep_ways(w, body, g, b)
+		let count := len(g.under[b])
+		for i in 0..count {
+			left.append(Visit.Enter(g.under[b][count - 1 - i]))
+		}
+	}
+}
+
+// What a block branches on, or checks, when it does nothing before but copy
+// and turn around `bool`s.
+fn choice_of(t: Table, p: Program, body: Body, b: i64) -> ?Choice {
+	let first, _ := asked(body.blocks[b].end) else { return none }
+	let mut l := first
+	let mut is_not := false
+	let count := len(body.blocks[b].stmts)
+	for i in 0..count {
+		let to, v := match body.blocks[b].stmts[count - 1 - i].kind {
+			// The array that a condition read the length of is dropped.
+			Drop(_) => continue
+			Set(to, v) => (to, v.clone())
+			_ => return none
+		}
+		let mut is_turned := false
+		let from := match v {
+			Use(o) => o
+			Unary(op, o) => {
+				if op != UnaryOp.Not {
+					return none
+				}
+				is_turned = true
+				o
+			}
+			_ => return none
+		}
+		let source := local_of(from) else { return none }
+		if body.locals[to as i64].ty != types.BOOL or not t.is_known[to as i64] {
+			return none
+		}
+		if to == l {
+			l = source
+			is_not = is_not != is_turned
+		}
+	}
+	if t.is_known[l as i64] { Choice{local: l, is_not: is_not} } else { none }
+}
+
+fn local_of(o: Operand) -> ?LocalId {
+	match o {
+		Local(l, _) => l
+		Const(_) => none
+	}
+}
+
+// The variable that decides where a block goes on, and the block for true; a
+// check goes on when it is false.
+fn asked(e: mir.End) -> ?(LocalId, ?i64) {
+	match e {
+		Branch(cond, then, other) => {
+			if then == other {
+				return none
+			}
+			let l := local_of(cond) else { return none }
+			let to: ?i64 = then as i64
+			(l, to)
+		}
+		PanicIf(cond, _, _, _) => {
+			let l := local_of(cond) else { return none }
+			(l, none)
+		}
+		Known(cond, _, _, _) => {
+			let l := local_of(cond) else { return none }
+			(l, none)
+		}
+		_ => none
+	}
+}
+
+// --- Where a block begins ---
+
+fn enter(w: mut Walk, p: Program, body: Body, g: Graph, b: i64) {
+	let above := g.dominator[b] else { return }
+	w.is_dead[b] = w.is_dead[above]
+	if body.blocks[b].is_landing {
+		w.t.forget_all()
+		return
+	}
+	if len(g.before[b]) == 1 {
+		let from := g.before[b][0]
+		if is_never_taken(w, body, from, b) {
+			w.is_dead[b] = true
+		}
+		from_choice(w, body, g, from, b)
+		take(w, body, from, b)
+	} else if let between := g.ways_to(b) {
+		join(w, p, body, g, b, between)
+	} else {
+		w.t.forget_all()
+	}
+}
+
+// Whether the end of `from` surely does not go to `b`.
+fn is_never_taken(w: mut Walk, body: Body, from: i64, b: i64) -> bool {
+	let l, then := asked(body.blocks[from].end) else { return false }
+	w.t.proves(l, then != b)
+}
+
+// What going from `from` to `b` says.
+fn take(w: mut Walk, body: Body, from: i64, b: i64) {
+	let l, then := asked(body.blocks[from].end) else { return }
+	w.t.assume(l, then == b)
+}
+
+fn join(w: mut Walk, p: Program, body: Body, g: Graph, b: i64, between: []i64) {
+	let mut changed: [..]LocalId = []
+	let mut seen: map[LocalId]bool = {}
+	for x in between {
+		for c in g.changes[x] {
+			if not c.local in seen {
+				seen[c.local] = true
+				changed.append(c.local)
+			}
+		}
+	}
+	let counted := counters(w, p, body, g, b, between, changed)
+	let joined := joined_ranges(w, g, b, changed)
+	for l in changed {
+		w.t.forget(l)
+	}
+	for x in joined {
+		w.t.set_range(x.0, x.1)
+	}
+	for x in counted {
+		w.t.set_range(x.0, x.1)
+	}
+}
+
+// For what the ways to a join change, the range that holds after each of them;
+// none when a way was not seen: the way back of a loop.
+fn joined_ranges(w: Walk, g: Graph, b: i64, changed: []LocalId) -> [..](TermId, Range) {
+	let mut out: [..](TermId, Range) = []
+	let mut taken: [..]i64 = []
+	for x in g.before[b] {
+		let i := w.way_of.get(pair(b, x)) else { return out }
+		if w.ways[i].can_be_true or w.ways[i].can_be_false {
+			taken.append(i)
+		}
+	}
+	if len(taken) == 0 {
+		return out
+	}
+	for l in changed {
+		let mut terms: [..]TermId = []
+		if w.t.is_known[l as i64] {
+			terms.append(l)
+		}
+		if w.t.has_len[l as i64] {
+			terms.append(w.t.length(l))
+		}
+		for t in terms {
+			let mut all := w.ways[taken[0]].ranges.get(t) else w.t.range(t)
+			for i in taken[1..] {
+				all = all.joined(w.ways[i].ranges.get(t) else w.t.range(t))
+			}
+			if all != w.t.always(t) {
+				out.append((t, all))
+			}
+		}
+	}
+	out
+}
+
+// The variables that every assignment on the ways to a join moves one way by a
+// number, as `i += 1` does: they are still at least, or at most, what they
+// were at the dominator, as long as no step wraps. One that would panic
+// instead. That another one does not is proven where it is, perhaps with the
+// help of this, so it is looked at after the walk.
+fn counters(w: mut Walk, p: Program, body: Body, g: Graph, b: i64, between: []i64, changed: []LocalId) -> [..](TermId, Range) {
+	let mut out: [..](TermId, Range) = []
+	if w.is_last {
+		return out
+	}
+	// By variable, whether it moves up; one is taken out when it does not
+	// move so everywhere.
+	let mut moves: map[LocalId]bool = {}
+	let mut is_other: map[LocalId]bool = {}
+	let mut wrapping: map[LocalId][..]Site = {}
+	for x in between {
+		for c in g.changes[x] {
+			let l := c.local
+			if l in is_other {
+				continue
+			}
+			let s := step_at(w, body, x, c) else {
+				is_other[l] = true
+				continue
+			}
+			if moves.get(l, default: s.is_up) != s.is_up {
+				is_other[l] = true
+				continue
+			}
+			moves[l] = s.is_up
+			if s.can_wrap {
+				if let at := c.at {
+					if not l in wrapping {
+						wrapping[l] = []
+					}
+					wrapping[l].append(Site{block: x, stmt: at})
+				}
+			}
+		}
+	}
+	for l in changed {
+		if l in is_other or not w.t.is_known[l as i64] or pair(b, l as i64) in w.refused {
+			continue
+		}
+		let is_up := moves.get(l) else continue
+		let start := w.t.range(l)
+		let full := w.t.always(l)
+		let r := if is_up { Range{lo: start.lo, hi: full.hi} } else { Range{lo: full.lo, hi: start.hi} }
+		if r != full {
+			w.counters.append(Counter{join: b, local: l, steps: if l in wrapping { wrapping[l].clone() } else { [] }})
+			out.append((l, r))
+		}
+	}
+	out
+}
+
+// A change of a variable as a step from its old value: `v + 1` itself, or a
+// variable that was only set to that.
+fn step_at(w: Walk, body: Body, block: i64, c: graph.Change) -> ?Step {
+	let at := c.at else { return none }
+	let v := match body.blocks[block].stmts[at].kind {
+		Set(l, v) => {
+			if l != c.local {
+				return none
+			}
+			v.clone()
+		}
+		_ => return none
+	}
+	if let s := step_of(w.t, body, c.local, v) {
+		return s
+	}
+	let from := match v {
+		Use(o) => local_of(o) else { return none }
+		_ => return none
+	}
+	let one := w.set_once[from as i64] else { return none }
+	match body.blocks[one.block].stmts[one.stmt].kind {
+		Set(_, made) => {
+			let s := step_of(w.t, body, c.local, made) else { return none }
+			if s.can_wrap { none } else { s }
+		}
+		_ => none
+	}
+}
+
+fn step_of(t: Table, body: Body, l: LocalId, v: Value) -> ?Step {
+	let op, left, right, can_wrap := match v {
+		Binary(op, x, y) => (op, x, y, true)
+		Checked(op, x, y, _) => (op, x, y, false)
+		_ => return none
+	}
+	if local_of(left) != l {
+		return none
+	}
+	let by := match right {
+		Const(c) => match body.consts[c as i64] {
+			Int(bits, of) => t.value_of(bits, of) else { return none }
+			_ => return none
+		}
+		Local(_, _) => return none
+	}
+	match op {
+		Add => Step{is_up: by >= 0, by: math.abs(by), can_wrap: can_wrap}
+		Sub => Step{is_up: by <= 0, by: math.abs(by), can_wrap: can_wrap}
+		_ => none
+	}
+}
+
+// --- What a block does ---
+
+fn statements(w: mut Walk, p: Program, body: Body, b: i64) {
+	for i, s in body.blocks[b].stmts {
+		match s.kind {
+			Set(l, v) => {
+				if w.is_dead[b] and is_check(v) or cannot_fail(w, p, body, l, v) {
+					w.found.stmts.append(Site{block: b, stmt: i})
+				}
+				if let step := step_of(w.t, body, l, v) {
+					if step.can_wrap and not stays(w, l, step) {
+						w.wraps[pair(b, i)] = true
+					}
+				}
+				let old := w.t.range(l)
+				// What moves from one variable to another is known of the new
+				// one before it is forgotten of the old one.
+				let from := match v {
+					Move(o) => local_of(o)
+					_ => none
+				}
+				for x in graph.changed_by(p, body, s) {
+					if x == l or from != x {
+						w.t.forget(x)
+					}
+				}
+				learn.set(w.t, p, body, l, v, old)
+				if let x := from {
+					if x != l {
+						w.t.forget(x)
+					}
+				}
+			}
+			_ => {
+				for x in graph.changed_by(p, body, s) {
+					w.t.forget(x)
+				}
+			}
+		}
+	}
+}
+
+/// Whether a value panics when something is not as it should.
+pub fn is_check(v: Value) -> bool {
+	match v {
+		Checked(_, _, _, _) => true
+		InBounds(_, _, is_checked) => is_checked
+		Slice(_, _, _, is_checked) => is_checked
+		Byte(_, _, is_checked) => is_checked
+		_ => false
+	}
+}
+
+fn cannot_fail(w: mut Walk, p: Program, body: Body, l: LocalId, v: Value) -> bool {
+	if not is_check(v) {
+		return false
+	}
+	match v {
+		Checked(op, x, y, _) => match p.types.get(body.locals[l as i64].ty) {
+			Int(of) => if let full := w.t.of_int(of) { learn.fits(w.t, body, op, x, y, full) } else { false }
+			_ => false
+		}
+		InBounds(index, n, _) => {
+			let i := w.t.term(body, index) else { return false }
+			let end := w.t.term(body, n) else { return false }
+			w.t.is_within(i, end)
+		}
+		Slice(of, start, end, _) => {
+			let n := w.t.length_at(p, body, of)
+			learn.is_part(w.t, body, start, end, n)
+		}
+		Byte(of, index, _) => {
+			let i := w.t.term(body, index) else { return false }
+			let end := w.t.length_of(body, of) else { return false }
+			w.t.is_within(i, end)
+		}
+		_ => false
+	}
+}
+
+// Whether a step of a counter stays in its type here.
+fn stays(w: mut Walk, l: LocalId, s: Step) -> bool {
+	if not w.t.is_known[l as i64] {
+		return false
+	}
+	let full := w.t.always(l)
+	let end := w.t.number(if s.is_up { full.hi - s.by + 1 } else { full.lo + s.by - 1 })
+	w.t.orders_between(l, end) == (if s.is_up { LESS } else { MORE })
+}
+
+fn end(w: mut Walk, body: Body, g: Graph, b: i64) {
+	match body.blocks[b].end {
+		PanicIf(cond, _, _, _) => if w.is_dead[b] or is_known(w, g, b, cond, false) {
+			w.found.ends.append(b)
+		}
+		Branch(cond, _, _) => if (is_guard(body, b) or is_contract(body, b)) and (w.is_dead[b] or is_known(w, g, b, cond, true)) {
+			w.found.branches.append(b)
+		}
+		Call(c) => if let l := c.result {
+			w.t.forget(l)
+		}
+		_ => {}
+	}
+}
+
+fn is_known(w: mut Walk, g: Graph, b: i64, cond: Operand, truth: bool) -> bool {
+	let l := local_of(cond) else { return false }
+	w.t.proves(l, truth) or is_decided(w, g, b, truth)
+}
+
+// Whether a block chooses a copy of a loop: it tests for sums that do not fit,
+// or gathers flags with `|`, and branches. Nothing that is written in Mete does
+// either.
+fn is_guard(body: Body, b: i64) -> bool {
+	for s in body.blocks[b].stmts {
+		match s.kind {
+			Set(l, v) => match v {
+				Overflows(_, _, _) => return true
+				Binary(op, _, _) => if op == BinaryOp.BitOr and body.locals[l as i64].ty == types.BOOL {
+					return true
+				}
+				_ => {}
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+// Whether a block checks the condition of a contract, in a development build:
+// the way for false fails with the values in the condition.
+fn is_contract(body: Body, b: i64) -> bool {
+	let other := match body.blocks[b].end {
+		Branch(_, _, other) => other
+		_ => return false
+	}
+	match body.blocks[other as i64].end {
+		Call(c) => match c.callee {
+			AssertFailed(message, _) => message.starts_with("@")
+			_ => false
+		}
+		_ => false
+	}
+}
+
+// --- Ways to a join ---
+
+// Keeps what is known at the end of `b` for each join that it leads to. A way
+// that is not one back in a loop is seen before its join is entered.
+fn keep_ways(w: mut Walk, body: Body, g: Graph, b: i64) {
+	for to in flow.next_blocks(body.blocks[b].end) {
+		if len(g.before[to]) < 2 {
+			continue
+		}
+		let above := g.dominator[to] else continue
+		let start := w.marks[above]
+		// The `false` side of `a and b` is not taken when `a` is true. Also
+		// where this block is a join itself that its own ways decide.
+		let mut is_taken := not w.is_dead[b] and not is_never_taken(w, body, b, to)
+		if let end := asked(body.blocks[b].end) {
+			if is_taken and end.1 != none and is_decided(w, g, b, end.1 != to) {
+				is_taken = false
+			}
+		}
+		let mark := len(w.t.undo)
+		if let c := w.choices[to] {
+			take(w, body, b, to)
+			let mut way := Way{can_be_true: is_taken and not w.t.proves(c.local, false), can_be_false: is_taken and not w.t.proves(c.local, true)}
+			// What the join sets itself is over at its end.
+			for x in g.changes[to] {
+				w.t.forget(x.local)
+			}
+			since(w.t, start, way, true)
+			keep(w, to, b, way)
+		} else if mark - start <= LONG {
+			take(w, body, b, to)
+			let mut way := Way{can_be_true: is_taken, can_be_false: is_taken}
+			since(w.t, start, way, false)
+			keep(w, to, b, way)
+		}
+		w.t.undo_to(mark)
+	}
+}
+
+fn keep(w: mut Walk, to: i64, from: i64, way: own Way) {
+	w.way_of[pair(to, from)] = len(w.ways)
+	w.ways.append(way)
+}
+
+// What is known now that changed since the change `start`. All that ended
+// since ends at the join too, so it is not looked at but for ranges.
+fn since(t: Table, start: i64, out: mut Way, is_all: bool) {
+	for i in start..len(t.undo) {
+		match t.undo[i] {
+			Range(x, _) => out.ranges[x] = t.range(x)
+			Orders(key, _) => if is_all {
+				if let o := t.orders.get(key) {
+					out.orders[key] = o
+				}
+			}
+			Cond(l, _) => if is_all {
+				if let c := t.conds[l as i64] {
+					out.conds[l] = c
+				}
+			}
+			Sum(l, _) => if is_all {
+				if let s := t.sums[l as i64] {
+					out.sums[l] = s
+				}
+			}
+			// One that is made on several ways is over at the join.
+			Holds(_, _) => {}
+		}
+	}
+}
+
+// Whether each way to a join gives what it branches on the value `truth`.
+fn is_decided(w: Walk, g: Graph, b: i64, truth: bool) -> bool {
+	let c := w.choices[b] else { return false }
+	for x in g.before[b] {
+		let i := w.way_of.get(pair(b, x)) else { return false }
+		if if truth != c.is_not { w.ways[i].can_be_false } else { w.ways[i].can_be_true } {
+			return false
+		}
+	}
+	true
+}
+
+// `b` comes after the join `from`, which branches on something: what all the
+// ways say that can have led to `b`. A way has only what changed on it; of the
+// rest holds what holds here.
+fn from_choice(w: mut Walk, body: Body, g: Graph, from: i64, b: i64) {
+	let c := w.choices[from] else { return }
+	let _, then := asked(body.blocks[from].end) else { return }
+	let truth := (then == b) != c.is_not
+	let mut all: [..]i64 = []
+	for x in g.before[from] {
+		let i := w.way_of.get(pair(from, x)) else { return }
+		if if truth { w.ways[i].can_be_true } else { w.ways[i].can_be_false } {
+			all.append(i)
+		}
+	}
+	if len(all) == 0 {
+		return
+	}
+	let first := w.ways[all[0]].clone()
+	let rest := all[1..].clone()
+	let mut joined: [..](TermId, Range) = []
+	for t, r in first.ranges {
+		let mut whole := r
+		for i in rest {
+			whole = whole.joined(w.ways[i].ranges.get(t) else w.t.range(t))
+		}
+		joined.append((t, whole))
+	}
+	let mut related: [..](u64, Orders) = []
+	for key, o in first.orders {
+		let mut any := o
+		for i in rest {
+			any |= w.ways[i].orders.get(key) else w.t.orders.get(key, default: table.ANY)
+		}
+		related.append((key, any))
+	}
+	for l, x in first.conds {
+		let mut is_same := w.t.conds[l as i64] != x
+		for i in rest {
+			let other: ?table.Cond = if l in w.ways[i].conds { w.ways[i].conds[l] } else { w.t.conds[l as i64] }
+			is_same = is_same and other == x
+		}
+		if is_same {
+			w.t.set_cond(l, x)
+		}
+	}
+	for l, x in first.sums {
+		let mut is_same := w.t.sums[l as i64] != x
+		for i in rest {
+			let other: ?table.Sum = if l in w.ways[i].sums { w.ways[i].sums[l] } else { w.t.sums[l as i64] }
+			is_same = is_same and other == x
+		}
+		if is_same {
+			w.t.set_sum(l, x)
+		}
+	}
+	for x in joined {
+		w.t.set_range(x.0, w.t.range(x.0).and_in(x.1))
+	}
+	for x in related {
+		w.t.relate((x.0 >> 32) as TermId, (x.0 & 0xffffffff) as TermId, x.1)
+	}
+}
