@@ -1,0 +1,1099 @@
+// Writes a program or a DLL of x86-64 Windows.
+//
+// Input: the resolved link (COFF objects, and the DLLs it may import from), its
+// atoms. Output: the bytes of a PE32+ image, or diagnostics.
+//
+// Nothing of a system or of MinGW is read or linked: the entry point is the
+// program's own function, the DLLs' names come from `lib/sys/windows`, from a
+// DLL or from an import library (`dll.mete`, `coff/implib.mete`).
+//
+// The file: a DOS program that says it is not one, the headers, then the
+// sections, each on a page of its own when loaded and a multiple of 512 bytes
+// in the file:
+//
+//     .text     the code, then a thunk (`jmp *slot`) for each function
+//               imported and called by its plain name
+//     .rdata    the import tables (the slots the loader fills first), the
+//               TLS directory, the exports, then constants and the tables
+//               of the landing pads
+//     .eh_frame the call frame information, for Mete's unwinder (its name
+//               is cut to `.eh_fram`, eight letters are all there is room
+//               for, but where a debugger looks for it)
+//     .eh_hdr   where the record of a function is, sorted by address: the
+//               unwinder finds it by this name (eh_hdr.mete)
+//     .data     variables; those that start as zeros take no room in the
+//               file
+//     .tls      what each thread's block starts as
+//     .reloc    the places that hold an address, by page: the loader moves
+//               the image anywhere
+//
+// An address in the tables of a PE file is without the image's base (an RVA);
+// every address in this file is one until it is written.
+//
+// The same input gives the same bytes: the fields for a time are 0.
+//
+// With debug information in the objects (a `--dev` program's) the `.debug_*`
+// sections follow, then a symbol table (`debug.mete`); the loader maps them and
+// nothing of the program reads them.
+//
+// Not here: Windows' own unwind tables (`.pdata`), Microsoft's debug
+// information (a `.pdb`), icons and manifests.
+
+const atoms_lib := @import("../atoms.mete")
+const bounds := @import("../bounds.mete")
+const diag := @import("../diag.mete")
+const dwarf := @import("../dwarf.mete")
+const dylib := @import("../dylib.mete")
+const eh_hdr := @import("../eh_hdr.mete")
+const gather := @import("../gather.mete")
+const icf := @import("../icf.mete")
+const live_lib := @import("../live.mete")
+const object := @import("../object.mete")
+const resolve := @import("../resolve.mete")
+const debug_lib := @import("debug.mete")
+const bytes := @import("../../objfile/bytes.mete")
+const coff := @import("../../objfile/coff.mete")
+const math := @import("std/math")
+const Atoms := atoms_lib.Atoms
+const RelocKind := object.RelocKind
+const SectionKind := object.SectionKind
+
+/// Where a program and a DLL ask to be loaded (what Microsoft's linker
+/// writes too); they rarely are.
+pub const EXE_BASE: u64 = 0x140000000
+pub const DLL_BASE: u64 = 0x180000000
+
+/// How much a thread's stack may grow to: 8 MiB, as on macOS and Linux.
+pub const STACK: u64 = 0x800000
+
+const PAGE: u64 = 0x1000
+const FILE_ALIGN: u64 = 0x200
+
+// The kinds of atoms, in the order they stand in the image.
+const S_TEXT: i64 = 0
+const S_RDATA: i64 = 1
+const S_FRAME: i64 = 2
+const S_DATA: i64 = 3
+const S_BSS: i64 = 4
+const S_TLS: i64 = 5
+const S_TLS_ZERO: i64 = 6
+const KINDS: i64 = 7
+
+// The parts of the headers: the DOS program, `PE\0\0`, the file header,
+// the optional one with its 16 directories.
+const PE_AT: i64 = 0x80
+const FILE_HEADER: i64 = 20
+const OPTIONAL_HEADER: i64 = 240
+const DIRECTORIES: i64 = 16
+const DIR_EXPORT: i64 = 0
+const DIR_IMPORT: i64 = 1
+const DIR_RELOC: i64 = 5
+const DIR_TLS: i64 = 9
+const DIR_SLOTS: i64 = 12
+
+// What a DOS machine runs: it prints the text and ends with 1.
+const DOS_CODE: [14]u8 = [0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21]
+const DOS_TEXT := "This program cannot be run in DOS mode.\r\r\n$"
+
+// `jmp *slot(%rip)` and two `int3`: the thunk of an import.
+const THUNK_SIZE: u64 = 8
+
+// A base relocation of 8 bytes (`IMAGE_REL_BASED_DIR64`), and the filler.
+const DIR64: u32 = 10
+
+/// What a link may ask for.
+pub struct Options {
+	/// The function the system calls first; a DLL may have none.
+	pub entry: str = "mainCRTStartup"
+	/// A DLL, by the name it has in its export table.
+	pub dll: ?str = none
+	/// A program with windows: no console is made for it.
+	pub windows: bool = false
+	/// How much a thread's stack may grow to.
+	pub stack: u64 = STACK
+	pub base: ?u64 = none
+	/// Names to export, besides those the objects ask for.
+	pub exports: [..]str = []
+	/// How many of the link's objects were given, not taken from an
+	/// archive: a DLL that asks for no exports has all their names.
+	pub given: i64 = 0
+	/// Identical functions are kept once.
+	pub icf: bool = false
+	pub threads: i64 = 1
+}
+
+// What a relocation points at, before addresses exist.
+enum Target {
+	Place(atom: i64, delta: i64)
+	// An import: its entry in the link.
+	Import(entry: i64)
+	Absolute(value: u64)
+	Missing
+}
+
+// One imported name: which DLL of `Link.dlls`, and what it is asked by.
+struct Slot {
+	dll: i64
+	name: str
+	ordinal: ?u16
+	// Where the loader writes the address (set by `layout`).
+	rva: u64 = 0
+}
+
+// One section of the image.
+struct Part {
+	name: str
+	flags: u32
+	rva: u64
+	// Its bytes when loaded, and those of them in the file.
+	size: u64
+	raw: u64
+	offset: u64 = 0
+}
+
+// The state of one link.
+struct Link {
+	base: u64
+	// By atom: its kind (-1: not in the image) and its address.
+	out_of: [..]i64 = []
+	addr: [..]u64 = []
+	members: [..][..]i64 = []
+	// Where each kind's atoms start and how long they are.
+	start: [..]u64 = []
+	size: [..]u64 = []
+	// The DLLs imported from, in the order first used, and by their names
+	// in small letters.
+	dlls: [..]str = []
+	dll_of: map[str]i64 = {}
+	// The slots, by entry of the link and by (DLL, name): `X` and
+	// `__imp_X` have one.
+	slots: [..]Slot = []
+	slot_of: map[i64]i64 = {}
+	slot_named: map[(i64, str)]i64 = {}
+	// The slots that have a thunk, and each one's thunk.
+	thunks: [..]i64 = []
+	thunk_of: map[i64]i64 = {}
+	thunk_at: u64 = 0
+	// The unwinder's table, a section of its own (0: none).
+	eh_hdr_at: u64 = 0
+	// The tables of `.rdata`: where, and their bytes.
+	imports: Tables
+	tls_at: u64 = 0
+	tls_align: u32 = 0
+	exports: [..]Export = []
+	export_at: u64 = 0
+	export_size: u64 = 0
+	parts: [..]Part = []
+	// The places that hold an address.
+	moved: [..]u64 = []
+	// Where the symbol table is in the file, how many there are (0, 0:
+	// none).
+	symbols_at: u32 = 0
+	symbols: u32 = 0
+}
+
+// The import tables as written, and where their parts are.
+struct Tables {
+	bytes: [..]u8 = []
+	slots_size: u64 = 0
+	directory: u64 = 0
+	directory_size: u64 = 0
+}
+
+// One exported name and the atom it is.
+struct Export {
+	name: str
+	atom: i64
+	delta: i64
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+	(v + a - 1) / a * a
+}
+
+// The kind of atoms an object section's are; -1: not linked.
+fn out_kind(k: SectionKind) -> i64 {
+	match k {
+		Code => S_TEXT
+		Const, CString, Literal(_), InitPointers, FiniPointers => S_RDATA
+		EhFrame => S_FRAME
+		Data => S_DATA
+		ZeroFill => S_BSS
+		TlsData => S_TLS
+		TlsZeroFill => S_TLS_ZERO
+		_ => -1
+	}
+}
+
+// What entry `e` of the link is.
+fn entry_target(r: resolve.Resolved, a: Atoms, e: i64) -> Target {
+	match r.entries[e].def {
+		InObject(o, s) => {
+			if r.objects[o].symbols[s].kind == object.SymbolKind.Absolute {
+				return Target.Absolute(r.objects[o].symbols[s].value)
+			}
+			let atom, delta := a.of_symbol(r.objects[..], o, s) else return Target.Missing
+			Target.Place(atom, delta)
+		}
+		Common(_, _) => {
+			let atom := a.of_common(e) else return Target.Missing
+			Target.Place(atom, 0)
+		}
+		Import(_, _) => Target.Import(e)
+		// A weak reference nothing defines is 0.
+		Undefined => if r.entries[e].weak_ref { Target.Absolute(0) } else { Target.Missing }
+	}
+}
+
+// What relocation `rl` of object `o` points at.
+fn reloc_target(r: resolve.Resolved, a: Atoms, o: i64, rl: object.Reloc) -> Target {
+	let sym := r.objects[o].symbols[rl.target]
+	if sym.binding == object.Binding.Local {
+		if sym.kind == object.SymbolKind.Absolute {
+			return Target.Absolute(sym.value)
+		}
+		let atom, delta := a.of_symbol(r.objects[..], o, rl.target) else return Target.Missing
+		return Target.Place(atom, delta)
+	}
+	entry_target(r, a, r.entry_of_symbol(o, rl.target) else return Target.Missing)
+}
+
+/// The image of the link, or `none` with diagnostics. `libraries`: the
+/// DLLs the link resolved against, in its order.
+pub fn link(r: resolve.Resolved, a: mut Atoms, libraries: []dylib.Dylib, options: Options, ds: mut diag.Diags) -> ?[..]u8 {
+	let is_dll := options.dll != none
+	let mut l := Link{base: options.base else if is_dll { DLL_BASE } else { EXE_BASE }, imports: Tables{}}
+	for o in r.objects {
+		if not o.coff {
+			ds.fail(o.path, "not an object of Windows, in a program that is")
+			return none
+		}
+	}
+	let entry := match r.find(options.entry) {
+		some(e) => match e.def {
+			InObject(o, s) => a.of_symbol(r.objects[..], o, s)
+			_ => none
+		}
+		none => none
+	}
+	if entry == none and not is_dll {
+		ds.fail("", "no entry point: `{options.entry}` is not defined")
+		return none
+	}
+	let names := export_names(r, options)
+	l.exports = find_exports(r, a, names[..], ds)
+	if not ds.ok() {
+		return none
+	}
+	let mut roots: [..]i64
+	for e in l.exports {
+		roots.append(e.atom)
+	}
+	let mut keep := live_lib.mark(r, a, options.entry, roots: roots[..])
+	if options.icf {
+		// What is asked for from outside keeps an address of its own.
+		let mut protect := names.clone()
+		protect.append(options.entry)
+		let _ := icf.fold(r, a, keep, protect[..], threads: options.threads)
+	}
+	if not place_atoms(l, r, a, keep[..], ds) or not scan(l, r, a, libraries, ds) {
+		return none
+	}
+	layout(l, r, a, options)
+	let mut out: [..]u8
+	let last := l.parts[len(l.parts) - 1]
+	out.resize((last.offset + last.raw) as i64, 0)
+	fill_code(l, out)
+	relocate(l, r, a, out, ds)
+	if not ds.ok() {
+		return none
+	}
+	write_thunks(l, out)
+	copy(l, out, l.start[S_RDATA], l.imports.bytes[..])
+	write_tls(l, r, a, out)
+	if l.size[S_FRAME] > 0 {
+		let from := file_at(l, l.start[S_FRAME])
+		// (With the image's base: a C object's records may hold addresses,
+		// khan's hold distances.)
+		copy(l, out, l.eh_hdr_at, eh_hdr.table(out[from..from + l.size[S_FRAME] as i64], l.base + l.start[S_FRAME], l.base + l.eh_hdr_at)[..])
+	}
+	if len(l.exports) > 0 {
+		copy(l, out, l.export_at, export_table(l, a, options)[..])
+	}
+	// The last section, now that every place that moves is known.
+	let table := reloc_table(l.moved)
+	if len(table) > 0 {
+		let end := l.parts[len(l.parts) - 1]
+		let offset := align_up(end.offset + end.raw, FILE_ALIGN)
+		l.parts.append(Part{name: ".reloc", flags: READ | coff.SCN_MEM_DISCARDABLE, rva: align_up(end.rva + end.size, PAGE), size: len(table) as u64, raw: len(table) as u64, offset: offset})
+		out.resize(offset as i64, 0)
+		out.append_all(table[..])
+	}
+	bytes.pad_to(out, FILE_ALIGN as i64)
+	let debug := dwarf.collect(r, fn(o: i64, rl: object.Reloc) -> ?u64 {
+		let t := reloc_target(r, a, o, rl)
+		match t {
+			Place(atom, _) => if l.out_of[a.canonical(atom)] < 0 { none } else { l.base + address(l, r, a, t) + rl.addend as u64 }
+			_ => none
+		}
+	})
+	if len(debug) > 0 {
+		add_debug(l, r, a, debug[..], out)
+	}
+	let start: u64 = if let at := entry { l.addr[a.canonical(at.0)] + at.1 as u64 } else { 0 }
+	let head := headers(l, options, start)
+	out[0..len(head)].copy_from(head[..])
+	out
+}
+
+// Adds the debug sections, the names of the program and the long names of
+// the sections to the image `out`, which ends at a multiple of 512.
+fn add_debug(l: mut Link, r: resolve.Resolved, a: Atoms, debug: []dwarf.Section, out: mut [..]u8) {
+	for d in debug {
+		let end := l.parts[len(l.parts) - 1]
+		let size := len(d.bytes) as u64
+		if size == 0 {
+			continue
+		}
+		l.parts.append(Part{name: d.name, flags: READ | coff.SCN_MEM_DISCARDABLE, rva: align_up(end.rva + end.size, PAGE), size: size, raw: size, offset: len(out) as u64})
+		out.append_all(d.bytes[..])
+		bytes.pad_to(out, FILE_ALIGN as i64)
+	}
+	let mut t := debug_lib.new()
+	for n in names(l, r, a) {
+		t.add(n)
+	}
+	for k in 0..len(l.parts) {
+		let name := t.section_name(l.parts[k].name)
+		l.parts[k].name = name
+	}
+	l.symbols_at = len(out) as u32
+	l.symbols = t.count
+	out.append_all(t.finish()[..])
+}
+
+// The names the objects define that are in the image, by address.
+fn names(l: Link, r: resolve.Resolved, a: Atoms) -> [..]debug_lib.Name {
+	let mut out: [..]debug_lib.Name
+	for o in 0..len(r.objects) {
+		for i, sym in r.objects[o].symbols {
+			if sym.kind != object.SymbolKind.Defined or sym.name == "" {
+				continue
+			}
+			let atom, delta := a.of_symbol(r.objects[..], o, i) else continue
+			// (One merged away has its place in the copy kept.)
+			let k := a.canonical(atom)
+			if l.out_of[k] < 0 {
+				continue
+			}
+			let rva := l.addr[k] + delta as u64
+			for n, p in l.parts {
+				if rva >= p.rva and rva < p.rva + p.size {
+					out.append(debug_lib.Name{name: sym.name, section: n + 1, at: rva - p.rva, code: l.out_of[k] == S_TEXT})
+				}
+			}
+		}
+	}
+	out.sort_by(fn(x: debug_lib.Name, y: debug_lib.Name) -> Order { (x.section, x.at).cmp((y.section, y.at)) })
+	out
+}
+
+// How many sections of debug information the image may have: the names of
+// the objects'.
+fn debug_count(r: resolve.Resolved) -> i64 {
+	let mut seen: map[str]bool = {}
+	for o in r.objects {
+		for s in o.sections {
+			if s.kind == SectionKind.Debug {
+				seen[s.name] = true
+			}
+		}
+	}
+	len(seen)
+}
+
+const READ: u32 = coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_MEM_READ
+const WRITE: u32 = READ | coff.SCN_MEM_WRITE
+const CODE: u32 = coff.SCN_CNT_CODE | coff.SCN_MEM_EXECUTE | coff.SCN_MEM_READ
+
+// --- Exports -------------------------------------------------------------
+
+// The names the image exports, sorted: what the objects and the options
+// ask for; for a DLL that asks for nothing every name its given objects
+// define for others, but the compiler's own (`mete.f`, a slot, a weak
+// name's default).
+fn export_names(r: resolve.Resolved, options: Options) -> [..]str {
+	let mut out := options.exports.clone()
+	for o in r.objects {
+		out.append_all(o.exports[..])
+	}
+	if len(out) == 0 and options.dll != none {
+		for e in r.entries {
+			let ours := match e.def {
+				InObject(o, _) => o < options.given
+				Common(o, _) => o < options.given
+				_ => false
+			}
+			if ours and not e.private and e.name != options.entry and not e.name.starts_with("mete.") and not e.name.starts_with(".") {
+				out.append(e.name)
+			}
+		}
+	}
+	// The loader looks a name up by halving: they are in the bytes' order.
+	out.sort()
+	let mut once: [..]str
+	for name in out {
+		if len(once) == 0 or once[len(once) - 1] != name {
+			once.append(name)
+		}
+	}
+	once
+}
+
+fn find_exports(r: resolve.Resolved, a: Atoms, names: []str, ds: mut diag.Diags) -> [..]Export {
+	let mut out: [..]Export
+	for name in names {
+		let target := if let e := r.index.get(name) { entry_target(r, a, e) } else { Target.Missing }
+		match target {
+			Place(atom, delta) => out.append(Export{name: name, atom: atom, delta: delta})
+			_ => ds.fail("", "`{name}` is to be exported and is not defined")
+		}
+	}
+	out
+}
+
+// The export table: its directory, the addresses, the names' addresses
+// and numbers, the names. Its size does not depend on the addresses.
+fn export_table(l: Link, a: Atoms, options: Options) -> [..]u8 {
+	let n := len(l.exports) as u64
+	let at := l.export_at
+	let addresses := at + 40
+	let pointers := addresses + 4 * n
+	let numbers := pointers + 4 * n
+	let strings := numbers + 2 * n
+	let mut text: [..]u8
+	text.append_all((options.dll else "program.exe").bytes())
+	text.append(0)
+	let mut b: [..]u8
+	// No flags, no time, no version; numbers from 1.
+	for v in [0 as u64, 0, 0, strings, 1, n, n, addresses, pointers, numbers] {
+		bytes.push32(b, v as u32)
+	}
+	for e in l.exports {
+		bytes.push32(b, (l.addr[a.canonical(e.atom)] + e.delta as u64) as u32)
+	}
+	for e in l.exports {
+		bytes.push32(b, (strings + len(text) as u64) as u32)
+		text.append_all(e.name.bytes())
+		text.append(0)
+	}
+	for k in 0..n {
+		bytes.push16(b, k as u32)
+	}
+	b.append_all(text[..])
+	b
+}
+
+// --- What the program needs ----------------------------------------------
+
+// Every kept atom gets its kind.
+fn place_atoms(l: mut Link, r: resolve.Resolved, a: Atoms, keep: []bool, ds: mut diag.Diags) -> bool {
+	let before := len(ds.items)
+	let mut lists: [..](str, i64)
+	for _ in 0..KINDS {
+		l.members.append([])
+		l.start.append(0)
+		l.size.append(0)
+	}
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		l.addr.append(0)
+		if atom.same_as >= 0 or not keep[k] {
+			l.out_of.append(-1)
+			continue
+		}
+		let kind := if atom.common { SectionKind.ZeroFill } else { r.objects[atom.object].sections[atom.section].kind }
+		let s := out_kind(kind)
+		if kind == SectionKind.InitPointers or kind == SectionKind.FiniPointers {
+			let sec := list_place(r.objects[atom.object].sections[atom.section].name)
+			// (`.CRT$XL`: what the loader calls for each thread; `.CRT$XI`:
+			// Microsoft's C library's own.)
+			if not (sec.starts_with(".CRT$XC") or sec.starts_with(".CRT$XT")) {
+				ds.fail(r.objects[atom.object].path, "functions the system's start calls (section `{sec}`): not linked yet for Windows")
+			}
+			lists.append((sec, k))
+			l.out_of.append(s)
+			continue
+		}
+		l.out_of.append(s)
+		if s >= 0 {
+			l.members[s].append(k)
+		}
+		if (s == S_TLS or s == S_TLS_ZERO) and atom.align > l.tls_align {
+			l.tls_align = atom.align
+		}
+	}
+	// The lists of functions, each between its two bounds (bounds.mete).
+	lists.sort()
+	for part in lists {
+		l.members[S_RDATA].append(part.1)
+	}
+	len(ds.items) == before
+}
+
+// Where section `name` of functions to run before `main` or after it is
+// among them, by its text: Microsoft's names are in order as they are
+// (`.CRT$XCU`), GCC's become such ones: the number of `.ctors.65335` is
+// what its priority (200) is from 65535.
+fn list_place(name: str) -> str {
+	let list, given := if let n := name.strip_prefix(".ctors") { ("XC", n) } else if let n := name.strip_prefix(".dtors") { ("XT", n) } else { return name }
+	if let n := given.replace(".", "").parse_int() {
+		return ".CRT${list}T{65535 - n:05}"
+	}
+	".CRT${list}U"
+}
+
+// What the relocations of kept atoms need: imports and their thunks; and
+// what cannot be linked, reported.
+fn scan(l: mut Link, r: resolve.Resolved, a: Atoms, libraries: []dylib.Dylib, ds: mut diag.Diags) -> bool {
+	let before := len(ds.items)
+	for k in 0..len(a.atoms) {
+		if l.out_of[k] < 0 or a.atoms[k].common {
+			continue
+		}
+		let atom := a.atoms[k]
+		let o := atom.object
+		let path := r.objects[o].path
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			let name := reloc_name(r, o, rl)
+			let t := reloc_target(r, a, o, rl)
+			match t {
+				Missing => {
+					ds.fail(path, "`{name}` is not defined")
+					continue
+				}
+				Import(e) => want_import(l, r, e, libraries, path, ds)
+				_ => {}
+			}
+			match rl.kind {
+				Unsigned => if rl.length != 3 {
+					ds.fail(path, "a 32-bit absolute address of `{name}`: a program that loads anywhere has none")
+				}
+				Signed(_) => match t {
+					Absolute(_) => ds.fail(path, "`{name}` is a number, or a weak name nothing defines, and is used as a place near the code")
+					_ => {}
+				}
+				Branch32, ImageRel32 => {}
+				SecRel32 => {
+					let is_tls := match t {
+						Place(x, _) => l.out_of[x] == S_TLS or l.out_of[x] == S_TLS_ZERO
+						_ => false
+					}
+					if not is_tls {
+						ds.fail(path, "`{name}` is used as a thread-local variable and is not one of the program's")
+					}
+				}
+				Unknown(raw) => ds.fail(path, "the relocation type {raw} (of `{name}`): not linked yet")
+				_ => ds.fail(path, "a relocation kind this linker does not write for Windows")
+			}
+		}
+	}
+	len(ds.items) == before
+}
+
+// What a relocation points at, for a message.
+fn reloc_name(r: resolve.Resolved, o: i64, rl: object.Reloc) -> str {
+	let name := r.objects[o].symbols[rl.target].name
+	if name == "" { "a section" } else { name }
+}
+
+// The slot of the import entry `e` of the link is, and its thunk when the
+// code uses the function's plain name.
+fn want_import(l: mut Link, r: resolve.Resolved, e: i64, libraries: []dylib.Dylib, path: str, ds: mut diag.Diags) {
+	let library, flags := match r.entries[e].def {
+		Import(k, f) => (k, f)
+		_ => return
+	}
+	let name := resolve.import_name(r, r.entries[e].name)
+	let plain := name == r.entries[e].name
+	if plain and flags & dylib.DATA != 0 {
+		ds.fail(path, "`{name}` of {libraries[library].install_name} is data: C declares it `__declspec(dllimport)`")
+		return
+	}
+	let k := l.slot_of.get(e) else {
+		// One table a DLL, whatever the case of its letters.
+		let dll := libraries[library].install_name
+		let d := l.dll_of.get(dll.lower()) else {
+			l.dll_of[dll.lower()] = len(l.dlls)
+			l.dlls.append(dll)
+			len(l.dlls) - 1
+		}
+		let asked := libraries[library].export_names.get(name) else name
+		let k := l.slot_named.get((d, name)) else {
+			l.slot_named[(d, name)] = len(l.slots)
+			l.slots.append(Slot{dll: d, name: asked, ordinal: libraries[library].ordinals.get(name)})
+			len(l.slots) - 1
+		}
+		l.slot_of[e] = k
+		k
+	}
+	if plain and not k in l.thunk_of {
+		l.thunk_of[k] = len(l.thunks)
+		l.thunks.append(k)
+	}
+}
+
+// --- The layout ----------------------------------------------------------
+
+// Every address: the sections one after another from the second page, as
+// Windows wants them, with no page between two.
+fn layout(l: mut Link, r: resolve.Resolved, a: Atoms, options: Options) {
+	let mut at := PAGE
+	at = place_kind(l, a, S_TEXT, at)
+	l.thunk_at = align_up(at, THUNK_SIZE)
+	at = l.thunk_at + THUNK_SIZE * len(l.thunks) as u64
+	add_part(l, ".text", CODE, l.start[S_TEXT], at, at)
+	// The place that stands for the image's start.
+	if let k := gather.image_atom(r, a) {
+		l.addr[k] = 0
+	}
+
+	at = align_up(at, PAGE)
+	let rdata := at
+	l.imports = import_tables(l, at)
+	at = align_up(at + len(l.imports.bytes) as u64, 16)
+	let block := len(l.members[S_TLS]) + len(l.members[S_TLS_ZERO]) > 0
+	if block and tls_index(l, r, a) != none {
+		l.tls_at = at
+		at += TLS_DIRECTORY
+	}
+	if len(l.exports) > 0 {
+		l.export_at = at
+		l.export_size = len(export_table(l, a, options)) as u64
+		at += l.export_size
+	}
+	at = place_kind(l, a, S_RDATA, at)
+	l.start[S_RDATA] = rdata
+	add_part(l, ".rdata", READ, rdata, at, at)
+
+	at = align_up(at, PAGE)
+	at = place_kind(l, a, S_FRAME, at)
+	if l.size[S_FRAME] > 0 {
+		// A length of 0 ends the records.
+		at += 4
+	}
+	add_part(l, ".eh_frame", READ, l.start[S_FRAME], at, at)
+	if l.size[S_FRAME] > 0 {
+		at = align_up(at, PAGE)
+		l.eh_hdr_at = at
+		at += eh_hdr.size(len(l.members[S_FRAME]))
+		add_part(l, ".eh_hdr", READ, l.eh_hdr_at, at, at)
+	}
+
+	at = align_up(at, PAGE)
+	let data := at
+	at = place_kind(l, a, S_DATA, at)
+	let filled := at
+	at = place_kind(l, a, S_BSS, at)
+	add_part(l, ".data", WRITE, data, filled, at)
+
+	at = align_up(at, PAGE)
+	let tls := at
+	at = place_kind(l, a, S_TLS, at)
+	let tls_filled := at
+	at = place_kind(l, a, S_TLS_ZERO, at)
+	add_part(l, ".tls", WRITE, tls, tls_filled, at)
+
+	// Where each is in the file, after the headers. (`.reloc` and the debug
+	// information come after them.)
+	let mut offset := align_up((PE_AT + 4 + FILE_HEADER + OPTIONAL_HEADER + coff.SECTION * (len(l.parts) + 1 + debug_count(r))) as u64, FILE_ALIGN)
+	for k in 0..len(l.parts) {
+		l.parts[k].offset = offset
+		offset = align_up(offset + l.parts[k].raw, FILE_ALIGN)
+	}
+}
+
+// The section `name` from `rva`, its bytes in the file up to `filled` and
+// in memory up to `end`; nothing when it is empty.
+fn add_part(l: mut Link, name: str, flags: u32, rva: u64, filled: u64, end: u64) {
+	if end > rva {
+		l.parts.append(Part{name: name, flags: flags, rva: rva, size: end - rva, raw: filled - rva})
+	}
+}
+
+// The atoms of kind `s` from `from`, each at its alignment; where they
+// end. The records of `.eh_frame` have no gap between them.
+fn place_kind(l: mut Link, a: Atoms, s: i64, from: u64) -> u64 {
+	let mut at := from
+	l.start[s] = from
+	for k in l.members[s] {
+		if s != S_FRAME {
+			at = align_up(at, 1 as u64 << a.atoms[k].align as u64)
+		}
+		l.addr[k] = at
+		at += a.atoms[k].size as u64
+	}
+	l.size[s] = at - from
+	at
+}
+
+// The import tables at `rva`: the slots (the loader's to fill, a 0 after
+// each DLL's), the directory (20 bytes a DLL, zeros after them), the same
+// slots again for the loader to read, the names. Each slot starts as the
+// address of its name, or its number with the top bit set. Gives the
+// slots their places.
+fn import_tables(l: mut Link, rva: u64) -> Tables {
+	if len(l.slots) == 0 {
+		return Tables{}
+	}
+	// By DLL, in the order of first use.
+	let mut lists: [..][..]i64
+	for _ in l.dlls {
+		lists.append([])
+	}
+	for k, s in l.slots {
+		lists[s.dll].append(k)
+	}
+	let size := 8 * (len(l.slots) + len(l.dlls)) as u64
+	let directory_size := 20 * (len(l.dlls) + 1) as u64
+	let directory := rva + size
+	let lookup := align_up(directory + directory_size, 8)
+	let strings := lookup + size
+	let mut table: [..]u8
+	let mut dirs: [..]u8
+	let mut text: [..]u8
+	for d, list in lists {
+		let at := len(table) as u64
+		for k in list {
+			l.slots[k].rva = rva + len(table) as u64
+			if let n := l.slots[k].ordinal {
+				bytes.push64(table, 1 << 63 | n as u64)
+				continue
+			}
+			bytes.push64(table, strings + len(text) as u64)
+			// A guess of the name's number, 0; then the name, ended at an
+			// even place.
+			bytes.push16(text, 0)
+			text.append_all(l.slots[k].name.bytes())
+			text.append(0)
+			bytes.pad_to(text, 2)
+		}
+		bytes.push64(table, 0)
+		for v in [lookup + at, 0, 0, strings + len(text) as u64, rva + at] {
+			bytes.push32(dirs, v as u32)
+		}
+		text.append_all(l.dlls[d].bytes())
+		text.append(0)
+		bytes.pad_to(text, 2)
+	}
+	let mut b := table.clone()
+	b.append_all(dirs[..])
+	b.resize((lookup - rva) as i64, 0)
+	b.append_all(table[..])
+	b.append_all(text[..])
+	Tables{bytes: b, slots_size: size, directory: directory, directory_size: directory_size}
+}
+
+// --- The bytes -----------------------------------------------------------
+
+// The offset in the file of address `rva`.
+fn file_at(l: Link, rva: u64) -> i64 {
+	for p in l.parts {
+		if rva >= p.rva and rva < p.rva + p.size {
+			return (p.offset + rva - p.rva) as i64
+		}
+	}
+	panic("ld: address {rva} is in no section of the image")
+}
+
+fn copy(l: Link, out: mut [..]u8, rva: u64, b: []u8) {
+	if len(b) > 0 {
+		let at := file_at(l, rva)
+		out[at..at + len(b)].copy_from(b)
+	}
+}
+
+// `int3` between the functions.
+fn fill_code(l: Link, out: mut [..]u8) {
+	let text := l.parts[0]
+	if text.name == ".text" {
+		for k in text.offset..text.offset + text.raw {
+			out[k as i64] = 0xCC
+		}
+	}
+}
+
+// Each kept atom's bytes at its place, then its relocations.
+fn relocate(l: mut Link, r: resolve.Resolved, a: Atoms, out: mut [..]u8, ds: mut diag.Diags) {
+	for k in 0..len(a.atoms) {
+		let s := l.out_of[k]
+		let atom := a.atoms[k]
+		if s < 0 or s == S_BSS or s == S_TLS_ZERO or atom.size == 0 {
+			continue
+		}
+		let o := atom.object
+		let src := r.objects[o].bytes(atom.section)
+		let base := file_at(l, l.addr[k])
+		out[base..base + atom.size].copy_from(src[atom.offset..atom.offset + atom.size])
+		// An FDE's CIE pointer: the distance back from that word to its
+		// CIE, which moved with the records dropped between them.
+		if atom.cie >= 0 {
+			bytes.put32(out[..], base + 4, (l.addr[k] + 4 - l.addr[a.canonical(atom.cie)]) as u32)
+		}
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			let within := rl.offset as i64 - atom.offset
+			apply(l, r, a, o, rl, out, base + within, l.addr[k] + within as u64, ds)
+		}
+	}
+}
+
+// One relocation: the field at `at` in the file, at address `place`.
+fn apply(l: mut Link, r: resolve.Resolved, a: Atoms, o: i64, rl: object.Reloc, out: mut [..]u8, at: i64, place: u64, ds: mut diag.Diags) {
+	let t := reloc_target(r, a, o, rl)
+	let to := address(l, r, a, t)
+	let added := rl.addend as u64
+	match rl.kind {
+		Unsigned => match t {
+			Absolute(v) => bytes.put64(out[..], at, math.wrapping_add(v, added))
+			_ => {
+				// The loader adds how far the image moved.
+				l.moved.append(place)
+				bytes.put64(out[..], at, math.wrapping_add(l.base + to, added))
+			}
+		}
+		// A call of a weak name nothing defines is never reached; it goes to
+		// the image's first page, which holds no code.
+		Signed(_), Branch32 => {
+			let dest := match t {
+				Absolute(_) => 0
+				_ => to
+			}
+			let d := math.wrapping_sub(math.wrapping_add(dest, added), place) as i64
+			if d < -0x80000000 or d > 0x7FFFFFFF {
+				ds.fail(r.objects[o].path, "`{reloc_name(r, o, rl)}` is more than 2 GiB from where it is used")
+				return
+			}
+			bytes.put32(out[..], at, (d as u64 & 0xFFFFFFFF) as u32)
+		}
+		ImageRel32 => bytes.put32(out[..], at, (math.wrapping_add(to, added) & 0xFFFFFFFF) as u32)
+		SecRel32 => bytes.put32(out[..], at, (math.wrapping_sub(math.wrapping_add(to, added), l.start[S_TLS]) & 0xFFFFFFFF) as u32)
+		// Reported by `scan`.
+		_ => {}
+	}
+}
+
+// The address of a target. An import's is its thunk, or its slot when the
+// code names that (`__imp_X`).
+fn address(l: Link, r: resolve.Resolved, a: Atoms, t: Target) -> u64 {
+	match t {
+		Place(atom, delta) => l.addr[a.canonical(atom)] + delta as u64
+		Import(e) => {
+			let k := l.slot_of[e]
+			if resolve.import_name(r, r.entries[e].name) != r.entries[e].name {
+				return l.slots[k].rva
+			}
+			l.thunk_at + THUNK_SIZE * l.thunk_of[k] as u64
+		}
+		Absolute(v) => v
+		Missing => 0
+	}
+}
+
+fn write_thunks(l: Link, out: mut [..]u8) {
+	for n, k in l.thunks {
+		let rva := l.thunk_at + THUNK_SIZE * n as u64
+		let at := file_at(l, rva)
+		out[at] = 0xFF
+		out[at + 1] = 0x25
+		// From the end of the instruction.
+		bytes.put32(out[..], at + 2, (math.wrapping_sub(l.slots[k].rva, rva + 6) & 0xFFFFFFFF) as u32)
+	}
+}
+
+const TLS_DIRECTORY: u64 = 40
+
+// Where the loader writes the number of the program's thread-local block,
+// if the program reads it (then it is kept: bounds.mete).
+fn tls_index(l: Link, r: resolve.Resolved, a: Atoms) -> ?i64 {
+	let e := r.index.get(bounds.TLS_INDEX) else return none
+	match entry_target(r, a, e) {
+		Place(atom, _) => if l.out_of[atom] >= 0 { atom } else { none }
+		_ => none
+	}
+}
+
+// The TLS directory: the first and last address of what a thread's block
+// starts as, where its number goes, no functions to call; its alignment.
+// The variables that start as zeros are in the image's memory too, so the
+// loader is asked to add none.
+fn write_tls(l: mut Link, r: resolve.Resolved, a: Atoms, out: mut [..]u8) {
+	if l.tls_at == 0 {
+		return
+	}
+	let index := tls_index(l, r, a) else return
+	let first := l.start[S_TLS]
+	let end := l.start[S_TLS_ZERO] + l.size[S_TLS_ZERO]
+	let mut b: [..]u8
+	for v in [first, end, l.addr[index]] {
+		l.moved.append(l.tls_at + len(b) as u64)
+		bytes.push64(b, l.base + v)
+	}
+	bytes.push64(b, 0)
+	bytes.push32(b, 0)
+	bytes.push32(b, (l.tls_align + 1) << coff.SCN_ALIGN_SHIFT)
+	copy(l, out, l.tls_at, b[..])
+}
+
+// The base relocations of the places `moved`: a block for each page (its
+// address, its size, 2 bytes a place), blocks of a multiple of 4 bytes.
+fn reloc_table(moved: [..]u64) -> [..]u8 {
+	let mut places := moved.clone()
+	places.sort()
+	let mut out: [..]u8
+	let mut k := 0
+	while k < len(places) {
+		let page := places[k] / PAGE * PAGE
+		let head := len(out)
+		bytes.push32(out, page as u32)
+		bytes.push32(out, 0)
+		while k < len(places) and places[k] < page + PAGE {
+			bytes.push16(out, DIR64 << 12 | (places[k] - page) as u32)
+			k += 1
+		}
+		// (Zeros are a relocation that does nothing.)
+		bytes.pad_to(out, 4)
+		bytes.put32(out[..], head + 4, (len(out) - head) as u32)
+	}
+	out
+}
+
+// Everything before the first section.
+fn headers(l: Link, options: Options, start: u64) -> [..]u8 {
+	let mut b: [..]u8
+	// The DOS header: the size of the DOS program, its header's size, its
+	// stack, where its relocations would be; and where `PE` is.
+	b.append_all("MZ".bytes())
+	for v in [0x90 as u32, 3, 0, 4, 0, 0xFFFF, 0, 0xB8, 0, 0, 0, 0x40] {
+		bytes.push16(b, v)
+	}
+	b.resize(0x3C, 0)
+	bytes.push32(b, PE_AT as u32)
+	b.append_all(DOS_CODE[..])
+	b.append_all(DOS_TEXT.bytes())
+	b.resize(PE_AT, 0)
+
+	let is_dll := options.dll != none
+	b.append_all("PE\0\0".bytes())
+	bytes.push16(b, coff.MACHINE_AMD64)
+	bytes.push16(b, len(l.parts) as u32)
+	// No time; the symbols a debugger reads.
+	bytes.push32(b, 0)
+	bytes.push32(b, l.symbols_at)
+	bytes.push32(b, l.symbols)
+	bytes.push16(b, OPTIONAL_HEADER as u32)
+	// It runs, and knows addresses past 2 GiB.
+	bytes.push16(b, 0x22 | (if is_dll { 0x2000 } else { 0 }))
+
+	let sum := fn(flag: u32) -> u32 {
+		let mut n: u64 = 0
+		for p in l.parts {
+			if p.flags & flag != 0 {
+				n += align_up(p.raw, FILE_ALIGN)
+			}
+		}
+		n as u32
+	}
+	let end := l.parts[len(l.parts) - 1]
+	let head_size := l.parts[0].offset
+	bytes.push16(b, 0x20B)
+	// The linker's version: none is said.
+	bytes.push16(b, 0)
+	bytes.push32(b, sum(coff.SCN_CNT_CODE))
+	bytes.push32(b, sum(coff.SCN_CNT_INITIALIZED_DATA))
+	bytes.push32(b, 0)
+	bytes.push32(b, start as u32)
+	bytes.push32(b, l.parts[0].rva as u32)
+	bytes.push64(b, l.base)
+	bytes.push32(b, PAGE as u32)
+	bytes.push32(b, FILE_ALIGN as u32)
+	// The system's version, the image's, the subsystem's: 6.0, the first
+	// with all that is used here.
+	for v in [6 as u32, 0, 0, 0, 6, 0] {
+		bytes.push16(b, v)
+	}
+	bytes.push32(b, 0)
+	bytes.push32(b, align_up(end.rva + end.size, PAGE) as u32)
+	bytes.push32(b, head_size as u32)
+	bytes.push32(b, 0)
+	bytes.push16(b, if options.windows { 2 } else { 3 })
+	// Loads anywhere, in all 64 bits; data is not code; no remote desktop
+	// tricks for old programs.
+	bytes.push16(b, 0x20 | 0x40 | 0x100 | 0x8000)
+	// The stack and the heap: what they may take, what they start with.
+	for v in [options.stack, PAGE, 1 << 20, PAGE] {
+		bytes.push64(b, v)
+	}
+	bytes.push32(b, 0)
+	bytes.push32(b, DIRECTORIES as u32)
+	for d in 0..DIRECTORIES {
+		let at, size := directory(l, d)
+		bytes.push32(b, at as u32)
+		bytes.push32(b, size as u32)
+	}
+	for p in l.parts {
+		let name := p.name.bytes()
+		for k in 0..8 {
+			b.append(if k < len(name) { name[k] } else { 0 })
+		}
+		bytes.push32(b, p.size as u32)
+		bytes.push32(b, p.rva as u32)
+		bytes.push32(b, align_up(p.raw, FILE_ALIGN) as u32)
+		bytes.push32(b, if p.raw > 0 { p.offset as u32 } else { 0 })
+		for _ in 0..3 {
+			bytes.push32(b, 0)
+		}
+		bytes.push32(b, p.flags)
+	}
+	b
+}
+
+// The address and size directory `d` of the optional header names.
+fn directory(l: Link, d: i64) -> (u64, u64) {
+	if d == DIR_EXPORT {
+		return (l.export_at, l.export_size)
+	}
+	if d == DIR_IMPORT {
+		return (l.imports.directory, l.imports.directory_size)
+	}
+	if d == DIR_SLOTS and l.imports.slots_size > 0 {
+		return (l.start[S_RDATA], l.imports.slots_size)
+	}
+	if d == DIR_TLS and l.tls_at > 0 {
+		return (l.tls_at, TLS_DIRECTORY)
+	}
+	if d == DIR_RELOC {
+		for p in l.parts {
+			if p.name == ".reloc" {
+				return (p.rva, p.size)
+			}
+		}
+	}
+	(0, 0)
+}
+
+const dll := @import("dll.mete")
+
+// The image of `objects`, or the diagnostics.
+fn linked(objects: own [..]object.Object, libraries: []dylib.Dylib, options: Options) -> ([..]u8, [..]diag.Diag) {
+	let mut ds := diag.new_diags()
+	let mut archives: [..]resolve.Library
+	let mut o := options.clone()
+	o.given = len(objects)
+	let r := resolve.resolve(objects, archives, libraries, ds)
+	if not ds.ok() {
+		return ([], ds.items)
+	}
+	let mut a := atoms_lib.make(r)
+	let out := link(r, a, libraries, o, ds) else return ([], ds.items)
+	(out, ds.items)
+}

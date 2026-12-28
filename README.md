@@ -4,14 +4,15 @@ A statically typed, compiled programming language: ownership without
 lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
-Version 1.0.0 is in development: the compiler checks a program and writes its
-object file; it does not link one yet.
+Version 1.0.0 is in development: the compiler builds programs for macOS, itself
+among them.
 
 ## Building
 
 A `mete` that is already installed builds the compiler:
 
     mete build --release compiler/main.mete -o build/mete
+    build/mete build --release FILE -o OUT
     build/mete dump tokens FILE
     build/mete dump ast FILE
     build/mete dump manifest FILE
@@ -23,7 +24,6 @@ A `mete` that is already installed builds the compiler:
     build/mete dump lowered FILE
     build/mete dump mir FILE
     build/mete dump khan FILE
-    build/mete dump khan --object OUT.o FILE
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
@@ -43,3 +43,5 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/emit/` | from blocks to the back end's program |
 | `compiler/khan/` | khan, the back end: a program to machine code in an object file |
 | `compiler/objfile/` | the formats of object files |
+| `compiler/ld/` | the linker: object files to a program |
+| `compiler/driver/` | the commands: the stages one after another |

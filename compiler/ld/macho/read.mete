@@ -1,0 +1,562 @@
+// Reads one Mach-O relocatable object (`MH_OBJECT`, 64-bit, arm64 or x86_64)
+// into an `Object`.
+//
+// Input: the bytes of a file (or of an archive member, or of one slice of a fat
+// file). Output: the object's sections with their relocations, its symbols, its
+// compact unwind entries; or diagnostics. Every structure is checked to fit in
+// the bytes before it is read: a truncated or garbled file is a diagnostic,
+// never a panic.
+//
+// The layouts and numbers are those of `<mach-o/loader.h>`, `<mach-o/nlist.h>`,
+// `<mach-o/reloc.h>` and `<mach-o/arm64/reloc.h>` / `<mach-o/x86_64/reloc.h>`.
+
+const diag := @import("../diag.mete")
+const object := @import("../object.mete")
+const bytes := @import("../../objfile/bytes.mete")
+const macho := @import("../../objfile/macho.mete")
+const Arch := object.Arch
+const Object := object.Object
+const Section := object.Section
+const SectionKind := object.SectionKind
+const Symbol := object.Symbol
+const SymbolKind := object.SymbolKind
+const Binding := object.Binding
+const Reloc := object.Reloc
+const RelocKind := object.RelocKind
+
+// The constants of the format, shared with khan (`objfile/`).
+const MH_MAGIC_64 := macho.MH_MAGIC_64
+const FAT_MAGIC_BE := macho.FAT_MAGIC_BE
+const CPU_ARM64 := macho.CPU_ARM64
+const CPU_X86_64 := macho.CPU_X86_64
+const MH_OBJECT := macho.MH_OBJECT
+const MH_SUBSECTIONS_VIA_SYMBOLS := macho.MH_SUBSECTIONS_VIA_SYMBOLS
+const LC_SYMTAB := macho.LC_SYMTAB
+const LC_SEGMENT_64 := macho.LC_SEGMENT_64
+const LC_BUILD_VERSION := macho.LC_BUILD_VERSION
+const HEADER := macho.HEADER
+const SEGMENT := macho.SEGMENT
+const SECTION := macho.SECTION
+const NLIST := macho.NLIST
+const RELOC := macho.RELOC
+const UNWIND_ENTRY := macho.UNWIND_ENTRY
+
+/// Whether `data` starts as a 64-bit Mach-O file.
+pub fn is_macho(data: []u8) -> bool {
+	bytes.fits(data, 0, 4) and bytes.u32_le(data, 0) == MH_MAGIC_64
+}
+
+/// The object in `data` (owned by the result), named `path` in messages;
+/// `none` with diagnostics when it cannot be read.
+pub fn read(path: str, data: own [..]u8, ds: mut diag.Diags) -> ?Object {
+	if not bytes.fits(data[..], 0, HEADER) or bytes.u32_le(data[..], 0) != MH_MAGIC_64 {
+		ds.fail(path, "not a 64-bit Mach-O file")
+		return none
+	}
+	let cpu := bytes.u32_le(data[..], 4)
+	let arch := if cpu == CPU_ARM64 {
+		Arch.Arm64
+	} else if cpu == CPU_X86_64 {
+		Arch.X86_64
+	} else {
+		ds.fail(path, "an object for a machine this linker does not know (cputype {cpu:x})")
+		return none
+	}
+	let filetype := bytes.u32_le(data[..], 12)
+	if filetype != MH_OBJECT {
+		ds.fail(path, "not a relocatable object (Mach-O file type {filetype})")
+		return none
+	}
+	let ncmds := bytes.u32_le(data[..], 16) as i64
+	let sizeofcmds := bytes.u32_le(data[..], 20) as i64
+	let flags := bytes.u32_le(data[..], 24)
+	if not bytes.fits(data[..], HEADER, sizeofcmds) {
+		ds.fail(path, "truncated: the load commands end past the file")
+		return none
+	}
+	let mut sections: [..]Section
+	let mut symbols: [..]Symbol
+	let mut platform: u32 = 0
+	let mut min_os: u32 = 0
+	let mut ok := true
+	let mut at := HEADER
+	for _ in 0..ncmds {
+		if not bytes.fits(data[..], at, 8) {
+			ds.fail(path, "truncated: a load command is cut short")
+			return none
+		}
+		let cmd := bytes.u32_le(data[..], at)
+		let size := bytes.u32_le(data[..], at + 4) as i64
+		if size < 8 or not bytes.fits(data[..], at, size) or at + size > HEADER + sizeofcmds {
+			ds.fail(path, "a load command of a wrong size ({size})")
+			return none
+		}
+		if cmd == LC_SEGMENT_64 {
+			if not read_segment(path, data[..], arch, at, size, sections, ds) {
+				ok = false
+			}
+		} else if cmd == LC_SYMTAB {
+			if not read_symbols(path, data[..], at, size, symbols, ds) {
+				ok = false
+			}
+		} else if cmd == LC_BUILD_VERSION and size >= 16 {
+			platform = bytes.u32_le(data[..], at + 8)
+			min_os = bytes.u32_le(data[..], at + 12)
+		}
+		at += size
+	}
+	if not ok {
+		return none
+	}
+	// A symbol's section and a relocation's target must exist.
+	for s in symbols {
+		if s.section > len(sections) {
+			ds.fail(path, "the symbol `{s.name}` is in section {s.section}, the object has {len(sections)}")
+			ok = false
+		}
+	}
+	for sec in sections {
+		for r in sec.relocs {
+			let limit := if r.by_symbol { len(symbols) } else { len(sections) + 1 }
+			if r.target < 0 or r.target >= limit or r.minus >= len(symbols) {
+				ds.fail(path, "a relocation of `{sec.segment},{sec.name}` at {r.offset} names what the object does not have")
+				ok = false
+			}
+		}
+	}
+	if not ok {
+		return none
+	}
+	// x86_64's `__eh_frame` holds its FDEs' function and LSDA addresses
+	// as distances, with no relocation (as the assembler writes them):
+	// they become relocations here, so the rest of the linker finds an
+	// FDE's function as it does arm64's (`SUBTRACTOR` pairs).
+	if arch == Arch.X86_64 {
+		for k in 0..len(sections) {
+			if sections[k].kind != SectionKind.EhFrame or sections[k].offset == 0 {
+				continue
+			}
+			let sec := sections[k].clone()
+			let more := eh_frame_pointers(sec, data[sec.offset..sec.offset + sec.size as i64], sections[..])
+			sections[k].relocs.append_all(more[..])
+			sections[k].relocs.sort_by(fn(x: Reloc, y: Reloc) -> Order { x.offset.cmp(y.offset) })
+		}
+	}
+	let unwind := read_unwind(data[..], sections[..])
+	Object{path: path, arch: arch, data: data, sections: sections, symbols: symbols, unwind: unwind, subsections: flags & MH_SUBSECTIONS_VIA_SYMBOLS != 0, platform: platform, min_os: min_os}
+}
+
+// The sections of one `LC_SEGMENT_64` (an object has one segment with
+// every section in it), each with its relocations.
+fn read_segment(path: str, data: []u8, arch: Arch, at: i64, size: i64, out: mut [..]Section, ds: mut diag.Diags) -> bool {
+	if size < SEGMENT {
+		ds.fail(path, "a segment command cut short")
+		return false
+	}
+	let nsects := bytes.u32_le(data, at + 64) as i64
+	if SEGMENT + nsects * SECTION > size {
+		ds.fail(path, "a segment command says {nsects} sections, it has room for fewer")
+		return false
+	}
+	let mut ok := true
+	for k in 0..nsects {
+		let s := at + SEGMENT + k * SECTION
+		let name := bytes.fixed_name(data, s, 16)
+		let segment := bytes.fixed_name(data, s + 16, 16)
+		let addr := bytes.u64_le(data, s + 32)
+		let sec_size := bytes.u64_le(data, s + 40)
+		let offset := bytes.u32_le(data, s + 48) as i64
+		let align := bytes.u32_le(data, s + 52)
+		let reloff := bytes.u32_le(data, s + 56) as i64
+		let nreloc := bytes.u32_le(data, s + 60) as i64
+		let flags := bytes.u32_le(data, s + 64)
+		let kind := section_kind(segment, name, flags)
+		let zero := match kind {
+			ZeroFill, TlsZeroFill => true
+			_ => false
+		}
+		if not zero and not bytes.fits(data, offset, sec_size as i64) {
+			ds.fail(path, "the section `{segment},{name}` ends past the file")
+			ok = false
+			continue
+		}
+		if align > 15 {
+			ds.fail(path, "the section `{segment},{name}` has an alignment of 2^{align}")
+			ok = false
+			continue
+		}
+		if not bytes.fits(data, reloff, nreloc * RELOC) {
+			ds.fail(path, "the relocations of `{segment},{name}` end past the file")
+			ok = false
+			continue
+		}
+		let mut relocs: [..]Reloc
+		if not read_relocs(path, data, arch, reloff, nreloc, "{segment},{name}", relocs, ds) {
+			ok = false
+		}
+		// S_ATTR_NO_DEAD_STRIP.
+		out.append(Section{name: name, segment: segment, kind: kind, addr: addr, size: sec_size, offset: if zero { 0 } else { offset }, align: align, relocs: relocs, no_dead_strip: flags & 0x10000000 != 0})
+	}
+	ok
+}
+
+// What a section is, from its type (the low byte of its flags), its
+// attributes and, for the linker's own two, its name.
+fn section_kind(segment: str, name: str, flags: u32) -> SectionKind {
+	if segment == "__LD" and name == "__compact_unwind" {
+		return SectionKind.CompactUnwind
+	}
+	if name == "__eh_frame" {
+		return SectionKind.EhFrame
+	}
+	// S_ATTR_DEBUG.
+	if flags & 0x02000000 != 0 or segment == "__DWARF" {
+		return SectionKind.Debug
+	}
+	let t := flags & 0xFF
+	match t {
+		// S_REGULAR: code when it holds instructions, else by segment.
+		0 => {
+			// S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS.
+			if flags & 0x80000000 != 0 or flags & 0x00000400 != 0 {
+				return SectionKind.Code
+			}
+			if segment == "__TEXT" or name == "__const" { SectionKind.Const } else { SectionKind.Data }
+		}
+		1 => SectionKind.ZeroFill
+		2 => SectionKind.CString
+		3 => SectionKind.Literal(4)
+		4 => SectionKind.Literal(8)
+		9 => SectionKind.InitPointers
+		0xE => SectionKind.Literal(16)
+		0x11 => SectionKind.TlsData
+		0x12 => SectionKind.TlsZeroFill
+		0x13 => SectionKind.TlsVariables
+		_ => SectionKind.Other(t)
+	}
+}
+
+// The pc-relative pointers of `__eh_frame` section `sec` (its bytes
+// `b`), as relocations by section (`DataPcRel`): each FDE's function
+// (pc-begin) and, when its CIE says `L`, its LSDA. A pointer that is not
+// pc-relative, or points outside every section, is left as it is.
+fn eh_frame_pointers(sec: Section, b: []u8, sections: []Section) -> [..]Reloc {
+	let mut out: [..]Reloc
+	// Each CIE's encodings: its `R` (pc-begin) and `L` (LSDA; 0xFF none).
+	let mut cies: map[i64](u8, u8)
+	let mut at := 0
+	while at + 8 <= len(b) {
+		let length := bytes.u32_le(b, at) as i64
+		if length == 0 or length == 0xFFFFFFFF or at + 4 + length > len(b) {
+			break
+		}
+		let id := bytes.u32_le(b, at + 4) as i64
+		let end := at + 4 + length
+		if id == 0 {
+			cies[at] = cie_encodings(b, at + 8, end)
+		} else if let encs := cies.get(at + 4 - id) {
+			let pc, lsda := encs
+			let size := pointer_size(pc)
+			let mut p := at + 8
+			push_pointer(out, sec, b, p, pc, sections)
+			// pc-begin, the range (same size), the augmentation's length.
+			p = past_leb(b, p + 2 * size, end)
+			if lsda != 0xFF and p + pointer_size(lsda) <= end {
+				push_pointer(out, sec, b, p, lsda, sections)
+			}
+		}
+		at = end
+	}
+	out
+}
+
+// The `R` and `L` encodings of the CIE whose version byte is at `at`
+// (`R`: absptr when it names none; `L`: 0xFF when none).
+fn cie_encodings(b: []u8, at: i64, end: i64) -> (u8, u8) {
+	let version := b[at]
+	let mut p := at + 1
+	let aug_start := p
+	while p < end and b[p] != 0 {
+		p += 1
+	}
+	let aug := b[aug_start..p]
+	p += 1
+	// Code alignment (ULEB), data alignment (SLEB), the return register
+	// (a byte in version 1, else ULEB), the augmentation's length.
+	p = past_leb(b, p, end)
+	p = past_leb(b, p, end)
+	p = if version == 1 { p + 1 } else { past_leb(b, p, end) }
+	p = past_leb(b, p, end)
+	let mut pc: u8 = 0
+	let mut lsda: u8 = 0xFF
+	if len(aug) == 0 or aug[0] != 'z' {
+		return (pc, lsda)
+	}
+	for k in 1..len(aug) {
+		if p >= end {
+			break
+		}
+		match aug[k] {
+			'R' => {
+				pc = b[p]
+				p += 1
+			}
+			'L' => {
+				lsda = b[p]
+				p += 1
+			}
+			'P' => {
+				let enc := b[p]
+				p += 1 + pointer_size(enc)
+			}
+			_ => {}
+		}
+	}
+	(pc, lsda)
+}
+
+// The place after the LEB128 number at `p`.
+fn past_leb(b: []u8, p: i64, end: i64) -> i64 {
+	let mut q := p
+	while q < end and b[q] & 0x80 != 0 {
+		q += 1
+	}
+	q + 1
+}
+
+// The bytes of a pointer of DWARF encoding `enc`.
+fn pointer_size(enc: u8) -> i64 {
+	match enc & 0x0F {
+		2, 0xA => 2
+		3, 0xB => 4
+		_ => 8
+	}
+}
+
+// A relocation for the pointer of encoding `enc` at `p` (of 4 or 8
+// bytes), when it is pc-relative and reaches a section.
+fn push_pointer(out: mut [..]Reloc, sec: Section, b: []u8, p: i64, enc: u8, sections: []Section) {
+	let size := pointer_size(enc)
+	if enc & 0x70 != 0x10 or (size != 4 and size != 8) or p + size > len(b) {
+		return
+	}
+	let r := Reloc{offset: p as u32, kind: RelocKind.DataPcRel, pcrel: true, length: if size == 8 { 3 } else { 2 }, by_symbol: false, target: 0}
+	let to := object.by_section_target(sec, b, r)
+	for k, s in sections {
+		if to >= s.addr and to < s.addr + s.size {
+			out.append(Reloc{offset: r.offset, kind: r.kind, pcrel: true, length: r.length, by_symbol: false, target: k + 1})
+			return
+		}
+	}
+}
+
+// The relocations of one section. A `SUBTRACTOR` and the `UNSIGNED`
+// after it are one relocation (`A - B`); arm64's `ADDEND` gives the
+// addend of the relocation after it.
+fn read_relocs(path: str, data: []u8, arch: Arch, reloff: i64, nreloc: i64, section: str, out: mut [..]Reloc, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	// What a pair's first half said, for the entry after it.
+	let mut addend: i64 = 0
+	let mut minus: i64 = -1
+	let mut pending := false
+	for k in 0..nreloc {
+		let at := reloff + k * RELOC
+		let address := bytes.u32_le(data, at)
+		let word := bytes.u32_le(data, at + 4)
+		// r_symbolnum:24, r_pcrel:1, r_length:2, r_extern:1, r_type:4.
+		let number := (word & 0xFFFFFF) as i64
+		let pcrel := word >> 24 & 1 != 0
+		let length := word >> 25 & 3
+		let by_symbol := word >> 27 & 1 != 0
+		let t := word >> 28
+		// A scattered relocation (the top bit of the address): 32-bit
+		// objects only.
+		if address & 0x80000000 != 0 {
+			ds.fail(path, "a scattered relocation in `{section}` (not used on 64-bit targets)")
+			ok = false
+			continue
+		}
+		if arch == Arch.Arm64 and t == 10 {
+			// ARM64_RELOC_ADDEND: the number is the addend, 24 bits signed.
+			addend = if number & 0x800000 != 0 { number - 0x1000000 } else { number }
+			pending = true
+			continue
+		}
+		let subtractor := (arch == Arch.Arm64 and t == 1) or (arch == Arch.X86_64 and t == 5)
+		if subtractor {
+			if not by_symbol {
+				ds.fail(path, "a SUBTRACTOR relocation in `{section}` at {address} that names no symbol")
+				ok = false
+				continue
+			}
+			minus = number
+			pending = true
+			continue
+		}
+		let kind := reloc_kind(arch, t) else {
+			ds.fail(path, "an unknown relocation type {t} in `{section}` at {address}")
+			ok = false
+			pending = false
+			addend = 0
+			minus = -1
+			continue
+		}
+		if minus >= 0 and kind != RelocKind.Unsigned {
+			ds.fail(path, "a SUBTRACTOR relocation in `{section}` at {address} is not followed by an UNSIGNED one")
+			ok = false
+		}
+		// A section's 1-based number, when not by symbol (0: absolute).
+		out.append(Reloc{offset: address, kind: kind, pcrel: pcrel, length: length, by_symbol: by_symbol, target: number, addend: addend, minus: minus})
+		pending = false
+		addend = 0
+		minus = -1
+	}
+	if pending {
+		ds.fail(path, "the last relocation of `{section}` is the first half of a pair")
+		ok = false
+	}
+	// In the order of their offsets (Mach-O lists them from the highest
+	// down): an atom's relocations are then one run of the list.
+	out.sort_by(fn(x: Reloc, y: Reloc) -> Order { x.offset.cmp(y.offset) })
+	ok
+}
+
+// The relocation kind of a Mach-O type number (`ADDEND` and
+// `SUBTRACTOR` are read as pairs above).
+fn reloc_kind(arch: Arch, t: u32) -> ?RelocKind {
+	match arch {
+		Arm64 => match t {
+			0 => RelocKind.Unsigned
+			2 => RelocKind.Branch26
+			3 => RelocKind.Page21
+			4 => RelocKind.PageOff12
+			5 => RelocKind.GotLoadPage21
+			6 => RelocKind.GotLoadPageOff12
+			7 => RelocKind.PointerToGot
+			8 => RelocKind.TlvpLoadPage21
+			9 => RelocKind.TlvpLoadPageOff12
+			_ => none
+		}
+		X86_64 => match t {
+			0 => RelocKind.Unsigned
+			1 => RelocKind.Signed(0)
+			2 => RelocKind.Branch32
+			3 => RelocKind.GotLoad
+			4 => RelocKind.Got
+			6 => RelocKind.Signed(1)
+			7 => RelocKind.Signed(2)
+			8 => RelocKind.Signed(4)
+			9 => RelocKind.Tlv
+			_ => none
+		}
+		Thumb => none
+	}
+}
+
+// The symbols of `LC_SYMTAB`, in the table's order (relocations name
+// them by index). Debugger entries (stabs) are kept as local absolute
+// symbols with an empty name so the indexes stay.
+fn read_symbols(path: str, data: []u8, at: i64, size: i64, out: mut [..]Symbol, ds: mut diag.Diags) -> bool {
+	if size < 24 {
+		ds.fail(path, "a symbol table command cut short")
+		return false
+	}
+	let symoff := bytes.u32_le(data, at + 8) as i64
+	let nsyms := bytes.u32_le(data, at + 12) as i64
+	let stroff := bytes.u32_le(data, at + 16) as i64
+	let strsize := bytes.u32_le(data, at + 20) as i64
+	if not bytes.fits(data, symoff, nsyms * NLIST) {
+		ds.fail(path, "truncated: the symbol table ends past the file")
+		return false
+	}
+	if not bytes.fits(data, stroff, strsize) {
+		ds.fail(path, "truncated: the string table ends past the file")
+		return false
+	}
+	let mut ok := true
+	for k in 0..nsyms {
+		let s := symoff + k * NLIST
+		let strx := bytes.u32_le(data, s) as i64
+		let n_type := data[s + 4]
+		let n_sect := data[s + 5] as i64
+		let n_desc := bytes.u16_le(data, s + 6)
+		let value := bytes.u64_le(data, s + 8)
+		// N_STAB: a debugger's entry.
+		if n_type & 0xE0 != 0 {
+			out.append(Symbol{name: "", kind: SymbolKind.Absolute, binding: Binding.Local})
+			continue
+		}
+		let name := bytes.c_string(data, stroff + strx, stroff + strsize) else {
+			ds.fail(path, "symbol {k} has a name outside the string table")
+			ok = false
+			out.append(Symbol{name: "", kind: SymbolKind.Absolute, binding: Binding.Local})
+			continue
+		}
+		// N_EXT, N_PEXT.
+		let external := n_type & 0x01 != 0
+		let binding := if not external { Binding.Local } else if n_type & 0x10 != 0 { Binding.Private } else { Binding.Global }
+		let mut sym := Symbol{name: name, kind: SymbolKind.Undefined, binding: binding}
+		// N_WEAK_REF, N_WEAK_DEF, N_NO_DEAD_STRIP, N_ALT_ENTRY.
+		sym.weak_ref = n_desc & 0x40 != 0
+		sym.weak_def = n_desc & 0x80 != 0
+		sym.no_dead_strip = n_desc & 0x20 != 0
+		sym.alt_entry = n_desc & 0x200 != 0
+		// N_TYPE.
+		match n_type & 0x0E {
+			// N_UNDF: undefined, or common when it has a size.
+			0 => {
+				if external and value != 0 {
+					sym.kind = SymbolKind.Common
+					sym.value = value
+					// Bits 8-11 of the description are a common symbol's
+					// alignment, not flags (N_ALT_ENTRY is one of them).
+					sym.align = (n_desc >> 8 & 0xF) as u32
+					sym.alt_entry = false
+				}
+			}
+			// N_ABS.
+			2 => {
+				sym.kind = SymbolKind.Absolute
+				sym.value = value
+			}
+			// N_SECT.
+			0xE => {
+				sym.kind = SymbolKind.Defined
+				sym.section = n_sect
+				sym.value = value
+				if n_sect == 0 {
+					ds.fail(path, "the symbol `{name}` is defined in no section")
+					ok = false
+				}
+			}
+			// N_INDR: the value is the other name's place in the strings.
+			0xA => {
+				sym.kind = SymbolKind.Indirect
+				sym.alias = bytes.c_string(data, stroff + value as i64, stroff + strsize) else ""
+			}
+			_ => {
+				ds.fail(path, "the symbol `{name}` has an unknown type ({n_type & 0x0E})")
+				ok = false
+			}
+		}
+		out.append(sym)
+	}
+	ok
+}
+
+// The entries of `__LD,__compact_unwind` (32 bytes each: function,
+// length, encoding, personality, LSDA; the pointers are relocations).
+fn read_unwind(data: []u8, sections: []Section) -> [..]object.UnwindEntry {
+	let mut out: [..]object.UnwindEntry
+	for s in sections {
+		if s.kind != SectionKind.CompactUnwind {
+			continue
+		}
+		let n := s.size as i64 / UNWIND_ENTRY
+		for k in 0..n {
+			let at := s.offset + k * UNWIND_ENTRY
+			out.append(object.UnwindEntry{offset: k * UNWIND_ENTRY, length: bytes.u32_le(data, at + 8), encoding: bytes.u32_le(data, at + 12)})
+		}
+	}
+	out
+}

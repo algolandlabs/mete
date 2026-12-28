@@ -1,0 +1,233 @@
+// Dead stripping: which atoms the program keeps. The compiler always asks for
+// it (`-dead_strip`), as the system linker does it.
+//
+// Input: the resolved link, its atoms, the entry point's name. Output: one flag
+// per atom: live or not. An atom is live when
+//
+//   * it holds the entry point, a `no_dead_strip` symbol, or is in a
+//     section the linker must keep (`S_ATTR_NO_DEAD_STRIP`, the pointers
+//     to functions run before `main`), or whose bounds the program
+//     wants (bounds.mete);
+//   * a live atom's relocation points into it;
+//   * it is the LSDA or the personality of a live function (by its
+//     compact unwind entry);
+//   * it is an FDE of a live function, or the CIE of a live FDE (an FDE
+//     points at its function: it does not make its function live);
+//   * it is ARM's unwind index of a live function.
+//
+// Merged atoms count as the atom they were merged into.
+
+const atoms_lib := @import("atoms.mete")
+const gather := @import("gather.mete")
+const object := @import("object.mete")
+const resolve := @import("resolve.mete")
+const Atoms := atoms_lib.Atoms
+const SectionKind := object.SectionKind
+
+/// The atom relocation `rl` of section `s` of object `o` points into,
+/// if any.
+fn reloc_target(r: resolve.Resolved, a: Atoms, o: i64, s: i64, rl: object.Reloc) -> ?i64 {
+	// ELF: a place in a section, named by the section's symbol.
+	if let at := a.section_place(r.objects[..], o, rl) {
+		return a.canonical(at.0)
+	}
+	if not rl.by_symbol {
+		if rl.target == 0 {
+			return none
+		}
+		let to := object.by_section_target(r.objects[o].sections[s], r.objects[o].bytes(s), rl)
+		let atom, _ := a.locate(r.objects[..], o, rl.target, to) else return none
+		return atom
+	}
+	symbol_atom(r, a, o, rl.target)
+}
+
+/// The atom symbol `i` of object `o` stands for in the link.
+fn symbol_atom(r: resolve.Resolved, a: Atoms, o: i64, i: i64) -> ?i64 {
+	if r.objects[o].symbols[i].binding == object.Binding.Local {
+		if r.objects[o].symbols[i].kind != object.SymbolKind.Defined {
+			return none
+		}
+		let atom, _ := a.of_symbol(r.objects[..], o, i) else return none
+		return atom
+	}
+	let e := r.entry_of_symbol(o, i) else return none
+	match r.entries[e].def {
+		InObject(o2, s2) => {
+			if r.objects[o2].symbols[s2].kind != object.SymbolKind.Defined {
+				return none
+			}
+			let atom, _ := a.of_symbol(r.objects[..], o2, s2) else return none
+			atom
+		}
+		Common(_, _) => a.of_common(e)
+		_ => none
+	}
+}
+
+// Atoms an atom keeps besides its relocations' targets, by atom: a list
+// per atom linked through `next` (-1 ends it).
+struct Extra {
+	first: [..]i64
+	next: [..]i64
+	item: [..]i64
+
+	fn add(mut self, of: i64, item: i64) {
+		self.item.append(item)
+		self.next.append(self.first[of])
+		self.first[of] = len(self.item) - 1
+	}
+}
+
+/// The live flag of every atom.
+pub fn mark(r: resolve.Resolved, a: Atoms, entry: str, exported: bool = false, roots: []i64 = []) -> [..]bool {
+	let n := len(a.atoms)
+	let mut live: [..]bool
+	live.resize(n, false)
+	let mut work: [..]i64
+	// The FDEs of each function atom, and its unwind references (LSDA,
+	// personality): lists linked through flat arrays (`first[atom]`, then
+	// `next[item]`), so collecting them copies nothing.
+	let mut extra := Extra{first: [], next: [], item: []}
+	extra.first.resize(n, -1)
+	let bounded := gather.tables(r)
+	for k in 0..n {
+		let atom := a.atoms[k]
+		if atom.common or atom.section < 0 {
+			continue
+		}
+		let o := atom.object
+		let kind := r.objects[o].sections[atom.section].kind
+		if kind == SectionKind.EhFrame and atom.cie >= 0 {
+			// The function: the relocation at the FDE's pc-begin field.
+			for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+				if rl.offset as i64 == atom.offset + 8 {
+					if let f := reloc_target(r, a, o, atom.section, rl) {
+						extra.add(a.canonical(f), k)
+					}
+				}
+			}
+		}
+		// An unwind index: each function it has an entry of keeps it.
+		if r.objects[o].sections[atom.section].unwind_index {
+			for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+				if (rl.offset as i64 - atom.offset) % 8 == 0 {
+					if let f := reloc_target(r, a, o, atom.section, rl) {
+						extra.add(a.canonical(f), k)
+					}
+				}
+			}
+		}
+		// Roots: sections that must stay.
+		if r.objects[o].sections[atom.section].no_dead_strip or kind == SectionKind.InitPointers or kind == SectionKind.FiniPointers or gather.keeps(r, bounded[..], o, atom.section) {
+			work.append(k)
+		}
+	}
+	for o in 0..len(r.objects) {
+		for s in 0..len(r.objects[o].sections) {
+			if r.objects[o].sections[s].kind != SectionKind.CompactUnwind {
+				continue
+			}
+			let data := r.objects[o].bytes(s)
+			// An entry's relocations: function at 0, personality at 16,
+			// LSDA at 24 (of its 32 bytes). The function's atom by entry,
+			// the others as (entry, atom) until all functions are known.
+			let mut func: [..]i64
+			func.resize(len(data) / 32 + 1, -1)
+			let mut others: [..](i64, i64)
+			for rl in r.objects[o].sections[s].relocs {
+				let entry_at := rl.offset as i64 / 32
+				let t := reloc_target(r, a, o, s, rl) else continue
+				if rl.offset as i64 % 32 == 0 {
+					func[entry_at] = a.canonical(t)
+				} else {
+					others.append((entry_at, a.canonical(t)))
+				}
+			}
+			for pair in others {
+				if func[pair.0] >= 0 {
+					extra.add(func[pair.0], pair.1)
+				}
+			}
+		}
+	}
+	// Roots the caller names (a linker script's `KEEP(...)`).
+	work.append_all(roots)
+	// Roots: a shared library keeps every name it exports.
+	if exported {
+		for e in r.entries {
+			if e.private {
+				continue
+			}
+			match e.def {
+				InObject(o, s) => if let at := a.of_symbol(r.objects[..], o, s) {
+					work.append(at.0)
+				}
+				_ => {}
+			}
+		}
+	}
+	// Roots: the entry point and the symbols that must stay.
+	if let e := r.find(entry) {
+		match e.def {
+			InObject(o, s) => if let at := a.of_symbol(r.objects[..], o, s) {
+				work.append(at.0)
+			}
+			_ => {}
+		}
+	}
+	for o in 0..len(r.objects) {
+		for i in 0..len(r.objects[o].symbols) {
+			if r.objects[o].symbols[i].no_dead_strip and r.objects[o].symbols[i].kind == object.SymbolKind.Defined {
+				if let at := a.of_symbol(r.objects[..], o, i) {
+					work.append(at.0)
+				}
+			}
+		}
+	}
+	while len(work) > 0 {
+		let k := a.canonical(work.pop())
+		if live[k] {
+			continue
+		}
+		live[k] = true
+		let atom := a.atoms[k]
+		if atom.common or atom.section < 0 {
+			continue
+		}
+		if atom.cie >= 0 {
+			work.append(atom.cie)
+		}
+		let o := atom.object
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			// An FDE's pc-begin points at its function without keeping it.
+			if atom.cie >= 0 and rl.offset as i64 == atom.offset + 8 {
+				continue
+			}
+			// Nor does an unwind index's entry.
+			if r.objects[o].sections[atom.section].unwind_index and (rl.offset as i64 - atom.offset) % 8 == 0 {
+				continue
+			}
+			if let t := reloc_target(r, a, o, atom.section, rl) {
+				work.append(t)
+			}
+			if rl.minus >= 0 {
+				if let t := symbol_atom(r, a, o, rl.minus) {
+					work.append(t)
+				}
+			}
+		}
+		let mut x := extra.first[k]
+		while x >= 0 {
+			work.append(extra.item[x])
+			x = extra.next[x]
+		}
+	}
+	// A merged atom is live with the one it was merged into.
+	for k in 0..n {
+		if a.atoms[k].same_as >= 0 {
+			live[k] = live[a.atoms[k].same_as]
+		}
+	}
+	live
+}

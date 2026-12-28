@@ -1,0 +1,402 @@
+// Binds every global name of a link to one definition.
+//
+// Input: the objects in the order of the command line, the archives (their
+// members are read only when they define a name still wanted), the dynamic
+// libraries in the order of the command line. Output: `Resolved`: for each name
+// its definition — a symbol of an object, a common symbol, an import from a
+// dynamic library — the objects of the link (the archive members pulled in
+// appended), and diagnostics for names defined twice and names defined nowhere.
+//
+// The rules, each with a test below (they are the system linker's):
+//
+//   1. A local symbol is no one's business but its object's.
+//   2. Two strong definitions of one name are an error naming both.
+//   3. A strong definition replaces a weak one; of two weak ones the
+//      first (by the order of the inputs) stays.
+//   4. A definition replaces a common symbol; of two common symbols the
+//      larger stays (the first when equal).
+//   5. A name still undefined pulls the archive member that defines it;
+//      what that member needs is looked for the same way, until nothing
+//      changes. A common symbol pulls nothing.
+//   6. A name still undefined is looked for in the dynamic libraries, in
+//      their order; an object's definition always wins over a library's.
+//   7. What is found nowhere is undefined: every such name is reported,
+//      with the objects that use it.
+//
+// The result does not depend on anything but the inputs and their order ("The
+// same bytes"): names are kept in the order first seen.
+
+const archive := @import("archive.mete")
+const bounds := @import("bounds.mete")
+const implib := @import("coff/implib.mete")
+const diag := @import("diag.mete")
+const dylib := @import("dylib.mete")
+const input := @import("input.mete")
+const object := @import("object.mete")
+const Object := object.Object
+const SymbolKind := object.SymbolKind
+const Binding := object.Binding
+
+/// Where a name is defined.
+pub enum Def {
+	/// Wanted by some object, defined nowhere yet.
+	Undefined
+	/// Symbol `symbol` of object `object` (in `Resolved.objects`).
+	InObject(object: i64, symbol: i64)
+	/// A common symbol of that object: the linker gives it zeroed space.
+	Common(object: i64, symbol: i64)
+	/// Exported by dynamic library `library` (in the order given), with
+	/// its flags (`dylib.WEAK`, `dylib.THREAD_LOCAL`).
+	Import(library: i64, flags: u8)
+}
+
+/// One global name of the link.
+pub struct Entry {
+	pub name: str
+	pub def: Def
+	/// Its definition is weak (may be replaced; exported as weak).
+	pub weak: bool = false
+	/// Every use of it is a weak reference: an import that is missing at
+	/// load time is then 0, not an error.
+	pub weak_ref: bool = true
+	/// Not exported from the output (`private extern`).
+	pub private: bool = false
+	/// The objects that refer to it without defining it (for messages).
+	pub users: [..]i64 = []
+}
+
+/// An archive of the link: its bytes, its contents, which members are in.
+pub struct Library {
+	pub data: [..]u8
+	pub info: archive.Archive
+	pub loaded: [..]bool
+	/// The DLLs its members stand for (an import library of Windows).
+	pub dlls: [..]dylib.Dylib = []
+}
+
+/// The outcome of resolution.
+pub struct Resolved {
+	/// The objects of the link: those given, then the archive members
+	/// pulled in, in the order they were.
+	pub objects: [..]Object
+	/// Every global name, in the order first seen.
+	pub entries: [..]Entry
+	/// Each name's place in `entries`.
+	pub index: map[str]i64
+	/// The entry of each global symbol, by object and symbol (-1 for a local
+	/// one): found once here, so later stages look up no names.
+	pub entry_index: [..][..]i64 = []
+
+	/// The entry symbol `i` of object `o` names, if it is global.
+	pub fn entry_of_symbol(self, o: i64, i: i64) -> ?i64 {
+		if o >= len(self.entry_index) or i >= len(self.entry_index[o]) {
+			return none
+		}
+		let e := self.entry_index[o][i]
+		if e < 0 { none } else { e }
+	}
+
+	/// The entry of `name`, if it is a name of the link.
+	pub fn find(self, name: str) -> ?Entry {
+		let k := self.index.get(name) else return none
+		self.entries[k].clone()
+	}
+}
+
+/// An archive read into a `Library`; `none` with diagnostics when it is
+/// not one. An archive without a symbol table gets one here, from its
+/// members' own symbols.
+pub fn library(path: str, data: own [..]u8, ds: mut diag.Diags) -> ?Library {
+	let mut info := archive.read(path, data[..], ds) else return none
+	let dlls := implib.take(path, data[..], info, ds)
+	if not info.has_table {
+		for k in 0..len(info.members) {
+			let m := info.members[k].clone()
+			let part := data[m.offset..m.offset + m.size]
+			if not input.is_object(part) {
+				continue
+			}
+			let mut copy: [..]u8
+			copy.append_all(part)
+			let mut quiet := diag.new_diags()
+			let o := input.read("{path}({m.name})", copy, quiet) else continue
+			for s in o.symbols {
+				if s.kind == SymbolKind.Defined and s.binding != Binding.Local and not s.name in info.defines {
+					info.defines[s.name] = k
+				}
+			}
+		}
+	}
+	let mut loaded: [..]bool
+	for _ in info.members {
+		loaded.append(false)
+	}
+	Library{data: data, info: info, loaded: loaded, dlls: dlls}
+}
+
+/// Resolves the names of `objects` against each other, `libraries` and
+/// `dylibs`. Problems go to `ds`; the result is complete either way (an
+/// undefined name stays `Def.Undefined`). `trap` (a static Linux program's
+/// `--static-trap`): undefined names are not reported, the writer binds those
+/// the program reaches to stubs.
+pub fn resolve(objects: own [..]Object, libraries: mut [..]Library, dylibs: []dylib.Dylib, ds: mut diag.Diags, wanted: []str = [], trap: bool = false) -> Resolved {
+	let mut r := Resolved{objects: objects, entries: [], index: {}}
+	for k in 0..len(r.objects) {
+		add_object(r, k, ds)
+	}
+	// Names the linker itself refers to (Linux's `_start` calls
+	// `__libc_start_main`): wanted as if an object used them.
+	for name in wanted {
+		let e := entry_of(r, name)
+		r.entries[e].weak_ref = false
+	}
+	// Rule 5: archive members, until no undefined name finds one.
+	let mut changed := true
+	while changed {
+		changed = false
+		let mut e := 0
+		while e < len(r.entries) {
+			let name := r.entries[e].name
+			let wanted := match r.entries[e].def {
+				Undefined => true
+				_ => false
+			}
+			e += 1
+			if not wanted {
+				continue
+			}
+			for l in 0..len(libraries) {
+				let m := libraries[l].info.defines.get(name) else continue
+				if libraries[l].loaded[m] {
+					continue
+				}
+				libraries[l].loaded[m] = true
+				let member := libraries[l].info.members[m].clone()
+				let mut part: [..]u8
+				part.append_all(libraries[l].data[member.offset..member.offset + member.size])
+				let o := input.read("{libraries[l].info.path}({member.name})", part, ds) else continue
+				r.objects.append(o)
+				add_object(r, len(r.objects) - 1, ds)
+				changed = true
+				break
+			}
+		}
+	}
+	// Rule 6: the dynamic libraries, in order.
+	for e in 0..len(r.entries) {
+		let wanted := match r.entries[e].def {
+			Undefined => true
+			_ => false
+		}
+		if not wanted {
+			continue
+		}
+		for l, d in dylibs {
+			if let flags := d.exports.get(import_name(r, r.entries[e].name)) {
+				r.entries[e].def = Def.Import(l, flags)
+				r.entries[e].weak = flags & dylib.WEAK != 0
+				break
+			}
+		}
+	}
+	// The names the linker defines (bounds.mete).
+	let mut missing: [..]str = []
+	for e in r.entries {
+		match e.def {
+			Undefined => missing.append(e.name)
+			_ => {}
+		}
+	}
+	if let o := bounds.define(r.objects, missing[..]) {
+		r.objects.append(o)
+		add_object(r, len(r.objects) - 1, ds)
+	}
+	if not trap {
+		report_undefined(r, ds)
+	}
+	r
+}
+
+/// The name a library has for the name `name` of the link. On Windows
+/// `__imp_X` is the slot of the import table that holds the address of
+/// `X` (`__declspec(dllimport)`).
+pub fn import_name(r: Resolved, name: str) -> str {
+	if len(r.objects) > 0 and r.objects[0].coff { name.strip_prefix(IMPORT_SLOT) else name } else { name }
+}
+
+/// What the name of an import's slot starts with, on Windows.
+pub const IMPORT_SLOT := "__imp_"
+
+// The entry of `name`, made when new.
+fn entry_of(r: mut Resolved, name: str) -> i64 {
+	if let k := r.index.get(name) {
+		return k
+	}
+	r.entries.append(Entry{name: name, def: Def.Undefined})
+	r.index[name] = len(r.entries) - 1
+	len(r.entries) - 1
+}
+
+// The global symbols of object `k` entered: rules 1 to 4.
+fn add_object(r: mut Resolved, k: i64, ds: mut diag.Diags) {
+	while len(r.entry_index) <= k {
+		r.entry_index.append([])
+	}
+	r.entry_index[k].resize(len(r.objects[k].symbols), -1)
+	for i in 0..len(r.objects[k].symbols) {
+		let s := r.objects[k].symbols[i].clone()
+		// Rule 1 (and debugger entries, which have no name).
+		if s.binding == Binding.Local or s.name == "" {
+			continue
+		}
+		let e := entry_of(r, s.name)
+		r.entry_index[k][i] = e
+		match s.kind {
+			Undefined => {
+				r.entries[e].users.append(k)
+				if not s.weak_ref {
+					r.entries[e].weak_ref = false
+				}
+			}
+			Common => define_common(r, e, k, i)
+			Defined, Absolute => define(r, e, k, i, s.weak_def, s.binding == Binding.Private, ds)
+			// Another name for a symbol: bound when the atoms are made (atoms);
+			// none of Mete's or clang's objects has one.
+			Indirect => ds.fail(r.objects[k].path, "the indirect symbol `{s.name}` (an alias of `{s.alias}`) is not linked yet")
+		}
+	}
+}
+
+// A definition of entry `e` by symbol `i` of object `k`: rules 2 to 4.
+fn define(r: mut Resolved, e: i64, k: i64, i: i64, weak: bool, private: bool, ds: mut diag.Diags) {
+	match r.entries[e].def {
+		InObject(other, _) => {
+			if r.entries[e].weak and not weak {
+				// Rule 3: strong over weak.
+				r.entries[e].def = Def.InObject(k, i)
+				r.entries[e].weak = false
+				r.entries[e].private = private
+			} else if not r.entries[e].weak and not weak {
+				// Rule 2.
+				ds.fail(r.objects[k].path, "duplicate symbol `{show(r.entries[e].name)}`: also defined in {r.objects[other].path}")
+			}
+			// Weak after strong, weak after weak: the first stays.
+		}
+		// Rule 4 (a common symbol), rule 6 (an import), or new.
+		_ => {
+			r.entries[e].def = Def.InObject(k, i)
+			r.entries[e].weak = weak
+			r.entries[e].private = private
+		}
+	}
+}
+
+// A common symbol for entry `e`: rule 4.
+fn define_common(r: mut Resolved, e: i64, k: i64, i: i64) {
+	match r.entries[e].def {
+		Undefined => r.entries[e].def = Def.Common(k, i)
+		Common(other, at) => {
+			if r.objects[k].symbols[i].value > r.objects[other].symbols[at].value {
+				r.entries[e].def = Def.Common(k, i)
+			}
+		}
+		_ => {}
+	}
+}
+
+/// A symbol's name as its language wrote it: without Mach-O's leading `_`.
+pub fn show(name: str) -> str {
+	name.strip_prefix("_") else name
+}
+
+// Rule 7: every undefined name with its users, and the nearest name that is
+// defined, when one is close.
+fn report_undefined(r: Resolved, ds: mut diag.Diags) {
+	for e in r.entries {
+		let missing := match e.def {
+			Undefined => true
+			_ => false
+		}
+		if not missing {
+			continue
+		}
+		// ELF: a name only ever wanted weakly that nothing defines is 0
+		// (`if (maybe) maybe()`), as on Windows; Mach-O wants it in a
+		// library.
+		if e.weak_ref and len(r.objects) > 0 and (r.objects[0].elf or r.objects[0].coff) {
+			continue
+		}
+		let mut users: [..]str = []
+		for u in e.users {
+			if not r.objects[u].path in users {
+				users.append(r.objects[u].path)
+			}
+		}
+		let near: ?str = if let x := nearest(r, e.name) { show(x) } else { none }
+		ds.missing.append(diag.Missing{name: show(import_name(r, e.name)), users: users, near: near})
+	}
+}
+
+// The defined name closest to `name` (at most two edits apart, and not
+// for very short names), if any.
+fn nearest(r: Resolved, name: str) -> ?str {
+	if len(name) < 4 {
+		return none
+	}
+	let mut best: ?str = none
+	let mut best_d := 3
+	for e in r.entries {
+		let defined := match e.def {
+			Undefined => false
+			_ => true
+		}
+		if not defined or e.name == name {
+			continue
+		}
+		let d := distance(name, e.name, best_d)
+		if d < best_d {
+			best_d = d
+			best = e.name
+		}
+	}
+	best
+}
+
+// The edit distance of `a` and `b`, or `limit` when it is at least that.
+fn distance(a: str, b: str, limit: i64) -> i64 {
+	let n := len(a)
+	let m := len(b)
+	if n - m >= limit or m - n >= limit {
+		return limit
+	}
+	let mut prev: [..]i64
+	for j in 0..m + 1 {
+		prev.append(j)
+	}
+	for i in 1..n + 1 {
+		let mut row: [..]i64 = [i]
+		for j in 1..m + 1 {
+			let cost := if a[i - 1] == b[j - 1] { 0 } else { 1 }
+			let mut v := prev[j - 1] + cost
+			if prev[j] + 1 < v {
+				v = prev[j] + 1
+			}
+			if row[j - 1] + 1 < v {
+				v = row[j - 1] + 1
+			}
+			row.append(v)
+		}
+		prev = row
+	}
+	if prev[m] < limit { prev[m] } else { limit }
+}
+
+const Symbol := object.Symbol
+
+fn def(name: str) -> Symbol {
+	Symbol{name: name, kind: SymbolKind.Defined, binding: Binding.Global, section: 1}
+}
+
+fn weak(name: str) -> Symbol {
+	Symbol{name: name, kind: SymbolKind.Defined, binding: Binding.Global, section: 1, weak_def: true}
+}

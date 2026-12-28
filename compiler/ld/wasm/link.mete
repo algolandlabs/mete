@@ -1,0 +1,989 @@
+// A WebAssembly module from relocatable wasm objects: what `wasm-ld
+// --gc-sections` makes of LLVM's objects and khan's.
+//
+//  1. resolve: every global name gets its definition (a strong one over
+//     a weak one); an undefined function with an explicit import name
+//     (`wasi_snapshot_preview1.fd_write`, a `web` module's imports)
+//     becomes an import of the module; the names the linker defines
+//     (`__stack_pointer`, `__indirect_function_table`, `__heap_base`,
+//     ...) are its own; any other undefined name is an error, a weak one
+//     an address 0 (a function: a stub that traps).
+//  2. live: from the entry, the exports and what must not be stripped,
+//     every function, data segment, global and tag reached through
+//     relocations; the rest is left out.
+//  3. lay out: the index spaces (imports first), the table of the
+//     functions whose address is taken (from 1: 0 is null), the memory
+//     (data from 1024, `.rodata` then `.data` then `.bss`, then the
+//     stack, then the heap).
+//  4. write: each body with its relocations applied, every index and
+//     address written as a short LEB (the objects' 5-byte fields are
+//     padded so the linker can write any value), the data segments, the
+//     exports, the names of the functions (unless stripped).
+
+const wasm := @import("../../objfile/wasm.mete")
+const diag := @import("../diag.mete")
+
+/// Where the data starts, as `wasm-ld`'s default: the first KiB stays
+/// empty, so a null pointer's neighbours are no one's data.
+const GLOBAL_BASE: u64 = 1024
+
+const PAGE: u64 = 65536
+
+/// The stack's bytes unless the command line says: as large as a
+/// desktop main thread's usual one (8 MiB).
+const STACK: u64 = 8388608
+
+/// What the command line asks for.
+pub struct Options {
+	/// The function exported as the command's start; none for a module
+	/// without one (`web`).
+	pub entry: ?str = "_start"
+	/// The bytes of the stack.
+	pub stack: u64 = STACK
+	/// Names exported (an error when not defined), and exported only when
+	/// defined.
+	pub exports: [..]str = []
+	pub exports_if_defined: [..]str = []
+	/// No names of the functions (a `--release` module for the web).
+	pub strip: bool = false
+}
+
+/// An object to link and the file it came from.
+pub struct Input {
+	pub path: str
+	pub m: wasm.Module
+}
+
+// The names the linker defines, by what they are.
+const SYN_STACK_POINTER := 0
+const SYN_TABLE := 1
+const SYN_HEAP_BASE := 2
+const SYN_DATA_END := 3
+const SYN_GLOBAL_BASE := 4
+const SYN_STACK_LOW := 5
+const SYN_STACK_HIGH := 6
+const SYN_DSO_HANDLE := 7
+const SYN_MEMORY_BASE := 8
+const SYN_TABLE_BASE := 9
+const SYN_CPP_EXCEPTION := 10
+
+/// What a symbol stands for once names are resolved.
+enum Target {
+	/// Symbol `sym` of object `obj`, defined there.
+	Def(obj: i64, sym: i64)
+	/// One of the linker's own (`SYN_*`).
+	Synthetic(what: i64)
+	/// An imported function: its index among the module's imports.
+	Import(index: i64)
+	/// A weak name nothing defines: address 0; called, a stub that traps
+	/// (its index among the stubs).
+	Absent(stub: i64)
+	/// Not resolved (reported).
+	Missing
+}
+
+/// A function the module may import, or an absent weak one: its import
+/// (module, name), the symbol's name, its type.
+struct Candidate {
+	module: str
+	name: str
+	symbol: str
+	ty: wasm.FuncType
+}
+
+/// The kinds of things kept or left out.
+const UNIT_FUNC := 0
+const UNIT_SEGMENT := 1
+const UNIT_GLOBAL := 2
+const UNIT_TAG := 3
+
+/// The state of one link.
+struct Link {
+	inputs: [..]Input
+	opts: Options
+	/// A global name's definition: (object, symbol).
+	defs: map[str](i64, i64)
+	/// Every symbol's target, by object.
+	targets: [..][..]Target
+	/// The imports of each object, counted by kind: its first indexes of
+	/// that kind's space are imports.
+	fimp: [..]u32
+	gimp: [..]u32
+	timp: [..]u32
+	/// What is live, by object and local index (of the object's own
+	/// functions, segments, globals, tags).
+	live: [..][4][..]bool
+	/// The functions that may be imported (an undefined name with an
+	/// import name of its own), by key (`module` NUL `name`); those the
+	/// live code calls become the module's imports (`import_out`, -1:
+	/// not imported).
+	candidates: [..]Candidate
+	candidate_of: map[str]i64
+	import_out: [..]i64
+	imports: [..]wasm.Import
+	import_names: [..]str
+	/// The weak functions nothing defines, by name: those the live code
+	/// refers to get a stub that traps (`stub_out`).
+	absent: [..]Candidate
+	absent_of: map[str]i64
+	stub_out: [..]i64
+	stubs: [..]u32
+	stub_names: [..]str
+	/// The undefined names live code refers to, reported once.
+	reported: map[str]bool
+	/// The module's types, deduplicated.
+	types: [..]wasm.FuncType
+	type_of: map[str]i64
+	/// Output indexes by object and local index; -1 when left out.
+	func_out: [..][..]i64
+	global_out: [..][..]i64
+	tag_out: [..][..]i64
+	/// Each input segment's address.
+	seg_addr: [..][..]u64
+	/// The table: a slot per function whose address is taken (output
+	/// function indexes, from slot 1).
+	table: [..]u32
+	slot_of: map[i64]i64
+	uses_table: bool = false
+	/// The tag `__cpp_exception` made by the linker (an index), when an
+	/// object only refers to it.
+	own_tag: i64 = -1
+	/// Addresses of the layout.
+	data_end: u64 = 0
+	stack_low: u64 = 0
+	stack_high: u64 = 0
+	ds: diag.Diags
+}
+
+/// Links `inputs` into a module, or none with the problems in `ds`.
+pub fn link(inputs: own [..]Input, opts: own Options, ds: mut diag.Diags) -> ?[..]u8 {
+	let mut l := Link{inputs: inputs, opts: opts, defs: {}, targets: [], fimp: [], gimp: [], timp: [], live: [], candidates: [], candidate_of: {}, import_out: [], imports: [], import_names: [], absent: [], absent_of: {}, stub_out: [], stubs: [], stub_names: [], reported: {}, types: [], type_of: {}, func_out: [], global_out: [], tag_out: [], seg_addr: [], table: [], slot_of: {}, ds: diag.new_diags()}
+	let ok := check_inputs(l) and define(l) and resolve_all(l) and mark(l) and index(l) and lay_out_memory(l)
+	if not ok or not l.ds.ok() {
+		for d in l.ds.items {
+			ds.items.append(d)
+		}
+		return none
+	}
+	let out := write(l)
+	if not l.ds.ok() {
+		for d in l.ds.items {
+			ds.items.append(d)
+		}
+		return none
+	}
+	out
+}
+
+// Each object must be relocatable, with one memory and no threads'
+// storage.
+fn check_inputs(l: mut Link) -> bool {
+	for o, inp in l.inputs {
+		if not inp.m.relocatable {
+			l.ds.fail(inp.path, "not a relocatable object (no `linking` section)")
+			continue
+		}
+		l.fimp.append(inp.m.imported(wasm.EXT_FUNC))
+		l.gimp.append(inp.m.imported(wasm.EXT_GLOBAL))
+		l.timp.append(inp.m.imported(wasm.EXT_TAG))
+		for s in inp.m.symbols {
+			if s.flags & wasm.TLS != 0 {
+				l.ds.fail(inp.path, "`{s.name}` is thread-local: a module of one thread has none")
+			}
+		}
+		let _ := o
+	}
+	l.ds.ok()
+}
+
+// Step 1a: the definitions of the global names. Of two, a strong one
+// wins over a weak one; two strong ones are an error naming both files.
+fn define(l: mut Link) -> bool {
+	for o in 0..len(l.inputs) {
+		let path := l.inputs[o].path
+		let syms := l.inputs[o].m.symbols.clone()
+		for k, s in syms {
+			if s.kind == wasm.SYM_SECTION or s.flags & (wasm.LOCAL | wasm.UNDEFINED) != 0 {
+				continue
+			}
+			if let prev := l.defs.get(s.name) {
+				let p := l.inputs[prev.0].m.symbols[prev.1]
+				if p.kind != s.kind {
+					l.ds.fail(path, "`{s.name}` is defined as another kind of thing in {l.inputs[prev.0].path}")
+					continue
+				}
+				let weak := s.flags & wasm.WEAK != 0
+				let prev_weak := p.flags & wasm.WEAK != 0
+				if not weak and not prev_weak {
+					l.ds.fail(path, "`{s.name}` is defined here and in {l.inputs[prev.0].path}")
+				} else if prev_weak and not weak {
+					l.defs[s.name] = (o, k)
+				}
+				continue
+			}
+			l.defs[s.name] = (o, k)
+		}
+	}
+	l.ds.ok()
+}
+
+// The linker's own name `name` of symbol kind `kind`, if it is one.
+fn synthetic(name: str, kind: u8) -> ?i64 {
+	if kind == wasm.SYM_GLOBAL and name == "__stack_pointer" {
+		return SYN_STACK_POINTER
+	}
+	if kind == wasm.SYM_TABLE and name == "__indirect_function_table" {
+		return SYN_TABLE
+	}
+	if kind == wasm.SYM_TAG and name == "__cpp_exception" {
+		return SYN_CPP_EXCEPTION
+	}
+	if kind != wasm.SYM_DATA {
+		return none
+	}
+	match name {
+		"__heap_base" => SYN_HEAP_BASE
+		"__data_end" => SYN_DATA_END
+		"__global_base" => SYN_GLOBAL_BASE
+		"__stack_low" => SYN_STACK_LOW
+		"__stack_high" => SYN_STACK_HIGH
+		"__dso_handle" => SYN_DSO_HANDLE
+		"__memory_base" => SYN_MEMORY_BASE
+		"__table_base" => SYN_TABLE_BASE
+		_ => none
+	}
+}
+
+// Step 1b: every symbol's target.
+fn resolve_all(l: mut Link) -> bool {
+	for o in 0..len(l.inputs) {
+		let mut ts: [..]Target
+		for k in 0..len(l.inputs[o].m.symbols) {
+			ts.append(resolve(l, o, k))
+		}
+		l.targets.append(ts)
+	}
+	l.ds.ok()
+}
+
+fn resolve(l: mut Link, o: i64, k: i64) -> Target {
+	let s := l.inputs[o].m.symbols[k]
+	if s.kind == wasm.SYM_SECTION {
+		return Target.Missing
+	}
+	if s.flags & wasm.UNDEFINED == 0 {
+		if s.flags & wasm.LOCAL != 0 {
+			return Target.Def(o, k)
+		}
+		let d := l.defs.get(s.name) else return Target.Def(o, k)
+		return Target.Def(d.0, d.1)
+	}
+	if let d := l.defs.get(s.name) {
+		return Target.Def(d.0, d.1)
+	}
+	if let what := synthetic(s.name, s.kind) {
+		return Target.Synthetic(what)
+	}
+	if s.kind == wasm.SYM_FUNCTION {
+		let imp := import_entry(l.inputs[o].m, wasm.EXT_FUNC, s.index)
+		// A name the source gave an import of its own (`import_name`,
+		// WASI's functions, a `web` module's `extern fn`s) is the
+		// module's import.
+		let c := Candidate{module: imp.module, name: imp.name, symbol: s.name, ty: l.inputs[o].m.types[imp.index as i64].clone()}
+		if s.flags & wasm.EXPLICIT_NAME != 0 {
+			let key := "{imp.module}\0{imp.name}"
+			if let i := l.candidate_of.get(key) {
+				return Target.Import(i)
+			}
+			let i := len(l.candidates)
+			l.candidates.append(c)
+			l.candidate_of[key] = i
+			return Target.Import(i)
+		}
+		if s.flags & wasm.WEAK != 0 {
+			if let i := l.absent_of.get(s.name) {
+				return Target.Absent(i)
+			}
+			let i := len(l.absent)
+			l.absent.append(c)
+			l.absent_of[s.name] = i
+			return Target.Absent(i)
+		}
+	} else if s.kind == wasm.SYM_DATA and s.flags & wasm.WEAK != 0 {
+		return Target.Absent(-1)
+	}
+	// Reported when live code refers to it (`mark`).
+	Target.Missing
+}
+
+/// The `index`-th import of kind `kind` of `m`.
+fn import_entry(m: wasm.Module, kind: u8, index: u32) -> wasm.Import {
+	let mut k: u32 = 0
+	for i in m.imports {
+		if i.kind == kind {
+			if k == index {
+				return i
+			}
+			k += 1
+		}
+	}
+	panic("an import's index past the imports")
+}
+
+/// The module's index of type `t`, added when new.
+fn out_type(l: mut Link, t: wasm.FuncType) -> u32 {
+	let key := "{t.params}>{t.results}"
+	if let i := l.type_of.get(key) {
+		return i as u32
+	}
+	let i := len(l.types)
+	l.types.append(t.clone())
+	l.type_of[key] = i
+	i as u32
+}
+
+// ---------------------------------------------------------------------
+// Step 2: what is live.
+
+// The unit (kind, object, local index) a target is, if it is one.
+fn unit_of(l: Link, t: Target) -> ?(i64, i64, i64) {
+	match t {
+		Def(o, k) => {
+			let s := l.inputs[o].m.symbols[k]
+			match s.kind {
+				wasm.SYM_FUNCTION => (UNIT_FUNC, o, (s.index - l.fimp[o]) as i64)
+				wasm.SYM_DATA => (UNIT_SEGMENT, o, s.segment as i64)
+				wasm.SYM_GLOBAL => (UNIT_GLOBAL, o, (s.index - l.gimp[o]) as i64)
+				wasm.SYM_TAG => (UNIT_TAG, o, (s.index - l.timp[o]) as i64)
+				_ => none
+			}
+		}
+		_ => none
+	}
+}
+
+fn mark(l: mut Link) -> bool {
+	for inp in l.inputs {
+		let mut kinds: [4][..]bool
+		kinds[UNIT_FUNC] = fill(len(inp.m.funcs))
+		kinds[UNIT_SEGMENT] = fill(len(inp.m.data))
+		kinds[UNIT_GLOBAL] = fill(len(inp.m.globals))
+		kinds[UNIT_TAG] = fill(len(inp.m.tags))
+		l.live.append(kinds)
+	}
+	let mut work: [..](i64, i64, i64)
+	// The roots: the entry, the exports, the symbols the objects keep or
+	// export themselves.
+	let mut roots: [..]str
+	if let e := l.opts.entry {
+		roots.append(e)
+	}
+	roots.append_all(l.opts.exports[..])
+	roots.append_all(l.opts.exports_if_defined[..])
+	for name in roots {
+		if let d := l.defs.get(name) {
+			push_unit(l, Target.Def(d.0, d.1), work)
+		}
+	}
+	for o in 0..len(l.inputs) {
+		let syms := l.inputs[o].m.symbols.clone()
+		for k, s in syms {
+			if s.flags & wasm.UNDEFINED == 0 and s.flags & (wasm.NO_STRIP | wasm.EXPORTED) != 0 {
+				push_unit(l, l.targets[o][k], work)
+			}
+		}
+	}
+	while len(work) > 0 {
+		let kind, o, i := work.pop()
+		let mut relocs: [..]wasm.Reloc
+		if kind == UNIT_FUNC {
+			relocs = l.inputs[o].m.funcs[i].relocs.clone()
+		} else if kind == UNIT_SEGMENT {
+			relocs = l.inputs[o].m.data[i].relocs.clone()
+		}
+		for r in relocs {
+			if r.kind == wasm.R_TYPE_INDEX_LEB {
+				continue
+			}
+			if r.kind == wasm.R_TABLE_NUMBER_LEB or r.kind == wasm.R_TABLE_INDEX_SLEB or r.kind == wasm.R_TABLE_INDEX_I32 or r.kind == wasm.R_TABLE_INDEX_REL_SLEB {
+				l.uses_table = true
+			}
+			let t := l.targets[o][r.index as i64]
+			if t == Target.Missing {
+				let name := l.inputs[o].m.symbols[r.index as i64].name
+				if not name in l.reported {
+					l.reported[name] = true
+					l.ds.fail(l.inputs[o].path, "undefined symbol: {name}")
+				}
+			}
+			push_unit(l, t, work)
+		}
+	}
+	if let e := l.opts.entry {
+		if not e in l.defs {
+			l.ds.fail("", "the entry `{e}` is not defined")
+		}
+	}
+	l.ds.ok()
+}
+
+fn fill(n: i64) -> [..]bool {
+	let mut v: [..]bool
+	for _ in 0..n {
+		v.append(false)
+	}
+	v
+}
+
+fn push_unit(l: mut Link, t: Target, work: mut [..](i64, i64, i64)) {
+	let kind, o, i := unit_of(l, t) else return
+	if not l.live[o][kind][i] {
+		l.live[o][kind][i] = true
+		work.append((kind, o, i))
+	}
+}
+
+// ---------------------------------------------------------------------
+// Step 3: the index spaces and the memory.
+
+fn index(l: mut Link) -> bool {
+	take_imports(l)
+	// Functions: the imports, the stubs, then the live functions in the
+	// objects' order.
+	let mut next := len(l.imports) + len(l.stubs)
+	for o, inp in l.inputs {
+		let mut fo: [..]i64
+		for k in 0..len(inp.m.funcs) {
+			if l.live[o][UNIT_FUNC][k] {
+				fo.append(next)
+				next += 1
+			} else {
+				fo.append(-1)
+			}
+		}
+		l.func_out.append(fo)
+	}
+	// Globals: the stack pointer, then the objects' live ones.
+	let mut g := 1
+	for o, inp in l.inputs {
+		let mut go: [..]i64
+		for k in 0..len(inp.m.globals) {
+			if l.live[o][UNIT_GLOBAL][k] {
+				go.append(g)
+				g += 1
+			} else {
+				go.append(-1)
+			}
+		}
+		l.global_out.append(go)
+	}
+	// Tags: the objects' live ones; `__cpp_exception` the linker's own
+	// when they only refer to it.
+	let mut t := 0
+	for o, inp in l.inputs {
+		let mut to: [..]i64
+		for k in 0..len(inp.m.tags) {
+			if l.live[o][UNIT_TAG][k] {
+				to.append(t)
+				t += 1
+			} else {
+				to.append(-1)
+			}
+		}
+		l.tag_out.append(to)
+	}
+	for o in 0..len(l.inputs) {
+		for f in 0..len(l.inputs[o].m.funcs) {
+			if l.live[o][UNIT_FUNC][f] {
+				for r in l.inputs[o].m.funcs[f].relocs {
+					if r.kind == wasm.R_TAG_INDEX_LEB and l.own_tag < 0 {
+						if let Synthetic(_) := l.targets[o][r.index as i64] {
+							l.own_tag = t
+							t += 1
+						}
+					}
+				}
+			}
+		}
+	}
+	// The table's slots, in the order the relocations take them.
+	for o in 0..len(l.inputs) {
+		for f in 0..len(l.inputs[o].m.funcs) {
+			if l.live[o][UNIT_FUNC][f] {
+				let relocs := l.inputs[o].m.funcs[f].relocs.clone()
+				take_slots(l, o, relocs[..])
+			}
+		}
+		for s in 0..len(l.inputs[o].m.data) {
+			if l.live[o][UNIT_SEGMENT][s] {
+				let relocs := l.inputs[o].m.data[s].relocs.clone()
+				take_slots(l, o, relocs[..])
+			}
+		}
+	}
+	l.ds.ok()
+}
+
+// The imports and stubs the live code refers to, in the order it does.
+fn take_imports(l: mut Link) {
+	for _ in l.candidates {
+		l.import_out.append(-1)
+	}
+	for _ in l.absent {
+		l.stub_out.append(-1)
+	}
+	for o in 0..len(l.inputs) {
+		for f in 0..len(l.inputs[o].m.funcs) {
+			if l.live[o][UNIT_FUNC][f] {
+				let relocs := l.inputs[o].m.funcs[f].relocs.clone()
+				take_imports_of(l, o, relocs[..])
+			}
+		}
+		for s in 0..len(l.inputs[o].m.data) {
+			if l.live[o][UNIT_SEGMENT][s] {
+				let relocs := l.inputs[o].m.data[s].relocs.clone()
+				take_imports_of(l, o, relocs[..])
+			}
+		}
+	}
+}
+
+fn take_imports_of(l: mut Link, o: i64, relocs: []wasm.Reloc) {
+	for r in relocs {
+		if r.kind == wasm.R_TYPE_INDEX_LEB {
+			continue
+		}
+		match l.targets[o][r.index as i64] {
+			Import(i) => if l.import_out[i] < 0 {
+				let c := l.candidates[i].clone()
+				l.import_out[i] = len(l.imports)
+				let ty := out_type(l, c.ty)
+				l.imports.append(wasm.Import{module: c.module, name: c.name, kind: wasm.EXT_FUNC, index: ty})
+				l.import_names.append(c.symbol)
+			}
+			// A weak function's address is 0: only a call needs a stub.
+			Absent(i) => if i >= 0 and l.stub_out[i] < 0 and (r.kind == wasm.R_FUNCTION_INDEX_LEB or r.kind == wasm.R_FUNCTION_INDEX_I32) {
+				let c := l.absent[i].clone()
+				l.stub_out[i] = len(l.stubs)
+				l.stubs.append(out_type(l, c.ty))
+				l.stub_names.append(c.symbol)
+			}
+			_ => {}
+		}
+	}
+}
+
+fn take_slots(l: mut Link, o: i64, relocs: []wasm.Reloc) {
+	for r in relocs {
+		if r.kind != wasm.R_TABLE_INDEX_SLEB and r.kind != wasm.R_TABLE_INDEX_I32 and r.kind != wasm.R_TABLE_INDEX_REL_SLEB {
+			continue
+		}
+		let f := func_index(l, l.targets[o][r.index as i64]) else continue
+		if not f in l.slot_of {
+			l.table.append(f as u32)
+			l.slot_of[f] = len(l.table)
+		}
+	}
+}
+
+/// A function target's index in the module; none for a function that
+/// is absent (its address is 0).
+fn func_index(l: Link, t: Target) -> ?i64 {
+	match t {
+		Import(i) => if l.import_out[i] >= 0 { l.import_out[i] } else { none }
+		Def(o, k) => {
+			let s := l.inputs[o].m.symbols[k]
+			l.func_out[o][(s.index - l.fimp[o]) as i64]
+		}
+		_ => none
+	}
+}
+
+// The memory: `.rodata` pieces, `.data`, others, `.bss` last, from
+// `GLOBAL_BASE`; each piece at its alignment.
+fn lay_out_memory(l: mut Link) -> bool {
+	for inp in l.inputs {
+		let mut a: [..]u64
+		for _ in inp.m.data {
+			a.append(0)
+		}
+		l.seg_addr.append(a)
+	}
+	let mut addr := GLOBAL_BASE
+	for g in groups(l) {
+		for p in pieces(l, g) {
+			let o, k := p
+			let align: u64 = 1 << l.inputs[o].m.segment_info[k].align as u64
+			addr = (addr + align - 1) & ~(align - 1)
+			l.seg_addr[o][k] = addr
+			addr += len(l.inputs[o].m.data[k].data) as u64
+		}
+	}
+	l.data_end = addr
+	l.stack_low = (addr + 15) & ~15
+	l.stack_high = l.stack_low + l.opts.stack
+	l.ds.ok()
+}
+
+/// The group a data segment goes in: `.rodata.x` in `.rodata`.
+fn group_of(name: str) -> str {
+	for g in [".rodata", ".data", ".bss"] {
+		if name == g or name.starts_with("{g}.") {
+			return g
+		}
+	}
+	name
+}
+
+/// The groups of the live segments in the order they are laid out.
+fn groups(l: Link) -> [..]str {
+	let mut out: [..]str
+	let mut bss := false
+	for o, inp in l.inputs {
+		for k in 0..len(inp.m.data) {
+			if not l.live[o][UNIT_SEGMENT][k] {
+				continue
+			}
+			let g := group_of(inp.m.segment_info[k].name)
+			if g == ".bss" {
+				bss = true
+			} else if not out.contains(g) {
+				out.append(g)
+			}
+		}
+	}
+	if bss {
+		out.append(".bss")
+	}
+	out
+}
+
+/// The live segments of group `g`, as (object, segment).
+fn pieces(l: Link, g: str) -> [..](i64, i64) {
+	let mut out: [..](i64, i64)
+	for o, inp in l.inputs {
+		for k in 0..len(inp.m.data) {
+			if l.live[o][UNIT_SEGMENT][k] and group_of(inp.m.segment_info[k].name) == g {
+				out.append((o, k))
+			}
+		}
+	}
+	out
+}
+
+// ---------------------------------------------------------------------
+// Step 4: the module.
+
+/// The value relocation `r` of object `o` gets, at address `place` (of
+/// a data field; 0 in code).
+fn value(l: mut Link, o: i64, r: wasm.Reloc, place: u64) -> i64 {
+	if r.kind == wasm.R_TYPE_INDEX_LEB {
+		return out_type(l, l.inputs[o].m.types[r.index as i64]) as i64
+	}
+	let t := l.targets[o][r.index as i64]
+	match r.kind {
+		wasm.R_FUNCTION_INDEX_LEB, wasm.R_FUNCTION_INDEX_I32 => match t {
+			Absent(i) => len(l.imports) + l.stub_out[i]
+			_ => func_index(l, t) else -1
+		}
+		wasm.R_TABLE_INDEX_SLEB, wasm.R_TABLE_INDEX_I32, wasm.R_TABLE_INDEX_REL_SLEB => {
+			let f := func_index(l, t) else return 0
+			l.slot_of.get(f) else 0
+		}
+		wasm.R_MEMORY_ADDR_LEB, wasm.R_MEMORY_ADDR_SLEB, wasm.R_MEMORY_ADDR_I32, wasm.R_MEMORY_ADDR_REL_SLEB => (address(l, t) + r.addend as u64) as i64
+		wasm.R_MEMORY_ADDR_LOCREL_I32 => (address(l, t) + r.addend as u64 - place) as i64
+		wasm.R_GLOBAL_INDEX_LEB, wasm.R_GLOBAL_INDEX_I32 => match t {
+			Synthetic(_) => 0
+			Def(d, k) => l.global_out[d][(l.inputs[d].m.symbols[k].index - l.gimp[d]) as i64]
+			_ => -1
+		}
+		wasm.R_TAG_INDEX_LEB => match t {
+			Synthetic(_) => l.own_tag
+			Def(d, k) => l.tag_out[d][(l.inputs[d].m.symbols[k].index - l.timp[d]) as i64]
+			_ => -1
+		}
+		wasm.R_TABLE_NUMBER_LEB => 0
+		_ => {
+			l.ds.fail(l.inputs[o].path, "a relocation of kind {r.kind}, which this linker does not apply")
+			0
+		}
+	}
+}
+
+/// A data target's address.
+fn address(l: Link, t: Target) -> u64 {
+	match t {
+		Def(o, k) => {
+			let s := l.inputs[o].m.symbols[k]
+			l.seg_addr[o][s.segment as i64] + s.offset
+		}
+		Synthetic(what) => match what {
+			SYN_HEAP_BASE, SYN_STACK_HIGH => l.stack_high
+			SYN_DATA_END => l.data_end
+			SYN_GLOBAL_BASE => GLOBAL_BASE
+			SYN_STACK_LOW => l.stack_low
+			SYN_TABLE_BASE => 1
+			_ => 0
+		}
+		_ => 0
+	}
+}
+
+/// Whether a relocation's field is a signed LEB.
+fn signed(kind: u8) -> bool {
+	kind == wasm.R_TABLE_INDEX_SLEB or kind == wasm.R_MEMORY_ADDR_SLEB or kind == wasm.R_MEMORY_ADDR_REL_SLEB or kind == wasm.R_TABLE_INDEX_REL_SLEB or kind == wasm.R_MEMORY_ADDR_TLS_SLEB
+}
+
+/// `body` (of object `o`) with its relocations applied: each LEB field
+/// written short, so the body shrinks.
+fn relocate_body(l: mut Link, o: i64, body: []u8, relocs: []wasm.Reloc) -> [..]u8 {
+	let mut sorted: [..]wasm.Reloc
+	sorted.append_all(relocs)
+	sorted.sort_by(fn(a: wasm.Reloc, b: wasm.Reloc) -> Order { a.offset.cmp(b.offset) })
+	let mut out: [..]u8
+	let mut at: i64 = 0
+	for r in sorted {
+		let start := r.offset as i64
+		out.append_all(body[at..start])
+		let v := value(l, o, r, 0)
+		let size := wasm.reloc_size(r.kind)
+		if size == 4 {
+			objfile.bytes.push32(out, (v & 0xFFFFFFFF) as u32)
+		} else if signed(r.kind) {
+			// A 32-bit field: the value as the instruction reads it.
+			wasm.push_sleb(out, (v as i32) as i64)
+		} else {
+			wasm.push_uleb(out, (v & 0xFFFFFFFF) as u64)
+		}
+		at = start + size
+	}
+	out.append_all(body[at..])
+	out
+}
+
+fn write(l: mut Link) -> [..]u8 {
+	let mut m := wasm.Module{}
+	// The function imports; the types they and every function use are
+	// added as they are met.
+	m.imports.append_all(l.imports[..])
+	let mut names: [..](u32, str)
+	for i, n in l.import_names {
+		names.append((i as u32, n))
+	}
+	// The stubs of absent weak functions: `unreachable`.
+	for i, ty in l.stubs {
+		let body: [..]u8 = [0, 0x00, 0x0B]
+		m.funcs.append(wasm.Func{ty: ty, body: body})
+		names.append(((len(l.imports) + i) as u32, "undefined_weak:{l.stub_names[i]}"))
+	}
+	for o in 0..len(l.inputs) {
+		let fnames := function_names(l, o)
+		for k in 0..len(l.inputs[o].m.funcs) {
+			if l.func_out[o][k] < 0 {
+				continue
+			}
+			let f := l.inputs[o].m.funcs[k].clone()
+			let ty := out_type(l, l.inputs[o].m.types[f.ty as i64])
+			let body := relocate_body(l, o, f.body[..], f.relocs[..])
+			m.funcs.append(wasm.Func{ty: ty, body: body})
+			names.append((l.func_out[o][k] as u32, fnames[k]))
+		}
+	}
+	write_table(l, m)
+	m.memories.append(wasm.Limits{min: (l.stack_high + PAGE - 1) / PAGE})
+	write_globals_and_tags(l, m)
+	write_exports(l, m)
+	write_data(l, m)
+	m.types = l.types.clone()
+	if not l.opts.strip {
+		m.customs.append(wasm.Custom{name: "name", data: name_section(names[..])})
+	}
+	wasm.write(m)
+}
+
+/// The name of each function of object `o` (by local index): its
+/// defined symbol's.
+fn function_names(l: Link, o: i64) -> [..]str {
+	let mut out: [..]str
+	for _ in l.inputs[o].m.funcs {
+		out.append("")
+	}
+	for s in l.inputs[o].m.symbols {
+		if s.kind == wasm.SYM_FUNCTION and s.flags & wasm.UNDEFINED == 0 {
+			let k := (s.index - l.fimp[o]) as i64
+			if out[k] == "" {
+				out[k] = s.name
+			}
+		}
+	}
+	out
+}
+
+fn write_table(l: Link, m: mut wasm.Module) {
+	if not l.uses_table and len(l.table) == 0 {
+		return
+	}
+	let n := (len(l.table) + 1) as u64
+	m.tables.append(wasm.Table{ty: wasm.FUNCREF, limits: wasm.Limits{flags: 1, min: n, max: n}})
+	if len(l.table) > 0 {
+		m.elems.append(wasm.Elem{flags: 0, offset: [0x41, 1, 0x0B], funcs: l.table.clone()})
+	}
+}
+
+fn write_globals_and_tags(l: mut Link, m: mut wasm.Module) {
+	// The stack pointer: the top of the stack, which grows down.
+	let mut init: [..]u8 = [0x41]
+	wasm.push_sleb(init, l.stack_high as i64)
+	init.append(0x0B)
+	m.globals.append(wasm.Global{ty: wasm.I32, mutable: true, init: init})
+	for o in 0..len(l.inputs) {
+		for k, g in l.inputs[o].m.globals {
+			if l.global_out[o][k] < 0 {
+				continue
+			}
+			if g.init.contains(0x23) {
+				l.ds.fail(l.inputs[o].path, "a global whose first value reads another global")
+			}
+			m.globals.append(g.clone())
+		}
+		let tags := l.inputs[o].m.tags.clone()
+		for k, t in tags {
+			if l.tag_out[o][k] >= 0 {
+				m.tags.append(out_type(l, l.inputs[o].m.types[t as i64]))
+			}
+		}
+	}
+	if l.own_tag >= 0 {
+		// C++'s exception tag: one pointer.
+		m.tags.append(out_type(l, wasm.FuncType{params: [wasm.I32], results: []}))
+	}
+}
+
+fn write_exports(l: mut Link, m: mut wasm.Module) {
+	m.exports.append(wasm.Export{name: "memory", kind: wasm.EXT_MEMORY, index: 0})
+	if let e := l.opts.entry {
+		export_name(l, m, e, true)
+	}
+	for e in l.opts.exports.clone() {
+		export_name(l, m, e, true)
+	}
+	for e in l.opts.exports_if_defined.clone() {
+		export_name(l, m, e, false)
+	}
+	// What an object exports itself (`export_name`).
+	let mut theirs: [..]str
+	for inp in l.inputs {
+		for s in inp.m.symbols {
+			if s.flags & wasm.EXPORTED != 0 and s.flags & wasm.UNDEFINED == 0 {
+				theirs.append(s.name)
+			}
+		}
+	}
+	for name in theirs {
+		export_name(l, m, name, true)
+	}
+}
+
+/// Exports `name` (once); `must`: an error when nothing defines it.
+fn export_name(l: mut Link, m: mut wasm.Module, name: str, must: bool) {
+	for e in m.exports {
+		if e.name == name {
+			return
+		}
+	}
+	if name == "__stack_pointer" {
+		m.exports.append(wasm.Export{name: name, kind: wasm.EXT_GLOBAL, index: 0})
+		return
+	}
+	let d := l.defs.get(name) else {
+		if name == "__cpp_exception" and l.own_tag >= 0 {
+			m.exports.append(wasm.Export{name: name, kind: wasm.EXT_TAG, index: l.own_tag as u32})
+		} else if must {
+			l.ds.fail("", "the export `{name}` is not defined")
+		}
+		return
+	}
+	let s := l.inputs[d.0].m.symbols[d.1]
+	let t := Target.Def(d.0, d.1)
+	match s.kind {
+		wasm.SYM_FUNCTION => {
+			let f := func_index(l, t) else return
+			m.exports.append(wasm.Export{name: name, kind: wasm.EXT_FUNC, index: f as u32})
+		}
+		wasm.SYM_GLOBAL => m.exports.append(wasm.Export{name: name, kind: wasm.EXT_GLOBAL, index: l.global_out[d.0][(s.index - l.gimp[d.0]) as i64] as u32})
+		wasm.SYM_TAG => m.exports.append(wasm.Export{name: name, kind: wasm.EXT_TAG, index: l.tag_out[d.0][(s.index - l.timp[d.0]) as i64] as u32})
+		_ => l.ds.fail("", "the export `{name}` is data, not a function, global or tag")
+	}
+}
+
+// The data: a segment per group (`.bss` is zeros the memory starts
+// with: not written), the pieces' relocations applied.
+fn write_data(l: mut Link, m: mut wasm.Module) {
+	for g in groups(l) {
+		if g == ".bss" {
+			continue
+		}
+		let ps := pieces(l, g)
+		let start := l.seg_addr[ps[0].0][ps[0].1]
+		let mut data: [..]u8
+		for p in ps {
+			let o, k := p
+			let at := (l.seg_addr[o][k] - start) as i64
+			while len(data) < at {
+				data.append(0)
+			}
+			let seg := l.inputs[o].m.data[k].clone()
+			data.append_all(seg.data[..])
+			for r in seg.relocs {
+				let field := at + r.offset as i64
+				let v := value(l, o, r, start + field as u64)
+				if wasm.reloc_size(r.kind) != 4 {
+					l.ds.fail(l.inputs[o].path, "a relocation of kind {r.kind} in data")
+					continue
+				}
+				objfile.bytes.put32(data, field, (v & 0xFFFFFFFF) as u32)
+			}
+		}
+		let mut offset: [..]u8 = [0x41]
+		wasm.push_sleb(offset, start as i64)
+		offset.append(0x0B)
+		m.data.append(wasm.Segment{flags: 0, offset: offset, data: data})
+	}
+}
+
+/// The `name` section: its function names subsection (id 1).
+fn name_section(names: [](u32, str)) -> [..]u8 {
+	let mut sorted: [..](u32, str)
+	sorted.append_all(names)
+	sorted.sort_by(fn(a: (u32, str), b: (u32, str)) -> Order { a.0.cmp(b.0) })
+	let mut sub: [..]u8
+	wasm.push_uleb(sub, len(sorted) as u64)
+	for p in sorted {
+		wasm.push_uleb(sub, p.0 as u64)
+		let b := p.1.bytes()
+		wasm.push_uleb(sub, len(b) as u64)
+		sub.append_all(b)
+	}
+	let mut out: [..]u8 = [1]
+	wasm.push_uleb(out, len(sub) as u64)
+	out.append_all(sub[..])
+	out
+}
+
+// ---------------------------------------------------------------------
+
+/// A body: no locals, `code`, `end`.
+fn body(code: []u8) -> [..]u8 {
+	let mut b: [..]u8 = [0]
+	b.append_all(code)
+	b.append(0x0B)
+	b
+}
+
+/// An object of one type, `() -> ()`, with `__linear_memory` imported.
+fn object() -> wasm.Module {
+	let mut m := wasm.Module{relocatable: true}
+	m.types.append(wasm.FuncType{params: [], results: []})
+	m.imports.append(wasm.Import{module: "env", name: "__linear_memory", kind: wasm.EXT_MEMORY})
+	m
+}

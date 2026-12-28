@@ -1,0 +1,712 @@
+// Identical code folding: functions with the same code and the same references
+// are kept once. Monomorphized generics often compile to the same machine code
+// for different types; one copy is enough.
+//
+// Input: the resolved link, its atoms, which atoms are live, the names that
+// must keep their own address (the entry point, a library's exports). Output:
+// folded atoms get `same_as` (the one they became, so every reference reaches
+// it) and are no longer kept, nor are their FDEs.
+//
+// Which functions may fold. The objects carry no table of the functions whose
+// address matters (`__llvm_addrsig`), so the rule is the safe one: a function
+// is a candidate only when every reference to it is a call (`BRANCH26`). A
+// function whose address is taken (`adrp`/`add`, a pointer in data, a
+// difference) may be compared with another and keeps its own address. Nor do
+// these fold: functions named by `no_dead_strip` or the caller, and those whose
+// unwind information is not the compact encoding alone (DWARF mode, or an LSDA:
+// its offsets are the function's own).
+//
+// How. Classes of candidates, first by what can be compared at once (size,
+// alignment, a hash of the bytes, the unwind encoding and personality, each
+// relocation's place, kind and addend), then refined by the classes of what the
+// relocations point at, until no class splits (two functions that call each
+// other's twins fold together). The bytes of each folded function are compared
+// with its class's first before it folds, so a hash collision folds nothing.
+
+const atoms_lib := @import("atoms.mete")
+const object := @import("object.mete")
+const resolve := @import("resolve.mete")
+const hash := @import("std/hash")
+const math := @import("std/math")
+const task := @import("std/task")
+const Atoms := atoms_lib.Atoms
+const SectionKind := object.SectionKind
+const RelocKind := object.RelocKind
+
+/// What folding did.
+pub struct Stats {
+	/// Functions folded into another.
+	pub folded: i64 = 0
+	/// Their bytes.
+	pub bytes: i64 = 0
+}
+
+// Where a relocation points, before any folding: an atom and an offset in
+// it, or something outside the atoms (a code that names it: an import,
+// an absolute value; a place that cannot be told is a code of its own,
+// so nothing folds over it).
+enum Points {
+	Atom(atom: i64, delta: i64)
+	Other(code: u64)
+}
+
+const IMPORT: u64 = 1 << 60
+const VALUE: u64 = 2 << 60
+const UNKNOWN: u64 = 3 << 60
+
+// A code no other place has: the object and the field's offset.
+fn unknown(o: i64, offset: u64) -> Points {
+	Points.Other(UNKNOWN | (o as u64 << 32) | offset)
+}
+
+// The atom (not merged, not folded) of symbol `i` of object `o`.
+fn symbol_points(r: resolve.Resolved, a: Atoms, o: i64, i: i64) -> Points {
+	let sym := r.objects[o].symbols[i]
+	if sym.binding == object.Binding.Local {
+		if sym.kind != object.SymbolKind.Defined {
+			return Points.Other(VALUE ^ sym.value)
+		}
+		let at, d := a.of_symbol_raw(r.objects[..], o, i) else return unknown(o, i as u64)
+		return Points.Atom(at, d)
+	}
+	let e := r.entry_of_symbol(o, i) else return unknown(o, i as u64)
+	match r.entries[e].def {
+		InObject(o2, s2) => {
+			let s := r.objects[o2].symbols[s2]
+			if s.kind != object.SymbolKind.Defined {
+				return Points.Other(VALUE ^ s.value)
+			}
+			let at, d := a.of_symbol_raw(r.objects[..], o2, s2) else return unknown(o2, s2 as u64)
+			Points.Atom(at, d)
+		}
+		Common(_, _) => {
+			let at := a.of_common(e) else return unknown(o, i as u64)
+			Points.Atom(at, 0)
+		}
+		_ => Points.Other(IMPORT | e as u64)
+	}
+}
+
+// Where relocation `rl` of object `o` points (`data`: its section's bytes,
+// for a relocation by section whose target is the field's value).
+fn reloc_points(r: resolve.Resolved, a: Atoms, o: i64, rl: object.Reloc, data: []u8) -> Points {
+	// ELF: a place in a section, named by the section's symbol.
+	if let at := a.section_place(r.objects[..], o, rl) {
+		return Points.Atom(at.0, at.1)
+	}
+	if rl.by_symbol {
+		return symbol_points(r, a, o, rl.target)
+	}
+	// An absolute value, or a pc-relative field by section (its target is
+	// not read here): a place of its own.
+	if rl.target == 0 or rl.pcrel {
+		return unknown(o, rl.offset as u64)
+	}
+	let at := rl.offset as i64
+	let n := if rl.length == 3 { 8 } else { 4 }
+	let mut v: u64 = 0
+	if at + n <= len(data) {
+		for k in 0..n {
+			v |= data[at + k] as u64 << (8 * k) as u64
+		}
+	}
+	let atom, d := a.locate_raw(r.objects[..], o, rl.target, v) else return unknown(o, rl.offset as u64)
+	Points.Atom(atom, d)
+}
+
+// Mixes `v` into the hash `h`: one multiply and a shift (as the
+// finalizers of xxHash and MurmurHash do; quick, and every bit of `v`
+// reaches the whole word).
+fn mix(h: u64, v: u64) -> u64 {
+	let x := math.wrapping_mul(math.wrapping_add(h ^ v, 0x9E3779B97F4A7C15), 0xBF58476D1CE4E5B9)
+	x ^ (x >> 31)
+}
+
+fn mix_points(h: u64, p: Points, a: Atoms) -> u64 {
+	match p {
+		Atom(x, d) => mix(mix(mix(h, 1), a.canonical(x) as u64), d as u64)
+		Other(code) => mix(mix(h, 2), code)
+	}
+}
+
+// What a relocation is, besides where it points.
+fn mix_reloc(h: u64, rl: object.Reloc, base: i64) -> u64 {
+	let kind: u64 = match rl.kind {
+		Unsigned => 1
+		Branch26 => 2
+		Page21 => 3
+		PageOff12 => 4
+		GotLoadPage21 => 5
+		GotLoadPageOff12 => 6
+		PointerToGot => 7
+		TlvpLoadPage21 => 8
+		TlvpLoadPageOff12 => 9
+		Branch32 => 11
+		ImageRel32 => 12
+		SecRel32 => 13
+		_ => 10
+	}
+	let mut x := mix(h, (rl.offset as i64 - base) as u64)
+	x = mix(x, kind | (rl.length as u64 << 8) | (if rl.pcrel { 1 << 16 } else { 0 }) | (if rl.minus >= 0 { 1 << 17 } else { 0 }))
+	mix(x, rl.addend as u64)
+}
+
+// One function's unwind facts from the compact unwind tables: a hash of
+// its encoding, personality, LSDA and FDE, and whether it may fold.
+struct Unwind {
+	key: u64
+	foldable: bool
+}
+
+// The bytes of an `__eh_frame` atom with its relocated fields zero (and,
+// in an FDE, the CIE pointer: a distance in this object), hashed with
+// what a CIE's fields point at (its personality). An FDE's pc-begin and
+// LSDA are compared on their own. The length and the padding at the end
+// (`DW_CFA_nop`, 0) do not count: the same instructions padded to
+// another boundary say the same.
+fn record_key(r: resolve.Resolved, a: Atoms, at: i64) -> u64 {
+	let atom := a.atoms[at]
+	let o := atom.object
+	let data := r.objects[o].bytes(atom.section)
+	let mut b: [..]u8
+	b.append_all(data[atom.offset..atom.offset + atom.size])
+	if atom.cie >= 0 {
+		for k in 4..8 {
+			b[k] = 0
+		}
+	}
+	for k in 0..4 {
+		b[k] = 0
+	}
+	let mut h: u64 = 0
+	for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+		let at := rl.offset as i64 - atom.offset
+		let n := if rl.length == 3 { 8 } else { 4 }
+		for k in at..at + n {
+			if k < len(b) {
+				b[k] = 0
+			}
+		}
+		if atom.cie < 0 {
+			h = mix_points(mix_reloc(h, rl, atom.offset), reloc_points(r, a, o, rl, data), a)
+		}
+	}
+	let mut end := len(b)
+	while end > 8 and b[end - 1] == 0 {
+		end -= 1
+	}
+	mix(mix(h, end as u64), hash.xxh64(b[0..end], 0))
+}
+
+// Each function's FDE as a key: the FDE's record and its CIE's.
+fn fde_keys(r: resolve.Resolved, a: Atoms) -> map[i64]u64 {
+	let mut out: map[i64]u64
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		if atom.cie < 0 or atom.section < 0 {
+			continue
+		}
+		let o := atom.object
+		let data := r.objects[o].bytes(atom.section)
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			if rl.offset as i64 == atom.offset + 8 {
+				match reloc_points(r, a, o, rl, data) {
+					Atom(f, d) => if d == 0 {
+						out[f] = mix(record_key(r, a, k), record_key(r, a, atom.cie))
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	out
+}
+
+// An LSDA's part of its function's key: a hash of its bytes; none when
+// it cannot fold (it has relocations, or is not an atom of its own).
+fn lsda_key(r: resolve.Resolved, a: Atoms, p: Points) -> ?u64 {
+	let at, d := match p {
+		Atom(x, y) => (x, y)
+		_ => return none
+	}
+	let atom := a.atoms[at]
+	if d != 0 or atom.section < 0 or atom.reloc_count > 0 {
+		return none
+	}
+	let data := r.objects[atom.object].bytes(atom.section)
+	mix(atom.size as u64, hash.xxh64(data[atom.offset..atom.offset + atom.size], 0))
+}
+
+// The unwind facts of every function that has a compact unwind entry.
+fn unwind_facts(r: resolve.Resolved, a: Atoms) -> map[i64]Unwind {
+	let mut out: map[i64]Unwind
+	if len(r.objects) > 0 and r.objects[0].coff {
+		return frame_facts(r, a)
+	}
+	let fdes := fde_keys(r, a)
+	for o in 0..len(r.objects) {
+		for s in 0..len(r.objects[o].sections) {
+			if r.objects[o].sections[s].kind != SectionKind.CompactUnwind {
+				continue
+			}
+			let data := r.objects[o].bytes(s)
+			// Each entry is 32 bytes: function, length, encoding,
+			// personality, LSDA; the pointers are relocations.
+			let entries := len(data) / 32
+			let mut func: [..]i64
+			func.resize(entries + 1, -1)
+			let mut personality: [..]u64
+			personality.resize(entries + 1, 0)
+			// The LSDA's hash; `lsda_bad`: one that cannot fold.
+			let mut lsda: [..]u64
+			lsda.resize(entries + 1, 0)
+			let mut lsda_bad: [..]bool
+			lsda_bad.resize(entries + 1, false)
+			for rl in r.objects[o].sections[s].relocs {
+				let k := rl.offset as i64 / 32
+				let field := rl.offset as i64 % 32
+				let p := reloc_points(r, a, o, rl, data)
+				if field == 0 {
+					match p {
+						Atom(at, _) => func[k] = at
+						_ => {}
+					}
+				} else if field == 16 {
+					personality[k] = mix_points(0, p, a)
+				} else if field == 24 {
+					if let lk := lsda_key(r, a, p) {
+						lsda[k] = lk
+					} else {
+						lsda_bad[k] = true
+					}
+				}
+			}
+			for k in 0..entries {
+				if func[k] < 0 {
+					continue
+				}
+				let at := k * 32
+				let enc := (data[at + 12] as u32) | (data[at + 13] as u32 << 8) | (data[at + 14] as u32 << 16) | (data[at + 15] as u32 << 24)
+				// arm64's DWARF mode: the low 24 bits are the FDE's offset
+				// in this object; the FDE's contents count instead.
+				let dwarf := enc & 0x0F000000 == 0x03000000
+				let mut key := mix(mix(0, personality[k]), lsda[k])
+				let mut ok := not lsda_bad[k]
+				if dwarf {
+					let fk := fdes.get(func[k]) else 0
+					ok = ok and fk != 0
+					key = mix(mix(key, (enc & 0xFF000000) as u64), fk)
+				} else {
+					key = mix(key, enc as u64)
+				}
+				// A function with two entries (not seen from the compilers
+				// used) is left alone.
+				let foldable := ok and not (func[k] in out)
+				out[func[k]] = Unwind{key: key, foldable: foldable}
+			}
+		}
+	}
+	out
+}
+
+// The unwind facts where the frame information is all there is (Windows): an
+// FDE's contents and its CIE's. One with more to relocate than its function's
+// address has an LSDA, a place in a table that is not cut into functions: such
+// a function is left alone.
+fn frame_facts(r: resolve.Resolved, a: Atoms) -> map[i64]Unwind {
+	let mut out: map[i64]Unwind
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		if atom.cie < 0 or atom.section < 0 {
+			continue
+		}
+		let o := atom.object
+		let data := r.objects[o].bytes(atom.section)
+		let relocs := atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom)
+		for rl in relocs {
+			if rl.offset as i64 != atom.offset + 8 {
+				continue
+			}
+			match reloc_points(r, a, o, rl, data) {
+				Atom(f, d) => {
+					let foldable := d == 0 and len(relocs) == 1 and not (f in out)
+					out[f] = Unwind{key: mix(record_key(r, a, k), record_key(r, a, atom.cie)), foldable: foldable}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+/// Folds identical functions among the kept atoms; `keep` loses the
+/// folded ones and their FDEs. `protect`: names whose functions keep
+/// their own address.
+pub fn fold(r: resolve.Resolved, a: mut Atoms, keep: mut [..]bool, protect: []str, threads: i64 = 1) -> Stats {
+	let n := len(a.atoms)
+	fold_constants(r, a, keep)
+	let unwind := unwind_facts(r, a)
+	// Where every relocation of a kept atom points, found once (on
+	// threads): what makes an address taken, and what classes compare.
+	let all := find_targets(r, a, keep[..], 0, n, threads)
+	let taken := address_taken(r, a, protect, all)
+	// The candidates and what can be compared of them at once.
+	let mut candidate: [..]bool
+	candidate.resize(n, false)
+	let mut base: [..]u64
+	base.resize(n, 0)
+	let mut list: [..]i64
+	for k in 0..n {
+		let atom := a.atoms[k]
+		if not keep[k] or taken[k] or atom.common or atom.section < 0 or atom.same_as >= 0 or atom.size == 0 {
+			continue
+		}
+		let o := atom.object
+		if r.objects[o].sections[atom.section].kind != SectionKind.Code {
+			continue
+		}
+		let uw := unwind.get(k) else Unwind{key: 0, foldable: true}
+		if not uw.foldable {
+			continue
+		}
+		candidate[k] = true
+		base[k] = uw.key
+		list.append(k)
+	}
+	// The rest of each candidate's base key, on threads: its bytes are
+	// most of the work.
+	let mut keyed: [..]u64
+	keyed.resize(len(list), 0)
+	base_keys(r, a, list[..], base[..], keyed[..], threads)
+	for i, k in list {
+		base[k] = keyed[i]
+	}
+	// Classes: by the base key, then by the classes of the targets, until
+	// the number of classes stops growing.
+	let mut class: [..]i64
+	class.resize(n, -1)
+	let mut count := assign(list[..], base[..], class)
+	let mut keys: [..]u64
+	keys.resize(n, 0)
+	while true {
+		for k in list {
+			keys[k] = refined(a, k, all.points[all.start[k]..all.start[k + 1]], candidate[..], class[..])
+		}
+		let next := assign(list[..], keys[..], class)
+		if next == count {
+			break
+		}
+		count = next
+	}
+	// Each class's first member stays; the others fold into it when
+	// their bytes and references are the same (a hash collision folds
+	// nothing).
+	let mut first: map[i64]i64
+	let mut stats := Stats{}
+	for k in list {
+		let rep := first.get(class[k]) else {
+			first[class[k]] = k
+			continue
+		}
+		if not same(r, a, rep, k, candidate[..], class[..]) {
+			continue
+		}
+		a.atoms[k].same_as = rep
+		keep[k] = false
+		stats.folded += 1
+		stats.bytes += a.atoms[k].size
+	}
+	drop_folded_fdes(r, a, keep)
+	stats
+}
+
+// Folds equal read-only constants: those known only by names the compiler made
+// for the linker (`l_...`: LLVM's private constants, whose address nobody may
+// count on) and without relocations. Each object has its own copy of a text it
+// uses; left apart, they kept functions that are the same apart too.
+fn fold_constants(r: resolve.Resolved, a: mut Atoms, keep: mut [..]bool) {
+	// Whether each atom has a private name at its start, and no other name.
+	let mut private: [..]bool
+	private.resize(len(a.atoms), false)
+	let mut named: [..]bool
+	named.resize(len(a.atoms), false)
+	for o in 0..len(r.objects) {
+		for i in 0..len(r.objects[o].symbols) {
+			let sym := r.objects[o].symbols[i]
+			if sym.kind != object.SymbolKind.Defined {
+				continue
+			}
+			let at, d := a.of_symbol_raw(r.objects[..], o, i) else continue
+			let local := sym.binding == object.Binding.Local
+			if d == 0 and local and sym.name.starts_with("l_") {
+				private[at] = true
+			} else if not (local and sym.name.starts_with("ltmp")) {
+				// (`ltmpN` is the assembler's, at each section's start.)
+				named[at] = true
+			}
+		}
+	}
+	// An atom runs to the next one, so the same text may have zeros of
+	// padding after it or none: compared without its last zeros, folded
+	// into the longest, which has every byte the others do.
+	let mut longest: map[u64]i64
+	let mut list: [..](i64, u64)
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		if not keep[k] or not private[k] or named[k] or atom.section < 0 or atom.same_as >= 0 or atom.reloc_count > 0 {
+			continue
+		}
+		// A section of the program's own may be a table it walks.
+		if r.objects[atom.object].sections[atom.section].kind != SectionKind.Const or r.objects[atom.object].sections[atom.section].name != "__const" {
+			continue
+		}
+		let key := hash.xxh64(unpadded(r.objects[atom.object].bytes(atom.section)[atom.offset..atom.offset + atom.size]), 0)
+		list.append((k, key))
+		let best := longest.get(key) else k
+		longest[key] = if atom.size > a.atoms[best].size { k } else { best }
+	}
+	for item in list {
+		let k, key := item
+		let rep := longest.get(key) else k
+		if rep == k {
+			continue
+		}
+		let x := a.atoms[k]
+		let y := a.atoms[rep]
+		let mine := unpadded(r.objects[x.object].bytes(x.section)[x.offset..x.offset + x.size])
+		if mine != unpadded(r.objects[y.object].bytes(y.section)[y.offset..y.offset + y.size]) {
+			continue
+		}
+		// An atom's alignment is what its place in its object gave it.
+		if a.atoms[k].align > a.atoms[rep].align {
+			a.atoms[rep].align = a.atoms[k].align
+		}
+		a.atoms[k].same_as = rep
+		keep[k] = false
+	}
+}
+
+// `data` without the zeros at its end.
+fn unpadded(data: []u8) -> []u8 {
+	let mut end := len(data)
+	while end > 0 and data[end - 1] == 0 {
+		end -= 1
+	}
+	data[0..end]
+}
+
+// The base keys of candidates `list` into `into` (one place each), from
+// their unwind keys in `unwind`: size, alignment, bytes, relocations.
+fn base_keys(r: resolve.Resolved, a: Atoms, list: []i64, unwind: []u64, into: []mut u64, threads: i64) {
+	if threads <= 1 or len(list) < 256 {
+		for i in 0..len(list) {
+			let atom := a.atoms[list[i]]
+			let o := atom.object
+			let data := r.objects[o].bytes(atom.section)
+			let mut h := mix(mix(mix(0, atom.size as u64), atom.align as u64), unwind[list[i]])
+			h = mix(h, hash.xxh64(data[atom.offset..atom.offset + atom.size], 0))
+			for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+				h = mix_reloc(h, rl, atom.offset)
+			}
+			into[i] = h
+		}
+		return
+	}
+	let half := len(list) / 2
+	let left, right := into.split_mut(half)
+	task.scope(fn(sc: task.Scope) {
+		sc.spawn(fn() { base_keys(r, a, list[0..half], unwind, left, threads / 2) })
+		base_keys(r, a, list[half..len(list)], unwind, right, threads - threads / 2)
+	})
+}
+
+// Where the relocations of atoms `lo .. hi` point: one list, each atom's
+// part from `start[k - lo]` (an atom not kept, or of `__eh_frame`, has
+// none). Halves on two tasks while there are threads to spare.
+struct Found {
+	points: [..](i64, u64)
+	// `kinds[i]`: whether relocation `i` is a call; `minus[i]`: the atom
+	// a difference subtracts (-1: none).
+	call: [..]bool
+	minus: [..]i64
+	start: [..]i64
+}
+
+fn find_targets(r: resolve.Resolved, a: Atoms, keep: []bool, lo: i64, hi: i64, threads: i64) -> Found {
+	if threads <= 1 or hi - lo < 512 {
+		let mut f := Found{points: [], call: [], minus: [], start: []}
+		for k in lo..hi {
+			f.start.append(len(f.points))
+			let atom := a.atoms[k]
+			if not keep[k] or atom.common or atom.section < 0 {
+				continue
+			}
+			let o := atom.object
+			if r.objects[o].sections[atom.section].kind == SectionKind.EhFrame {
+				continue
+			}
+			let data := r.objects[o].bytes(atom.section)
+			for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+				f.points.append(match reloc_points(r, a, o, rl, data) {
+					Atom(t, d) => (t, d as u64)
+					Other(code) => (-1, code)
+				})
+				f.call.append(rl.kind == RelocKind.Branch26 or (rl.kind == RelocKind.Branch32 and r.objects[o].coff))
+				let m := if rl.minus < 0 { -1 } else {
+					match symbol_points(r, a, o, rl.minus) {
+						Atom(t, _) => t
+						_ => -1
+					}
+				}
+				f.minus.append(m)
+			}
+		}
+		f.start.append(len(f.points))
+		return f
+	}
+	let mid := lo + (hi - lo) / 2
+	let mut left := Found{points: [], call: [], minus: [], start: []}
+	let mut right := Found{points: [], call: [], minus: [], start: []}
+	task.scope(fn(sc: task.Scope) {
+		sc.spawn(fn() { left = find_targets(r, a, keep, lo, mid, threads / 2) })
+		right = find_targets(r, a, keep, mid, hi, threads - threads / 2)
+	})
+	// The right half's places move by the left half's count.
+	let shift := len(left.points)
+	left.start.pop()
+	for s in right.start {
+		left.start.append(s + shift)
+	}
+	left.points.append_all(right.points[..])
+	left.call.append_all(right.call[..])
+	left.minus.append_all(right.minus[..])
+	left
+}
+
+// The functions whose address may be looked at: any reference but a
+// call, the protected names, `no_dead_strip` ones.
+fn address_taken(r: resolve.Resolved, a: Atoms, protect: []str, all: Found) -> [..]bool {
+	let n := len(a.atoms)
+	let mut taken: [..]bool
+	taken.resize(n, false)
+	for i in 0..len(all.points) {
+		if not all.call[i] and all.points[i].0 >= 0 {
+			taken[all.points[i].0] = true
+		}
+		if all.minus[i] >= 0 {
+			taken[all.minus[i]] = true
+		}
+	}
+	for name in protect {
+		if let e := r.find(name) {
+			match e.def {
+				InObject(o, s) => match symbol_points(r, a, o, s) {
+					Atom(t, _) => taken[t] = true
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	for o in 0..len(r.objects) {
+		for i in 0..len(r.objects[o].symbols) {
+			if r.objects[o].symbols[i].no_dead_strip {
+				match symbol_points(r, a, o, i) {
+					Atom(t, _) => taken[t] = true
+					_ => {}
+				}
+			}
+		}
+	}
+	taken
+}
+
+// Candidate `k`'s key in a round: its class and its targets' (a target
+// that is a candidate by its class, any other by itself).
+fn refined(a: Atoms, k: i64, targets: [](i64, u64), candidate: []bool, class: []i64) -> u64 {
+	let mut h := mix(0, class[k] as u64)
+	for t in targets {
+		if t.0 < 0 {
+			h = mix(mix(h, 2), t.1)
+		} else if candidate[t.0] {
+			h = mix(mix(mix(h, 3), class[t.0] as u64), t.1)
+		} else {
+			h = mix(mix(mix(h, 1), a.canonical(t.0) as u64), t.1)
+		}
+	}
+	h
+}
+
+// Whether `y` may fold into `x`: the same bytes, and relocation by
+// relocation the same kind, place, addend and target (a candidate's
+// class, or the same atom or outside name).
+fn same(r: resolve.Resolved, a: Atoms, x: i64, y: i64, candidate: []bool, class: []i64) -> bool {
+	let ax := a.atoms[x]
+	let ay := a.atoms[y]
+	if ax.size != ay.size or ax.reloc_count != ay.reloc_count {
+		return false
+	}
+	let dx := r.objects[ax.object].bytes(ax.section)
+	let dy := r.objects[ay.object].bytes(ay.section)
+	if dx[ax.offset..ax.offset + ax.size] != dy[ay.offset..ay.offset + ay.size] {
+		return false
+	}
+	let rx := atoms_lib.relocs_of(r.objects[ax.object].sections[ax.section], ax)
+	let ry := atoms_lib.relocs_of(r.objects[ay.object].sections[ay.section], ay)
+	for k in 0..len(rx) {
+		if mix_reloc(0, rx[k], ax.offset) != mix_reloc(0, ry[k], ay.offset) {
+			return false
+		}
+		let px := reloc_points(r, a, ax.object, rx[k], dx)
+		let py := reloc_points(r, a, ay.object, ry[k], dy)
+		let ok := match px {
+			Atom(tx, ddx) => match py {
+				Atom(ty, ddy) => ddx == ddy and (a.canonical(tx) == a.canonical(ty) or (candidate[tx] and candidate[ty] and class[tx] == class[ty]))
+				_ => false
+			}
+			Other(cx) => match py {
+				Other(cy) => cx == cy
+				_ => false
+			}
+		}
+		if not ok {
+			return false
+		}
+	}
+	true
+}
+
+// The FDEs of folded functions go with them.
+fn drop_folded_fdes(r: resolve.Resolved, a: Atoms, keep: mut [..]bool) {
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		if not keep[k] or atom.cie < 0 or atom.section < 0 {
+			continue
+		}
+		let o := atom.object
+		let data := r.objects[o].bytes(atom.section)
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			if rl.offset as i64 == atom.offset + 8 {
+				match reloc_points(r, a, o, rl, data) {
+					Atom(f, _) => if a.atoms[f].same_as >= 0 and r.objects[a.atoms[f].object].sections[a.atoms[f].section].kind == SectionKind.Code {
+						keep[k] = false
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+}
+
+// Class numbers from keys: equal keys, one class. The number of classes.
+fn assign(list: []i64, keys: []u64, class: mut [..]i64) -> i64 {
+	let mut ids: map[u64]i64
+	for k in list {
+		let id := ids.get(keys[k]) else {
+			ids[keys[k]] = len(ids)
+			len(ids) - 1
+		}
+		class[k] = id
+	}
+	len(ids)
+}

@@ -1,0 +1,498 @@
+// Reads one COFF object of x86-64 Windows into an `Object`, the same shape the
+// Mach-O and ELF readers give.
+//
+// Input: the bytes of a file or of an archive member. Output: the object's
+// loaded sections with their relocations and its symbols, what its linker
+// directives ask to export; or diagnostics. Every structure is checked to fit
+// before it is read.
+//
+// How COFF is put in the linker's terms:
+//
+//   * Sections are laid one after another in an address space of the
+//     object, as ELF's are (`elf/read.mete`), and one section is one atom:
+//     Windows' linkers never look inside one either.
+//   * A COMDAT section may be dropped. Its first symbol is what several
+//     objects may each define: a weak definition, unless its kind is "no
+//     duplicates". Any other section stays, as Windows' linkers keep it,
+//     when something in it has a name.
+//   * A weak external `f` that falls back to a definition of this object
+//     is a weak definition of `f` at that place; one that falls back to
+//     the absolute 0 is a weak reference.
+//   * What is added to a relocation's symbol is in the field; it is moved
+//     to `Reloc.addend`, counted from the field's start as in ELF.
+//   * A `REL32` after the byte 0xE8 or 0xE9 is a call or a jump: no other
+//     instruction has such a byte there (before the field of an address
+//     relative to `rip` is always a ModRM byte, 0x05 to 0x3D).
+//   * `.pdata` and `.xdata`, Windows' own unwind tables, are not linked:
+//     Mete's code has none.
+//     Of the debug information DWARF is kept, CodeView is not.
+
+const diag := @import("../diag.mete")
+const object := @import("../object.mete")
+const bytes := @import("../../objfile/bytes.mete")
+const coff := @import("../../objfile/coff.mete")
+const Object := object.Object
+const Section := object.Section
+const SectionKind := object.SectionKind
+const Symbol := object.Symbol
+const SymbolKind := object.SymbolKind
+const Binding := object.Binding
+const Reloc := object.Reloc
+const RelocKind := object.RelocKind
+
+// The kinds of a COMDAT section whose copies are not simply "any".
+const COMDAT_ASSOCIATIVE: u8 = 5
+
+/// Whether `data` starts as a COFF object of x86-64 (a big one says so in
+/// its first fields; an import library's member starts like it, with
+/// version 0).
+pub fn is_coff(data: []u8) -> bool {
+	if not bytes.fits(data, 0, coff.HEADER) {
+		return false
+	}
+	bytes.u16_le(data, 0) as u32 == coff.MACHINE_AMD64 or is_big(data)
+}
+
+fn is_big(data: []u8) -> bool {
+	bytes.fits(data, 0, coff.HEADER_BIG) and bytes.u16_le(data, 0) == 0 and bytes.u16_le(data, 2) as u32 == coff.BIG_SIG2 and bytes.u16_le(data, 4) as u32 >= coff.BIG_VERSION and data[12..28] == coff.BIG_CLASS[..]
+}
+
+// Where the parts of the file are.
+struct Layout {
+	big: bool
+	sections: i64
+	section_at: i64
+	symbols: i64
+	symbol_at: i64
+	// The string table, its size word included; ends the file's part read.
+	strings: i64
+	strings_end: i64
+}
+
+fn read_layout(path: str, data: []u8, ds: mut diag.Diags) -> ?Layout {
+	let big := is_big(data)
+	let machine := bytes.u16_le(data, if big { 6 } else { 0 }) as u32
+	if machine != coff.MACHINE_AMD64 {
+		ds.fail(path, "an object for a machine this linker does not know (COFF machine {machine})")
+		return none
+	}
+	let sections := if big { bytes.u32_le(data, 44) as i64 } else { bytes.u16_le(data, 2) as i64 }
+	let symbol_at := bytes.u32_le(data, if big { 48 } else { 8 }) as i64
+	let symbols := bytes.u32_le(data, if big { 52 } else { 12 }) as i64
+	let section_at := if big { coff.HEADER_BIG } else { coff.HEADER + bytes.u16_le(data, 16) as i64 }
+	if not bytes.fits(data, section_at, sections * coff.SECTION) {
+		ds.fail(path, "truncated: the section headers end past the file")
+		return none
+	}
+	let strings := symbol_at + symbols * (if big { coff.SYM_BIG } else { coff.SYM })
+	if not bytes.fits(data, symbol_at, strings - symbol_at) {
+		ds.fail(path, "truncated: the symbols end past the file")
+		return none
+	}
+	// After the symbols the names past 8 bytes, their size first (it is
+	// there without such names too).
+	let has_names := symbol_at > 0 and symbols > 0
+	let size := if has_names and bytes.fits(data, strings, 4) { bytes.u32_le(data, strings) as i64 } else { 0 }
+	if not bytes.fits(data, strings, if has_names and size < 4 { 4 } else { size }) {
+		ds.fail(path, "truncated: the string table ends past the file")
+		return none
+	}
+	Layout{big: big, sections: sections, section_at: section_at, symbols: symbols, symbol_at: symbol_at, strings: strings, strings_end: strings + size}
+}
+
+// One section header, as read.
+struct Shdr {
+	name: str
+	flags: u32
+	offset: i64
+	size: i64
+	reloc_at: i64
+	relocs: i64
+}
+
+// The section headers, each section's bytes and relocations checked to be
+// in the file.
+fn read_shdrs(path: str, data: []u8, l: Layout, ds: mut diag.Diags) -> ?[..]Shdr {
+	let mut out: [..]Shdr
+	for k in 0..l.sections {
+		let h := l.section_at + k * coff.SECTION
+		let mut s := Shdr{name: section_name(data, h, l), flags: bytes.u32_le(data, h + 36), offset: bytes.u32_le(data, h + 20) as i64, size: bytes.u32_le(data, h + 16) as i64, reloc_at: bytes.u32_le(data, h + 24) as i64, relocs: bytes.u16_le(data, h + 32) as i64}
+		if s.flags & coff.SCN_CNT_UNINITIALIZED_DATA == 0 and not bytes.fits(data, s.offset, s.size) {
+			ds.fail(path, "truncated: section {k + 1} (`{s.name}`) ends past the file")
+			return none
+		}
+		// Past 65 534 relocations the first one holds their number, itself
+		// counted.
+		if s.flags & coff.SCN_LNK_NRELOC_OVFL != 0 and s.relocs == 0xFFFF and bytes.fits(data, s.reloc_at, coff.RELOC) {
+			s.relocs = bytes.u32_le(data, s.reloc_at) as i64 - 1
+			s.reloc_at += coff.RELOC
+		}
+		if not bytes.fits(data, s.reloc_at, s.relocs * coff.RELOC) {
+			ds.fail(path, "truncated: the relocations of section {k + 1} (`{s.name}`) end past the file")
+			return none
+		}
+		out.append(s)
+	}
+	out
+}
+
+// A section's name: up to 8 bytes in place, `/N` the decimal place in the
+// string table, `//` and six digits of base 64 for one past 9 999 999.
+fn section_name(data: []u8, h: i64, l: Layout) -> str {
+	let name := bytes.fixed_name(data, h, 8)
+	if name.starts_with("//") {
+		let mut at := 0
+		for c in name[2..].bytes() {
+			at = at * 64 + (digit64(c) else return name)
+		}
+		return bytes.c_string(data, l.strings + at, l.strings_end) else name
+	}
+	if name.starts_with("/") {
+		let at := name[1..].parse_int() else return name
+		return bytes.c_string(data, l.strings + at, l.strings_end) else name
+	}
+	name
+}
+
+// A digit of base 64 (`A-Za-z0-9+/`).
+fn digit64(c: u8) -> ?i64 {
+	if c >= 'A' and c <= 'Z' {
+		return (c - 'A') as i64
+	}
+	if c >= 'a' and c <= 'z' {
+		return (c - 'a') as i64 + 26
+	}
+	if c >= '0' and c <= '9' {
+		return (c - '0') as i64 + 52
+	}
+	if c == '+' { 62 } else if c == '/' { 63 } else { none }
+}
+
+// What a section is to the linker; none for one that is not linked.
+fn section_kind(s: Shdr) -> ?SectionKind {
+	if s.flags & coff.SCN_LNK_REMOVE != 0 {
+		return none
+	}
+	// DWARF's (`.debug_info`); Microsoft's are `.debug$S`, `.debug$T`.
+	if s.name.starts_with(".debug_") {
+		return SectionKind.Debug
+	}
+	if s.name.starts_with(".debug") {
+		return none
+	}
+	// `.pdata$name`, `.xdata$name` for a function in a section of its own.
+	let base, _ := s.name.cut("$") else (s.name, "")
+	if base == ".pdata" or base == ".xdata" {
+		return none
+	}
+	// Neither code nor data: `.drectve`, `.llvm_addrsig`.
+	if s.flags & (coff.SCN_CNT_CODE | coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_CNT_UNINITIALIZED_DATA) == 0 {
+		return none
+	}
+	let zeros := s.flags & coff.SCN_CNT_UNINITIALIZED_DATA != 0
+	if base == ".eh_frame" {
+		return SectionKind.EhFrame
+	}
+	if base == ".tls" {
+		return if zeros { SectionKind.TlsZeroFill } else { SectionKind.TlsData }
+	}
+	// Functions to run before `main`, and after it: GCC's tables and
+	// Microsoft's.
+	if base == ".ctors" or s.name.starts_with(".ctors.") or s.name.starts_with(".CRT$X") {
+		return SectionKind.InitPointers
+	}
+	if base == ".dtors" or s.name.starts_with(".dtors.") {
+		return SectionKind.FiniPointers
+	}
+	if zeros {
+		return SectionKind.ZeroFill
+	}
+	if s.flags & (coff.SCN_CNT_CODE | coff.SCN_MEM_EXECUTE) != 0 {
+		return SectionKind.Code
+	}
+	if s.flags & coff.SCN_MEM_WRITE != 0 {
+		return SectionKind.Data
+	}
+	SectionKind.Const
+}
+
+// A section's alignment as a power of two: 16 bytes when it says none.
+fn section_align(flags: u32) -> u32 {
+	let field := flags >> coff.SCN_ALIGN_SHIFT & 0xF
+	if field == 0 { 4 } else { field - 1 }
+}
+
+/// Reads the object in `data` (named `path` in messages).
+pub fn read(path: str, data: own [..]u8, ds: mut diag.Diags) -> ?Object {
+	if not is_coff(data[..]) {
+		ds.fail(path, "not a COFF object of x86-64")
+		return none
+	}
+	let l := read_layout(path, data[..], ds) else return none
+	let shdrs := read_shdrs(path, data[..], l, ds) else return none
+	// The kept sections, laid out in the object's own address space; the
+	// 1-based number of each COFF section among them (0: not kept).
+	let mut sections: [..]Section
+	let mut number: [..]i64
+	let mut addr: u64 = 0
+	let mut said := Directives{}
+	for h in shdrs {
+		if h.name == ".drectve" {
+			let text := str.from_utf8(data[h.offset..h.offset + h.size]) else ""
+			directives(text, said)
+		}
+		if h.name.starts_with(".idata$") {
+			ds.fail(path, "an import library whose members are objects (GNU's `dlltool` makes them): give the DLL itself, or a library of `llvm-dlltool`")
+			return none
+		}
+		let k := section_kind(h) else {
+			number.append(0)
+			continue
+		}
+		let align := section_align(h.flags)
+		let to: u64 = 1 << align as u64
+		addr = (addr + to - 1) / to * to
+		let zeros := h.flags & coff.SCN_CNT_UNINITIALIZED_DATA != 0
+		sections.append(Section{name: h.name, segment: "", kind: k, addr: addr, size: h.size as u64, offset: if zeros { 0 } else { h.offset }, align: align, relocs: []})
+		number.append(len(sections))
+		addr += h.size as u64
+	}
+	let mut symbols: [..]Symbol
+	let mut ok := read_symbols(path, data[..], l, shdrs[..], number[..], sections, said, symbols, ds)
+	for k, h in shdrs {
+		if number[k] > 0 and not read_relocs(path, data[..], h, len(symbols), sections[number[k] - 1], ds) {
+			ok = false
+		}
+	}
+	if not ok {
+		return none
+	}
+	Object{path: path, arch: object.Arch.X86_64, data: data, sections: sections, symbols: symbols, unwind: [], subsections: false, coff: true, exports: said.exports}
+}
+
+// What `.drectve` asks: names to export from a DLL, and the alignment of
+// common symbols (as a power of two).
+struct Directives {
+	exports: [..]str = []
+	common: map[str]u32 = {}
+}
+
+// Reads the options of `text`: words with spaces between them, a part of
+// a word may be in quotes. `/EXPORT:name[,DATA]` (clang's `-export:` for
+// MinGW) and `-aligncomm:"name",N` mean something here; the others name
+// libraries and options of Microsoft's linker.
+fn directives(text: str, into: mut Directives) {
+	for w in words(text) {
+		let body := w.strip_prefix("/") else (w.strip_prefix("-") else continue)
+		let key, value := body.cut(":") else continue
+		let name, rest := value.cut(",") else (value, "")
+		match key.lower() {
+			"export" => into.exports.append(name)
+			"aligncomm" => into.common[name] = (rest.parse_int() else 0) as u32
+			_ => {}
+		}
+	}
+}
+
+// `text` cut at spaces outside quotes, the quotes taken away. (The first
+// three bytes may be a mark that the text is UTF-8.)
+fn words(text: str) -> [..]str {
+	let mut out: [..]str
+	let mut word: [..]u8
+	let mut quoted := false
+	for c in (text.strip_prefix("\u{FEFF}") else text).bytes() {
+		if c == '"' {
+			quoted = not quoted
+		} else if (c == ' ' or c == 0) and not quoted {
+			if len(word) > 0 {
+				out.append(str.from_utf8(word[..]) else "")
+				word.clear()
+			}
+		} else {
+			word.append(c)
+		}
+	}
+	if len(word) > 0 {
+		out.append(str.from_utf8(word[..]) else "")
+	}
+	out
+}
+
+// One entry of the symbol table, as read.
+struct Entry {
+	name: str
+	value: u32
+	section: i64
+	class: u8
+	aux: i64
+}
+
+fn entry_at(data: []u8, l: Layout, k: i64) -> Entry {
+	let size := if l.big { coff.SYM_BIG } else { coff.SYM }
+	let at := l.symbol_at + k * size
+	// A name past 8 bytes: 4 zeros, then its place in the string table.
+	let name := if bytes.u32_le(data, at) != 0 { bytes.fixed_name(data, at, 8) } else { bytes.c_string(data, l.strings + bytes.u32_le(data, at + 4) as i64, l.strings_end) else "" }
+	let section := if l.big { bytes.u32_le(data, at + 12) as i32 as i64 } else { bytes.u16_le(data, at + 12) as i16 as i64 }
+	Entry{name: name, value: bytes.u32_le(data, at + 8), section: section, class: data[at + size - 2], aux: data[at + size - 1] as i64}
+}
+
+// How the linker takes a section, from its own symbol's record.
+struct Comdat {
+	selection: u8 = 0
+	// The first symbol after the section's own was met: it is the
+	// COMDAT's name.
+	led: bool = false
+}
+
+// The symbols into `out`, one for each entry of the table and each
+// auxiliary record (relocations name them by their place in it). Marks the
+// sections that stay.
+fn read_symbols(path: str, data: []u8, l: Layout, shdrs: []Shdr, number: []i64, sections: mut [..]Section, said: Directives, out: mut [..]Symbol, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	let mut comdats: [..]Comdat
+	comdats.resize(len(shdrs), Comdat{})
+	// The weak externals: the symbol, and the entry it falls back to.
+	let mut weak: [..](i64, i64)
+	let mut k: i64 = 0
+	while k < l.symbols {
+		let e := entry_at(data, l, k)
+		if k + e.aux >= l.symbols {
+			ds.fail(path, "truncated: the records after the symbol `{e.name}` end past the table")
+			return false
+		}
+		let record := l.symbol_at + (k + 1) * (if l.big { coff.SYM_BIG } else { coff.SYM })
+		let seen := e.class == coff.CLASS_EXTERNAL
+		// What names nothing (a file's name, a debugger's entry).
+		let mut sym := Symbol{name: "", kind: SymbolKind.Absolute, binding: Binding.Local}
+		if e.section as i64 > len(shdrs) {
+			ds.fail(path, "the symbol `{e.name}` is in section {e.section}, the file has {len(shdrs)}")
+			ok = false
+		} else if e.class == coff.CLASS_WEAK_EXTERNAL and e.aux > 0 {
+			sym = Symbol{name: e.name, kind: SymbolKind.Undefined, binding: Binding.Global, weak_ref: true}
+			weak.append((k, bytes.u32_le(data, record) as i64))
+		} else if e.section > 0 {
+			let s := e.section - 1
+			let comdat := shdrs[s].flags & coff.SCN_LNK_COMDAT != 0
+			if e.class == coff.CLASS_STATIC and e.aux > 0 and e.value == 0 and not comdats[s].led and e.name == shdrs[s].name {
+				// The section's own symbol.
+				comdats[s].selection = if comdat { data[record + 14] } else { 0 }
+				if number[s] > 0 {
+					sym = Symbol{name: "", kind: SymbolKind.Defined, binding: Binding.Local, section: number[s], value: sections[number[s] - 1].addr}
+				}
+			} else {
+				let any := comdat and seen and not comdats[s].led and comdats[s].selection != coff.COMDAT_NODUPLICATES
+				comdats[s].led = true
+				if number[s] > 0 {
+					sym = Symbol{name: e.name, kind: SymbolKind.Defined, binding: if seen { Binding.Global } else { Binding.Local }, section: number[s], value: sections[number[s] - 1].addr + e.value as u64, weak_def: any}
+					if not comdat {
+						sections[number[s] - 1].no_dead_strip = true
+					}
+				}
+			}
+		} else if e.section == coff.SYM_ABSOLUTE as i64 {
+			sym = Symbol{name: e.name, kind: SymbolKind.Absolute, binding: if seen { Binding.Global } else { Binding.Local }, value: e.value as u64}
+		} else if e.section == 0 and seen {
+			sym = Symbol{name: e.name, kind: SymbolKind.Undefined, binding: Binding.Global}
+			if e.value > 0 {
+				// A tentative definition: its size. Aligned to its size, 32
+				// bytes at most, or as a directive says.
+				sym.kind = SymbolKind.Common
+				sym.value = e.value as u64
+				let mut align: u32 = 0
+				while align < 5 and (1 as u32 << align) < e.value {
+					align += 1
+				}
+				sym.align = said.common.get(e.name) else align
+			}
+		}
+		out.append(sym)
+		for _ in 0..e.aux {
+			out.append(Symbol{name: "", kind: SymbolKind.Absolute, binding: Binding.Local})
+		}
+		k += 1 + e.aux
+	}
+	for w in weak {
+		let of, to := w
+		if to >= len(out) {
+			ds.fail(path, "the weak `{out[of].name}` falls back to symbol {to}, the file has {len(out)}")
+			ok = false
+			continue
+		}
+		let d := out[to].clone()
+		if d.kind == SymbolKind.Defined {
+			out[of].kind = SymbolKind.Defined
+			out[of].section = d.section
+			out[of].value = d.value
+			out[of].weak_ref = false
+			out[of].weak_def = true
+		} else if d.kind != SymbolKind.Absolute or d.value != 0 {
+			ds.fail(path, "the weak `{out[of].name}` falls back to `{d.name}`, which this object does not define: not linked yet")
+			ok = false
+		}
+	}
+	for s in 0..len(shdrs) {
+		if number[s] == 0 {
+			continue
+		}
+		let name := shdrs[s].name
+		// A section the program named itself stays whether or not
+		// something in it has a name: who walks it is not known. The frame
+		// information and its tables go with their functions.
+		let base, _ := name.cut("$") else (name, "")
+		let common := base in [".text", ".rdata", ".data", ".bss", ".tls"]
+		if base == ".eh_frame" or base == ".gcc_except_table" {
+			sections[number[s] - 1].no_dead_strip = false
+		} else if shdrs[s].flags & coff.SCN_LNK_COMDAT == 0 and not common {
+			sections[number[s] - 1].no_dead_strip = true
+		} else if comdats[s].selection == COMDAT_ASSOCIATIVE and not common {
+			ds.fail(path, "the section `{name}` lives with another one (an associative COMDAT): not linked yet")
+			ok = false
+		}
+	}
+	ok
+}
+
+// The relocations of section header `h` into `sec`, by their offsets.
+fn read_relocs(path: str, data: []u8, h: Shdr, nsyms: i64, sec: mut Section, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	for k in 0..h.relocs {
+		let at := h.reloc_at + k * coff.RELOC
+		let offset := bytes.u32_le(data, at)
+		let sym := bytes.u32_le(data, at + 4) as i64
+		let t := bytes.u16_le(data, at + 8) as u32
+		if t == coff.REL_AMD64_ABSOLUTE {
+			// Nothing to patch.
+			continue
+		}
+		let wide := t == coff.REL_AMD64_ADDR64
+		if offset as i64 + (if wide { 8 } else { 4 }) > h.size {
+			ds.fail(path, "a relocation of section `{h.name}` is at {offset}, past its {h.size} bytes")
+			ok = false
+			continue
+		}
+		if sym >= nsyms {
+			ds.fail(path, "a relocation of section `{h.name}` names symbol {sym}, the file has {nsyms}")
+			ok = false
+			continue
+		}
+		let field := h.offset + offset as i64
+		let added := if wide { bytes.u64_le(data, field) as i64 } else { bytes.u32_le(data, field) as i32 as i64 }
+		let mut rl := Reloc{offset: offset, kind: RelocKind.Unknown(t), pcrel: false, length: if wide { 3 } else { 2 }, by_symbol: true, target: sym, addend: added}
+		if t == coff.REL_AMD64_ADDR64 or t == coff.REL_AMD64_ADDR32 {
+			rl.kind = RelocKind.Unsigned
+		} else if t == coff.REL_AMD64_ADDR32NB {
+			rl.kind = RelocKind.ImageRel32
+		} else if t == coff.REL_AMD64_SECREL {
+			rl.kind = RelocKind.SecRel32
+		} else if t >= coff.REL_AMD64_REL32 and t <= coff.REL_AMD64_REL32_5 {
+			// From the end of the field, or so many bytes after it.
+			rl.addend = added - 4 - (t - coff.REL_AMD64_REL32) as i64
+			rl.pcrel = true
+			let before := if offset > 0 { data[field - 1] } else { 0 }
+			rl.kind = if sec.kind == SectionKind.Code and (before == 0xE8 or before == 0xE9) { RelocKind.Branch32 } else { RelocKind.Signed(0) }
+		}
+		sec.relocs.append(rl)
+	}
+	sec.relocs.sort_by(fn(x: Reloc, y: Reloc) -> Order { x.offset.cmp(y.offset) })
+	ok
+}

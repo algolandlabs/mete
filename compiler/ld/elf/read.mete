@@ -1,0 +1,534 @@
+// Reads one ELF relocatable object (`ET_REL`, ELF64 little-endian, aarch64 or
+// x86_64) into an `Object`, the same shape the Mach-O reader gives.
+//
+// Input: the bytes of a file or of an archive member. Output: the object's
+// loaded sections with their relocations and its symbols; or diagnostics. Every
+// structure is checked to fit before it is read.
+//
+// How ELF is put in the linker's terms:
+//
+//   * Only sections that are loaded (`SHF_ALLOC`), `.eh_frame` and the
+//     DWARF ones are kept; the others (`.symtab`, `.rela.*`, `.note.*`,
+//     `.comment`) say things about these and are read, not linked.
+//   * ELF gives each section its own addresses from 0. Here the kept
+//     sections are laid one after another in an address space of the
+//     object (each at its alignment), and symbols get those addresses, as
+//     Mach-O objects have them.
+//   * A section is one atom (`subsections` false): the assembler may
+//     resolve a jump inside a section with no relocation, so a section is
+//     never cut at its symbols. Compilers put each function in its own
+//     section (`-ffunction-sections`, LLVM's default for Mete's objects).
+//   * Section groups (COMDAT) are not merged as groups: their names are
+//     weak, the first copy wins, the others are dead (live.mete).
+//   * A relocation always names a symbol (a section's own symbol for a
+//     place in a section) and carries its addend.
+//
+// The layouts and numbers are those of `<elf.h>` and the psABIs of aarch64
+// (`aaelf64`) and x86_64.
+
+const diag := @import("../diag.mete")
+const object := @import("../object.mete")
+const bytes := @import("../../objfile/bytes.mete")
+const Arch := object.Arch
+const Object := object.Object
+const Section := object.Section
+const SectionKind := object.SectionKind
+const Symbol := object.Symbol
+const SymbolKind := object.SymbolKind
+const Binding := object.Binding
+const Reloc := object.Reloc
+const RelocKind := object.RelocKind
+
+// e_ident: "\x7fELF", class 2 (64-bit), data 1 (little-endian).
+const ELFCLASS64: u8 = 2
+const ELFDATA2LSB: u8 = 1
+const ELFCLASS32: u8 = 1
+const ET_REL: u16 = 1
+const EM_ARM: u16 = 40
+const SHT_REL: u32 = 9
+const SHT_ARM_EXIDX: u32 = 0x70000001
+const EM_X86_64: u16 = 62
+const EM_AARCH64: u16 = 183
+
+const SHT_PROGBITS: u32 = 1
+const SHT_SYMTAB: u32 = 2
+const SHT_RELA: u32 = 4
+const SHT_NOBITS: u32 = 8
+const SHT_INIT_ARRAY: u32 = 14
+const SHT_FINI_ARRAY: u32 = 15
+const SHT_X86_64_UNWIND: u32 = 0x70000001
+
+const SHF_WRITE: u64 = 0x1
+const SHF_ALLOC: u64 = 0x2
+const SHF_EXECINSTR: u64 = 0x4
+const SHF_MERGE: u64 = 0x10
+const SHF_STRINGS: u64 = 0x20
+const SHF_TLS: u64 = 0x400
+const SHF_GNU_RETAIN: u64 = 0x200000
+
+const SHN_UNDEF: u16 = 0
+const SHN_ABS: u16 = 0xFFF1
+const SHN_COMMON: u16 = 0xFFF2
+
+const STB_LOCAL: u8 = 0
+const STB_WEAK: u8 = 2
+const STT_SECTION: u8 = 3
+const STT_FILE: u8 = 4
+const STV_HIDDEN: u8 = 2
+const STV_INTERNAL: u8 = 1
+
+// The sizes of the structures.
+const HEADER: i64 = 64
+const SHDR: i64 = 64
+const SYM: i64 = 24
+const RELA: i64 = 24
+
+/// Whether `data` starts as an ELF file.
+pub fn is_elf(data: []u8) -> bool {
+	bytes.fits(data, 0, 4) and data[0] == 0x7F and data[1] == 'E' and data[2] == 'L' and data[3] == 'F'
+}
+
+// One section header, as read.
+struct Shdr {
+	name: str
+	kind: u32
+	flags: u64
+	offset: i64
+	size: i64
+	link: i64
+	info: i64
+	align: u64
+	entsize: i64
+}
+
+fn read_shdrs(path: str, data: []u8, is32: bool, ds: mut diag.Diags) -> ?[..]Shdr {
+	// ELF32 (Cortex-M) has the same fields, 4 bytes wide where ELF64's are 8.
+	let shoff := if is32 { bytes.u32_le(data, 32) as i64 } else { bytes.u64_le(data, 40) as i64 }
+	let shentsize := bytes.u16_le(data, if is32 { 46 } else { 58 }) as i64
+	let shnum := bytes.u16_le(data, if is32 { 48 } else { 60 }) as i64
+	let shstrndx := bytes.u16_le(data, if is32 { 50 } else { 62 }) as i64
+	let size := if is32 { 40 } else { SHDR }
+	if shentsize != size or not bytes.fits(data, shoff, shnum * size) {
+		ds.fail(path, "truncated: the section headers end past the file")
+		return none
+	}
+	let mut out: [..]Shdr
+	for k in 0..shnum {
+		let at := shoff + k * size
+		if is32 {
+			out.append(Shdr{name: "", kind: bytes.u32_le(data, at + 4), flags: bytes.u32_le(data, at + 8) as u64, offset: bytes.u32_le(data, at + 16) as i64, size: bytes.u32_le(data, at + 20) as i64, link: bytes.u32_le(data, at + 24) as i64, info: bytes.u32_le(data, at + 28) as i64, align: bytes.u32_le(data, at + 32) as u64, entsize: bytes.u32_le(data, at + 36) as i64})
+		} else {
+			out.append(Shdr{name: "", kind: bytes.u32_le(data, at + 4), flags: bytes.u64_le(data, at + 8), offset: bytes.u64_le(data, at + 24) as i64, size: bytes.u64_le(data, at + 32) as i64, link: bytes.u32_le(data, at + 40) as i64, info: bytes.u32_le(data, at + 44) as i64, align: bytes.u64_le(data, at + 48), entsize: bytes.u64_le(data, at + 56) as i64})
+		}
+		if out[k].kind != SHT_NOBITS and not bytes.fits(data, out[k].offset, out[k].size) {
+			ds.fail(path, "truncated: section {k} ends past the file")
+			return none
+		}
+	}
+	// The names, from the section-name string table.
+	if shstrndx >= len(out) {
+		ds.fail(path, "the section names' table is section {shstrndx}, the file has {len(out)}")
+		return none
+	}
+	let names := out[shstrndx].offset
+	let names_end := names + out[shstrndx].size
+	for k in 0..len(out) {
+		let at := names + bytes.u32_le(data, shoff + k * size) as i64
+		out[k].name = bytes.c_string(data, at, names_end) else ""
+	}
+	out
+}
+
+// What a section is to the linker; none for one that is not linked.
+fn section_kind(h: Shdr, arch: Arch) -> ?SectionKind {
+	if h.flags & SHF_ALLOC == 0 {
+		return if h.name.starts_with(".debug") { SectionKind.Debug } else { none }
+	}
+	// ARM's unwind index (`.ARM.exidx`, the same type number as x86_64's
+	// unwind sections): a table in flash, linked as constants.
+	if arch == Arch.Thumb and h.kind == SHT_ARM_EXIDX {
+		return SectionKind.Const
+	}
+	if h.kind == SHT_X86_64_UNWIND or h.name == ".eh_frame" {
+		return SectionKind.EhFrame
+	}
+	if h.kind == SHT_INIT_ARRAY or h.name.starts_with(".init_array") {
+		return SectionKind.InitPointers
+	}
+	if h.kind == SHT_FINI_ARRAY or h.name.starts_with(".fini_array") {
+		return SectionKind.FiniPointers
+	}
+	if h.flags & SHF_TLS != 0 {
+		return if h.kind == SHT_NOBITS { SectionKind.TlsZeroFill } else { SectionKind.TlsData }
+	}
+	if h.kind == SHT_NOBITS {
+		return SectionKind.ZeroFill
+	}
+	if h.flags & SHF_EXECINSTR != 0 {
+		return SectionKind.Code
+	}
+	if h.flags & SHF_WRITE != 0 {
+		return SectionKind.Data
+	}
+	if h.flags & SHF_MERGE != 0 and h.flags & SHF_STRINGS != 0 and h.entsize == 1 {
+		return SectionKind.CString
+	}
+	if h.flags & SHF_MERGE != 0 and (h.entsize == 4 or h.entsize == 8 or h.entsize == 16) {
+		return SectionKind.Literal(h.entsize)
+	}
+	if h.kind == SHT_PROGBITS {
+		return SectionKind.Const
+	}
+	SectionKind.Other(h.kind)
+}
+
+// The power of two of an alignment in bytes (0 and 1: 0).
+fn log2(n: u64) -> u32 {
+	let mut p: u32 = 0
+	while (1 as u64 << p as u64) < n {
+		p += 1
+	}
+	p
+}
+
+/// Reads the object in `data` (named `path` in messages).
+pub fn read(path: str, data: own [..]u8, ds: mut diag.Diags) -> ?Object {
+	if not bytes.fits(data[..], 0, HEADER) or not is_elf(data[..]) {
+		ds.fail(path, "not an ELF file")
+		return none
+	}
+	let is32 := data[4] == ELFCLASS32
+	if (data[4] != ELFCLASS64 and not is32) or data[5] != ELFDATA2LSB {
+		ds.fail(path, "an ELF file that is not little-endian")
+		return none
+	}
+	let kind := bytes.u16_le(data[..], 16)
+	if kind != ET_REL {
+		ds.fail(path, "not a relocatable object (ELF type {kind})")
+		return none
+	}
+	let machine := bytes.u16_le(data[..], 18)
+	let arch := if machine == EM_AARCH64 and not is32 {
+		Arch.Arm64
+	} else if machine == EM_X86_64 and not is32 {
+		Arch.X86_64
+	} else if machine == EM_ARM and is32 {
+		Arch.Thumb
+	} else {
+		ds.fail(path, "an object for a machine this linker does not know (ELF machine {machine})")
+		return none
+	}
+	let shdrs := read_shdrs(path, data[..], is32, ds) else return none
+	// The kept sections, laid out in the object's own address space; the
+	// 1-based number of each ELF section among them (0: not kept).
+	let mut sections: [..]Section
+	let mut number: [..]i64
+	let mut addr: u64 = 0
+	for h in shdrs {
+		let k := section_kind(h, arch) else {
+			number.append(0)
+			continue
+		}
+		let align := if h.align < 1 { 1 as u64 } else { h.align }
+		addr = (addr + align - 1) / align * align
+		let zero := h.kind == SHT_NOBITS
+		// `.ARM.exidx` is reached by nothing (the unwinder finds it by
+		// its symbols); it stays while its functions do.
+		let keep := h.flags & SHF_GNU_RETAIN != 0
+		let index := arch == Arch.Thumb and h.kind == SHT_ARM_EXIDX
+		sections.append(Section{name: h.name, segment: "", kind: k, addr: addr, size: h.size as u64, offset: if zero { 0 } else { h.offset }, align: log2(align), relocs: [], no_dead_strip: keep, unwind_index: index})
+		number.append(len(sections))
+		addr += h.size as u64
+	}
+	let mut symbols: [..]Symbol
+	let mut ok := true
+	for h in shdrs {
+		if h.kind == SHT_SYMTAB {
+			if not read_symbols(path, data[..], is32, h, shdrs[..], number[..], sections[..], symbols, ds) {
+				ok = false
+			}
+		}
+		// Section groups (COMDAT: `DW.ref.mete_eh_personality`, C++
+		// inline functions) are linked as their sections: the copies'
+		// names are weak, so every reference binds to the first, and dead
+		// stripping drops the copies nothing reaches.
+	}
+	for h in shdrs {
+		if h.kind != SHT_RELA and h.kind != SHT_REL {
+			continue
+		}
+		// `info`: the section the relocations patch.
+		if h.info >= len(number) {
+			ds.fail(path, "relocations `{h.name}` for section {h.info}, the file has {len(number)}")
+			ok = false
+			continue
+		}
+		let target := number[h.info]
+		if target == 0 {
+			// Relocations of a section that is not linked (`.rela.debug_*`
+			// of a debug section is kept with it).
+			continue
+		}
+		let tsec := shdrs[h.info]
+		if not read_relocs(path, data[..], arch, is32, h, tsec.offset, len(symbols), sections[target - 1].relocs, ds) {
+			ok = false
+		}
+	}
+	if not ok {
+		return none
+	}
+	// An undefined name only `R_ARM_NONE` marks name (EHABI's
+	// `__aeabi_unwind_cpp_pr0`, kept with the code for an unwinder that
+	// firmware does not have) is wanted by nothing: a weak reference, as
+	// ld.lld takes it.
+	let mut used: [..]bool
+	used.resize(len(symbols), false)
+	for sec in sections {
+		for rl in sec.relocs {
+			if rl.by_symbol and rl.kind != RelocKind.Mark {
+				used[rl.target] = true
+			}
+		}
+	}
+	for i in 0..len(symbols) {
+		if symbols[i].kind == SymbolKind.Undefined and not used[i] {
+			symbols[i].weak_ref = true
+		}
+	}
+	let flags := bytes.u32_le(data[..], if is32 { 36 } else { 48 })
+	Object{path: path, arch: arch, data: data, sections: sections, symbols: symbols, unwind: [], subsections: false, elf: true, elf_flags: flags}
+}
+
+// The symbol table `h` into `out`, in its order (relocations name symbols
+// by their index in it).
+fn read_symbols(path: str, data: []u8, is32: bool, h: Shdr, shdrs: []Shdr, number: []i64, sections: []Section, out: mut [..]Symbol, ds: mut diag.Diags) -> bool {
+	if h.link >= len(shdrs) {
+		ds.fail(path, "the symbol table's names are in section {h.link}, the file has {len(shdrs)}")
+		return false
+	}
+	let strs := shdrs[h.link].offset
+	let strs_end := strs + shdrs[h.link].size
+	let mut ok := true
+	// Elf32_Sym: name, value, size, info, other, shndx (16 bytes);
+	// Elf64_Sym: name, info, other, shndx, value, size (24).
+	let entry := if is32 { 16 } else { SYM }
+	for k in 0..h.size / entry {
+		let at := h.offset + k * entry
+		let name := bytes.c_string(data, strs + bytes.u32_le(data, at) as i64, strs_end) else ""
+		let info := data[at + if is32 { 12 } else { 4 }]
+		let other := data[at + if is32 { 13 } else { 5 }]
+		let shndx := bytes.u16_le(data, at + if is32 { 14 } else { 6 })
+		let value := if is32 { bytes.u32_le(data, at + 4) as u64 } else { bytes.u64_le(data, at + 8) }
+		let size := if is32 { bytes.u32_le(data, at + 8) as u64 } else { bytes.u64_le(data, at + 16) }
+		let bind := info >> 4
+		let kind := info & 0xF
+		let visibility := other & 3
+		let binding := if bind == STB_LOCAL { Binding.Local } else if visibility == STV_HIDDEN or visibility == STV_INTERNAL { Binding.Private } else { Binding.Global }
+		let mut sym := Symbol{name: if kind == STT_SECTION or kind == STT_FILE { "" } else { name }, kind: SymbolKind.Undefined, binding: binding}
+		let weak := bind == STB_WEAK
+		if shndx == SHN_UNDEF {
+			sym.weak_ref = weak
+			// The null symbol (index 0) and file names: nothing.
+			if k == 0 or kind == STT_FILE {
+				sym.kind = SymbolKind.Absolute
+			}
+		} else if shndx == SHN_ABS {
+			sym.kind = if kind == STT_FILE { SymbolKind.Absolute } else { SymbolKind.Absolute }
+			sym.value = value
+		} else if shndx == SHN_COMMON {
+			// A tentative definition: its size, its alignment in `value`.
+			sym.kind = SymbolKind.Common
+			sym.value = size
+			sym.align = log2(value)
+		} else if shndx as i64 >= len(number) {
+			ds.fail(path, "the symbol `{name}` is in section {shndx}, the file has {len(number)}")
+			ok = false
+		} else if number[shndx as i64] == 0 {
+			// In a section that is not linked (a note): it names nothing
+			// a program uses.
+			sym.kind = SymbolKind.Absolute
+		} else {
+			let s := number[shndx as i64]
+			sym.kind = SymbolKind.Defined
+			sym.section = s
+			// A Thumb function's address has bit 0 set (the state bit): its
+			// place is the even one; `thumb_func` keeps the bit for the
+			// addresses written of it.
+			let thumb_bit := if is32 and kind == 2 { value & 1 } else { 0 }
+			sym.value = sections[s - 1].addr + value - thumb_bit
+			sym.thumb = thumb_bit == 1
+			sym.weak_def = weak
+		}
+		out.append(sym)
+	}
+	ok
+}
+
+// The relocation kind of an ELF type number, with its field's size (as
+// a power of two) and whether it is pc-relative.
+fn reloc_kind(arch: Arch, t: u32) -> (RelocKind, u32, bool) {
+	match arch {
+		Arm64 => if t == 257 {
+			(RelocKind.Unsigned, 3, false)
+		} else if t == 258 {
+			(RelocKind.Unsigned, 2, false)
+		} else if t == 260 {
+			(RelocKind.DataPcRel, 3, true)
+		} else if t == 261 {
+			(RelocKind.DataPcRel, 2, true)
+		} else if t == 274 {
+			(RelocKind.Adr21, 2, true)
+		} else if t == 275 {
+			(RelocKind.Page21, 2, true)
+		} else if t == 277 or t == 278 or t == 284 or t == 285 or t == 286 or t == 299 {
+			// ADD_ABS_LO12_NC, LDST8/16/32/64/128_ABS_LO12_NC: the
+			// instruction says how the offset is scaled.
+			(RelocKind.PageOff12, 2, false)
+		} else if t == 279 or t == 280 {
+			(RelocKind.TestBranch14, 2, true)
+		} else if t == 282 or t == 283 {
+			// JUMP26, CALL26.
+			(RelocKind.Branch26, 2, true)
+		} else if t == 311 {
+			(RelocKind.GotLoadPage21, 2, true)
+		} else if t == 312 {
+			(RelocKind.GotLoadPageOff12, 2, false)
+		} else if t == 281 {
+			(RelocKind.CondBranch19, 2, true)
+		} else if t == 549 {
+			// Thread-local, local exec: TLSLE_ADD_TPREL_HI12.
+			(RelocKind.TpOffHi12, 2, false)
+		} else if t == 550 or t == 551 or (t >= 552 and t <= 559) or t == 572 or t == 573 {
+			// TLSLE_ADD_TPREL_LO12(_NC), TLSLE_LDST8...128_TPREL_LO12(_NC).
+			(RelocKind.TpOffLo12, 2, false)
+		} else if t == 541 {
+			// Initial exec: TLSIE_ADR_GOTTPREL_PAGE21, LD64_GOTTPREL_LO12_NC.
+			(RelocKind.TpGotPage21, 2, true)
+		} else if t == 542 {
+			(RelocKind.TpGotPageOff12, 2, false)
+		} else {
+			(RelocKind.Unknown(t), 2, false)
+		}
+		Thumb => if t == 2 {
+			(RelocKind.Unsigned, 2, false)
+		} else if t == 3 {
+			(RelocKind.DataPcRel, 2, true)
+		} else if t == 10 or t == 30 {
+			// THM_CALL (`bl`), THM_JUMP24 (`b.w`).
+			(RelocKind.ThumbCall, 2, true)
+		} else if t == 47 {
+			(RelocKind.ThumbMovw, 2, false)
+		} else if t == 48 {
+			(RelocKind.ThumbMovt, 2, false)
+		} else if t == 42 {
+			(RelocKind.Prel31, 2, true)
+		} else if t == 0 {
+			(RelocKind.Mark, 2, false)
+		} else {
+			(RelocKind.Unknown(t), 2, false)
+		}
+		X86_64 => if t == 1 {
+			(RelocKind.Unsigned, 3, false)
+		} else if t == 10 or t == 11 {
+			// R_X86_64_32 / 32S: a 32-bit absolute address.
+			(RelocKind.Unsigned, 2, false)
+		} else if t == 2 {
+			(RelocKind.Signed(0), 2, true)
+		} else if t == 4 {
+			(RelocKind.Branch32, 2, true)
+		} else if t == 9 or t == 41 or t == 42 {
+			// GOTPCREL, GOTPCRELX, REX_GOTPCRELX.
+			(RelocKind.GotLoad, 2, true)
+		} else if t == 24 {
+			(RelocKind.DataPcRel, 3, true)
+		} else if t == 23 {
+			// Thread-local: TPOFF32 (local exec), GOTTPOFF (initial exec).
+			(RelocKind.TpOff32, 2, false)
+		} else if t == 22 {
+			(RelocKind.TpGotPcRel, 2, true)
+		} else {
+			(RelocKind.Unknown(t), 2, false)
+		}
+	}
+}
+
+// The relocations of section `h` into `out`, sorted by offset. `RELA`
+// (ELF64) gives the addend; `REL` (ARM's ELF32) leaves it in the field,
+// read here from the patched section's bytes (at `base`) by its kind.
+fn read_relocs(path: str, data: []u8, arch: Arch, is32: bool, h: Shdr, base: i64, nsyms: i64, out: mut [..]Reloc, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	let rela := h.kind == SHT_RELA
+	let entry := if is32 { if rela { 12 } else { 8 } } else { RELA }
+	for k in 0..h.size / entry {
+		let at := h.offset + k * entry
+		let offset := if is32 { bytes.u32_le(data, at) as u64 } else { bytes.u64_le(data, at) }
+		let info := if is32 { bytes.u32_le(data, at + 4) as u64 } else { bytes.u64_le(data, at + 8) }
+		let sym := if is32 { (info >> 8) as i64 } else { (info >> 32) as i64 }
+		let t := if is32 { (info & 0xFF) as u32 } else { (info & 0xFFFFFFFF) as u32 }
+		if sym >= nsyms {
+			ds.fail(path, "a relocation in `{h.name}` at {offset} names symbol {sym}, the file has {nsyms}")
+			ok = false
+			continue
+		}
+		let kind, length, pcrel := reloc_kind(arch, t)
+		let addend := if rela {
+			if is32 { bytes.u32_le(data, at + 8) as i32 as i64 } else { bytes.u64_le(data, at + 16) as i64 }
+		} else {
+			let field := base + offset as i64
+			if not bytes.fits(data, field, 4) {
+				ds.fail(path, "a relocation in `{h.name}` at {offset} is past its section")
+				ok = false
+				continue
+			}
+			inline_addend(kind, data, field)
+		}
+		// Symbol 0: no symbol (an absolute value, the addend itself).
+		out.append(Reloc{offset: offset as u32, kind: kind, pcrel: pcrel, length: length, by_symbol: sym != 0, target: sym, addend: addend})
+	}
+	out.sort_by(fn(x: Reloc, y: Reloc) -> Order { x.offset.cmp(y.offset) })
+	ok
+}
+
+/// The addend a `REL` relocation keeps in its field (ARM, `aaelf32`):
+/// a word; a Thumb `bl`'s offset; a `movw` / `movt`'s 16 bits; 31 bits
+/// sign-extended.
+pub fn inline_addend(kind: RelocKind, data: []u8, at: i64) -> i64 {
+	let word := bytes.u32_le(data, at)
+	match kind {
+		Unsigned, DataPcRel => word as i32 as i64
+		Prel31 => {
+			let v := (word & 0x7FFFFFFF) as i64
+			if v & 0x40000000 != 0 { v - 0x80000000 } else { v }
+		}
+		ThumbCall => {
+			// Two halfwords: 11110 S imm10, then 1 J1 x J2 imm11.
+			let hi := bytes.u16_le(data, at) as i64
+			let lo := bytes.u16_le(data, at + 2) as i64
+			let s := hi >> 10 & 1
+			let j1 := lo >> 13 & 1
+			let j2 := lo >> 11 & 1
+			let i1 := 1 - (j1 ^ s)
+			let i2 := 1 - (j2 ^ s)
+			let v := s << 24 | i1 << 23 | i2 << 22 | (hi & 0x3FF) << 12 | (lo & 0x7FF) << 1
+			if s == 1 { v - (1 << 25) } else { v }
+		}
+		ThumbMovw, ThumbMovt => {
+			// imm4 (hi 0..3), i (hi 10), imm3 (lo 12..14), imm8 (lo 0..7).
+			let hi := bytes.u16_le(data, at) as i64
+			let lo := bytes.u16_le(data, at + 2) as i64
+			let v := (hi & 0xF) << 12 | (hi >> 10 & 1) << 11 | (lo >> 12 & 7) << 8 | (lo & 0xFF)
+			// A signed 16-bit addend (`aaelf32`, 4.6.1.6).
+			if v & 0x8000 != 0 { v - 0x10000 } else { v }
+		}
+		_ => 0
+	}
+}
+
+fn has(o: Object, s: Symbol, k: RelocKind) -> bool {
+	for r in o.sections[s.section - 1].relocs {
+		if r.kind == k {
+			return true
+		}
+	}
+	false
+}

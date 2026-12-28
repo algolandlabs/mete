@@ -1,0 +1,360 @@
+// Cuts the sections of the link's objects into atoms: the pieces the linker
+// places, drops and folds one by one.
+//
+// Input: the resolved objects. Output: `Atoms`: every atom with the part of its
+// object's section it is, and the way from a place in an object (a symbol, or a
+// section and an address in it) to the atom that holds it.
+//
+// How a section is cut:
+//
+//   * at every symbol that starts something (not `.alt_entry`), when
+//     the object allows it (`MH_SUBSECTIONS_VIA_SYMBOLS`); else the
+//     section is one atom;
+//   * a section of 0-ended strings: one atom per string, and a section
+//     of 4 / 8 / 16 byte constants: one per constant, whatever the
+//     symbols say. Equal ones are merged: all but the first get
+//     `same_as`, and addresses asked of them are the first one's;
+//   * `__eh_frame`: one atom per record (a CIE, or an FDE that knows its
+//     CIE's atom), so the FDEs of dropped functions go with them;
+//   * `__LD,__compact_unwind` and debug sections are not atoms: the
+//     linker reads them.
+//
+// The order of the atoms is the order of the objects, then of their sections,
+// then of the addresses: nothing here depends on anything else ("The same
+// bytes").
+
+const object := @import("object.mete")
+const resolve := @import("resolve.mete")
+const Object := object.Object
+const SectionKind := object.SectionKind
+
+/// One piece of an object's section.
+pub struct Atom {
+	/// The object (in `Resolved.objects`) and its section (0-based).
+	pub object: i64
+	pub section: i64
+	/// Where it starts in the section, and its size in bytes.
+	pub offset: i64
+	pub size: i64
+	/// Its alignment as a power of two, and what its address must be
+	/// modulo that alignment (a piece cut from the middle of an aligned
+	/// section keeps its place relative to the section's alignment).
+	pub align: u32
+	/// The first atom with the same bytes, when this one was merged
+	/// into it; -1 otherwise.
+	pub same_as: i64 = -1
+	/// The range of its section's relocations that are inside it.
+	pub reloc_first: i64 = 0
+	pub reloc_count: i64 = 0
+	/// A common symbol's space: no object bytes (`section` is -1).
+	pub common: bool = false
+	/// An FDE of `__eh_frame`: the atom of its CIE (its CIE pointer is
+	/// written again when both have their addresses); -1 otherwise.
+	pub cie: i64 = -1
+}
+
+/// The atoms of a link.
+pub struct Atoms {
+	pub atoms: [..]Atom
+	// Per object, per section: the index of its first atom and how many
+	// it has (0 for the sections that are not atoms).
+	first: [..][..]i64
+	count: [..][..]i64
+	// The atom of each common symbol that was kept, by entry index.
+	commons: map[i64]i64
+	// Per object, per symbol: its atom and offset (atom -1: none), found once
+	// here; most relocations name a symbol (the search per relocation was a
+	// third of a link).
+	symbol_atom: [..][..](i64, i64) = []
+
+	/// The atom that holds address `addr` (in the object's own address
+	/// space) of section `section` (1-based, as symbols and relocations
+	/// name it) of object `obj`, and the offset in it; a merged atom's
+	/// canonical one. `none` when the section has no atoms.
+	pub fn locate(self, objects: []Object, obj: i64, section: i64, addr: u64) -> ?(i64, i64) {
+		let at, delta := self.locate_raw(objects, obj, section, addr) else return none
+		(self.canonical(at), delta)
+	}
+
+	/// As `locate`, the atom itself even when it was merged or folded into
+	/// another (identical code folding asks which function a table entry is
+	/// of).
+	pub fn locate_raw(self, objects: []Object, obj: i64, section: i64, addr: u64) -> ?(i64, i64) {
+		let s := section - 1
+		if s < 0 or s >= len(self.first[obj]) or self.count[obj][s] == 0 {
+			return none
+		}
+		let base := objects[obj].sections[s].addr
+		let at := (addr - base) as i64
+		// The last atom that starts at or before `at` (binary search:
+		// atoms of a section are in address order).
+		let mut lo := self.first[obj][s]
+		let mut hi := lo + self.count[obj][s] - 1
+		while lo < hi {
+			let mid := (lo + hi + 1) / 2
+			if self.atoms[mid].offset <= at {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		let delta := at - self.atoms[lo].offset
+		(lo, delta)
+	}
+
+	/// The atom and offset of symbol `sym` of object `obj` (a defined
+	/// symbol).
+	pub fn of_symbol(self, objects: []Object, obj: i64, sym: i64) -> ?(i64, i64) {
+		let at, delta := self.of_symbol_raw(objects, obj, sym) else return none
+		(self.canonical(at), delta)
+	}
+
+	/// As `of_symbol`, the atom itself even when merged or folded.
+	pub fn of_symbol_raw(self, objects: []Object, obj: i64, sym: i64) -> ?(i64, i64) {
+		if obj < len(self.symbol_atom) and sym < len(self.symbol_atom[obj]) {
+			let found := self.symbol_atom[obj][sym]
+			if found.0 < 0 {
+				return none
+			}
+			return found
+		}
+		let section := objects[obj].symbols[sym].section
+		let value := objects[obj].symbols[sym].value
+		self.locate_raw(objects, obj, section, value)
+	}
+
+	/// For an ELF relocation against a section's own symbol (a place in a
+	/// section: `.rodata.str1.1 + 12`): the atom at that place and the offset
+	/// in it, not merged, the addend used up. Strings and constants are atoms
+	/// of their own, so the section's first atom plus the addend is not where
+	/// the string is. `none` for any other relocation.
+	pub fn section_place(self, objects: []Object, obj: i64, rl: object.Reloc) -> ?(i64, i64) {
+		if not objects[obj].elf or not rl.by_symbol {
+			return none
+		}
+		let sym := objects[obj].symbols[rl.target]
+		if sym.binding != object.Binding.Local or sym.kind != object.SymbolKind.Defined or sym.name != "" {
+			return none
+		}
+		// Only merged sections move their pieces; in any other the
+		// section's start plus the addend is right (and x86_64's
+		// pc-relative addends, `- 4`, may point before it).
+		let merged := match objects[obj].sections[sym.section - 1].kind {
+			CString, Literal(_) => true
+			_ => false
+		}
+		if not merged {
+			return none
+		}
+		let place := sym.value as i64 + rl.addend
+		if place < sym.value as i64 {
+			return none
+		}
+		self.locate_raw(objects, obj, sym.section, place as u64)
+	}
+
+	/// The atom of the common symbol of entry `entry`.
+	pub fn of_common(self, entry: i64) -> ?i64 {
+		self.commons.get(entry)
+	}
+
+	/// The atom `a` stands for: itself, or the one it was merged into.
+	pub fn canonical(self, a: i64) -> i64 {
+		if self.atoms[a].same_as >= 0 { self.atoms[a].same_as } else { a }
+	}
+}
+
+// Whether the sections of this kind are cut into atoms at all.
+fn has_atoms(k: SectionKind) -> bool {
+	match k {
+		CompactUnwind, Debug => false
+		_ => true
+	}
+}
+
+/// The atoms of the resolved link `r`.
+pub fn make(r: resolve.Resolved) -> Atoms {
+	let mut out := Atoms{atoms: [], first: [], count: [], commons: {}}
+	// Merged strings and constants: the first atom of each content, by
+	// the content with the section's kind in front (a 4-byte constant
+	// and a string of the same bytes are not the same thing).
+	let mut seen: map[[..]u8]i64
+	for o in 0..len(r.objects) {
+		let mut firsts: [..]i64
+		let mut counts: [..]i64
+		for s in 0..len(r.objects[o].sections) {
+			firsts.append(len(out.atoms))
+			if has_atoms(r.objects[o].sections[s].kind) {
+				cut(out, r.objects[o], o, s, seen)
+			}
+			counts.append(len(out.atoms) - firsts[s])
+		}
+		out.first.append(firsts)
+		out.count.append(counts)
+	}
+	// One atom of zeros per common symbol that stayed common.
+	for e, entry in r.entries {
+		match entry.def {
+			Common(o, i) => {
+				let sym := r.objects[o].symbols[i].clone()
+				out.commons[e] = len(out.atoms)
+				out.atoms.append(Atom{object: o, section: -1, offset: 0, size: sym.value as i64, align: sym.align, common: true})
+			}
+			_ => {}
+		}
+	}
+	// Each defined symbol's atom, once.
+	for o in 0..len(r.objects) {
+		let mut list: [..](i64, i64)
+		for i in 0..len(r.objects[o].symbols) {
+			let sym := r.objects[o].symbols[i]
+			let found := if sym.kind == object.SymbolKind.Defined { out.locate_raw(r.objects[..], o, sym.section, sym.value) else (-1, 0) } else { (-1, 0) }
+			list.append(found)
+		}
+		out.symbol_atom.append(list)
+	}
+	out
+}
+
+// The atoms of section `s` of object `o` (number `oi`), appended.
+fn cut(out: mut Atoms, o: Object, oi: i64, s: i64, seen: mut map[[..]u8]i64) {
+	let sec := o.sections[s].clone()
+	let size := sec.size as i64
+	let first := len(out.atoms)
+	match sec.kind {
+		EhFrame => {
+			// Records: a length (0 ends the table), then 0 for a CIE or,
+			// in an FDE, the distance back from that word to its CIE.
+			let b := o.bytes(s)
+			let mut by_offset: map[i64]i64
+			let mut at := 0
+			while at + 8 <= size {
+				let length := (b[at] as i64) | (b[at + 1] as i64 << 8) | (b[at + 2] as i64 << 16) | (b[at + 3] as i64 << 24)
+				if length == 0 or length == 0xFFFFFFFF or at + 4 + length > size {
+					break
+				}
+				let id := (b[at + 4] as i64) | (b[at + 5] as i64 << 8) | (b[at + 6] as i64 << 16) | (b[at + 7] as i64 << 24)
+				let cie := if id == 0 { -1 } else { by_offset.get(at + 4 - id) else -1 }
+				by_offset[at] = len(out.atoms)
+				out.atoms.append(Atom{object: oi, section: s, offset: at, size: 4 + length, align: 0, cie: cie})
+				at += 4 + length
+			}
+		}
+		CString => {
+			// One atom per 0-ended string, keeping the alignment its place has:
+			// a compiler may align a string it reads with wide loads (LLVM:
+			// `ldr q` of a 16-aligned string), the zeros before it padding.
+			let b := o.bytes(s)
+			let mut at := 0
+			while at < size {
+				let mut end := at
+				while end < size and b[end] != 0 {
+					end += 1
+				}
+				if end < size {
+					end += 1
+				}
+				merge(out, Atom{object: oi, section: s, offset: at, size: end - at, align: atom_align(sec.align, at)}, b[at..end], 0, seen)
+				at = end
+			}
+		}
+		Literal(n) => {
+			let b := o.bytes(s)
+			let mut at := 0
+			while at + n <= size {
+				// A constant of n bytes is aligned to n (4, 8, 16).
+				let align: u32 = if n == 4 { 2 } else if n == 8 { 3 } else { 4 }
+				merge(out, Atom{object: oi, section: s, offset: at, size: n, align: align}, b[at..at + n], n, seen)
+				at += n
+			}
+		}
+		_ => {
+			// At the symbols that start something, in address order.
+			let mut starts: [..]i64 = [0]
+			if o.subsections {
+				for sym in o.symbols {
+					if sym.kind == object.SymbolKind.Defined and sym.section == s + 1 and not sym.alt_entry and sym.name != "" {
+						let at := (sym.value - sec.addr) as i64
+						if at > 0 and at < size {
+							starts.append(at)
+						}
+					}
+				}
+				starts.sort()
+			}
+			let mut prev := -1
+			for k in 0..len(starts) {
+				if starts[k] == prev {
+					continue
+				}
+				prev = starts[k]
+				// The end: the next different start, or the section's.
+				let mut end := size
+				for j in k + 1..len(starts) {
+					if starts[j] != starts[k] {
+						end = starts[j]
+						break
+					}
+				}
+				out.atoms.append(Atom{object: oi, section: s, offset: starts[k], size: end - starts[k], align: atom_align(sec.align, starts[k])})
+			}
+		}
+	}
+	assign_relocs(out, o, s, first)
+}
+
+// The alignment of a piece that starts `offset` bytes into a section
+// aligned to 2^`align`: as much of that alignment as the offset keeps.
+fn atom_align(align: u32, offset: i64) -> u32 {
+	let mut a := align
+	while a > 0 and offset % (1 << a as i64) != 0 {
+		a -= 1
+	}
+	a
+}
+
+// Appends `atom`, merged into the first atom with the same `content`
+// when there is one (which then takes the larger alignment of the two).
+fn merge(out: mut Atoms, atom: Atom, content: []u8, kind: i64, seen: mut map[[..]u8]i64) {
+	let mut key: [..]u8 = [kind as u8]
+	key.append_all(content)
+	let mut a := atom
+	if let before := seen.get(key) {
+		a.same_as = before
+		// The one kept serves every reader: the most aligned's place.
+		if out.atoms[before].align < a.align {
+			out.atoms[before].align = a.align
+		}
+	} else {
+		seen[key] = len(out.atoms)
+	}
+	out.atoms.append(a)
+}
+
+// Each atom of the section gets the run of the section's relocations
+// that are inside it (the reader sorted them by offset; the atoms are in
+// address order): one walk over both.
+fn assign_relocs(out: mut Atoms, o: Object, s: i64, first: i64) {
+	let last := len(out.atoms) - 1
+	if last < first {
+		return
+	}
+	let n := len(o.sections[s].relocs)
+	let mut at := first
+	out.atoms[at].reloc_first = 0
+	for k in 0..n {
+		let offset := o.sections[s].relocs[k].offset as i64
+		// The last atom that starts at or before the relocation.
+		while at < last and out.atoms[at + 1].offset <= offset {
+			at += 1
+			out.atoms[at].reloc_first = k
+		}
+		out.atoms[at].reloc_count += 1
+	}
+}
+
+/// The relocations of object section `sec` that are inside `atom`
+/// (their offsets are the section's).
+pub fn relocs_of(sec: object.Section, atom: Atom) -> []object.Reloc {
+	sec.relocs[atom.reloc_first..atom.reloc_first + atom.reloc_count]
+}

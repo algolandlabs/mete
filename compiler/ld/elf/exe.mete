@@ -1,0 +1,2032 @@
+// Writes a Linux aarch64 executable linked against glibc.
+//
+// Input: the resolved link (objects, and the shipped lists of libc, libm and
+// libgcc_s as its libraries), its atoms. Output: the bytes of a
+// position-independent executable (`ET_DYN`, the default of today's Linux
+// distributions), or diagnostics.
+//
+// No system file is read: our own `_start` calls `__libc_start_main` (no
+// `crt1.o`, `crti.o`, `crtn.o`), the names glibc exports and their versions
+// come from `lib/sys/linux/`.
+//
+// The file, three segments from address 0 (each on a 64 KiB page, the largest
+// aarch64 Linux uses):
+//
+//     R    ELF header, program headers, .interp, .dynsym, .dynstr,
+//          .gnu.hash, .gnu.version, .gnu.version_r, .rela.dyn, .rodata
+//          (constants, strings, LSDAs), .eh_frame_hdr, .eh_frame
+//     RX   _start, .text, .plt
+//     RW   .init_array, .dynamic, .got, .tdata, .data, .bss
+//
+// Imports are bound when the program starts (`BIND_NOW`): a call of an import
+// goes through a PLT entry that jumps through the import's GOT slot, filled by
+// `R_AARCH64_GLOB_DAT`. Pointers to the program's own places get
+// `R_AARCH64_RELATIVE` (the image loads anywhere).
+//
+// After them, when an object has debug information (a `--dev` program's), that,
+// a symbol table and the section headers (`debug.mete`). Without it there are
+// no section headers: the loader and the unwinder read only program headers.
+//
+// Thread-local variables: `.tdata` and `.tbss` are the `PT_TLS` image each
+// thread's block is copied from. Only the executable's own are linked, as `ld`
+// does for one: each is at a fixed offset from the thread pointer, written into
+// the code (local exec) or into a GOT slot the code loads (initial exec); arm64
+// (TLS variant 1) has a 16-byte TCB before the block, x86-64 (variant 2) the
+// block ends at the thread pointer. `.tbss` takes no room in the segment: what
+// follows it in the image starts where `.tdata` ends.
+//
+// Not here yet: RELRO.
+//
+// `Options.shared` (`ld dylib`): a shared library, the same file without
+// `.interp` and `_start` (no entry). Every name the objects define that is not
+// hidden is exported: after the imports in `.dynsym`, found by the loader
+// through `.gnu.hash`; `DT_SONAME` is the file's name. Its own names are bound
+// when it is linked (as `-Bsymbolic`), so only what it imports goes through the
+// PLT and the GOT. The section headers are always written: the linker of a
+// program that uses the library reads `.dynsym` by them. A thread-local
+// variable is reached the initial-exec way (a GOT slot the loader fills,
+// `DF_STATIC_TLS`).
+//
+// `Options.static` (a program without the C library): the same file without the
+// loader's parts: no `.interp`, `.dynsym`, `.dynstr`, `.gnu.hash`, versions or
+// `.dynamic` (their program headers are `PT_NULL`), no imports. Still `ET_DYN`,
+// a static PIE: the kernel loads it anywhere, and `_start` first adds the load
+// address to each `R_*_RELATIVE` place of `.rela.dyn` itself, as glibc's and
+// musl's static PIEs do, then calls the runtime's `__libc_start_main` with the
+// bounds of `.init_array` as its `init` and `fini` (glibc passes 0 there; the
+// runtime runs the array). `Options.trap`: each name nothing defines is bound
+// to a stub that writes the name and ends the process with 127, so a program
+// runs up to the first function the runtime does not have yet (development
+// only).
+
+const atoms_lib := @import("../atoms.mete")
+const diag := @import("../diag.mete")
+const dwarf := @import("../dwarf.mete")
+const dylib := @import("../dylib.mete")
+const eh_hdr := @import("../eh_hdr.mete")
+const gather := @import("../gather.mete")
+const islands := @import("../islands.mete")
+const live_lib := @import("../live.mete")
+const macho_exe := @import("../macho/exe.mete")
+const reloc := @import("../macho/reloc_arm64.mete")
+const object := @import("../object.mete")
+const resolve := @import("../resolve.mete")
+const debug_lib := @import("debug.mete")
+const elf := @import("../../objfile/elf.mete")
+const math := @import("std/math")
+const Atoms := atoms_lib.Atoms
+const RelocKind := object.RelocKind
+const SectionKind := object.SectionKind
+
+const PAGE: u64 = 0x10000
+
+// Section types of the loader's tables (in a library's section headers).
+const SHT_DYNSYM: u32 = 11
+const SHT_GNU_HASH: u32 = 0x6FFFFFF6
+const SHT_GNU_VERNEED: u32 = 0x6FFFFFFE
+const SHT_GNU_VERSYM: u32 = 0x6FFFFFFF
+
+// Per machine: the loader, the ELF machine number, the dynamic
+// relocation types (absolute, GOT slot, relative).
+fn interp(x86: bool) -> str {
+	if x86 { "/lib64/ld-linux-x86-64.so.2" } else { "/lib/ld-linux-aarch64.so.1" }
+}
+
+fn r_abs64(x86: bool) -> u64 {
+	if x86 { 1 } else { 257 }
+}
+
+fn r_glob_dat(x86: bool) -> u64 {
+	if x86 { 6 } else { 1025 }
+}
+
+fn r_relative(x86: bool) -> u64 {
+	if x86 { 8 } else { 1027 }
+}
+
+// Output sections, in file order.
+const S_RODATA: i64 = 0
+const S_EH_FRAME: i64 = 1
+const S_TEXT: i64 = 2
+const S_INIT_ARRAY: i64 = 3
+const S_DATA: i64 = 4
+const S_BSS: i64 = 5
+// Thread-local data and zeros: `.tdata` in the file before `.data`, `.tbss` in
+// no segment.
+const S_TDATA: i64 = 6
+const S_TBSS: i64 = 7
+// Pointers to functions run when the program ends, in the file after
+// `.init_array`.
+const S_FINI_ARRAY: i64 = 8
+const SECTIONS: i64 = 9
+
+// Program headers: PHDR, INTERP, three LOADs, DYNAMIC, GNU_EH_FRAME,
+// GNU_STACK, TLS (`PT_NULL` without thread-local variables).
+const PHDRS: i64 = 9
+
+// Our `_start`: glibc's `sysdeps/aarch64/start.S` in words. `x0` holds
+// the loader's `rtld_fini`; `sp` points at argc, argv. Words 6 and 7 are
+// `adrp x0, main` / `add x0, x0, :lo12:main`, word 10 the call of
+// `__libc_start_main`, word 11 a trap should it return.
+const START: [12]u32 = [
+	0xD280001D, // mov x29, #0
+	0xD280001E, // mov x30, #0
+	0xAA0003E5, // mov x5, x0
+	0xF94003E1, // ldr x1, [sp]
+	0x910023E2, // add x2, sp, #8
+	0x910003E6, // mov x6, sp
+	0x90000000, // adrp x0, main
+	0x91000000, // add x0, x0, :lo12:main
+	0xD2800003, // mov x3, #0
+	0xD2800004, // mov x4, #0
+	0x94000000, // bl __libc_start_main
+	0xD4207D00, // brk #1000
+]
+const START_SIZE: u64 = 48
+
+// x86_64's `_start` (glibc's `sysdeps/x86_64/start.S`): `rdx` holds the
+// loader's `rtld_fini`, `rsp` points at argc. Bytes 23..26 are `main`'s
+// distance (`lea main(%rip), %rdi`), 29..32 the GOT slot's of
+// `__libc_start_main` (`call *slot(%rip)`).
+const START_X86: [40]u8 = [
+	0x31, 0xED,                         // xor %ebp, %ebp
+	0x49, 0x89, 0xD1,                   // mov %rdx, %r9
+	0x5E,                               // pop %rsi
+	0x48, 0x89, 0xE2,                   // mov %rsp, %rdx
+	0x48, 0x83, 0xE4, 0xF0,             // and $-16, %rsp
+	0x50,                               // push %rax
+	0x54,                               // push %rsp
+	0x45, 0x31, 0xC0,                   // xor %r8d, %r8d
+	0x31, 0xC9,                         // xor %ecx, %ecx
+	0x48, 0x8D, 0x3D, 0, 0, 0, 0,       // lea main(%rip), %rdi
+	0xFF, 0x15, 0, 0, 0, 0,             // call *__libc_start_main@GOT(%rip)
+	0xF4,                               // hlt
+	0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // int3: padding to 40
+]
+
+// A static PIE's `_start`: first the relocation of the image, then `START`'s
+// work with `__libc_start_main` called directly and the bounds of `.init_array`
+// as `init` and `fini`. Word 0 is `adrp x9, 0` (the load address: the image is
+// linked at 0); words 1-2 point x11 at `.rela.dyn`, 3-4 put its count in x12;
+// words 5-12 store base + addend at base + offset for each entry; 19-20 `main`,
+// 21-22 and 23-24 the array's start and end, 25 the call.
+const STATIC_START: [28]u32 = [
+	0x90000009, // adrp x9, 0
+	0x9000000B, // adrp x11, .rela.dyn
+	0x9100016B, // add x11, x11, :lo12:.rela.dyn
+	0xD280000C, // movz x12, #count
+	0xF2A0000C, // movk x12, #count >> 16, lsl #16
+	0xB400010C, // loop: cbz x12, done
+	0xF940016D, // ldr x13, [x11]
+	0xF940096E, // ldr x14, [x11, #16]
+	0x8B0901CE, // add x14, x14, x9
+	0xF82D692E, // str x14, [x9, x13]
+	0x9100616B, // add x11, x11, #24
+	0xD100058C, // sub x12, x12, #1
+	0x17FFFFF9, // b loop
+	0xD280001D, // done: mov x29, #0
+	0xD280001E, // mov x30, #0
+	0xAA0003E5, // mov x5, x0
+	0xF94003E1, // ldr x1, [sp]
+	0x910023E2, // add x2, sp, #8
+	0x910003E6, // mov x6, sp
+	0x90000000, // adrp x0, main
+	0x91000000, // add x0, x0, :lo12:main
+	0x90000003, // adrp x3, .init_array
+	0x91000063, // add x3, x3, :lo12:.init_array
+	0x90000004, // adrp x4, the array's end
+	0x91000084, // add x4, x4, :lo12:the end
+	0x94000000, // bl __libc_start_main
+	0xD4207D00, // brk #1000
+	0xD4207D00, // brk #1000
+]
+const STATIC_START_SIZE: u64 = 112
+
+// x86_64's: `lea` of the load address into r10 (byte 3: its distance to
+// address 0), of `.rela.dyn` into r11 (byte 10), the count into ecx
+// (byte 15), the loop, then `START_X86`'s work with `init` (rcx, byte 65)
+// and `fini` (r8, byte 72) the array's bounds, `main` (byte 79) and a
+// direct call (byte 84).
+const STATIC_START_X86: [96]u8 = [
+	0x4C, 0x8D, 0x15, 0, 0, 0, 0,             // lea 0(%rip), %r10: the load address
+	0x4C, 0x8D, 0x1D, 0, 0, 0, 0,             // lea .rela.dyn(%rip), %r11
+	0xB9, 0, 0, 0, 0,                         // mov $count, %ecx
+	0x48, 0x85, 0xC9,                         // loop: test %rcx, %rcx
+	0x74, 0x17,                               // jz done
+	0x49, 0x8B, 0x03,                         // mov (%r11), %rax
+	0x4D, 0x8B, 0x43, 0x10,                   // mov 16(%r11), %r8
+	0x4D, 0x01, 0xD0,                         // add %r10, %r8
+	0x4D, 0x89, 0x04, 0x02,                   // mov %r8, (%r10,%rax)
+	0x49, 0x83, 0xC3, 0x18,                   // add $24, %r11
+	0x48, 0xFF, 0xC9,                         // dec %rcx
+	0xEB, 0xE4,                               // jmp loop
+	0x31, 0xED,                               // done: xor %ebp, %ebp
+	0x49, 0x89, 0xD1,                         // mov %rdx, %r9
+	0x5E,                                     // pop %rsi
+	0x48, 0x89, 0xE2,                         // mov %rsp, %rdx
+	0x48, 0x83, 0xE4, 0xF0,                   // and $-16, %rsp
+	0x50,                                     // push %rax
+	0x54,                                     // push %rsp
+	0x48, 0x8D, 0x0D, 0, 0, 0, 0,             // lea .init_array(%rip), %rcx
+	0x4C, 0x8D, 0x05, 0, 0, 0, 0,             // lea the array's end(%rip), %r8
+	0x48, 0x8D, 0x3D, 0, 0, 0, 0,             // lea main(%rip), %rdi
+	0xE8, 0, 0, 0, 0,                         // call __libc_start_main
+	0xF4,                                     // hlt
+	0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // int3: padding to 96
+]
+
+// One stub of `Options.trap`: writes its message to stderr and ends the
+// process with 127. aarch64: `adr x1, message` (word 0), `movz x2, #length`
+// (word 1), then `write(2, ...)` and `exit_group(127)`; x86_64 the same
+// with the message's distance at byte 3 and its length at byte 8.
+const STUB_SIZE: u64 = 48
+const STUB: [12]u32 = [
+	0x10000001, // adr x1, message
+	0xD2800002, // movz x2, #length
+	0xD2800040, // movz x0, #2
+	0xD2800808, // movz x8, #64 (write)
+	0xD4000001, // svc #0
+	0xD2800FE0, // movz x0, #127
+	0xD2800BC8, // movz x8, #94 (exit_group)
+	0xD4000001, // svc #0
+	0xD4207D00, 0xD4207D00, 0xD4207D00, 0xD4207D00,
+]
+const STUB_X86: [48]u8 = [
+	0x48, 0x8D, 0x35, 0, 0, 0, 0, // lea message(%rip), %rsi
+	0xBA, 0, 0, 0, 0,             // mov $length, %edx
+	0xBF, 2, 0, 0, 0,             // mov $2, %edi
+	0xB8, 1, 0, 0, 0,             // mov $1, %eax (write)
+	0x0F, 0x05,                   // syscall
+	0xBF, 127, 0, 0, 0,           // mov $127, %edi
+	0xB8, 231, 0, 0, 0,           // mov $231, %eax (exit_group)
+	0x0F, 0x05,                   // syscall
+	0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+]
+
+// What a stub writes.
+fn stub_message(name: str) -> str {
+	"mete: `{name}` is not in a program without the C library yet (K-T36)\n"
+}
+
+// One PLT entry: `adrp x16, slot`, `ldr x17, [x16, :lo12:slot]`,
+// `br x17`, `nop`.
+const PLT_SIZE: u64 = 16
+
+// What a relocation points at, before addresses exist.
+enum Target {
+	Place(atom: i64, delta: i64)
+	Import(entry: i64)
+	Absolute(value: u64)
+	// A name nothing defines, bound to its stub (`Options.trap`).
+	Stub(entry: i64)
+	// A GOT slot's value only: the thread-pointer offset of a thread-local
+	// variable (initial exec).
+	TpOff(atom: i64, delta: i64)
+	Missing
+}
+
+// One dynamic relocation: where, which symbol (0: none), the type, the
+// addend.
+struct Dyn {
+	at: u64
+	sym: u64
+	kind: u64
+	addend: u64
+}
+
+/// What a link may ask for.
+pub struct Options {
+	/// The function `__libc_start_main` calls.
+	pub entry: str = "main"
+	pub dead_strip: bool = true
+	/// A static PIE that links no library: see the file's comment.
+	pub static: bool = false
+	/// With `static`: names nothing defines are bound to stubs that say
+	/// so at run time, instead of failing the link.
+	pub trap: bool = false
+	/// How far an aarch64 call reaches.
+	pub reach: i64 = islands.REACH
+	/// A shared library of this name (`DT_SONAME`), not a program.
+	pub shared: ?str = none
+}
+
+// The state of one link.
+struct Link {
+	// The machine: x86_64, else aarch64.
+	x86: bool = false
+	// `Options.static` and `Options.trap`.
+	static: bool = false
+	trap: bool = false
+	// The stubs of names nothing defines: by entry, their entries in
+	// order; where they start, and each one's message.
+	stub_of: map[i64]i64
+	stubs: [..]i64
+	stub_addr: u64 = 0
+	msg_addr: [..]u64
+	out_of: [..]i64
+	addr: [..]u64
+	members: [..][..]i64
+	sec_addr: [..]u64
+	sec_size: [..]u64
+	sec_align: [..]u64
+	// Imports: their dynamic symbol number (1-based, in `.dynsym`), and
+	// the entries in that order.
+	dynsym_of: map[i64]i64
+	imports: [..]i64
+	// GOT slots: by target key, and their targets in slot order.
+	got_of: map[str]i64
+	got: [..]Target
+	// PLT entries: by import entry, their imports in order.
+	plt_of: map[i64]i64
+	plt: [..]i64
+	// The synthetic parts' addresses and sizes (set by `layout`).
+	dynsym_addr: u64 = 0
+	dynstr_addr: u64 = 0
+	gnu_hash_addr: u64 = 0
+	versym_addr: u64 = 0
+	verneed_addr: u64 = 0
+	rela_addr: u64 = 0
+	rela_count: i64 = 0
+	eh_hdr_addr: u64 = 0
+	start_addr: u64 = 0
+	plt_addr: u64 = 0
+	dynamic_addr: u64 = 0
+	got_addr: u64 = 0
+	interp_addr: u64 = 0
+	dyn_relocs: [..]Dyn
+	// What calls out of reach go through.
+	islands: islands.Islands
+	// Where the file's bytes end (`.bss` takes none), and the image.
+	file_end: u64 = 0
+	image_end: u64 = 0
+	// The thread-local image: where it starts, its size with `.tbss`, its
+	// alignment.
+	tls_start: u64 = 0
+	tls_size: u64 = 0
+	tls_align: u64 = 1
+	// A shared library: its name, and the entries it exports in `.dynsym`'s
+	// order (after the imports, by `.gnu.hash`'s bucket).
+	shared: bool = false
+	soname: str = ""
+	exports: [..]i64 = []
+	// The sizes of `.dynstr` and `.gnu.version_r` (for the section headers).
+	dynstr_size: u64 = 0
+	verneed_size: u64 = 0
+	// The libraries `.gnu.version_r` names (its header's `sh_info`).
+	verneed_libs: i64 = 0
+}
+
+fn put32(b: []mut u8, at: i64, v: u32) {
+	b[at] = (v & 0xFF) as u8
+	b[at + 1] = (v >> 8 & 0xFF) as u8
+	b[at + 2] = (v >> 16 & 0xFF) as u8
+	b[at + 3] = (v >> 24) as u8
+}
+
+fn put64(b: []mut u8, at: i64, v: u64) {
+	put32(b, at, (v & 0xFFFFFFFF) as u32)
+	put32(b, at + 4, (v >> 32) as u32)
+}
+
+fn get32(b: []u8, at: i64) -> u32 {
+	b[at] as u32 | (b[at + 1] as u32 << 8) | (b[at + 2] as u32 << 16) | (b[at + 3] as u32 << 24)
+}
+
+fn push16(b: mut [..]u8, v: u64) {
+	b.append((v & 0xFF) as u8)
+	b.append((v >> 8 & 0xFF) as u8)
+}
+
+fn push32(b: mut [..]u8, v: u64) {
+	push16(b, v & 0xFFFF)
+	push16(b, v >> 16 & 0xFFFF)
+}
+
+fn push64(b: mut [..]u8, v: u64) {
+	push32(b, v & 0xFFFFFFFF)
+	push32(b, v >> 32)
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+	if a <= 1 { v } else { (v + a - 1) / a * a }
+}
+
+// The output section of an object section's kind; -1: not linked.
+fn out_section(k: SectionKind) -> i64 {
+	match k {
+		Code => S_TEXT
+		Const, CString, Literal(_) => S_RODATA
+		EhFrame => S_EH_FRAME
+		Data => S_DATA
+		InitPointers => S_INIT_ARRAY
+		FiniPointers => S_FINI_ARRAY
+		ZeroFill => S_BSS
+		TlsData => S_TDATA
+		TlsZeroFill => S_TBSS
+		_ => -1
+	}
+}
+
+// What symbol `i` of object `o` is in the link; with `trap`, a name
+// nothing defines is its stub.
+fn symbol_target(r: resolve.Resolved, a: Atoms, o: i64, i: i64, trap: bool) -> Target {
+	if r.objects[o].symbols[i].binding == object.Binding.Local {
+		if r.objects[o].symbols[i].kind == object.SymbolKind.Absolute {
+			return Target.Absolute(r.objects[o].symbols[i].value)
+		}
+		let atom, delta := a.of_symbol(r.objects[..], o, i) else return Target.Missing
+		return Target.Place(atom, delta)
+	}
+	let e := r.entry_of_symbol(o, i) else return Target.Missing
+	match r.entries[e].def {
+		InObject(o2, s2) => {
+			if r.objects[o2].symbols[s2].kind == object.SymbolKind.Absolute {
+				return Target.Absolute(r.objects[o2].symbols[s2].value)
+			}
+			let atom, delta := a.of_symbol(r.objects[..], o2, s2) else return Target.Missing
+			Target.Place(atom, delta)
+		}
+		Common(_, _) => {
+			let atom := a.of_common(e) else return Target.Missing
+			Target.Place(atom, 0)
+		}
+		Import(_, _) => Target.Import(e)
+		// A weak reference nothing defines is 0.
+		Undefined => if r.entries[e].weak_ref {
+			Target.Absolute(0)
+		} else if trap {
+			Target.Stub(e)
+		} else {
+			Target.Missing
+		}
+	}
+}
+
+// Where relocation `rl` of object `o` points, and the addend still to
+// add. A relocation against a section's own symbol (a place in a
+// section: `.rodata.str1.1 + 12`) is found by the place itself: strings
+// and constants are atoms of their own and merged, so the section's
+// start plus the addend is not where the string went.
+fn reloc_target(r: resolve.Resolved, a: Atoms, o: i64, rl: object.Reloc, trap: bool) -> (Target, u64) {
+	if not rl.by_symbol {
+		return (Target.Absolute(0), rl.addend as u64)
+	}
+	if let at := a.section_place(r.objects[..], o, rl) {
+		return (Target.Place(at.0, at.1), 0)
+	}
+	(symbol_target(r, a, o, rl.target, trap), rl.addend as u64)
+}
+
+fn target_key(t: Target) -> str {
+	match t {
+		Place(x, d) => "p{x}+{d}"
+		Import(e) => "i{e}"
+		Absolute(v) => "a{v}"
+		Stub(e) => "s{e}"
+		TpOff(x, d) => "t{x}+{d}"
+		Missing => "?"
+	}
+}
+
+/// The executable of the link, or `none` with diagnostics. `libraries`:
+/// the lists the link resolved against, in its order (their install
+/// names are the `DT_NEEDED` of those that give an import).
+pub fn link(r: resolve.Resolved, a: Atoms, libraries: []dylib.Dylib, options: Options, ds: mut diag.Diags) -> ?[..]u8 {
+	let x86 := len(r.objects) > 0 and r.objects[0].arch == object.Arch.X86_64
+	let mut l := Link{x86: x86, static: options.static, trap: options.static and options.trap, stub_of: {}, stubs: [], msg_addr: [], out_of: [], addr: [], members: [], sec_addr: [], sec_size: [], sec_align: [], dynsym_of: {}, imports: [], got_of: {}, got: [], plt_of: {}, plt: [], dyn_relocs: [], islands: islands.none_yet(options.reach)}
+	for _ in 0..SECTIONS {
+		l.members.append([])
+		l.sec_addr.append(0)
+		l.sec_size.append(0)
+		l.sec_align.append(1)
+	}
+	if let soname := options.shared {
+		return link_shared(l, r, a, libraries, soname, options.dead_strip, ds)
+	}
+	let entry := r.find(options.entry) else {
+		ds.fail("", "no entry point: `{options.entry}` is not defined")
+		return none
+	}
+	// `_start` calls `__libc_start_main`: the C library's, an import
+	// every program has; a static program's own (the runtime's).
+	let start_main := r.index.get("__libc_start_main") else {
+		ds.fail("", "`__libc_start_main` is not in the libraries (libc's list missing?)")
+		return none
+	}
+	let mut roots: [..]i64
+	let mut start_main_atom := (-1, 0)
+	if options.static {
+		start_main_atom = match r.entries[start_main].def {
+			InObject(o, s) => a.of_symbol(r.objects[..], o, s) else (-1, 0)
+			_ => (-1, 0)
+		}
+		if start_main_atom.0 < 0 {
+			ds.fail("", "a static program defines `__libc_start_main` itself (the runtime's start_linux.mete), and this one does not")
+			return none
+		}
+		roots.append(start_main_atom.0)
+	}
+	let keep := if options.dead_strip { live_lib.mark(r, a, options.entry, roots: roots[..]) } else { all_live(a) }
+	if not place_atoms(l, r, a, keep[..], ds) {
+		return none
+	}
+	// aarch64's `_start` calls it through a PLT entry, x86_64's through
+	// its GOT slot; a static one's directly.
+	if options.static {
+	} else if x86 {
+		want_import(l, start_main)
+		want_got(l, Target.Import(start_main))
+	} else {
+		want_plt(l, start_main)
+	}
+	if not scan(l, r, a, ds) {
+		return none
+	}
+	// One dynamic relocation per GOT slot that is not a constant.
+	for t in l.got {
+		match t {
+			Absolute(_), TpOff(_, _) => {}
+			_ => l.rela_count += 1
+		}
+	}
+	let needed := needed_libraries(l, r, libraries)
+	// Laid out again while a call needs an island that is not there.
+	let start_calls: Target = if options.static { Target.Place(start_main_atom.0, start_main_atom.1) } else { Target.Import(start_main) }
+	let dynstr, name_at := dynamic_strings(l, r, libraries, needed[..])
+	let verneed, versions := version_needs(l, r, libraries, needed[..], name_at)
+	let lay := fn(l: mut Link) {
+		if options.static {
+			static_layout(l, r, a)
+		} else {
+			layout(l, a, len(dynstr), len(verneed), len(needed))
+		}
+	}
+	lay(l)
+	if not x86 and place_islands(l, a) {
+		lay(l)
+		while want_islands(l, r, a, start_calls) {
+			lay(l)
+		}
+	}
+	let entry_atom, entry_delta := match entry.def {
+		InObject(o, s) => a.of_symbol(r.objects[..], o, s) else (-1, 0)
+		_ => (-1, 0)
+	}
+	if entry_atom < 0 {
+		ds.fail("", "`{options.entry}` is not a function of the program")
+		return none
+	}
+	let main_addr := l.addr[entry_atom] + entry_delta as u64
+	let file_size := l.file_end
+	let mut out: [..]u8
+	out.resize(file_size as i64, 0)
+	relocate(l, r, a, out, ds)
+	if not ds.ok() {
+		return none
+	}
+	write_got(l, a, out)
+	write_islands(l, out)
+	if options.static {
+		// Every place `_start` moves is one the scan counted, and relative.
+		let mut odd := len(l.dyn_relocs) != l.rela_count
+		for d in l.dyn_relocs {
+			odd = odd or d.kind != r_relative(x86)
+		}
+		if odd {
+			ds.fail("", "a static program with a relocation that is not relative (a bug of the linker)")
+			return none
+		}
+		let start_main_addr := l.addr[start_main_atom.0] + start_main_atom.1 as u64
+		if x86 {
+			write_static_start_x86(l, out, main_addr, start_main_addr)
+		} else {
+			write_static_start(l, out, main_addr, start_main_addr, (0, a.canonical(start_main_atom.0), start_main_atom.1))
+		}
+		write_stubs(l, r, out)
+		write_rela(l, out)
+	} else {
+		if x86 {
+			write_start_x86(l, out, main_addr, start_main)
+		} else {
+			write_start(l, out, main_addr)
+		}
+		write_plt(l, out)
+		write_dynamic_parts(l, r, a, libraries, out, dynstr[..], verneed[..], versions, needed[..], name_at)
+	}
+	write_eh_frame_hdr(l, out)
+	write_headers(l, out)
+	let debug := debug_sections(l, r, a)
+	if len(debug) > 0 {
+		debug_lib.append(out, loaded_sections(l)[..], debug[..], names(l, r, a)[..])
+	}
+	out
+}
+
+// A shared library: `link` without an entry and `_start`, with the exports.
+fn link_shared(l: mut Link, r: resolve.Resolved, a: Atoms, libraries: []dylib.Dylib, soname: str, dead_strip: bool, ds: mut diag.Diags) -> ?[..]u8 {
+	l.shared = true
+	l.soname = soname
+	// Every exported name is a root.
+	let keep := if dead_strip { live_lib.mark(r, a, "", exported: true) } else { all_live(a) }
+	if not place_atoms(l, r, a, keep[..], ds) {
+		return none
+	}
+	find_exports(l, r, a)
+	if not scan(l, r, a, ds) {
+		return none
+	}
+	// One dynamic relocation per GOT slot that is not a constant: here a
+	// thread-local offset is the loader's too.
+	for t in l.got {
+		match t {
+			Absolute(_) => {}
+			_ => l.rela_count += 1
+		}
+	}
+	let needed := needed_libraries(l, r, libraries)
+	let dynstr, name_at := dynamic_strings(l, r, libraries, needed[..])
+	let verneed, versions := version_needs(l, r, libraries, needed[..], name_at)
+	l.verneed_libs = version_libraries(verneed[..])
+	let lay := fn(l: mut Link) {
+		layout(l, a, len(dynstr), len(verneed), len(needed))
+	}
+	lay(l)
+	if not l.x86 and place_islands(l, a) {
+		lay(l)
+		// No `_start`, so no call of its own: `Missing` is no call.
+		while want_islands(l, r, a, Target.Missing) {
+			lay(l)
+		}
+	}
+	let mut out: [..]u8
+	out.resize(l.file_end as i64, 0)
+	relocate(l, r, a, out, ds)
+	if not ds.ok() {
+		return none
+	}
+	write_got(l, a, out)
+	write_islands(l, out)
+	write_plt(l, out)
+	write_dynamic_parts(l, r, a, libraries, out, dynstr[..], verneed[..], versions, needed[..], name_at)
+	write_eh_frame_hdr(l, out)
+	write_headers(l, out)
+	debug_lib.append(out, loaded_sections(l)[..], debug_sections(l, r, a)[..], names(l, r, a)[..])
+	out
+}
+
+// The hash `.gnu.hash` is made of (`dl_new_hash`), 32 bits.
+fn gnu_hash(name: str) -> u64 {
+	let mut h: u64 = 5381
+	for c in name.bytes() {
+		h = (h * 33 + c as u64) & 0xFFFFFFFF
+	}
+	h
+}
+
+// The buckets of `.gnu.hash` for `n` exported names: about four a bucket.
+fn gnu_buckets(n: i64) -> u64 {
+	if n < 4 { 1 } else { (n / 4) as u64 }
+}
+
+// The bytes of `.gnu.hash`: its four words, one bloom word, the buckets,
+// a chain word a name.
+fn gnu_hash_size(n: i64) -> u64 {
+	16 + 8 + 4 * gnu_buckets(n) + 4 * n as u64
+}
+
+// Where an exported entry is: its atom's output section, its address and
+// its size (to its atom's end: the reader keeps no sizes).
+fn export_place(l: Link, r: resolve.Resolved, a: Atoms, e: i64) -> ?(i64, u64, u64) {
+	match r.entries[e].def {
+		InObject(o, s) => {
+			let atom, delta := a.of_symbol(r.objects[..], o, s) else return none
+			let k := a.canonical(atom)
+			if l.out_of[k] < 0 {
+				return none
+			}
+			(l.out_of[k], l.addr[k] + delta as u64, (a.atoms[k].size - delta) as u64)
+		}
+		_ => none
+	}
+}
+
+// The names a shared library exports: each one an object defines that is
+// not hidden and is in the library (a thread-local one is not exported:
+// its value would be an offset, not written yet). In the order
+// `.gnu.hash` asks for: by bucket, then by name (the same inputs give the
+// same bytes).
+fn find_exports(l: mut Link, r: resolve.Resolved, a: Atoms) {
+	for e in 0..len(r.entries) {
+		if r.entries[e].private or r.entries[e].name == "" {
+			continue
+		}
+		let s, _, _ := export_place(l, r, a, e) else continue
+		if s == S_TDATA or s == S_TBSS {
+			continue
+		}
+		l.exports.append(e)
+	}
+	let buckets := gnu_buckets(len(l.exports))
+	l.exports.sort_by(fn(x: i64, y: i64) -> Order {
+		let bx := gnu_hash(r.entries[x].name) % buckets
+		let by := gnu_hash(r.entries[y].name) % buckets
+		if bx != by { bx.cmp(by) } else { r.entries[x].name.cmp(r.entries[y].name) }
+	})
+}
+
+// `.gnu.hash`: the exports are the symbols from `first` on, in the order
+// of `find_exports`. A name is looked up by its bucket's first symbol and
+// the chain from there (each word the hash without its lowest bit, which
+// marks the bucket's last); the bloom word says at once that most names
+// are not here.
+fn gnu_hash_table(l: Link, r: resolve.Resolved, first: i64) -> [..]u8 {
+	let n := len(l.exports)
+	let buckets := gnu_buckets(n)
+	let mut hashes: [..]u64
+	let mut bloom: u64 = 0
+	for e in l.exports {
+		let h := gnu_hash(r.entries[e].name)
+		hashes.append(h)
+		bloom |= (1 as u64 << (h % 64)) | (1 as u64 << ((h >> 6) % 64))
+	}
+	let mut b: [..]u8
+	push32(b, buckets)
+	push32(b, first as u64)
+	push32(b, 1)
+	push32(b, 6)
+	push64(b, bloom)
+	for bucket in 0..buckets as i64 {
+		let mut start: u64 = 0
+		for k in 0..n {
+			if hashes[k] % buckets == bucket as u64 {
+				start = (first + k) as u64
+				break
+			}
+		}
+		push32(b, start)
+	}
+	for k in 0..n {
+		let last := k + 1 == n or hashes[k + 1] % buckets != hashes[k] % buckets
+		push32(b, (hashes[k] & 0xFFFFFFFE) | (if last { 1 } else { 0 }))
+	}
+	b
+}
+
+// The debug sections of the objects, merged, each address the program's.
+fn debug_sections(l: Link, r: resolve.Resolved, a: Atoms) -> [..]dwarf.Section {
+	dwarf.collect(r, fn(o: i64, rl: object.Reloc) -> ?u64 {
+		let t, addend := reloc_target(r, a, o, rl, false)
+		match t {
+			Place(atom, _) => if l.out_of[a.canonical(atom)] < 0 { none } else { (address(l, a, t) else 0) + addend }
+			Absolute(v) => v + addend
+			_ => none
+		}
+	})
+}
+
+// The sections the program is loaded from: by the numbers of `S_*`, then
+// the linker's own. (The code starts with `_start` and ends with the PLT.)
+fn loaded_sections(l: Link) -> [..]debug_lib.Loaded {
+	let rw := elf.SHF_ALLOC | elf.SHF_WRITE
+	let of := fn(name: str, flags: u64, s: i64) -> debug_lib.Loaded {
+		debug_lib.Loaded{name: name, kind: if s == S_BSS { elf.SHT_NOBITS } else { elf.SHT_PROGBITS }, flags: flags, addr: l.sec_addr[s], size: l.sec_size[s]}
+	}
+	let mut code := of(".text", elf.SHF_ALLOC | elf.SHF_EXECINSTR, S_TEXT)
+	code.addr = l.start_addr
+	code.size = l.plt_addr + PLT_SIZE * len(l.plt) as u64 - l.start_addr
+	let mut out: [..]debug_lib.Loaded = [of(".rodata", elf.SHF_ALLOC, S_RODATA), of(".eh_frame", elf.SHF_ALLOC, S_EH_FRAME), code, of(".init_array", rw, S_INIT_ARRAY), of(".data", rw, S_DATA), of(".bss", rw, S_BSS), debug_lib.Loaded{name: ".got", kind: elf.SHT_PROGBITS, flags: rw, addr: l.got_addr, size: 8 * len(l.got) as u64, each: 8}]
+	// What the loader reads, by which gdb finds the libraries.
+	if l.shared {
+		// What a linker reads of a library: its names and their versions;
+		// `.dynamic` for its `DT_SONAME`.
+		let r := elf.SHF_ALLOC
+		let nsyms := (1 + len(l.imports) + len(l.exports)) as u64
+		out.append(debug_lib.Loaded{name: ".dynsym", kind: SHT_DYNSYM, flags: r, addr: l.dynsym_addr, size: 24 * nsyms, each: 24, link: ".dynstr", info: 1})
+		out.append(debug_lib.Loaded{name: ".dynstr", kind: elf.SHT_STRTAB, flags: r, addr: l.dynstr_addr, size: l.dynstr_size})
+		out.append(debug_lib.Loaded{name: ".gnu.hash", kind: SHT_GNU_HASH, flags: r, addr: l.gnu_hash_addr, size: gnu_hash_size(len(l.exports)), link: ".dynsym"})
+		out.append(debug_lib.Loaded{name: ".gnu.version", kind: SHT_GNU_VERSYM, flags: r, addr: l.versym_addr, size: 2 * nsyms, each: 2, link: ".dynsym"})
+		if l.verneed_size > 0 {
+			out.append(debug_lib.Loaded{name: ".gnu.version_r", kind: SHT_GNU_VERNEED, flags: r, addr: l.verneed_addr, size: l.verneed_size, link: ".dynstr", info: l.verneed_libs as u32})
+		}
+		out.append(debug_lib.Loaded{name: ".rela.dyn", kind: elf.SHT_RELA, flags: r, addr: l.rela_addr, size: 24 * l.rela_count as u64, each: 24, link: ".dynsym"})
+		out.append(debug_lib.Loaded{name: ".dynamic", kind: elf.SHT_DYNAMIC, flags: rw, addr: l.dynamic_addr, size: l.got_addr - l.dynamic_addr, each: 16, link: ".dynstr"})
+	} else if not l.static {
+		out.append(debug_lib.Loaded{name: ".interp", kind: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: l.interp_addr, size: len(interp(l.x86)) as u64 + 1})
+		out.append(debug_lib.Loaded{name: ".dynamic", kind: elf.SHT_DYNAMIC, flags: rw, addr: l.dynamic_addr, size: l.got_addr - l.dynamic_addr, each: 16})
+	}
+	out
+}
+
+// The names the objects define that are in the program, by address. Each
+// is of the bytes up to the next one (an object's functions may be one
+// atom, and the reader keeps no sizes).
+fn names(l: Link, r: resolve.Resolved, a: Atoms) -> [..]debug_lib.Name {
+	let mut out: [..]debug_lib.Name
+	// What a library exports is global in this table too (`nm -g`).
+	let mut exported: map[i64]bool
+	for e in l.exports {
+		exported[e] = true
+	}
+	for o in 0..len(r.objects) {
+		for i, sym in r.objects[o].symbols {
+			if sym.kind != object.SymbolKind.Defined or sym.name == "" {
+				continue
+			}
+			let atom, delta := a.of_symbol(r.objects[..], o, i) else continue
+			// (One merged away has its place in the copy kept.)
+			let k := a.canonical(atom)
+			let s := l.out_of[k]
+			if s < 0 {
+				continue
+			}
+			let global := sym.binding != object.Binding.Local and (r.entry_of_symbol(o, i) else -1) in exported
+			out.append(debug_lib.Name{name: sym.name, section: s, addr: l.addr[k] + delta as u64, size: (a.atoms[k].size - delta) as u64, code: s == S_TEXT, global: global})
+		}
+	}
+	out.sort_by(fn(x: debug_lib.Name, y: debug_lib.Name) -> Order {
+		if x.addr < y.addr { Order.Less } else if x.addr > y.addr { Order.Greater } else { Order.Equal }
+	})
+	for k in 0..len(out) - 1 {
+		let room := out[k + 1].addr - out[k].addr
+		if room > 0 and room < out[k].size {
+			out[k].size = room
+		}
+	}
+	out
+}
+
+fn all_live(a: Atoms) -> [..]bool {
+	let mut out: [..]bool
+	out.resize(len(a.atoms), true)
+	out
+}
+
+// Every kept atom gets its output section.
+fn place_atoms(l: mut Link, r: resolve.Resolved, a: Atoms, keep: []bool, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	for k in 0..len(a.atoms) {
+		let atom := a.atoms[k]
+		l.addr.append(0)
+		if atom.same_as >= 0 or not keep[k] {
+			l.out_of.append(-1)
+			continue
+		}
+		if atom.common {
+			l.out_of.append(S_BSS)
+			l.members[S_BSS].append(k)
+			continue
+		}
+		let kind := r.objects[atom.object].sections[atom.section].kind
+		let s := out_section(kind)
+		// A program without the C library has no one to set up each
+		// thread's block.
+		if (s == S_TDATA or s == S_TBSS) and l.static {
+			ds.fail(r.objects[atom.object].path, "a thread-local variable in a program without the C library: not linked yet")
+			ok = false
+		}
+		if s == S_FINI_ARRAY and l.static {
+			ds.fail(r.objects[atom.object].path, "a function run when the program ends in a program without the C library: not linked yet")
+			ok = false
+		}
+		l.out_of.append(s)
+		if s >= 0 {
+			l.members[s].append(k)
+		}
+	}
+	for s in 0..SECTIONS {
+		l.members[s] = gather.gather(r, a, l.members[s])
+	}
+	for s in [S_INIT_ARRAY, S_FINI_ARRAY] {
+		l.members[s].sort_by(fn(x: i64, y: i64) -> Order { (priority(r, a, x), x).cmp((priority(r, a, y), y)) })
+	}
+	ok
+}
+
+// The priority of atom `k` of `.init_array` or `.fini_array`: the number
+// its section's name ends with (`.init_array.200`), the last without one.
+fn priority(r: resolve.Resolved, a: Atoms, k: i64) -> i64 {
+	let name := r.objects[a.atoms[k].object].sections[a.atoms[k].section].name
+	for array in [".init_array.", ".fini_array."] {
+		if let n := name.strip_prefix(array) {
+			return n.parse_int() else 65535
+		}
+	}
+	65535
+}
+
+fn want_plt(l: mut Link, e: i64) {
+	want_import(l, e)
+	if not e in l.plt_of {
+		l.plt_of[e] = len(l.plt)
+		l.plt.append(e)
+		want_got(l, Target.Import(e))
+	}
+}
+
+fn want_stub(l: mut Link, e: i64) {
+	if not e in l.stub_of {
+		l.stub_of[e] = len(l.stubs)
+		l.stubs.append(e)
+	}
+}
+
+fn want_import(l: mut Link, e: i64) {
+	if not e in l.dynsym_of {
+		l.imports.append(e)
+		l.dynsym_of[e] = len(l.imports)
+	}
+}
+
+fn want_got(l: mut Link, t: Target) {
+	let key := target_key(t)
+	if not key in l.got_of {
+		l.got_of[key] = len(l.got)
+		l.got.append(t)
+	}
+}
+
+// What the relocations of kept atoms need: imports, PLT entries, GOT
+// slots; and what cannot be linked, reported.
+fn scan(l: mut Link, r: resolve.Resolved, a: Atoms, ds: mut diag.Diags) -> bool {
+	let mut ok := true
+	for k in 0..len(a.atoms) {
+		if l.out_of[k] < 0 or a.atoms[k].common {
+			continue
+		}
+		let atom := a.atoms[k]
+		let o := atom.object
+		let path := r.objects[o].path
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			let t, _ := reloc_target(r, a, o, rl, l.trap)
+			let name := if rl.by_symbol { r.objects[o].symbols[rl.target].name } else { "a place" }
+			match t {
+				Missing => {
+					ds.fail(path, "`{name}` is not defined")
+					ok = false
+					continue
+				}
+				Stub(e) => want_stub(l, e)
+				_ => {}
+			}
+			match rl.kind {
+				Branch26, Branch32 => match t {
+					Import(e) => want_plt(l, e)
+					_ => {}
+				}
+				GotLoad => {
+					match t {
+						Import(e) => want_import(l, e)
+						_ => {}
+					}
+					want_got(l, t)
+				}
+				Signed(_) => match t {
+					Import(_) => {
+						ds.fail(path, "`{name}` of a library used in place (it needs a copy relocation, not written yet)")
+						ok = false
+					}
+					_ => {}
+				}
+				GotLoadPage21, GotLoadPageOff12 => {
+					match t {
+						Import(e) => want_import(l, e)
+						_ => {}
+					}
+					want_got(l, t)
+				}
+				Unsigned => {
+					if rl.length != 3 {
+						ds.fail(path, "a 32-bit absolute address of `{name}`: a program that loads anywhere has none")
+						ok = false
+					}
+					match t {
+						Import(e) => {
+							want_import(l, e)
+							l.rela_count += 1
+						}
+						Place(_, _), Stub(_) => l.rela_count += 1
+						_ => {}
+					}
+				}
+				Page21, PageOff12, Adr21, DataPcRel, CondBranch19, TestBranch14 => match t {
+					Import(_) => {
+						ds.fail(path, "`{name}` of a library used in place (it needs a copy relocation, not written yet)")
+						ok = false
+					}
+					_ => {}
+				}
+				TpOffHi12, TpOffLo12, TpOff32 => {
+					// A library's block is where the loader puts it: no
+					// offset is known when it is linked.
+					if l.shared {
+						ds.fail(path, "thread-local `{name}` reached by a fixed offset (local exec) in a shared library: compile it as position-independent code (`-fPIC`)")
+						ok = false
+					} else {
+						ok = tls_place(l, t, path, name, ds) and ok
+					}
+				}
+				TpGotPage21, TpGotPageOff12, TpGotPcRel => {
+					if tls_place(l, t, path, name, ds) {
+						match t {
+							Place(x, d) => want_got(l, Target.TpOff(x, d))
+							_ => {}
+						}
+					} else {
+						ok = false
+					}
+				}
+				Unknown(raw) => {
+					// arm64 TLSDESC (560-569), x86-64 TLSGD / TLSLD (19, 20):
+					// the general dynamic way, a shared library's.
+					let tls := (raw >= 560 and raw <= 569 and r.objects[o].arch == object.Arch.Arm64) or ((raw == 19 or raw == 20) and r.objects[o].arch == object.Arch.X86_64)
+					if tls {
+						ds.fail(path, "thread-local `{name}` reached the general-dynamic way (relocation type {raw}): not linked yet; compile it as a position-independent executable (`-fPIE`)")
+					} else {
+						ds.fail(path, "the relocation type {raw} (of `{name}`): not linked yet")
+					}
+					ok = false
+				}
+				_ => {
+					ds.fail(path, "a relocation kind this linker does not write for ELF")
+					ok = false
+				}
+			}
+		}
+	}
+	ok
+}
+
+// Whether `t`, what a thread-local relocation points at, is a
+// thread-local variable of the executable (a library's is reached the
+// initial-exec way through its loader's slot, not written yet).
+fn tls_place(l: Link, t: Target, path: str, name: str, ds: mut diag.Diags) -> bool {
+	match t {
+		Place(x, _) => {
+			let s := l.out_of[x]
+			if s == S_TDATA or s == S_TBSS {
+				return true
+			}
+			ds.fail(path, "`{name}` is used as a thread-local variable and is not one")
+		}
+		Import(_) => ds.fail(path, "thread-local `{name}` of a library: not linked yet")
+		_ => ds.fail(path, "`{name}` is used as a thread-local variable and is not one")
+	}
+	false
+}
+
+// The libraries that give at least one import, in the link's order.
+fn needed_libraries(l: Link, r: resolve.Resolved, libraries: []dylib.Dylib) -> [..]i64 {
+	let mut used: map[i64]bool
+	for e in l.imports {
+		match r.entries[e].def {
+			Import(lib, _) => used[lib] = true
+			_ => {}
+		}
+	}
+	let mut out: [..]i64
+	for k in 0..len(libraries) {
+		if k in used {
+			out.append(k)
+		}
+	}
+	out
+}
+
+// `.dynstr`: a 0 first, the libraries' names, the imports' names, the
+// versions' names; and where each string starts.
+fn dynamic_strings(l: Link, r: resolve.Resolved, libraries: []dylib.Dylib, needed: []i64) -> ([..]u8, map[str]i64) {
+	let mut b: [..]u8
+	let mut at: map[str]i64
+	b.append(0)
+	let mut texts: [..]str
+	for k in needed {
+		texts.append(libraries[k].install_name)
+	}
+	for e in l.imports {
+		texts.append(r.entries[e].name)
+	}
+	for e in l.exports {
+		texts.append(r.entries[e].name)
+	}
+	if l.shared {
+		texts.append(l.soname)
+	}
+	for k in needed {
+		for e in l.imports {
+			match r.entries[e].def {
+				Import(lib, _) => if lib == k {
+					if let v := libraries[k].versions.get(r.entries[e].name) {
+						texts.append(v)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	for t in texts {
+		if t in at {
+			continue
+		}
+		at[t] = len(b)
+		b.append_all(t.bytes())
+		b.append(0)
+	}
+	(b, at)
+}
+
+// The SysV hash of a version name (`Elf64_Vernaux.vna_hash`).
+fn elf_hash(name: str) -> u64 {
+	let mut h: u64 = 0
+	for c in name.bytes() {
+		h = (h << 4) + c as u64
+		let g := h & 0xF0000000
+		if g != 0 {
+			h ^= g >> 24
+		}
+		h &= ~g
+	}
+	h
+}
+
+// `.gnu.version_r`: per needed library its versions used
+// (`Elf64_Verneed`, then its `Elf64_Vernaux` entries); and the version
+// index (2, 3, ...) each import is given in `.gnu.version`.
+fn version_needs(l: Link, r: resolve.Resolved, libraries: []dylib.Dylib, needed: []i64, name_at: map[str]i64) -> ([..]u8, map[i64]u64) {
+	let mut b: [..]u8
+	let mut index_of: map[i64]u64
+	let mut next: u64 = 2
+	// The libraries that have a versioned import.
+	let mut parts: [..](i64, [..]str)
+	for k in needed {
+		let mut names: [..]str
+		for e in l.imports {
+			match r.entries[e].def {
+				Import(lib, _) => if lib == k {
+					if let v := libraries[k].versions.get(r.entries[e].name) {
+						if not v in names {
+							names.append(v)
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		if len(names) > 0 {
+			parts.append((k, names))
+		}
+	}
+	let mut version_index: map[str]u64
+	for p, part in parts {
+		let k, names := part
+		// vn_version 1, vn_cnt, vn_file, vn_aux (16: right after),
+		// vn_next (to the next library's, 0 for the last).
+		push16(b, 1)
+		push16(b, len(names) as u64)
+		push32(b, name_at[libraries[k].install_name] as u64)
+		push32(b, 16)
+		push32(b, if p + 1 < len(parts) { (16 + 16 * len(names)) as u64 } else { 0 })
+		for i, v in names {
+			// vna_hash, vna_flags 0, vna_other (the index), vna_name,
+			// vna_next.
+			push32(b, elf_hash(v))
+			push16(b, 0)
+			push16(b, next)
+			push32(b, name_at[v] as u64)
+			push32(b, if i + 1 < len(names) { 16 } else { 0 })
+			version_index["{k}:{v}"] = next
+			next += 1
+		}
+	}
+	for e in l.imports {
+		match r.entries[e].def {
+			Import(lib, _) => {
+				let v := libraries[lib].versions.get(r.entries[e].name) else {
+					// Unversioned: the global index 1.
+					index_of[e] = 1
+					continue
+				}
+				index_of[e] = version_index["{lib}:{v}"]
+			}
+			_ => {}
+		}
+	}
+	(b, index_of)
+}
+
+// Addresses of everything; the file is its sections up to `.bss`.
+fn layout(l: mut Link, a: Atoms, dynstr_size: i64, verneed_size: i64, needed: i64) {
+	let nsyms := (len(l.imports) + len(l.exports) + 1) as u64
+	let mut at: u64 = 64 + 56 * PHDRS as u64
+	l.interp_addr = at
+	// A library names no loader and has no `_start`.
+	if not l.shared {
+		at += len(interp(l.x86)) as u64 + 1
+	}
+	l.dynstr_size = dynstr_size as u64
+	l.verneed_size = verneed_size as u64
+	at = align_up(at, 8)
+	l.dynsym_addr = at
+	at += 24 * nsyms
+	l.dynstr_addr = at
+	at += dynstr_size as u64
+	at = align_up(at, 8)
+	l.gnu_hash_addr = at
+	at += gnu_hash_size(len(l.exports))
+	at = align_up(at, 2)
+	l.versym_addr = at
+	at += 2 * nsyms
+	at = align_up(at, 4)
+	l.verneed_addr = at
+	at += verneed_size as u64
+	at = align_up(at, 8)
+	l.rela_addr = at
+	at += 24 * l.rela_count as u64
+	at = place_section(l, a, S_RODATA, at)
+	at = align_up(at, 4)
+	l.eh_hdr_addr = at
+	at += eh_hdr.size(len(l.members[S_EH_FRAME]))
+	at = place_section(l, a, S_EH_FRAME, at)
+	// RX: `_start`, the code, the PLT.
+	at = align_up(at, PAGE)
+	l.start_addr = at
+	if not l.shared {
+		at += START_SIZE
+	}
+	at = place_section(l, a, S_TEXT, at)
+	at = align_up(at, 16)
+	l.plt_addr = at
+	at += PLT_SIZE * len(l.plt) as u64
+	// RW: init pointers, the dynamic section, the GOT, data, zeros.
+	at = align_up(at, PAGE)
+	at = place_section(l, a, S_INIT_ARRAY, at)
+	at = place_section(l, a, S_FINI_ARRAY, at)
+	at = align_up(at, 8)
+	l.dynamic_addr = at
+	at += 16 * dynamic_count(l, needed) as u64
+	l.got_addr = at
+	at += 8 * len(l.got) as u64
+	at = place_tls(l, a, at)
+	at = place_section(l, a, S_DATA, at)
+	l.file_end = at
+	at = place_section(l, a, S_BSS, at)
+	l.image_end = at
+}
+
+// `.tdata` from `from`, then `.tbss` after it, at the largest alignment of
+// either (the block's, `PT_TLS`'s); returns where `.tdata` ends: `.tbss` takes
+// no room in the image.
+fn place_tls(l: mut Link, a: Atoms, from: u64) -> u64 {
+	let mut align: u64 = 1
+	for s in [S_TDATA, S_TBSS] {
+		for k in l.members[s] {
+			let atom_align := 1 as u64 << a.atoms[k].align as u64
+			if atom_align > align {
+				align = atom_align
+			}
+		}
+	}
+	let start := align_up(from, align)
+	let data_end := place_section(l, a, S_TDATA, start)
+	let end := place_section(l, a, S_TBSS, data_end)
+	l.sec_addr[S_TDATA] = start
+	l.sec_size[S_TDATA] = data_end - start
+	l.tls_start = start
+	l.tls_size = end - start
+	l.tls_align = align
+	data_end
+}
+
+// The offset from the thread pointer of thread-local address `addr`: arm64
+// (variant 1) has the TCB's two words, then the block at its alignment; x86-64
+// (variant 2) ends the block at the pointer.
+fn tp_offset(l: Link, addr: u64) -> u64 {
+	let at := addr - l.tls_start
+	if l.x86 {
+		math.wrapping_sub(at, align_up(l.tls_size, l.tls_align))
+	} else {
+		at + align_up(16, l.tls_align)
+	}
+}
+
+// A static PIE's addresses: the headers, `.rela.dyn`, the read-only
+// sections; `_start`, the code, the stubs and their messages; the
+// writable ones without `.dynamic`.
+fn static_layout(l: mut Link, r: resolve.Resolved, a: Atoms) {
+	let mut at: u64 = 64 + 56 * PHDRS as u64
+	l.interp_addr = at
+	l.dynsym_addr = at
+	l.dynstr_addr = at
+	l.gnu_hash_addr = at
+	l.versym_addr = at
+	l.verneed_addr = at
+	l.rela_addr = align_up(at, 8)
+	at = l.rela_addr + 24 * l.rela_count as u64
+	at = place_section(l, a, S_RODATA, at)
+	at = align_up(at, 4)
+	l.eh_hdr_addr = at
+	at += eh_hdr.size(len(l.members[S_EH_FRAME]))
+	at = place_section(l, a, S_EH_FRAME, at)
+	at = align_up(at, PAGE)
+	l.start_addr = at
+	at += STATIC_START_SIZE
+	at = place_section(l, a, S_TEXT, at)
+	at = align_up(at, 16)
+	l.stub_addr = at
+	at += STUB_SIZE * len(l.stubs) as u64
+	l.msg_addr = []
+	for e in l.stubs {
+		l.msg_addr.append(at)
+		at += len(stub_message(r.entries[e].name)) as u64
+	}
+	l.plt_addr = at
+	at = align_up(at, PAGE)
+	at = place_section(l, a, S_INIT_ARRAY, at)
+	at = place_section(l, a, S_FINI_ARRAY, at)
+	at = align_up(at, 8)
+	l.dynamic_addr = at
+	l.got_addr = at
+	at += 8 * len(l.got) as u64
+	at = place_tls(l, a, at)
+	at = place_section(l, a, S_DATA, at)
+	l.file_end = at
+	at = place_section(l, a, S_BSS, at)
+	l.image_end = at
+}
+
+// The entries of `.dynamic`: one per needed library and the fixed ones.
+fn dynamic_count(l: Link, needed: i64) -> i64 {
+	let init := if len(l.members[S_INIT_ARRAY]) > 0 { 2 } else { 0 }
+	let fini := if len(l.members[S_FINI_ARRAY]) > 0 { 2 } else { 0 }
+	// A library's `DT_SONAME`.
+	let soname := if l.shared { 1 } else { 0 }
+	// `DT_VERNEED` and its count.
+	let versions := if l.verneed_size > 0 { 2 } else { 0 }
+	needed + 15 + init + fini + soname + versions
+}
+
+// The atoms of output section `s` from `from`, each at its alignment;
+// returns where the section ends. `__eh_frame` records sit with no gap
+// (the unwinder reads them one after another).
+fn place_section(l: mut Link, a: Atoms, s: i64, from: u64) -> u64 {
+	let mut at := from
+	let mut first := true
+	for m, k in l.members[s] {
+		let atom := a.atoms[k]
+		let align := if s == S_EH_FRAME { 1 as u64 } else { 1 as u64 << atom.align as u64 }
+		if first {
+			// The section starts at its first atom's alignment (8 at least
+			// for `.eh_frame`'s pointers).
+			let start_align := if s == S_EH_FRAME { 8 as u64 } else { align }
+			at = align_up(at, start_align)
+			l.sec_addr[s] = at
+			first = false
+		}
+		at = align_up(at, align)
+		l.addr[k] = at
+		at += atom.size as u64
+		if s == S_TEXT {
+			at = islands.stand(l.islands, m + 1, at)
+		}
+	}
+	if first {
+		l.sec_addr[s] = at
+	}
+	l.sec_size[s] = at - l.sec_addr[s]
+	at
+}
+
+fn address(l: Link, a: Atoms, t: Target) -> ?u64 {
+	match t {
+		Place(atom, delta) => l.addr[a.canonical(atom)] + delta as u64
+		Absolute(v) => v
+		Stub(e) => l.stub_addr + STUB_SIZE * l.stub_of[e] as u64
+		_ => none
+	}
+}
+
+fn got_slot(l: Link, t: Target) -> u64 {
+	l.got_addr + 8 * l.got_of[target_key(t)] as u64
+}
+
+// Where the groups of islands stand, once the code is laid out without them:
+// false when every call reaches.
+fn place_islands(l: mut Link, a: Atoms) -> bool {
+	let mut code: [..](u64, i64)
+	for k in l.members[S_TEXT] {
+		code.append((l.addr[k], a.atoms[k].size))
+	}
+	// `_start` before the code; after it the PLT or the stubs.
+	let far := l.plt_addr + PLT_SIZE * len(l.plt) as u64 + START_SIZE + STATIC_START_SIZE
+	islands.place(l.islands, code[..], far)
+}
+
+// Looks at every call of the code and at `_start`'s (`start`); true when
+// one needs a new island.
+fn want_islands(l: mut Link, r: resolve.Resolved, a: Atoms, start: Target) -> bool {
+	let mut more := false
+	if let called := call_target(l, a, start, 0) {
+		more = islands.want(l.islands, l.start_addr, called.0, called.1)
+	}
+	for m in 0..len(l.members[S_TEXT]) {
+		let k := l.members[S_TEXT][m]
+		let atom := a.atoms[k]
+		let o := atom.object
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			if rl.kind != RelocKind.Branch26 {
+				continue
+			}
+			let place := l.addr[k] + (rl.offset as i64 - atom.offset) as u64
+			let t, addend := reloc_target(r, a, o, rl, l.trap)
+			let to, key := call_target(l, a, t, addend) else continue
+			if islands.want(l.islands, place, to, key) {
+				more = true
+			}
+		}
+	}
+	more
+}
+
+// Where a call of `t` goes (an import: its PLT entry), and what names
+// that place among the islands.
+fn call_target(l: Link, a: Atoms, t: Target, addend: u64) -> ?(u64, islands.Key) {
+	match t {
+		Import(e) => (l.plt_addr + PLT_SIZE * l.plt_of[e] as u64, (1, e, 0))
+		Place(atom, delta) => {
+			let k := a.canonical(atom)
+			let from := math.wrapping_add(delta as u64, addend)
+			(math.wrapping_add(l.addr[k], from), (0, k, from as i64))
+		}
+		Stub(e) => (l.stub_addr + STUB_SIZE * l.stub_of[e] as u64, (3, e, 0))
+		Absolute(v) => {
+			let to := math.wrapping_add(v, addend)
+			(to, (2, to as i64, 0))
+		}
+		_ => none
+	}
+}
+
+// Where the island for `key` jumps.
+fn island_target(l: Link, key: islands.Key) -> u64 {
+	match key.0 {
+		0 => math.wrapping_add(l.addr[key.1], key.2 as u64)
+		1 => l.plt_addr + PLT_SIZE * l.plt_of[key.1] as u64
+		3 => l.stub_addr + STUB_SIZE * l.stub_of[key.1] as u64
+		_ => key.1 as u64
+	}
+}
+
+// A `bl` or `b` at `from` to `to`, through an island when that is too
+// far; none when there is no island either.
+fn call_word(l: Link, insn: u32, from: u64, to: u64, key: islands.Key) -> ?u32 {
+	if islands.reaches(l.islands, from, to) {
+		return reloc.branch26(insn, from, to)
+	}
+	let island := islands.find(l.islands, from, key) else return none
+	reloc.branch26(insn, from, island)
+}
+
+// The islands' code.
+fn write_islands(l: Link, out: mut [..]u8) {
+	for island in islands.all(l.islands) {
+		let at, key := island
+		// The code and its stubs are far less than 4 GiB.
+		let words := islands.code(at, island_target(l, key)) else continue
+		for w in 0..3 {
+			put32(out, at as i64 + w * 4, words[w])
+		}
+	}
+}
+
+// Every kept atom's bytes with its relocations applied.
+fn relocate(l: mut Link, r: resolve.Resolved, a: Atoms, out: mut [..]u8, ds: mut diag.Diags) {
+	for k in 0..len(a.atoms) {
+		let s := l.out_of[k]
+		if s < 0 or s == S_BSS or s == S_TBSS or a.atoms[k].common {
+			continue
+		}
+		let atom := a.atoms[k]
+		let o := atom.object
+		let src := r.objects[o].bytes(atom.section)
+		let base := l.addr[k] as i64
+		out[base..base + atom.size].copy_from(src[atom.offset..atom.offset + atom.size])
+		// An FDE's CIE pointer: the distance back from that word to its CIE,
+		// which moved with the records dropped between them.
+		if atom.cie >= 0 {
+			put32(out, base + 4, (l.addr[k] + 4 - l.addr[a.canonical(atom.cie)]) as u32)
+		}
+		for rl in atoms_lib.relocs_of(r.objects[o].sections[atom.section], atom) {
+			let at := base + rl.offset as i64 - atom.offset
+			let place := l.addr[k] + (rl.offset as i64 - atom.offset) as u64
+			apply(l, r, a, o, rl, out, at, place, ds)
+		}
+	}
+}
+
+// One relocation: the field at file offset `at`, address `place` (the
+// same: the file is laid out at its addresses).
+fn apply(l: mut Link, r: resolve.Resolved, a: Atoms, o: i64, rl: object.Reloc, out: mut [..]u8, at: i64, place: u64, ds: mut diag.Diags) {
+	let path := r.objects[o].path
+	let t, addend := reloc_target(r, a, o, rl, l.trap)
+	let name := if rl.by_symbol { r.objects[o].symbols[rl.target].name } else { "a place" }
+	let to := math.wrapping_add(address(l, a, t) else 0, addend)
+	match rl.kind {
+		Unsigned => match t {
+			// A pointer to an import: the loader writes its address.
+			Import(e) => {
+				l.dyn_relocs.append(Dyn{at: place, sym: l.dynsym_of[e] as u64, kind: r_abs64(l.x86), addend: addend})
+				put64(out, at, 0)
+			}
+			// A pointer into the program: moved with the image.
+			Place(_, _), Stub(_) => {
+				l.dyn_relocs.append(Dyn{at: place, sym: 0, kind: r_relative(l.x86), addend: to})
+				put64(out, at, to)
+			}
+			_ => put64(out, at, to)
+		}
+		DataPcRel => {
+			let v := math.wrapping_sub(to, place)
+			if rl.length == 3 {
+				put64(out, at, v)
+			} else {
+				let signed := v as i64
+				if signed < -0x80000000 or signed > 0x7FFFFFFF {
+					ds.fail(path, "`{name}` is more than 2 GiB from its pc-relative field")
+				}
+				put32(out, at, (v & 0xFFFFFFFF) as u32)
+			}
+		}
+		Branch26 => {
+			let dest, key := call_target(l, a, t, addend) else (to, (2, to as i64, 0))
+			let word := call_word(l, get32(out[..], at), place, dest, key) else {
+				ds.fail(path, "a call of `{name}` is out of reach (more than 128 MiB away)")
+				return
+			}
+			put32(out, at, word)
+		}
+		// x86_64: `PC32` (S + A - P, the addend counting the bytes after
+		// the field), `PLT32` (to the PLT entry of an import), `GOTPCREL`.
+		Signed(_) => set_rel32(path, name, math.wrapping_sub(to, place), out, at, ds)
+		Branch32 => {
+			let dest := match t {
+				Import(e) => math.wrapping_add(l.plt_addr + PLT_SIZE * l.plt_of[e] as u64, addend)
+				_ => to
+			}
+			set_rel32(path, name, math.wrapping_sub(dest, place), out, at, ds)
+		}
+		GotLoad => set_rel32(path, name, math.wrapping_sub(math.wrapping_add(got_slot(l, t), addend), place), out, at, ds)
+		// Thread-local: the offset in the code, or its GOT slot.
+		TpOffHi12 => {
+			let v := tp_offset(l, to)
+			if v >= 1 << 24 {
+				ds.fail(path, "thread-local `{name}` is past the 16 MiB the code reaches")
+				return
+			}
+			put32(out, at, get32(out[..], at) & 0xFFC003FF | ((v >> 12) & 0xFFF) as u32 << 10)
+		}
+		TpOffLo12 => set_insn(path, name, reloc.pageoff12(get32(out[..], at), tp_offset(l, to)), out, at, ds)
+		TpOff32 => set_rel32(path, name, tp_offset(l, to), out, at, ds)
+		TpGotPage21, TpGotPageOff12, TpGotPcRel => {
+			let slot := match t {
+				Place(x, d) => got_slot(l, Target.TpOff(x, d))
+				_ => return
+			}
+			match rl.kind {
+				TpGotPage21 => set_insn(path, name, reloc.page21(get32(out[..], at), place, slot), out, at, ds)
+				TpGotPageOff12 => set_insn(path, name, reloc.pageoff12(get32(out[..], at), slot), out, at, ds)
+				_ => set_rel32(path, name, math.wrapping_sub(math.wrapping_add(slot, addend), place), out, at, ds)
+			}
+		}
+		Page21 => set_insn(path, name, reloc.page21(get32(out[..], at), place, to), out, at, ds)
+		PageOff12 => set_insn(path, name, reloc.pageoff12(get32(out[..], at), to), out, at, ds)
+		GotLoadPage21 => set_insn(path, name, reloc.page21(get32(out[..], at), place, got_slot(l, t)), out, at, ds)
+		GotLoadPageOff12 => set_insn(path, name, reloc.pageoff12(get32(out[..], at), got_slot(l, t)), out, at, ds)
+		Adr21 => {
+			let word := reloc.adr21(get32(out[..], at), place, to) else {
+				ds.fail(path, "`{name}` is out of `adr`'s reach (1 MiB)")
+				return
+			}
+			put32(out, at, word)
+		}
+		CondBranch19 => {
+			let word := reloc.cond_branch19(get32(out[..], at), place, to) else {
+				ds.fail(path, "a branch to `{name}` is out of reach (1 MiB)")
+				return
+			}
+			put32(out, at, word)
+		}
+		TestBranch14 => {
+			let word := reloc.test_branch14(get32(out[..], at), place, to) else {
+				ds.fail(path, "a branch to `{name}` is out of reach (32 KiB)")
+				return
+			}
+			put32(out, at, word)
+		}
+		// Reported by `scan`.
+		_ => {}
+	}
+}
+
+// A 32-bit pc-relative field (x86_64): `v`, which must fit.
+fn set_rel32(path: str, name: str, v: u64, out: mut [..]u8, at: i64, ds: mut diag.Diags) {
+	let d := v as i64
+	if d < -0x80000000 or d > 0x7FFFFFFF {
+		ds.fail(path, "`{name}` is more than 2 GiB from where it is used")
+		return
+	}
+	put32(out, at, (v & 0xFFFFFFFF) as u32)
+}
+
+// x86_64's `_start`, with `main`'s distance and the GOT slot's.
+fn write_start_x86(l: Link, out: mut [..]u8, main_addr: u64, start_main: i64) {
+	let at := l.start_addr as i64
+	out[at..at + 40].copy_from(START_X86[..])
+	// Each distance is from the end of its instruction.
+	put32(out, at + 23, (math.wrapping_sub(main_addr, l.start_addr + 27) & 0xFFFFFFFF) as u32)
+	let slot := got_slot(l, Target.Import(start_main))
+	put32(out, at + 29, (math.wrapping_sub(slot, l.start_addr + 33) & 0xFFFFFFFF) as u32)
+}
+
+fn set_insn(path: str, name: str, word: ?u32, out: mut [..]u8, at: i64, ds: mut diag.Diags) {
+	let w := word else {
+		ds.fail(path, "`{name}` is out of reach, or read with an instruction that needs it aligned and it is not")
+		return
+	}
+	put32(out, at, w)
+}
+
+// `_start`, with `main`'s address and the call of `__libc_start_main`.
+fn write_start(l: Link, out: mut [..]u8, main_addr: u64) {
+	for k in 0..12 {
+		put32(out, (l.start_addr + 4 * k as u64) as i64, START[k])
+	}
+	let at := l.start_addr as i64
+	let adrp := reloc.page21(START[6], l.start_addr + 24, main_addr) else 0
+	put32(out, at + 24, adrp)
+	put32(out, at + 28, reloc.pageoff12(START[7], main_addr) else 0)
+	let e := l.plt[0]
+	let call := l.plt_addr + PLT_SIZE * l.plt_of[e] as u64
+	put32(out, at + 40, call_word(l, START[10], l.start_addr + 40, call, (1, e, 0)) else 0)
+}
+
+// A static PIE's `_start` (`STATIC_START`), its addresses filled in.
+fn write_static_start(l: Link, out: mut [..]u8, main_addr: u64, start_main: u64, start_key: islands.Key) {
+	let s := l.start_addr
+	let word := fn(k: u64) -> u64 { s + 4 * k }
+	for k in 0..28 {
+		put32(out, word(k as u64) as i64, STATIC_START[k])
+	}
+	let count := l.rela_count as u64
+	let init := l.sec_addr[S_INIT_ARRAY]
+	let init_end := init + l.sec_size[S_INIT_ARRAY]
+	put32(out, word(0) as i64, reloc.page21(STATIC_START[0], word(0), 0) else 0)
+	put32(out, word(1) as i64, reloc.page21(STATIC_START[1], word(1), l.rela_addr) else 0)
+	put32(out, word(2) as i64, reloc.pageoff12(STATIC_START[2], l.rela_addr) else 0)
+	put32(out, word(3) as i64, STATIC_START[3] | ((count & 0xFFFF) << 5) as u32)
+	put32(out, word(4) as i64, STATIC_START[4] | ((count >> 16 & 0xFFFF) << 5) as u32)
+	put32(out, word(19) as i64, reloc.page21(STATIC_START[19], word(19), main_addr) else 0)
+	put32(out, word(20) as i64, reloc.pageoff12(STATIC_START[20], main_addr) else 0)
+	put32(out, word(21) as i64, reloc.page21(STATIC_START[21], word(21), init) else 0)
+	put32(out, word(22) as i64, reloc.pageoff12(STATIC_START[22], init) else 0)
+	put32(out, word(23) as i64, reloc.page21(STATIC_START[23], word(23), init_end) else 0)
+	put32(out, word(24) as i64, reloc.pageoff12(STATIC_START[24], init_end) else 0)
+	put32(out, word(25) as i64, call_word(l, STATIC_START[25], word(25), start_main, start_key) else 0)
+}
+
+// x86_64's (`STATIC_START_X86`): each distance from the end of its
+// instruction.
+fn write_static_start_x86(l: Link, out: mut [..]u8, main_addr: u64, start_main: u64) {
+	let s := l.start_addr
+	let at := s as i64
+	out[at..at + 96].copy_from(STATIC_START_X86[..])
+	let init := l.sec_addr[S_INIT_ARRAY]
+	put_rel32(out, s, 3, 7, 0)
+	put_rel32(out, s, 10, 14, l.rela_addr)
+	put32(out, at + 15, l.rela_count as u32)
+	put_rel32(out, s, 65, 69, init)
+	put_rel32(out, s, 72, 76, init + l.sec_size[S_INIT_ARRAY])
+	put_rel32(out, s, 79, 83, main_addr)
+	put_rel32(out, s, 84, 88, start_main)
+}
+
+// The distance to `to` from the end of an instruction (`end` bytes past
+// `code`), into its field at `field` bytes past `code`.
+fn put_rel32(out: mut [..]u8, code: u64, field: i64, end: i64, to: u64) {
+	put32(out, code as i64 + field, (math.wrapping_sub(to, code + end as u64) & 0xFFFFFFFF) as u32)
+}
+
+// The stubs of `Options.trap` and their messages.
+fn write_stubs(l: Link, r: resolve.Resolved, out: mut [..]u8) {
+	for k, e in l.stubs {
+		let place := l.stub_addr + STUB_SIZE * k as u64
+		let msg := stub_message(r.entries[e].name)
+		let at := place as i64
+		copy_into(out, l.msg_addr[k], msg.bytes())
+		if l.x86 {
+			out[at..at + 48].copy_from(STUB_X86[..])
+			put32(out, at + 3, (math.wrapping_sub(l.msg_addr[k], place + 7) & 0xFFFFFFFF) as u32)
+			put32(out, at + 8, len(msg) as u32)
+			continue
+		}
+		for i in 0..12 {
+			put32(out, at + 4 * i, STUB[i])
+		}
+		let d := (l.msg_addr[k] - place) as u32
+		put32(out, at, STUB[0] | (d & 3) << 29 | (d >> 2 & 0x7FFFF) << 5)
+		put32(out, at + 4, STUB[1] | (len(msg) as u32 & 0xFFFF) << 5)
+	}
+}
+
+// Each PLT entry jumps through its import's GOT slot.
+fn write_plt(l: Link, out: mut [..]u8) {
+	for k, e in l.plt {
+		let place := l.plt_addr + PLT_SIZE * k as u64
+		let slot := got_slot(l, Target.Import(e))
+		let at := place as i64
+		if l.x86 {
+			// `jmp *slot(%rip)`, then `int3`s.
+			out[at] = 0xFF
+			out[at + 1] = 0x25
+			put32(out, at + 2, (math.wrapping_sub(slot, place + 6) & 0xFFFFFFFF) as u32)
+			for i in 6..PLT_SIZE as i64 {
+				out[at + i] = 0xCC
+			}
+			continue
+		}
+		put32(out, at, reloc.page21(0x90000010, place, slot) else 0)
+		put32(out, at + 4, reloc.pageoff12(0xF9400211, slot) else 0)
+		put32(out, at + 8, 0xD61F0220)
+		put32(out, at + 12, 0xD503201F)
+	}
+}
+
+// The GOT: a constant where the target is one, the rest written by the
+// loader (`GLOB_DAT` for an import, `RELATIVE` for a place of ours).
+fn write_got(l: mut Link, a: Atoms, out: mut [..]u8) {
+	for k, t in l.got.clone() {
+		let slot := l.got_addr + 8 * k as u64
+		match t {
+			Import(e) => l.dyn_relocs.append(Dyn{at: slot, sym: l.dynsym_of[e] as u64, kind: r_glob_dat(l.x86), addend: 0})
+			Absolute(v) => put64(out, slot as i64, v)
+			// Fixed when the program is linked: no loader's work.
+			TpOff(x, d) => {
+				let addr := l.addr[a.canonical(x)] + d as u64
+				if l.shared {
+					// The loader adds where it put the library's block
+					// (`R_AARCH64_TLS_TPREL` 1030, `R_X86_64_TPOFF64` 18).
+					l.dyn_relocs.append(Dyn{at: slot, sym: 0, kind: if l.x86 { 18 } else { 1030 }, addend: addr - l.tls_start})
+				} else {
+					put64(out, slot as i64, tp_offset(l, addr))
+				}
+			}
+			Place(_, _), Stub(_) => {
+				let v := address(l, a, t) else 0
+				put64(out, slot as i64, v)
+				l.dyn_relocs.append(Dyn{at: slot, sym: 0, kind: r_relative(l.x86), addend: v})
+			}
+			Missing => {}
+		}
+	}
+}
+
+fn copy_into(out: mut [..]u8, at: u64, b: []u8) {
+	out[at as i64..at as i64 + len(b)].copy_from(b)
+}
+
+// `.interp`, `.dynsym`, `.dynstr`, `.gnu.hash`, `.gnu.version`,
+// `.gnu.version_r`, `.rela.dyn`, `.dynamic`.
+fn write_dynamic_parts(l: Link, r: resolve.Resolved, a: Atoms, libraries: []dylib.Dylib, out: mut [..]u8, dynstr: []u8, verneed: []u8, versions: map[i64]u64, needed: []i64, name_at: map[str]i64) {
+	if not l.shared {
+		copy_into(out, l.interp_addr, interp(l.x86).bytes())
+	}
+	// `.dynsym`: the null symbol, then each import: undefined, global
+	// (weak when every use is a weak reference), its type left `NOTYPE`
+	// (the loader looks the name up, whatever it is).
+	let mut sym: [..]u8
+	for _ in 0..24 {
+		sym.append(0)
+	}
+	for e in l.imports {
+		push32(sym, name_at[r.entries[e].name] as u64)
+		let bind: u64 = if r.entries[e].weak_ref { 2 } else { 1 }
+		sym.append((bind << 4) as u8)
+		sym.append(0)
+		push16(sym, 0)
+		push64(sym, 0)
+		push64(sym, 0)
+	}
+	// Then what a library exports: global (weak when its definition is), a
+	// function or an object, in the section its atom went to (the headers
+	// number them from 1, `loaded_sections`), at its address. Its size is up to
+	// the next name (`names`: the reader keeps none).
+	let mut size_at: map[u64]u64
+	if l.shared {
+		for n in names(l, r, a) {
+			size_at[n.addr] = n.size
+		}
+	}
+	for e in l.exports {
+		let s, addr, to_end := export_place(l, r, a, e) else (S_DATA, 0, 0)
+		let size := size_at.get(addr) else to_end
+		push32(sym, name_at[r.entries[e].name] as u64)
+		let bind: u64 = if r.entries[e].weak { 2 } else { 1 }
+		let kind: u64 = if s == S_TEXT { 2 } else { 1 }
+		sym.append((bind << 4 | kind) as u8)
+		sym.append(0)
+		push16(sym, (if s <= S_BSS { s } else { S_DATA }) as u64 + 1)
+		push64(sym, addr)
+		push64(sym, size)
+	}
+	copy_into(out, l.dynsym_addr, sym[..])
+	copy_into(out, l.dynstr_addr, dynstr)
+	// `.gnu.hash`: of a program, which exports nothing, one empty bucket,
+	// the symbols from index 1 + imports on (none), a bloom word of 0.
+	let h := gnu_hash_table(l, r, len(l.imports) + 1)
+	copy_into(out, l.gnu_hash_addr, h[..])
+	// `.gnu.version`: 0 (local) for the null symbol, then each import's;
+	// an export is of no version (1, global).
+	let mut vs: [..]u8
+	push16(vs, 0)
+	for e in l.imports {
+		push16(vs, versions.get(e) else 1)
+	}
+	for _ in l.exports {
+		push16(vs, 1)
+	}
+	copy_into(out, l.versym_addr, vs[..])
+	copy_into(out, l.verneed_addr, verneed)
+	let relocs, relative := write_rela(l, out)
+	// `.dynamic`.
+	let mut dy: [..]u8
+	let entry := fn(b: mut [..]u8, tag: u64, v: u64) {
+		push64(b, tag)
+		push64(b, v)
+	}
+	for k in needed {
+		entry(dy, 1, name_at[libraries[k].install_name] as u64)
+	}
+	if l.shared {
+		entry(dy, 14, name_at[l.soname] as u64)
+	}
+	if len(l.members[S_INIT_ARRAY]) > 0 {
+		entry(dy, 25, l.sec_addr[S_INIT_ARRAY])
+		entry(dy, 27, l.sec_size[S_INIT_ARRAY])
+	}
+	if len(l.members[S_FINI_ARRAY]) > 0 {
+		entry(dy, 26, l.sec_addr[S_FINI_ARRAY])
+		entry(dy, 28, l.sec_size[S_FINI_ARRAY])
+	}
+	entry(dy, 0x6FFFFEF5, l.gnu_hash_addr)
+	entry(dy, 5, l.dynstr_addr)
+	entry(dy, 6, l.dynsym_addr)
+	entry(dy, 10, len(dynstr) as u64)
+	entry(dy, 11, 24)
+	entry(dy, 21, 0)
+	entry(dy, 7, l.rela_addr)
+	entry(dy, 8, 24 * len(relocs) as u64)
+	entry(dy, 9, 24)
+	entry(dy, 0x6FFFFFF9, relative as u64)
+	// BIND_NOW, and the `DF_1` flags: bind now, a PIE. A library is no
+	// PIE, and one with thread-local variables reached the initial-exec
+	// way says so (`DF_STATIC_TLS`).
+	entry(dy, 30, 0x8 | (if l.shared and l.tls_size > 0 { 0x10 } else { 0 }))
+	entry(dy, 0x6FFFFFFB, if l.shared { 0x1 } else { 0x1 | 0x08000000 })
+	entry(dy, 0x6FFFFFF0, l.versym_addr)
+	// Only when a version is needed: the loader reads the first record of
+	// `DT_VERNEED` whatever the count says (a library that imports nothing has
+	// none).
+	if len(verneed) > 0 {
+		entry(dy, 0x6FFFFFFE, l.verneed_addr)
+		entry(dy, 0x6FFFFFFF, version_libraries(verneed) as u64)
+	}
+	entry(dy, 0, 0)
+	copy_into(out, l.dynamic_addr, dy[..])
+}
+
+// `.rela.dyn`, the relative ones first (`DT_RELACOUNT`), each part in
+// address order: the same inputs give the same bytes. Returns the
+// relocations and how many are relative.
+fn write_rela(l: Link, out: mut [..]u8) -> ([..]Dyn, i64) {
+	let mut relocs := l.dyn_relocs.clone()
+	relocs.sort_by(fn(x: Dyn, y: Dyn) -> Order {
+		let xr := x.kind == 8 or x.kind == 1027
+		let yr := y.kind == 8 or y.kind == 1027
+		if xr != yr { if xr { Order.Less } else { Order.Greater } } else { x.at.cmp(y.at) }
+	})
+	let mut rb: [..]u8
+	let mut relative := 0
+	for d in relocs {
+		push64(rb, d.at)
+		push64(rb, d.sym << 32 | d.kind)
+		push64(rb, d.addend)
+		if d.kind == r_relative(l.x86) {
+			relative += 1
+		}
+	}
+	copy_into(out, l.rela_addr, rb[..])
+	(relocs, relative)
+}
+
+// How many libraries `.gnu.version_r` names (its chain's length).
+fn version_libraries(verneed: []u8) -> i64 {
+	if len(verneed) == 0 {
+		return 0
+	}
+	let mut n := 1
+	let mut at := 0
+	while true {
+		let next := get32(verneed, at + 12) as i64
+		if next == 0 {
+			break
+		}
+		at += next
+		n += 1
+	}
+	n
+}
+
+// `.eh_frame_hdr`: the unwinder's table of every FDE.
+fn write_eh_frame_hdr(l: Link, out: mut [..]u8) {
+	let eh := l.sec_addr[S_EH_FRAME]
+	let b := eh_hdr.table(out[eh as i64..(eh + l.sec_size[S_EH_FRAME]) as i64], eh, l.eh_hdr_addr)
+	copy_into(out, l.eh_hdr_addr, b[..])
+}
+
+// The ELF header and the program headers.
+fn write_headers(l: Link, out: mut [..]u8) {
+	let mut h: [..]u8
+	h.append_all([0x7F as u8, 'E', 'L', 'F', 2, 1, 1, 0])
+	for _ in 0..8 {
+		h.append(0)
+	}
+	// ET_DYN, EM_AARCH64, version 1, the entry, the program headers
+	// right after this header, no section headers.
+	push16(h, 3)
+	push16(h, if l.x86 { 62 } else { 183 })
+	push32(h, 1)
+	// A library has no entry.
+	push64(h, if l.shared { 0 } else { l.start_addr })
+	push64(h, 64)
+	push64(h, 0)
+	push32(h, 0)
+	push16(h, 64)
+	push16(h, 56)
+	push16(h, PHDRS as u64)
+	push16(h, 64)
+	push16(h, 0)
+	push16(h, 0)
+	let ph := fn(b: mut [..]u8, kind: u64, flags: u64, off: u64, size: u64, mem: u64, align: u64) {
+		push32(b, kind)
+		push32(b, flags)
+		push64(b, off)
+		push64(b, off)
+		push64(b, off)
+		push64(b, size)
+		push64(b, mem)
+		push64(b, align)
+	}
+	let phdrs := 56 * PHDRS as u64
+	let rx := l.start_addr
+	// The code ends with the PLT (none in a static PIE: its stubs and
+	// their messages end before `plt_addr`).
+	let rx_end := l.plt_addr + PLT_SIZE * len(l.plt) as u64
+	let rw := l.sec_addr[S_INIT_ARRAY]
+	// PF_X 1, PF_W 2, PF_R 4.
+	ph(h, 6, 4, 64, phdrs, phdrs, 8)
+	let n := len(interp(l.x86)) as u64 + 1
+	// A static PIE has no loader and no `.dynamic`: those two headers are
+	// `PT_NULL`, which the kernel skips.
+	if l.static or l.shared {
+		ph(h, 0, 0, 0, 0, 0, 0)
+	} else {
+		ph(h, 3, 4, l.interp_addr, n, n, 1)
+	}
+	ph(h, 1, 4, 0, rx_start_r(l), rx_start_r(l), PAGE)
+	ph(h, 1, 5, rx, rx_end - rx, rx_end - rx, PAGE)
+	ph(h, 1, 6, rw, l.file_end - rw, l.image_end - rw, PAGE)
+	if l.static {
+		ph(h, 0, 0, 0, 0, 0, 0)
+	} else {
+		ph(h, 2, 6, l.dynamic_addr, l.got_addr - l.dynamic_addr, l.got_addr - l.dynamic_addr, 8)
+	}
+	let hdr_size := 12 + 8 * len(macho_exe.fde_offsets(out[l.sec_addr[S_EH_FRAME] as i64..(l.sec_addr[S_EH_FRAME] + l.sec_size[S_EH_FRAME]) as i64], l.sec_addr[S_EH_FRAME])) as u64
+	ph(h, 0x6474E550, 4, l.eh_hdr_addr, hdr_size, hdr_size, 4)
+	// GNU_STACK: not executable.
+	push32(h, 0x6474E551)
+	push32(h, 6)
+	for _ in 0..6 {
+		push64(h, 0)
+	}
+	// TLS: each thread's block is a copy of `.tdata`, then zeros up to the size
+	// with `.tbss`.
+	if l.tls_size > 0 {
+		ph(h, 7, 4, l.tls_start, l.sec_size[S_TDATA], l.tls_size, l.tls_align)
+	} else {
+		ph(h, 0, 0, 0, 0, 0, 0)
+	}
+	copy_into(out, 0, h[..])
+}
+
+// The end of the first (read-only) segment's bytes.
+fn rx_start_r(l: Link) -> u64 {
+	l.sec_addr[S_EH_FRAME] + l.sec_size[S_EH_FRAME]
+}
