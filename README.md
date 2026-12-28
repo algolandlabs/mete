@@ -7,6 +7,17 @@ The compiler is written in Mete.
 Version 1.0.0 is in development: the compiler builds programs for macOS, Linux and
 Windows, itself among them.
 
+## Installing
+
+A release has an archive for each system: macOS and Linux on arm64 and x86-64,
+Windows on x86-64. It is one folder with everything in it, `bin/mete`, `lib` and
+`docs`, and works wherever it is unpacked; no other compiler or linker is needed.
+
+    scripts/install.sh FOLDER     # the folder with the archives and SHA256SUMS
+
+puts it into `~/.mete` and says what to add to the `PATH`. On Windows, unpack the
+`.zip` and put its `bin` in the `PATH`.
+
 ## Building
 
 A `mete` that is already installed builds the compiler:
@@ -34,6 +45,10 @@ It begins with one binary, an earlier compiler that `bootstrap.toml` names with 
 SHA-256. That one builds the source here, the result builds it again, and so does
 that one: the last two have the same bytes, or the script says that something is
 wrong.
+
+The archives of a release, for all the systems, made on one:
+
+    build/mete run --release scripts/release.mete -- OUT
 
 ## Layout
 
@@ -65,3 +80,6 @@ wrong.
 | `lib/vendor/` | packages around C libraries: raylib, SQLite |
 | `docs/` | the documentation, which `mete doc` and `mete guide` show |
 | `branding/` | the logo and the colours |
+| `scripts/` | the bootstrap, a release, installing; `gen_*` make the tables of `lib/std` |
+
+What others wrote, and its licences: `THIRD-PARTY.md`.

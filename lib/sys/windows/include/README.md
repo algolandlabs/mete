@@ -20,5 +20,5 @@ library, object or start-up code of MinGW-w64's is shipped or linked.
   (`devpkey.h`, `dinput.h`, `xinput.h`, and some made from Wine's `.idl`).
 
 To update: take the same names from a newer `mingw-w64-common`, add what
-they newly include, and see that `tests/ui` with C passes for Windows
+they newly include, and see that programs with C still build for Windows
 (`METE_UI_TARGET=x86_64-windows-gnu`).
