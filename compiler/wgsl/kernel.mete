@@ -1,0 +1,250 @@
+// A compute kernel as a module of WGSL, and what kernels of every stage share: their
+// bindings, and the values that the GPU gives.
+//
+// The kernel is a function of its own (`mete_kernel_main`) whose buffers are the
+// variables of the module; the entry point makes its arguments and calls it. It ends
+// at once for a call past the number that `dev.run` was asked for, as workgroups are
+// whole, but in a kernel with a barrier, which every call has to come to.
+
+const Given := @import("../emit/writer.mete").Given
+const code_of := @import("../mir/code.mete")
+const mir := @import("../mir/mir.mete")
+const FnId := mir.FnId
+const LocalId := mir.LocalId
+const hir := @import("../sema/hir.mete")
+const GpuValue := hir.GpuValue
+const TyId := @import("../sema/types.mete").TyId
+const memory := @import("memory.mete")
+const module := @import("module.mete")
+const Module := module.Module
+const Refused := @import("refused.mete").Refused
+const refuse := @import("refused.mete").refuse
+const types := @import("types.mete")
+const Checks := types.Checks
+const Types := types.Types
+const write := @import("write.mete")
+
+/// The bindings of a kernel, and what its function is called with.
+pub struct Bound {
+	/// The variables of the module.
+	pub globals: str = ""
+	pub outside: write.Outside = write.Outside{}
+	pub args: [..]str = []
+	/// The parameters of the entry point that the GPU gives.
+	pub given: [..]str = []
+	/// The first number that no binding has.
+	pub next: u32 = 0
+}
+
+/// A compute kernel as a shader.
+pub fn compute(v: Given, id: FnId, asked: Checks, pointer: u32) -> Refused!Module {
+	let kernel := &v.program.kernels[id]
+	let size: [3]u32 = match kernel.kind {
+		Compute(size) => if let s := size { [s.x, s.y, s.z] } else { usual_size(v, id) }
+		_ => return refuse("it is made into a render pipeline")
+	}
+	let has_barrier := comes_to_barrier(v, id)
+	let mut t := Types.new(v, if has_barrier and asked == Checks.Report { Checks.Record } else { asked }, pointer)
+	let mut text := try functions(t, v, [id])
+	let bound := try bind(t, v, id, none, none)
+	text = "{text}{try write.write(t, v, id, "mete_kernel_main", bound.outside.clone())}"
+	let group := "@group({kernel.group})"
+	let mut globals := "{bound.globals}{group} @binding({bound.next}) var<uniform> mete_n: vec4<u32>;\n"
+	let has_errors := len(t.failures) > 0
+	if has_errors {
+		globals = "{globals}{group} @binding({bound.next + 1}) var<storage, read_write> mete_error: array<atomic<u32>, 4>;\n{module.FLUSH}{module.FAIL}"
+	}
+	let mut params: [..]str = ["@builtin(global_invocation_id) mete_gid: vec3<u32>"]
+	params.append_all(bound.given)
+	let mut lines: [..]str = [
+		"\n{globals}\n@compute @workgroup_size({size[0]}, {size[1]}, {size[2]})",
+		"fn main({params.join(", ")}) \{",
+		"\tvar mete_id = mete_gid;",
+		// A long run in one direction is spread over two, with so many to a row.
+		"\tif (mete_n.w != 0u) \{",
+		"\t\tmete_id = vec3<u32>(mete_gid.x + mete_gid.y * mete_n.w, 0u, 0u);",
+		"\t\}",
+	]
+	if not has_barrier {
+		lines.append("\tif (any(mete_id >= mete_n.xyz)) \{\n\t\treturn;\n\t\}")
+	}
+	lines.append("\tmete_kernel_main({bound.args.join(", ")});")
+	if has_errors {
+		lines.append("\tmete_flush();")
+	}
+	lines.append("\}\n")
+	Module{
+		text: module.assemble(t, "{text}{lines.join("\n")}"),
+		group: kernel.group,
+		size: size,
+		failures: t.failures.clone(),
+		error_binding: if has_errors { bound.next as i64 + 1 } else { -1 },
+		count_binding: bound.next as i64,
+	}
+}
+
+/// The functions that some kernels call.
+pub fn functions(t: mut Types, v: Given, kernels: []FnId) -> Refused!str {
+	let mut out := ""
+	for id in write.called(v, kernels) {
+		if write.can_fail(v, id, t.can_fail) {
+			t.can_fail[id] = true
+		}
+		out = "{out}{try write.function(t, v, id)}"
+	}
+	out
+}
+
+// Whether a kernel or a function that it calls has a barrier.
+fn comes_to_barrier(v: Given, id: FnId) -> bool {
+	let mut all := write.called(v, [id])
+	all.append(id)
+	for f in all {
+		for x in v.code.bodies[f as i64].blocks {
+			if let c := code_of.called(x.end) {
+				let name := v.code.names[c.0 as i64]
+				if name == "std.gpu.kernel.barrier" or name == "std.gpu.kernel.storage_barrier" {
+					return true
+				}
+			}
+		}
+	}
+	false
+}
+
+// --- Bindings ---
+
+/// The bindings of a kernel. `input`: what it gets from the stage before, and
+/// `position` the pixel of a fragment, both as expressions.
+pub fn bind(t: mut Types, v: Given, id: FnId, input: ?str, position: ?str) -> Refused!Bound {
+	let kernel := &v.program.kernels[id]
+	let body := &v.code.bodies[id as i64]
+	let group := "@group({kernel.group})"
+	let mut out := Bound{}
+	for i, p in body.params {
+		let of := body.locals[p as i64].ty
+		let name := body.locals[p as i64].name else "parameter {i}"
+		let mut used: ?u32 = none
+		match kernel.params[i] {
+			Given(value) => if value == GpuValue.Position and position != none { out.args.append(position else "") } else { try give(t, v, out, value, of) }
+			Input => out.args.append(input else return refuse("the parameter `{name}` of this kernel has no place in its stage"))
+			NoVertex => {}
+			// The GPU makes it zeros before the workgroup begins.
+			Shared => {
+				out.globals = "{out.globals}var<workgroup> w_{p}: {try types.shader(t, v, of)};\n"
+				out.outside.names[p] = "w_{p}"
+			}
+			Buffer(binding, is_mut) => {
+				let item := item_of(v, of)
+				let form := try memory.form(t, v, item, name, false)
+				out.globals = "{out.globals}{group} @binding({binding}) var<storage, {if is_mut { "read_write" } else { "read" }}> b_{p}: array<{form.name}>;\n"
+				out.outside.buffers[p] = write.Buffer{name: "b_{p}", item: item, is_same: form.is_same, tag: form.tag}
+				used = binding
+			}
+			Resource(binding, _) => {
+				let made := types.resource(v, of) else return refuse("`{name}` is no texture or sampler that the GPU has")
+				out.globals = "{out.globals}{group} @binding({binding}) var r_{p}: {made};\n"
+				out.outside.names[p] = "r_{p}"
+				used = binding
+			}
+			Uniform(binding) => {
+				let form := try memory.form(t, v, of, name, true)
+				out.globals = "{out.globals}{group} @binding({binding}) var<uniform> u_{p}: {form.name};\n"
+				out.args.append(if form.is_same { "u_{p}" } else { "mete_load_{form.tag}(u_{p})" })
+				used = binding
+			}
+		}
+		if let binding := used {
+			out.next = if binding + 1 > out.next { binding + 1 } else { out.next }
+		}
+	}
+	out
+}
+
+fn item_of(v: Given, of: TyId) -> TyId {
+	match v.program.types.get(of) {
+		Slice(item, _) => item
+		_ => of
+	}
+}
+
+// The argument for a value that the GPU gives.
+fn give(t: mut Types, v: Given, out: mut Bound, value: GpuValue, of: TyId) -> Refused! {
+	let made := try types.shader(t, v, of)
+	if value == GpuValue.GlobalId {
+		out.args.append("{made}(mete_id.x, mete_id.y, mete_id.z)")
+		return
+	}
+	let is: (str, str) = match value {
+		GlobalId => ("global_invocation_id", "vec3<u32>")
+		LocalId => ("local_invocation_id", "vec3<u32>")
+		WorkgroupId => ("workgroup_id", "vec3<u32>")
+		NumWorkgroups => ("num_workgroups", "vec3<u32>")
+		LocalIndex => ("local_invocation_index", "u32")
+		VertexIndex => ("vertex_index", "u32")
+		InstanceIndex => ("instance_index", "u32")
+		Position => ("position", "vec4<f32>")
+		FrontFacing => ("front_facing", "bool")
+		SampleIndex => ("sample_index", "u32")
+	}
+	let param := "@builtin({is.0}) {is.0}: {is.1}"
+	if not out.given.contains(param) {
+		out.given.append(param)
+	}
+	if types.known(v, of) != none {
+		out.args.append(is.0)
+	} else if is.1 == "vec3<u32>" {
+		out.args.append("{made}({is.0}.x, {is.0}.y, {is.0}.z)")
+	} else {
+		out.args.append("{made}({is.0})")
+	}
+}
+
+// The size of a workgroup that no one said: it follows how many directions of the
+// values that the GPU gives the kernel reads.
+fn usual_size(v: Given, id: FnId) -> [3]u32 {
+	let body := &v.code.bodies[id as i64]
+	let mut ids: [..]LocalId = []
+	for i, p in v.program.kernels[id].params {
+		match p {
+			Given(_) => ids.append(body.params[i])
+			_ => {}
+		}
+	}
+	let mut most: u32 = 0
+	for x in body.blocks {
+		for s in x.stmts {
+			let read: ?(LocalId, u32) = match s.kind {
+				Set(_, value) => match value {
+					Field(o, i) => match o {
+						Local(l, _) => (l, i)
+						_ => none
+					}
+					Read(place) => first_field(place)
+					_ => none
+				}
+				_ => none
+			}
+			if let r := read {
+				if ids.contains(r.0) and r.1 > most {
+					most = r.1
+				}
+			}
+		}
+	}
+	match most {
+		0 => [64, 1, 1]
+		1 => [8, 8, 1]
+		_ => [4, 4, 4]
+	}
+}
+
+fn first_field(of: mir.Place) -> ?(LocalId, u32) {
+	if len(of.steps) == 0 {
+		return none
+	}
+	match of.steps[0] {
+		Field(i) => (of.local, i)
+		_ => none
+	}
+}
