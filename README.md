@@ -4,8 +4,9 @@ A statically typed, compiled programming language: ownership without
 lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
-Version 1.0.0 is in development: the compiler builds programs for macOS, Linux and
-Windows, itself among them, and for iOS and Android.
+This is a beta of version 1.0.0: the language and the library may still change. The
+compiler builds programs for macOS, Linux and Windows, itself among them, and for iOS
+and Android. The programs for Windows were not tried on a real Windows yet.
 
 ## Installing
 
@@ -37,9 +38,10 @@ Then:
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
-Without a `mete`, or to be sure that the compiler comes from this source alone:
+To be sure that the compiler comes from this source, with the archive of the earlier
+compiler in FOLDER:
 
-    scripts/bootstrap.sh
+    scripts/bootstrap.sh FOLDER
 
 It begins with one binary, an earlier compiler that `bootstrap.toml` names with its
 SHA-256. That one builds the source here, the result builds it again, and so does
@@ -82,4 +84,10 @@ The archives of a release, for all the systems, made on one:
 | `branding/` | the logo and the colours |
 | `scripts/` | the bootstrap, a release, installing; `gen_*` make the tables of `lib/std` |
 
-What others wrote, and its licences: `THIRD-PARTY.md`.
+## Licence
+
+Apache License 2.0 with the LLVM Exceptions (`LICENSE`): a program you build with Mete
+is yours, and need not name Mete for the parts of the library in it.
+
+What others wrote, and its licences: `THIRD-PARTY.md`. A program that has some of those
+parts in it gives their notices along; the table there says which.

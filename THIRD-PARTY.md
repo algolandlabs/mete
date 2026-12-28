@@ -1,7 +1,7 @@
 # What is of others
 
 The parts of this repository that others wrote or that are made from their
-work, with their licences. The rest is the Mete project's own.
+work, with their licences. The rest is the Mete project's own, under `LICENSE`.
 
 "In programs" says when a program that `mete` builds has the part in it: who
 gives such a program to others gives the notice along.
@@ -16,6 +16,7 @@ gives such a program to others gives the notice along.
 | `lib/std/rt/sys/zoneabbr_windows.mete` | CLDR's table of Windows' zones | [Unicode V3](#unicode) | for Windows, with local times |
 | `lib/std/font/default/*.ttf` | Noto Sans, the Noto Project | OFL 1.1, `lib/std/font/default/OFL.txt` | with `font.default` |
 | `lib/std/window/keysym_tables.mete` | X11's `keysymdef.h` | [X11](#x11) | for Linux, with `std.window` |
+| `lib/std/audio/opus/` | the tables and constants of libopus, Xiph.Org and others | [BSD](#opus) | with `audio.opus` |
 | `lib/std/audio/mp3/tables.mete` | the standard's numbers, by way of dr_mp3 | public domain | with `audio.mp3` |
 | `lib/sys/windows/include/` | MinGW-w64, some of Wine's | `COPYING.MinGW-w64.txt`, `COPYING.LGPL-2.1.txt` there | only declarations, for C on Windows |
 | `lib/vendor/raylib/c/` | raylib | zlib, `lib/vendor/raylib/c/LICENSE` | when they import `vendor/raylib` |
@@ -148,4 +149,41 @@ ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
 WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
 ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
 SOFTWARE.
+```
+
+## Opus
+
+```text
+Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo, Mozilla, Amazon
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

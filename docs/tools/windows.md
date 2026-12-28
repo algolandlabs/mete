@@ -7,16 +7,16 @@ A program for Windows can be built on macOS and Linux too
 
 ## The folder {#windows.folder}
 
-`mete-windows-x86_64.zip` is unpacked anywhere; the folder can be put in
+`mete-VERSION-x86_64-windows.zip` is unpacked anywhere; its `bin` is put in
 `PATH`.
 
 | In it | What it is |
 |---|---|
-| `mete.exe` | the compiler, with the linker, the C compiler and the rest inside |
+| `bin\mete.exe` | the compiler, with the linker, the C compiler and the rest inside |
 | `lib\` | the standard library and the vendor packages |
 | `docs\` | what `mete doc`, `mete guide` and `mete explain` show |
 
-The compiler finds the other two beside itself. `METE_STD_DIR` and
+The compiler finds the other two beside `bin`. `METE_STD_DIR` and
 `METE_VENDOR_DIR` name other folders for the library. A `mete` with
 `lib/std` beside it does the same on macOS and Linux.
 

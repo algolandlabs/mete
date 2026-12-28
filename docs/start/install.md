@@ -27,10 +27,10 @@ archive anywhere and put its `bin` in the `PATH`. On Windows, unpack the
 ## From the source {#install.source}
 
 ```text
-$ scripts/bootstrap.sh
+$ scripts/bootstrap.sh FOLDER
 ```
 
-begins with one earlier compiler, builds the source with it, and builds it
+begins with one earlier compiler, whose archive is in FOLDER, builds the source with it, and builds it
 again with the result until two builds have the same bytes.
 
 ## Did it work? {#install.check}
