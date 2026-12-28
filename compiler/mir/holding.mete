@@ -1,0 +1,571 @@
+// What a variable has where it is dropped or gets another value.
+//
+// The builder drops every variable of a scope on each way out of it, whatever
+// became of its value: it may have moved, on this way or on another, or never
+// have been there. This pass looks at what may be in a variable at each place:
+//
+// - nothing: the drop is taken out, and a new value replaces nothing;
+// - a value, or either: it is freed. What a value leaves behind is zeros, and
+//   to free those does nothing;
+// - either, for a type with a destructor: it must not see zeros. A flag, a
+//   `bool` of the function, says whether there is a value. Only the drops where
+//   it is not known look at it.
+//
+// A panic goes on with what the variables have where it begins: before a
+// statement whose value may panic, and after one that frees an old value with a
+// destructor, because the new value is in its place by then.
+
+const value_may_panic := @import("builder.mete").value_may_panic
+const code_types := @import("code.mete")
+const Code := code_types.Code
+const facts := @import("../sema/facts.mete")
+const flow := @import("flow.mete")
+const Bits := flow.Bits
+const hir := @import("../sema/hir.mete")
+const mir := @import("mir.mete")
+const Block := mir.Block
+const Body := mir.Body
+const LocalId := mir.LocalId
+const Old := mir.Old
+const Share := mir.Share
+const Stmt := mir.Stmt
+const Value := mir.Value
+const Program := @import("../sema/program.mete").Program
+const types := @import("../sema/types.mete")
+const shares := @import("shares.mete")
+
+/// Finds what is freed where, once the share of each variable is known.
+pub fn run(p: Program, code: mut Code) {
+	for i in 0..len(code.bodies) {
+		if len(code.bodies[i].blocks) == 0 or code.bodies[i].is_naked {
+			continue
+		}
+		let w := walk_of(p, code.bodies[i])
+		if not w.has_any {
+			set_all_empty(code.bodies[i])
+			continue
+		}
+		let starts := starts_of(p, code, w, code.bodies[i])
+		let blocks := with_old(p, code, w, code.bodies[i], starts)
+		code.bodies[i].blocks = blocks
+		add_flags(p, code, w, i)
+	}
+}
+
+/// What each variable may be: with a value, and without one.
+struct State {
+	full: Bits
+	empty: Bits
+
+	fn set(mut self, l: LocalId, has_value: bool) {
+		if has_value {
+			self.full.add(l as i64)
+			self.empty.remove(l as i64)
+		} else {
+			self.full.remove(l as i64)
+			self.empty.add(l as i64)
+		}
+	}
+
+	fn add_all(mut self, other: State) -> bool {
+		let a := self.full.add_all(other.full)
+		let b := self.empty.add_all(other.empty)
+		a or b
+	}
+}
+
+/// What a statement does to a variable: it gives it a value, or leaves it
+/// without one.
+struct Effect {
+	local: LocalId
+	has_value: bool
+}
+
+struct Walk {
+	/// By variable, whether it has values that are freed, and whether one has a
+	/// destructor.
+	owns: [..]bool = []
+	ends: [..]bool = []
+	readers: [..]bool = []
+	/// A pointer or a closure may give it a value at any time.
+	is_shared: [..]bool = []
+	has_any: bool = false
+}
+
+fn walk_of(p: Program, body: Body) -> Walk {
+	let mut w := Walk{}
+	for l in body.locals {
+		let owns := l.share != Share.Read and not l.is_static and facts.needs_drop(p, l.ty)
+		w.owns.append(owns)
+		w.ends.append(owns and facts.destructor_in(p, l.ty) != none)
+		w.readers.append(l.share == Share.Read)
+		// That of another function is there from the start.
+		w.is_shared.append(l.is_address())
+		w.has_any = w.has_any or owns
+	}
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(_, v) => match v {
+					Address(of) => w.is_shared[of.local as i64] = true
+					Allocator(of, _, _) => w.is_shared[of.local as i64] = true
+					Closure(_, index, captures) => {
+						for o in captures {
+							match o {
+								Local(l, _) => if not goes_into(p, body, index, l) {
+									w.is_shared[l as i64] = true
+								}
+								Const(_) => {}
+							}
+						}
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	w
+}
+
+// Whether a closure takes a value: one that is kept takes those without a name.
+fn goes_into(p: Program, body: Body, closure: u32, l: LocalId) -> bool {
+	p.hir.closures[closure as i64].is_kept and body.locals[l as i64].name == none
+}
+
+// --- What statements do ---
+
+// In order: what a statement takes goes before it gives.
+fn effects(p: Program, w: Walk, body: Body, s: Stmt) -> [..]Effect {
+	let mut out: [..]Effect = []
+	for l in shares.taken(p, body, w.readers, s) {
+		out.append(Effect{local: l, has_value: false})
+	}
+	match s.kind {
+		Set(l, v) => {
+			let mut has_value := true
+			match v {
+				Move(of) => match of {
+					Local(from, _) => out.append(Effect{local: from, has_value: false})
+					Const(_) => {}
+				}
+				Closure(_, index, captures) => {
+					for o in captures {
+						match o {
+							Local(from, _) => if goes_into(p, body, index, from) {
+								out.append(Effect{local: from, has_value: false})
+							}
+							Const(_) => {}
+						}
+					}
+				}
+				Zero(_) => has_value = false
+				// Which of its values it has is known then, and that one has
+				// nothing to free.
+				Unwrap(of) => if not facts.needs_drop(p, body.locals[l as i64].ty) {
+					add_left(out, of)
+				}
+				Convert(of, _) => if not facts.needs_drop(p, body.locals[l as i64].ty) {
+					add_left(out, of)
+				}
+				ErrorOf(of, _) => if not facts.needs_drop(p, body.locals[l as i64].ty) {
+					add_left(out, of)
+				}
+				_ => {}
+			}
+			out.append(Effect{local: l, has_value: has_value})
+		}
+		Drop(l) => out.append(Effect{local: l, has_value: false})
+		Forget(l) => out.append(Effect{local: l, has_value: false})
+		Store(to, _) => out.append(Effect{local: to.local, has_value: true})
+		Change(_, array, _, result) => {
+			out.append(Effect{local: array.local, has_value: true})
+			if let r := result {
+				out.append(Effect{local: r, has_value: true})
+			}
+		}
+		PutEntry(map, _, _) => out.append(Effect{local: map.local, has_value: true})
+		RemoveEntry(map, _) => out.append(Effect{local: map.local, has_value: true})
+		UpdateEntry(map, _, _, _, _, _, _) => out.append(Effect{local: map, has_value: true})
+		Asm(_, _, result) => if let r := result {
+			out.append(Effect{local: r, has_value: true})
+		}
+		Declare(_), Moved(_, _), Print(_) => {}
+	}
+	out
+}
+
+fn add_left(out: mut [..]Effect, of: mir.Operand) {
+	match of {
+		Local(l, _) => out.append(Effect{local: l, has_value: false})
+		Const(_) => {}
+	}
+}
+
+// What a call does before the function runs: it takes the arguments that are
+// the function's own, and what is behind an address may change.
+fn effects_of_call(code: Code, w: Walk, body: Body, c: mir.Call) -> [..]Effect {
+	let mut out: [..]Effect = []
+	for a in c.args {
+		match a {
+			Address(of, _) => out.append(Effect{local: of.local, has_value: true})
+			Value(_) => {}
+		}
+	}
+	let id := match c.callee {
+		Fn(id) => id
+		_ => return out
+	}
+	let count := len(out)
+	for i, a in c.args {
+		match a {
+			Value(o) => match o {
+				Local(l, _) => if w.owns[l as i64] and shares.owns_param(code.bodies[id as i64], i) {
+					let mut is_behind := false
+					for e in out[..count] {
+						is_behind = is_behind or e.local == l
+					}
+					if not is_behind {
+						out.append(Effect{local: l, has_value: false})
+					}
+				}
+				Const(_) => {}
+			}
+			Address(_, _) => {}
+		}
+	}
+	out
+}
+
+// The variable whose old value a statement frees.
+fn replaced(s: Stmt) -> ?LocalId {
+	match s.kind {
+		Drop(l) => l
+		Set(l, _) => l
+		Change(_, _, _, result) => result
+		Asm(_, _, result) => result
+		_ => none
+	}
+}
+
+// Whether a panic may begin before a statement has changed anything.
+fn panics_before(s: Stmt) -> bool {
+	match s.kind {
+		Declare(_), Moved(_, _), Forget(_), Drop(_) => false
+		Set(_, v) => value_may_panic(v)
+		_ => true
+	}
+}
+
+// Whether one may begin once it has: a destructor runs in it.
+fn panics_after(w: Walk, now: State, s: Stmt) -> bool {
+	match s.kind {
+		// What was in a part of a value goes.
+		Store(to, _) => w.ends[to.local as i64]
+		Change(op, array, _, _) => (w.ends[array.local as i64] and frees_items(op)) or frees(w, now, replaced(s))
+		PutEntry(map, _, _) => w.ends[map.local as i64]
+		RemoveEntry(map, _) => w.ends[map.local as i64]
+		_ => frees(w, now, replaced(s))
+	}
+}
+
+fn frees_items(op: hir.ArrayOp) -> bool {
+	match op {
+		Clear, Truncate, Resize => true
+		_ => false
+	}
+}
+
+// The same as `panics_after`, when it is known what the statement replaces.
+fn may_free(w: Walk, s: Stmt) -> bool {
+	match s.kind {
+		Store(to, _) => w.ends[to.local as i64]
+		PutEntry(map, _, _) => w.ends[map.local as i64]
+		Change(op, array, _, _) => (w.ends[array.local as i64] and frees_items(op)) or s.old != Old.Empty
+		_ => s.old != Old.Empty
+	}
+}
+
+fn frees(w: Walk, now: State, l: ?LocalId) -> bool {
+	if let of := l { w.ends[of as i64] and now.full.has(of as i64) } else { false }
+}
+
+// --- What there is at the start of each block ---
+
+fn starts_of(p: Program, code: Code, w: Walk, body: Body) -> [..]?State {
+	let count := len(body.locals)
+	let mut entry := State{full: Bits.new(count), empty: Bits.new(count)}
+	for l, x in body.locals {
+		entry.set(l as LocalId, x.is_address())
+	}
+	for l in body.params {
+		entry.set(l, true)
+	}
+	let mut starts: [..]?State = []
+	starts.resize(len(body.blocks), none)
+	starts[0] = entry
+	let mut todo := [..][0]
+	while len(todo) > 0 {
+		let b := todo.pop()
+		let mut now := starts[b].clone() else continue
+		let mut on_panic := State{full: Bits.new(count), empty: Bits.new(count)}
+		follow(p, code, w, body, body.blocks[b], now, on_panic)
+		for to in flow.next_blocks(body.blocks[b].end) {
+			reach(starts, to, now, todo)
+		}
+		if let u := body.blocks[b].unwind {
+			reach(starts, u as i64, on_panic, todo)
+		}
+	}
+	starts
+}
+
+// Goes through a block: `now` is what there is at its end, `on_panic` what there
+// may be when a panic leaves it.
+fn follow(p: Program, code: Code, w: Walk, body: Body, x: Block, now: mut State, on_panic: mut State) {
+	let has_way := x.unwind != none
+	for s in x.stmts {
+		if has_way and panics_before(s) {
+			on_panic.add_all(now)
+		}
+		let is_after := has_way and panics_after(w, now, s)
+		for e in effects(p, w, body, s) {
+			now.set(e.local, e.has_value)
+		}
+		if is_after {
+			on_panic.add_all(now)
+		}
+	}
+	match x.end {
+		Call(c) => {
+			for e in effects_of_call(code, w, body, c) {
+				now.set(e.local, e.has_value)
+			}
+			on_panic.add_all(now)
+			if let r := c.result {
+				let is_after := frees(w, now, r)
+				now.set(r, true)
+				if is_after {
+					on_panic.add_all(now)
+				}
+			}
+		}
+		PanicIf(_, _, _, _) => {
+			on_panic.add_all(now)
+		}
+		_ => {}
+	}
+}
+
+fn reach(starts: mut [..]?State, to: i64, state: State, todo: mut [..]i64) {
+	if let old := starts[to] {
+		let mut both := old.clone()
+		if not both.add_all(state) {
+			return
+		}
+		starts[to] = both
+	} else {
+		starts[to] = state.clone()
+	}
+	todo.append(to)
+}
+
+// --- What is freed ---
+
+// The blocks with what each statement frees, without the drops that free
+// nothing. A flag is a number of a variable here, that whose flag it is.
+fn with_old(p: Program, code: Code, w: Walk, body: Body, starts: []?State) -> [..]Block {
+	let mut out: [..]Block = []
+	for b, x in body.blocks {
+		let mut to := Block{end: x.end.clone(), unwind: x.unwind, is_landing: x.is_landing}
+		// Nothing runs in a block that nothing reaches.
+		let mut now := starts[b].clone() else {
+			to.end = mir.End.Unreachable
+			to.unwind = none
+			out.append(to)
+			continue
+		}
+		for s in x.stmts {
+			let old := if let l := replaced(s) { old_of(w, now, l) } else { Old.Empty }
+			let is_needless := match s.kind {
+				Drop(_) => old == Old.Empty
+				_ => false
+			}
+			for e in effects(p, w, body, s) {
+				now.set(e.local, e.has_value)
+			}
+			if not is_needless {
+				to.stmts.append(Stmt{kind: s.kind.clone(), span: s.span, old: old})
+			}
+		}
+		match x.end {
+			Call(c) => {
+				for e in effects_of_call(code, w, body, c) {
+					now.set(e.local, e.has_value)
+				}
+				let mut call := c.clone()
+				call.old = if let r := c.result { old_of(w, now, r) } else { Old.Empty }
+				to.end = mir.End.Call(call)
+			}
+			_ => {}
+		}
+		out.append(to)
+	}
+	out
+}
+
+fn old_of(w: Walk, now: State, l: LocalId) -> Old {
+	let i := l as i64
+	if not w.owns[i] {
+		return Old.Empty
+	}
+	if not w.ends[i] {
+		return if now.full.has(i) or w.is_shared[i] { Old.Value } else { Old.Empty }
+	}
+	if not now.full.has(i) {
+		return Old.Empty
+	}
+	if now.empty.has(i) { Old.If(l) } else { Old.Value }
+}
+
+fn set_all_empty(body: mut Body) {
+	for b in 0..len(body.blocks) {
+		let mut stmts: [..]Stmt = []
+		for s in body.blocks[b].stmts {
+			let is_drop := match s.kind {
+				Drop(_) => true
+				_ => false
+			}
+			if not is_drop {
+				stmts.append(Stmt{kind: s.kind.clone(), span: s.span, old: Old.Empty})
+			}
+		}
+		body.blocks[b].stmts = stmts
+		let end := match body.blocks[b].end {
+			Call(c) => {
+				let mut call := c.clone()
+				call.old = Old.Empty
+				mir.End.Call(call)
+			}
+			_ => continue
+		}
+		body.blocks[b].end = end
+	}
+}
+
+// --- Flags ---
+
+fn add_flags(p: Program, code: mut Code, w: Walk, i: i64) {
+	let mut flags: [..]?LocalId = []
+	flags.resize(len(code.bodies[i].locals), none)
+	let mut has_any := false
+	for x in code.bodies[i].blocks {
+		for s in x.stmts {
+			has_any = needs_flag(s.old, flags) or has_any
+		}
+		match x.end {
+			Call(c) => has_any = needs_flag(c.old, flags) or has_any
+			_ => {}
+		}
+	}
+	if not has_any {
+		return
+	}
+	for l in 0..len(flags) {
+		if flags[l] != none {
+			flags[l] = len(code.bodies[i].locals) as LocalId
+			let span := code.bodies[i].locals[l].span
+			code.bodies[i].locals.append(mir.Local{name: none, ty: types.BOOL, span: span})
+		}
+	}
+	let values := [code.bodies[i].add_const(mir.Const.Bool(false)), code.bodies[i].add_const(mir.Const.Bool(true))]
+	let blocks := flagged(p, code, w, code.bodies[i], flags, values)
+	code.bodies[i].blocks = blocks
+}
+
+// The number is set once all are known.
+fn needs_flag(old: Old, flags: mut [..]?LocalId) -> bool {
+	match old {
+		If(l) => {
+			flags[l as i64] = l
+			true
+		}
+		_ => false
+	}
+}
+
+fn with_flag(old: Old, flags: []?LocalId) -> Old {
+	match old {
+		If(l) => if let flag := flags[l as i64] { Old.If(flag) } else { old }
+		_ => old
+	}
+}
+
+// The blocks with the statements that keep the flags right.
+fn flagged(p: Program, code: Code, w: Walk, body: Body, flags: []?LocalId, values: []mir.Operand) -> [..]Block {
+	let mut out: [..]Block = []
+	let mut more: [..]Block = []
+	for b, x in body.blocks {
+		let mut to := Block{end: x.end.clone(), unwind: x.unwind, is_landing: x.is_landing}
+		if b == 0 {
+			for l, f in flags {
+				if let flag := f {
+					let has_value := body.params.contains(l as LocalId) or body.locals[l].is_address()
+					to.stmts.append(set(body, values, flag, has_value))
+				}
+			}
+		}
+		for s in x.stmts {
+			let mut before: [..]Stmt = []
+			let mut after: [..]Stmt = []
+			for e in effects(p, w, body, s) {
+				let flag := flags[e.local as i64] else continue
+				// A panic in a destructor that it runs begins without what
+				// it took; any other begins before it takes.
+				if e.has_value or is_drop_of(s, e.local) or not may_free(w, s) {
+					after.append(set(body, values, flag, e.has_value))
+				} else {
+					before.append(set(body, values, flag, false))
+				}
+			}
+			to.stmts.append_all(before)
+			to.stmts.append(Stmt{kind: s.kind.clone(), span: s.span, old: with_flag(s.old, flags)})
+			to.stmts.append_all(after)
+		}
+		match x.end {
+			Call(c) => {
+				for e in effects_of_call(code, w, body, c) {
+					if let flag := flags[e.local as i64] {
+						to.stmts.append(set(body, values, flag, e.has_value))
+					}
+				}
+				let mut call := c.clone()
+				call.old = with_flag(c.old, flags)
+				// What the function gives is there on the way on from it.
+				if let r := c.result {
+					if let flag := flags[r as i64] {
+						more.append(Block{stmts: [set(body, values, flag, true)], end: mir.End.Goto(c.next)})
+						call.next = (len(body.blocks) + len(more) - 1) as mir.BlockId
+					}
+				}
+				to.end = mir.End.Call(call)
+			}
+			_ => {}
+		}
+		out.append(to)
+	}
+	out.append_all(more)
+	out
+}
+
+fn is_drop_of(s: Stmt, l: LocalId) -> bool {
+	match s.kind {
+		Drop(of) => of == l
+		_ => false
+	}
+}
+
+fn set(body: Body, values: []mir.Operand, flag: LocalId, value: bool) -> Stmt {
+	let v := Value.Use(values[if value { 1 } else { 0 }].clone())
+	Stmt{kind: mir.StmtKind.Set(flag, v), span: body.locals[flag as i64].span, old: Old.Empty}
+}
