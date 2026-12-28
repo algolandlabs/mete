@@ -46,6 +46,11 @@ What is written is a program, not an app: a device starts only one that is in an
 ([phones](#std-window.phones)). `mete run` and `mete test` do not start
 programs of iOS.
 
+Where another linker makes the app, Xcode's with its own code beside the program's,
+`mete build --object --target aarch64-apple-ios -o hello.o` writes the program's
+object, with its `main`. A project with C files has more than one object, and is
+[E0018](../errors/E0018.md) there.
+
 ## For Android {#howto-targets.android}
 
 ```text

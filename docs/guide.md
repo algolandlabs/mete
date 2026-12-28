@@ -657,7 +657,7 @@ no `@`): `@import` `@embed` `@cImport` (modules, file bytes, C headers);
 | Command | Does |
 |---------|------|
 | `mete run [FILE] [-- args]` | compile and run; run again with nothing changed, it starts at once |
-| `mete build [FILE] -o out` | an executable; `--lib [--python]` a C library; `--target`, `--profile`, `--bin` |
+| `mete build [FILE] -o out` | an executable; `--lib [--python]` a C library; `--object` its object, for another linker; `--target`, `--profile`, `--bin` |
 | `mete check [FILE]` | errors only, nothing produced; `--checks` lists the run-time checks left and what is not known to leave each out |
 | `mete test [WORDS]` | run `test` blocks: a path, or a part of a test's name |
 | `mete bench [FILE]` | run `bench` blocks, optimized |
