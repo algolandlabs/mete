@@ -150,6 +150,13 @@ Two arguments written from one variable, one inside the other, are a
 compile error, even where their ranges do not meet: `split_mut` gives
 two parts that do not overlap.
 
+Two more pairs are the same error: two `mut` arguments, one inside an
+item or a map's entry of the other (`f(m[k], m)`), for a change of the
+outer one may free the inner one; and a changed argument with a closure
+written in the same call that uses its variable
+(`par.each(xs, fn(x: mut i64) { x += xs[0] })`). Read what the closure
+needs into a `let` first.
+
 ```mete
 fn add_into(dst: []mut i64, src: []i64) {
 	for i in 0..len(dst) {

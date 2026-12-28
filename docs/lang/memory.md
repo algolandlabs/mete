@@ -239,6 +239,25 @@ fn main() {
 }
 ```
 
+The source is what holds the memory, however the view reaches it. A view of
+a map's value (`m[k][..]`, or `x[..]` in `for _, x in m`) looks into the map:
+no entry may be changed or removed while it is used. A view of what a lock
+guards looks into the guard. A task of a `task.scope` that changes a variable
+changes it for the views around the scope too. A closure cannot return a view
+of what it uses from outside.
+
+```mete
+fn main() {
+	let mut m: map[str][..]i64
+	m["a"] = [1, 2, 3]
+	let v := m["a"][1..]
+	// m.remove("a")                // ERROR: `m` is viewed by `v`
+	print(v)                        // [2, 3]
+	m.remove("a")
+	print(len(m))                   // 0
+}
+```
+
 ## Closures {#memory.closures}
 
 A closure used only inside its function (a local or an argument) reads

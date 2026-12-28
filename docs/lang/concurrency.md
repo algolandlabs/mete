@@ -394,7 +394,11 @@ Safety comes from rules that already exist:
   that already started reads.
 - `split_mut` gives non-overlapping `[]mut` views.
 
-A data race needs raw pointers.
+One data race is left to you. Two `[]mut` views taken by hand from one
+array (`let a := xs[0..5]`, `let b := xs[3..8]`) and changed by two tasks of
+a scope are not compared: whether their ranges meet is not known when the
+program is compiled. Take them from `split_mut`, which cannot overlap.
+Any other race needs raw pointers.
 
 ## Shared state {#concurrency.shared also=task.Shared,std.task.Shared,task.Guard,std.task.Guard}
 
@@ -416,7 +420,9 @@ locks in it, or where the `.clone()` should show the sharing.
 A guard is kept in a `let`: `m.lock().append(x)` and `len(m.lock())` are
 E0071, for the lock would end nowhere you can see. The guard is used as the
 value itself: `g[0]`, `len(g)`, `g.append(x)`, `for x in g`; for `==`, compare
-a copy, `g.clone()`.
+a copy, `g.clone()`. A view of what the lock guards (`g[..]`) ends with the
+guard, and at a `wait(g)`, which lets go of the lock: to use the items longer
+is E0064. Take a `.clone()` out.
 
 A lock is held to the end of the block its guard is in, and a task that locks
 the same `Mutex` again waits for ever; nothing reports it. Put the guard in a
