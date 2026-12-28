@@ -1,0 +1,337 @@
+// Files read, lexed and parsed on other threads.
+//
+// The loader's walk decides what a program is made of, and in which order: the
+// files' numbers, the order of the modules and of the messages come from it. It
+// stays on one thread. The others only do work early:
+//
+// - they read and lex the files that the imports of a file lead to, guessed from the
+//   paths alone. The walk takes such a file when it comes to it, or reads it itself; a
+//   wrong guess is work for nothing and is never seen. What cannot be read, or has a
+//   mistake in its tokens, is left to the walk, which reports it;
+// - they parse the files that the walk has taken. It needs the tokens only; the trees
+//   are put in when it ends, and what the parser said where it would have been said.
+
+const std := @import("std")
+const fs := std.fs
+const mem := std.mem
+const path := std.path
+const task := std.task
+const diagnostic := @import("../diag/diagnostic.mete")
+const Diagnostic := diagnostic.Diagnostic
+const Sink := diagnostic.Sink
+const Platform := @import("../project/platform.mete").Platform
+const MAX_FILE_SIZE := @import("../source.mete").MAX_FILE_SIZE
+const Ast := @import("../syntax/ast.mete").Ast
+const lexer := @import("../syntax/lexer.mete")
+const parser := @import("../syntax/parser.mete")
+const Tokens := @import("../syntax/token.mete").Tokens
+const scan := @import("scan.mete")
+const Scan := scan.Scan
+
+/// The root file of a package that is imported.
+pub const LIBRARY := "lib.mete"
+
+/// A file read and lexed ahead. The tokens do not say which file they are of.
+pub struct Read {
+	pub text: str
+	pub tokens: Tokens
+}
+
+/// A file parsed ahead.
+pub struct Parsed {
+	/// The module it is the tree of.
+	pub module: u32
+	/// How many messages there were before the parser's.
+	pub at: i64
+	pub ast: Ast
+	pub said: [..]Diagnostic
+}
+
+struct ToRead {
+	file: str
+	/// Its members that are imports are followed too, named or not.
+	is_whole: bool
+}
+
+struct ToParse {
+	module: u32
+	at: i64
+	file: u32
+	text: str
+	tokens: Tokens
+}
+
+// How far a file that was asked for is.
+enum Slot {
+	/// Nobody began.
+	Waiting
+	/// A thread reads it.
+	Running
+	/// It is in `State.reads`, or could not be read without a mistake.
+	Ready(read: ?i64)
+	/// The walk has it.
+	Taken
+}
+
+struct State {
+	/// What there is to do; `next_...` is the first that nobody took.
+	to_read: [..]ToRead = []
+	next_read: i64 = 0
+	to_parse: [..]?ToParse = []
+	next_parse: i64 = 0
+	/// Every file asked for, so that none is read twice.
+	files: map[str]Slot = {}
+	reads: [..]?Read = []
+	parsed: [..]Parsed = []
+	/// Files being parsed now.
+	parsing: i64 = 0
+	/// The walk is over: the threads end.
+	is_closed: bool = false
+}
+
+// What a thread does next.
+enum Job {
+	Read(file: ToRead)
+	Parse(file: ToParse)
+}
+
+/// The work that the walk and the threads share: a copy is of the same work.
+pub struct Ahead {
+	state: task.Mutex[State]
+	/// There is something to do, or all is over.
+	more: task.Condvar
+	/// Something was done.
+	done: task.Condvar
+	platform: Platform
+	std_root: str
+	whole_std: bool
+
+	/// Starts the threads. `whole_std`: also what nobody names of the library is read.
+	pub fn start(threads: i64, platform: Platform, std_root: str, whole_std: bool) -> Ahead {
+		let a := Ahead{state: task.Mutex[State].new(State{}), more: task.Condvar.new(), done: task.Condvar.new(), platform: platform, std_root: std_root, whole_std: whole_std}
+		for _ in 0..threads {
+			let mine := a.clone()
+			let _ := task.thread(fn() { mine.work() })
+		}
+		a
+	}
+
+	/// The threads end when they are done with what they are at.
+	pub fn close(self) {
+		{
+			let mut s := self.state.lock()
+			s.*.is_closed = true
+		}
+		self.more.notify_all()
+	}
+
+	fn work(self) {
+		while true {
+			let job := self.next() else return
+			match job {
+				Read(x) => {
+					let read := self.read(x)
+					let mut s := self.state.lock()
+					if let r := read {
+						s.*.reads.append(r)
+						s.*.files[x.file] = Slot.Ready(len(s.*.reads) - 1)
+					} else {
+						s.*.files[x.file] = Slot.Ready(none)
+					}
+				}
+				Parse(x) => {
+					let parsed := run(x)
+					let mut s := self.state.lock()
+					s.*.parsed.append(parsed)
+					s.*.parsing -= 1
+				}
+			}
+			self.done.notify_all()
+		}
+	}
+
+	// Waits for something to do; none when all is over. Parsing goes first: that the
+	// program has the file is certain.
+	fn next(self) -> ?Job {
+		let mut s := self.state.lock()
+		while not s.*.is_closed {
+			if let x := take_parse(s.*) {
+				return Job.Parse(x)
+			}
+			while s.*.next_read < len(s.*.to_read) {
+				let x := s.*.to_read[s.*.next_read].clone()
+				s.*.next_read += 1
+				// The walk may have come to it first.
+				if s.*.files[x.file] == Slot.Waiting {
+					s.*.files[x.file] = Slot.Running
+					return Job.Read(x)
+				}
+			}
+			self.more.wait(s)
+		}
+		none
+	}
+
+	// Asks for files to be read.
+	fn ask(self, files: []ToRead) {
+		let mut count := 0
+		{
+			let mut s := self.state.lock()
+			for x in files {
+				if not x.file in s.*.files {
+					s.*.files[x.file] = Slot.Waiting
+					s.*.to_read.append(x.clone())
+					count += 1
+				}
+			}
+		}
+		if count == 1 {
+			self.more.notify_one()
+		} else if count > 1 {
+			self.more.notify_all()
+		}
+	}
+
+	/// Asks for a file of the library.
+	pub fn ask_std(self, file: str) {
+		if let found := self.version(file) {
+			self.ask([ToRead{file: found, is_whole: self.whole_std}])
+		}
+	}
+
+	/// Asks for what the imports `written` in the file `from` lead to.
+	pub fn ask_imports(self, written: []scan.Written, from: str, is_whole: bool) {
+		let mut files: [..]ToRead = []
+		for w in written {
+			if let x := self.guess(w.path, from, is_whole) {
+				files.append(x)
+			}
+		}
+		self.ask(files)
+	}
+
+	/// The file if it was read ahead; when none, the walk reads it.
+	pub fn take(self, file: str) -> ?Read {
+		let mut s := self.state.lock()
+		while (s.*.files.get(file) else Slot.Taken) == Slot.Running {
+			self.done.wait(s)
+		}
+		let slot := s.*.files.get(file) else Slot.Taken
+		s.*.files[file] = Slot.Taken
+		if let Ready(index) := slot {
+			if let i := index {
+				return mem.take(s.*.reads[i])
+			}
+		}
+		none
+	}
+
+	/// Parses a file of module `module` on some thread; `at`: how many messages there
+	/// are now.
+	pub fn parse(self, module: u32, at: i64, file: u32, text: str, tokens: own Tokens) {
+		{
+			let mut s := self.state.lock()
+			s.*.to_parse.append(ToParse{module: module, at: at, file: file, text: text, tokens: tokens})
+		}
+		self.more.notify_one()
+	}
+
+	/// All that was given to `parse`, in the order of the modules. The walk helps with
+	/// what nobody began.
+	pub fn parsed(self) -> [..]Parsed {
+		while true {
+			let mut mine: ?ToParse = none
+			{
+				let mut s := self.state.lock()
+				mine = take_parse(s.*)
+			}
+			let x := mine else break
+			let p := run(x)
+			let mut s := self.state.lock()
+			s.*.parsed.append(p)
+			s.*.parsing -= 1
+		}
+		let mut s := self.state.lock()
+		while s.*.parsing > 0 {
+			self.done.wait(s)
+		}
+		let mut out := mem.take(s.*.parsed)
+		out.sort_by(fn(a: Parsed, b: Parsed) -> Order { a.module.cmp(b.module) })
+		out
+	}
+
+	// Reads and lexes a file, and asks for what it imports.
+	fn read(self, x: ToRead) -> ?Read {
+		let text := fs.read_string(x.file) else return none
+		if len(text) > MAX_FILE_SIZE {
+			return none
+		}
+		let mut said := Sink{}
+		let found := Scan{file: 0, text: text, tokens: lexer.lex(0, text, said)}
+		if len(said.list) > 0 {
+			return none
+		}
+		// Members that nobody named yet are not read.
+		let mut waiting: map[u32]bool = {}
+		if not x.is_whole {
+			for m in found.members() {
+				waiting[m.path.start] = true
+			}
+		}
+		let mut written: [..]scan.Written = []
+		for w in found.imports() {
+			if not w.span.start in waiting {
+				written.append(w)
+			}
+		}
+		self.ask_imports(written, x.file, x.is_whole)
+		Read{text: text, tokens: found.tokens}
+	}
+
+	// Where an import most likely leads, without the manifests of packages and without
+	// messages. None for what needs those: a dependency, a bundled C library, `builtin`.
+	fn guess(self, written: str, from: str, is_whole: bool) -> ?ToRead {
+		let folder := path.dir(from)
+		if written.ends_with(".mete") {
+			return ToRead{file: self.version(path.join([folder, written])) else return none, is_whole: is_whole}
+		}
+		if written.starts_with("./") or written.starts_with("../") {
+			return ToRead{file: path.join([folder, written, LIBRARY]), is_whole: is_whole}
+		}
+		if written == "std" {
+			return ToRead{file: path.join([self.std_root, LIBRARY]), is_whole: self.whole_std}
+		}
+		let sub := written.strip_prefix("std/") else return none
+		let root := path.join([self.std_root, sub])
+		ToRead{file: if fs.is_dir(root) { path.join([root, LIBRARY]) } else { path.with_ext(root, "mete") }, is_whole: self.whole_std}
+	}
+
+	// The version of the file for the program's target.
+	fn version(self, file: str) -> ?str {
+		for x in self.platform.candidates(file) {
+			if fs.is_file(x) {
+				return x
+			}
+		}
+		none
+	}
+}
+
+fn run(x: own ToParse) -> Parsed {
+	let mut said := Sink{}
+	let module := x.module
+	let at := x.at
+	let ast := parser.parse(x.file, x.text, x.tokens, said)
+	Parsed{module: module, at: at, ast: ast, said: said.list}
+}
+
+// The next file to parse, which counts as being parsed from now on.
+fn take_parse(s: mut State) -> ?ToParse {
+	if s.next_parse == len(s.to_parse) {
+		return none
+	}
+	let x := mem.take(s.to_parse[s.next_parse])
+	s.next_parse += 1
+	s.parsing += 1
+	x
+}

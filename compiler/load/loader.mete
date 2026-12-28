@@ -22,11 +22,15 @@
 const std := @import("std")
 const io := std.io
 const fs := std.fs
+const math := std.math
 const mem := std.mem
+const os := std.os
 const path := std.path
 const codes := @import("../diag/codes.mete")
-const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
-const Sink := @import("../diag/diagnostic.mete").Sink
+const diagnostic := @import("../diag/diagnostic.mete")
+const Diagnostic := diagnostic.Diagnostic
+const Severity := diagnostic.Severity
+const Sink := diagnostic.Sink
 const locate := @import("../project/locate.mete")
 const Project := locate.Project
 const manifest := @import("../project/manifest.mete")
@@ -37,13 +41,20 @@ const profile := @import("../project/profile.mete")
 const reason := @import("../session.mete").reason
 const Session := @import("../session.mete").Session
 const Span := @import("../source.mete").Span
-const CImport := @import("../syntax/ast.mete").CImport
+const ast_of := @import("../syntax/ast.mete")
+const Ast := ast_of.Ast
+const CImport := ast_of.CImport
 const packages := @import("../packages/graph.mete")
 const Store := @import("../packages/store.mete").Store
 const lexer := @import("../syntax/lexer.mete")
 const parser := @import("../syntax/parser.mete")
-const Kind := @import("../syntax/token.mete").Kind
+const token := @import("../syntax/token.mete")
+const Kind := token.Kind
+const Tokens := token.Tokens
 const wrappers := @import("../web/wrappers.mete")
+const aheads := @import("ahead.mete")
+const Ahead := aheads.Ahead
+const LIBRARY := aheads.LIBRARY
 const c_import := @import("c_import.mete")
 const graph := @import("graph.mete")
 const Graph := graph.Graph
@@ -54,8 +65,8 @@ const vendor_version := @import("vendor_version.mete")
 const Scan := scan.Scan
 const Written := scan.Written
 
-// The root file of a package that is imported.
-const LIBRARY := "lib.mete"
+// More threads than this gain nothing: one of them, the walk, decides the order.
+const THREADS := 4
 
 // The place of `@import("builtin")` in the source map.
 const BUILTIN := "<builtin>.mete"
@@ -99,6 +110,8 @@ struct Edge {
 
 struct Loader {
 	platform: Platform
+	/// The threads that read and parse files early, when there are any.
+	ahead: ?Ahead
 	std_root: str
 	vendor_root: str
 	/// `[vendor.x]` of the project.
@@ -186,16 +199,27 @@ struct Loader {
 		if let known := self.by_path.get(at.file) {
 			return known
 		}
-		let mut file := s.load(at.file) else { return none }
+		let early := if let a := self.ahead { a.take(at.file) } else { none }
+		let is_early := early != none
+		let mut file: u32 = 0
+		let mut lexed: ?Tokens = none
+		if let r := early {
+			file = s.sources.add(at.file, r.text)
+			s.seen.has_read(at.file, r.text.bytes())
+			lexed = r.tokens
+		} else {
+			file = s.load(at.file) else { return none }
+		}
 		let p := at.package as i64
 		let own_length := len(s.text(file))
 		if self.packages[p].is_own and s.profile.is_web() {
 			if let more := wrappers_of(file, s.text(file)) {
 				file = s.sources.add(at.file, "{s.text(file)}{more}")
+				lexed = none
 			}
 		}
 		let text := s.text(file)
-		let found := Scan{file: file, text: text, tokens: lexer.lex(file, text, s.sink)}
+		let found := Scan{file: file, text: text, tokens: if let t := lexed { t } else { lexer.lex(file, text, s.sink) }}
 		let written := found.imports()
 		let embeds := found.embeds()
 		let mut members: [..]scan.Member = []
@@ -203,12 +227,22 @@ struct Loader {
 			members = found.members()
 		}
 		let unread := self.note_names(found, members, at.file == path.join([self.std_root, "prelude.mete"]))
-		let mut ast := parser.parse(file, text, found.tokens, s.sink)
+		if not is_early {
+			self.ask_imports(s, written, unread, at)
+		}
+		let id := len(self.out.modules) as u32
+		let mut ast := Ast{}
+		// The walk itself needs the tree of these.
+		let is_needed := len(text) > own_length or found.has_c_import()
+		if let a := (if is_needed { none } else { self.ahead }) {
+			a.parse(id, len(s.sink.list), file, text, found.tokens)
+		} else {
+			ast = parser.parse(file, text, found.tokens, s.sink)
+		}
 		if len(text) > own_length {
 			s.generated[file] = wrappers.take_over(ast, own_length as u32)
 		}
 		let c_imports := ast.c_imports.clone()
-		let id := len(self.out.modules) as u32
 		self.out.modules.append(Module{
 			path: at.file,
 			name: module_name(at.file, self.packages[p]),
@@ -241,6 +275,39 @@ struct Loader {
 			self.embed(s, id, w, at)
 		}
 		id
+	}
+
+	// Lets the threads read what a file that the walk read itself leads to.
+	fn ask_imports(self, s: Session, written: []Written, unread: []scan.Member, at: Target) {
+		let a := self.ahead else return
+		let mut now: [..]Written = []
+		for w in written {
+			let mut waits := false
+			for m in unread {
+				waits = waits or m.path == w.span
+			}
+			if not waits {
+				now.append(w)
+			}
+		}
+		a.ask_imports(now, at.file, self.reads_whole(s, at.package))
+	}
+
+	// Puts the trees made by the threads into their modules, and what the parser said
+	// where it would have said it.
+	fn take_parsed(mut self, s: mut Session) {
+		let a := self.ahead else return
+		let mut all := a.parsed()
+		a.close()
+		// From the last, so that the places before stay as they are.
+		while len(all) > 0 {
+			let p := all.pop()
+			for i, d in p.said {
+				s.sink.has_error = s.sink.has_error or d.severity == Severity.Error
+				s.sink.list.insert(p.at + i, d.clone())
+			}
+			self.out.modules[p.module as i64].ast = p.ast
+		}
 	}
 
 	// The module of C headers. A package's are looked for in its own folders first,
@@ -813,8 +880,11 @@ enum State {
 pub fn load(s: mut Session, project: Project) -> ?Graph {
 	let std_root := places.std_dir()
 	let is_std := path.has_prefix(project.entry, std_root)
+	let threads := math.clamp(os.cpu_count(), 1, THREADS)
 	let mut l := Loader{
 		platform: s.profile.platform(),
+		// The texts that an editor gives are not those on the disk.
+		ahead: if threads > 1 and len(s.given) == 0 { Ahead.start(threads - 1, s.profile.platform(), std_root, is_std or s.options.load_all) } else { none },
 		std_root: std_root,
 		vendor_root: places.vendor_dir(),
 		vendor: project.vendor.clone(),
@@ -827,7 +897,13 @@ pub fn load(s: mut Session, project: Project) -> ?Graph {
 	} else {
 		l.add_package(Package{root: project.root, entry: project.entry, prefix: "", dependencies: project.dependencies.clone(), include: folders_below(project.root, project.c.include), is_own: true})
 	}
-	if l.program(s, Target{file: project.entry, package: package}) { l.out } else { none }
+	if let a := l.ahead {
+		a.ask_std(path.join([std_root, "prelude.mete"]))
+		a.ask_std(path.join([std_root, "rt/lib.mete"]))
+	}
+	let is_loaded := l.program(s, Target{file: project.entry, package: package})
+	l.take_parsed(s)
+	if is_loaded { l.out } else { none }
 }
 
 // The functions that a file of a `web` module needs after its own text. It is
