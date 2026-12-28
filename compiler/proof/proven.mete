@@ -1,0 +1,510 @@
+// Takes away the checks that `mete prove` has proven, in the build of a
+// program.
+//
+// Each becomes a fact, so that the passes after it know what they knew below
+// the check: an index is marked as right, a sum as one that fits, and a check
+// that panics turns into `End.Known`. `prove.mete` reads them like the checks
+// they were, and then takes out what is left of them.
+//
+// A check is one place in the source, with its kind and the condition of a
+// contract. It goes when every question that was asked there in that function
+// is proven: each way into it, each copy. One that the proof met without a
+// question stays.
+//
+// What runs while a panic goes up is left as it is: a proof is of runs without
+// one, so it says nothing of a `defer` that a panic starts.
+//
+// A proof also takes for granted that a slice made of a pointer has a length
+// that some memory has. A build that takes away a check makes that comparison
+// where such a slice is made.
+
+const Program := @import("../sema/program.mete").Program
+const types := @import("../sema/types.mete")
+const TyId := types.TyId
+const IntTy := types.IntTy
+const Layouts := @import("../sema/layout.mete").Layouts
+const Span := @import("../source.mete").Span
+const BinaryOp := @import("../syntax/ast.mete").BinaryOp
+const code_of := @import("../mir/code.mete")
+const Code := code_of.Code
+const mir := @import("../mir/mir.mete")
+const Body := mir.Body
+const End := mir.End
+const FnId := mir.FnId
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Stmt := mir.Stmt
+const StmtKind := mir.StmtKind
+const Value := mir.Value
+const unwinding := @import("../mir/unwinding.mete")
+
+/// A check: its place, its kind, and of a contract the condition.
+pub type Check = (Span, str, str)
+
+type Checks = map[Check]bool
+
+/// The widest address space that a program has, in bytes: x86-64 with five
+/// levels of page tables.
+const ADDRESS_SPACE: u128 = 1 << 57
+
+/// What a program says that makes a slice no memory has.
+const RAW_LENGTH := "a slice of a pointer with a length out of range"
+
+/// Which checks a build leaves out.
+pub struct Proven {
+	pub checks: map[FnId]map[Check]bool = {}
+	/// The functions whose proof takes the `@invariant` of a struct for granted.
+	pub by_invariants: map[FnId]bool = {}
+
+	// Those of a function that may go. None where a panic may have left a value
+	// broken and the proof says that its `@invariant` holds.
+	fn of(self, id: FnId, may_unwind: []bool) -> ?Checks {
+		if may_unwind[id as i64] and id in self.by_invariants {
+			return none
+		}
+		self.checks.get(id)
+	}
+}
+
+/// The most items of `size` bytes that one sequence can have where an address
+/// has `pointer` bits. Of items without a size: what an `i64` counts.
+pub fn longest(size: u64, pointer: u32) -> u128 {
+	if size == 0 {
+		return (1 << 63) - 1
+	}
+	let most: u128 = (1 << (pointer - 1)) - 1
+	(if most < ADDRESS_SPACE { most } else { ADDRESS_SPACE }) / size as u128
+}
+
+/// The kind of a check, and the condition of a contract, from its message.
+pub fn kind_of(message: str) -> (str, str) {
+	if message.starts_with("@") {
+		// The condition comes first, then whose it is.
+		return ("contract", if let x := message.cut(" of `") { x.0 } else { message.strip_suffix(" failed") else message })
+	}
+	let kind := if message == "" {
+		"panic"
+	} else if message == "division by zero" {
+		"division"
+	} else if message == "integer overflow" {
+		"overflow"
+	} else if message.starts_with("shift") {
+		"shift"
+	} else if message.contains("char") {
+		"char"
+	} else {
+		"check"
+	}
+	(kind, "")
+}
+
+/// Makes facts of the checks that are proven, while every function has only its
+/// own. `may_unwind`: the functions that may run while a panic goes up.
+pub fn apply(p: Program, code: mut Code, x: Proven, pointer: u32, may_unwind: []bool) {
+	for id, _ in x.checks {
+		let gone := x.of(id, may_unwind) else continue
+		let i := id as i64
+		if len(code.bodies[i].blocks) == 0 {
+			continue
+		}
+		let tests := only_compute(code, code.bodies[i], gone)
+		tests_that_call(p, code, i, gone)
+		conditions(code.bodies[i], gone, tests)
+		own_checks(p, code.bodies[i], gone)
+	}
+	let mut layouts := Layouts.new(pointer, true)
+	for i in 0..len(code.bodies) {
+		if not code.bodies[i].is_naked and not i as FnId in p.kernels {
+			raw_lengths(p, code.bodies[i], layouts, pointer)
+		}
+	}
+}
+
+/// After the conditions of contracts were copied into the functions: the proven
+/// checks in the copies, and the calls of those that were not copied and whose
+/// answer is known.
+pub fn apply_to_copies(p: Program, code: mut Code, x: Proven, may_unwind: []bool) {
+	// Only what stands in the line of a contract: the copy of another function
+	// has the places of that one, which this one may share as two instances of a
+	// generic function do. One with a contract calls its conditions, so it is
+	// never copied.
+	let mut in_lines: map[Span]bool = {}
+	for i, body in code.bodies {
+		if code.is_condition[i] {
+			for c in checks_in(body) {
+				in_lines[c.0] = true
+			}
+		}
+	}
+	for id, _ in x.checks {
+		let all := x.of(id, may_unwind) else continue
+		let i := id as i64
+		let mut gone: Checks = {}
+		for c, _ in all {
+			if c.0 in in_lines {
+				gone[c] = true
+			}
+		}
+		if len(gone) > 0 {
+			own_checks(p, code.bodies[i], gone)
+		}
+		let tests := only_compute(code, code.bodies[i], all)
+		known_tests(code.bodies[i], tests)
+	}
+}
+
+// --- The checks of a function ---
+
+// The place and kind of the check that a statement makes.
+fn check_of(s: Stmt) -> ?(Span, str) {
+	match s.kind {
+		Set(_, v) => match v {
+			InBounds(_, _, is_checked) => if is_checked { (s.span, "index") } else { none }
+			Slice(_, _, _, is_checked) => if is_checked { (s.span, "index") } else { none }
+			Byte(_, _, is_checked) => if is_checked { (s.span, "index") } else { none }
+			Checked(_, _, _, _) => (s.span, "overflow")
+			// These are always made.
+			TextPart(_, _, _), CharAt(_, _) => (s.span, "index")
+			_ => none
+		}
+		UpdateEntry(_, _, _, _, _, is_checked, _) => if is_checked { (s.span, "overflow") } else { none }
+		_ => none
+	}
+}
+
+// The check at the end of a block.
+fn check_at_end(e: End) -> ?Check {
+	match e {
+		PanicIf(cond, message, at, _) => {
+			// Whether a slice is stale is a matter of memory, not of values.
+			if message.starts_with("slice used after") {
+				return none
+			}
+			// The place that the proof gives it.
+			let span := match cond {
+				Local(_, span) => span
+				Const(_) => at
+			}
+			let kind, text := kind_of(message)
+			(span, kind, text)
+		}
+		_ => none
+	}
+}
+
+fn checks_in(body: Body) -> [..]Check {
+	let mut out: [..]Check = []
+	for x in body.blocks {
+		for s in x.stmts {
+			if let c := check_of(s) {
+				out.append((c.0, c.1, ""))
+			}
+		}
+		if let c := check_at_end(x.end) {
+			out.append(c)
+		}
+	}
+	out
+}
+
+fn are_all_in(checks: []Check, gone: Checks) -> bool {
+	for c in checks {
+		if not c in gone {
+			return false
+		}
+	}
+	true
+}
+
+// --- The conditions of contracts ---
+
+fn calls(body: Body) -> [..]FnId {
+	let mut out: [..]FnId = []
+	for x in body.blocks {
+		if let c := code_of.called(x.end) {
+			if not out.contains(c.0) {
+				out.append(c.0)
+			}
+		}
+	}
+	out
+}
+
+fn has_calls(body: Body) -> bool {
+	for x in body.blocks {
+		match x.end {
+			Call(_) => return true
+			_ => {}
+		}
+	}
+	false
+}
+
+// The conditions that a function asks which only compute: they call nothing,
+// and each check in them is gone. Nothing is lost when they do not run.
+fn only_compute(code: Code, body: Body, gone: Checks) -> map[FnId]bool {
+	let mut out: map[FnId]bool = {}
+	for id in calls(body) {
+		if not code.is_condition[id as i64] or has_calls(code.bodies[id as i64]) {
+			continue
+		}
+		let mut is_plain := true
+		for c in checks_in(code.bodies[id as i64]) {
+			is_plain = is_plain and (c.0, c.1, "") in gone
+		}
+		if is_plain {
+			out[id] = true
+		}
+	}
+	out
+}
+
+// A condition that calls functions (`@ensures(pow2(k) == ...)`), that only
+// function `i` asks and whose every check is gone. It still runs, for what the
+// functions that it calls may do, but its own checks are proven wherever it
+// does. One that others ask too, a `@requires`, stays as it is: what is proven
+// of `i` says nothing of their calls.
+fn tests_that_call(p: Program, code: mut Code, i: i64, gone: Checks) {
+	for id in calls(code.bodies[i]) {
+		let t := id as i64
+		if not code.is_condition[t] or not has_calls(code.bodies[t]) {
+			continue
+		}
+		let checks := checks_in(code.bodies[t])
+		if len(checks) == 0 or not are_all_in(checks, gone) or is_asked_elsewhere(code, id, i) {
+			continue
+		}
+		let inner := only_compute(code, code.bodies[t], gone)
+		conditions(code.bodies[t], gone, inner)
+		own_checks(p, code.bodies[t], gone)
+	}
+}
+
+fn is_asked_elsewhere(code: Code, id: FnId, by: i64) -> bool {
+	for k, body in code.bodies {
+		if k == by {
+			continue
+		}
+		for x in body.blocks {
+			if let c := code_of.called(x.end) {
+				if c.0 == id {
+					return true
+				}
+			}
+		}
+	}
+	false
+}
+
+// The proven conditions of contracts in a function, before they are copied in:
+// a fact when the condition only computes, else it still runs, for what in it
+// may panic, and nobody asks for its answer.
+fn conditions(body: mut Body, gone: Checks, tests: map[FnId]bool) {
+	let pads := unwinding.pads(body)
+	// By block, the condition whose answer it begins with.
+	let mut asked: map[mir.BlockId]FnId = {}
+	for x in body.blocks {
+		match x.end {
+			Call(c) => match c.callee {
+				Fn(id) => if c.result != none {
+					asked[c.next] = id
+				}
+				_ => {}
+			}
+			_ => {}
+		}
+	}
+	for b in 0..len(body.blocks) {
+		let check := check_at_end(body.blocks[b].end) else continue
+		if check.1 != "contract" or pads[b] or not check in gone {
+			continue
+		}
+		let is_known := if let id := asked.get(b as mir.BlockId) { id in tests } else { false }
+		match body.blocks[b].end.clone() {
+			PanicIf(cond, _, at, next) => body.blocks[b].end = if is_known { End.Known(cond, none, at, next) } else { End.Goto(next) }
+			_ => {}
+		}
+	}
+}
+
+// The calls of conditions left in a function, too large to copy, whose answer
+// is a fact: they are not made.
+fn known_tests(body: mut Body, tests: map[FnId]bool) {
+	for b in 0..len(body.blocks) {
+		let c := match body.blocks[b].end {
+			Call(c) => c.clone()
+			_ => continue
+		}
+		let result := c.result else continue
+		let is_it := match c.callee {
+			Fn(id) => id in tests
+			_ => false
+		}
+		let is_fact := match body.blocks[c.next as i64].end {
+			Known(_, _, _, _) => true
+			_ => false
+		}
+		if is_it and is_fact {
+			let yes := body.add_const(mir.Const.Bool(true))
+			body.blocks[b].stmts.append(Stmt{kind: StmtKind.Set(result, Value.Use(yes)), span: c.span})
+			body.blocks[b].end = End.Goto(c.next)
+		}
+	}
+}
+
+// --- The other checks ---
+
+fn is_gone(s: Stmt, gone: Checks) -> bool {
+	let c := check_of(s) else return false
+	(c.0, c.1, "") in gone
+}
+
+// Makes a fact of each proven check of a function but its contracts'.
+fn own_checks(p: Program, body: mut Body, gone: Checks) {
+	let pads := unwinding.pads(body)
+	// A variable that some other sum is stored into cannot say of this one that
+	// it fits: one of its own does.
+	let mut is_mixed: map[LocalId]bool = {}
+	for b, x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(l, v) => match v {
+					Checked(_, _, _, _) => if pads[b] or not is_gone(s, gone) {
+						is_mixed[l] = true
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	for b in 0..len(pads) {
+		if pads[b] {
+			continue
+		}
+		let mut k := 0
+		while k < len(body.blocks[b].stmts) {
+			let s := body.blocks[b].stmts[k].clone()
+			k += 1
+			if not is_gone(s, gone) {
+				continue
+			}
+			let to, v := match s.kind {
+				Set(to, v) => (to, v.clone())
+				_ => continue
+			}
+			match v {
+				InBounds(index, n, _) => body.blocks[b].stmts[k - 1].kind = StmtKind.Set(to, Value.InBounds(index, n, false))
+				Slice(of, start, end, _) => body.blocks[b].stmts[k - 1].kind = StmtKind.Set(to, Value.Slice(of, start, end, false))
+				Byte(of, index, _) => body.blocks[b].stmts[k - 1].kind = StmtKind.Set(to, Value.Byte(of, index, false))
+				Checked(_, _, _, _) => if to in is_mixed {
+					let sum := temp(body, body.locals[to as i64].ty, s.span)
+					body.right_sums.append(sum)
+					body.blocks[b].stmts[k - 1].kind = StmtKind.Set(sum, v)
+					body.blocks[b].stmts.insert(k, Stmt{kind: StmtKind.Set(to, Value.Use(Operand.Local(sum, s.span))), span: s.span, old: s.old, mark: s.mark})
+					k += 1
+				} else if not body.right_sums.contains(to) {
+					body.right_sums.append(to)
+				}
+				_ => {}
+			}
+		}
+		own_panic(body, b, gone)
+	}
+}
+
+// The proven check or `panic` at the end of a block, no contract's.
+fn own_panic(body: mut Body, b: i64, gone: Checks) {
+	let at: ?Span = match body.blocks[b].end {
+		Call(c) => match c.callee {
+			Panic => c.span
+			_ => none
+		}
+		_ => none
+	}
+	if let span := at {
+		// No run comes here.
+		if (span, "panic", "") in gone {
+			body.blocks[b].stmts = []
+			body.blocks[b].end = End.Unreachable
+		}
+		return
+	}
+	let check := check_at_end(body.blocks[b].end) else return
+	if check.1 == "contract" or not check in gone {
+		return
+	}
+	// In a block of its own: one that a condition returns to and that ends in a
+	// fact is taken for the fact of that condition.
+	let next := len(body.blocks) as mir.BlockId
+	match body.blocks[b].end.clone() {
+		PanicIf(cond, _, at, to) => {
+			body.blocks.append(mir.Block{end: End.Known(cond, none, at, to), unwind: body.blocks[b].unwind})
+			body.blocks[b].end = End.Goto(next)
+		}
+		_ => {}
+	}
+}
+
+fn temp(body: mut Body, ty: TyId, span: Span) -> LocalId {
+	body.locals.append(mir.Local{name: none, ty: ty, span: span})
+	(len(body.locals) - 1) as LocalId
+}
+
+// --- Slices of pointers ---
+
+// Before each slice that is made of a pointer: that some memory has its length.
+fn raw_lengths(p: Program, body: mut Body, layouts: mut Layouts, pointer: u32) {
+	let mut b := 0
+	// The search goes on in the blocks that are made here; the slice itself is
+	// at the start of one.
+	let mut from: map[i64]i64 = {}
+	while b < len(body.blocks) {
+		let start := from.get(b, default: 0)
+		let mut found: ?(i64, TyId, Operand) = none
+		for k, s in body.blocks[b].stmts {
+			if k >= start and found == none {
+				if let x := raw_slice(p, body, s) {
+					found = (k, x.0, x.1)
+				}
+			}
+		}
+		if let f := found {
+			let k, item, n := f
+			let span := body.blocks[b].stmts[k].span
+			let most := longest(layouts.of(p, item).bytes, pointer)
+			// Compared without a sign: one comparison for both ends.
+			let whole := p.types.find(types.Ty.Int(IntTy.U64)) else types.I64
+			let wide := temp(body, whole, span)
+			let is_bad := temp(body, types.BOOL, span)
+			let limit := body.add_const(mir.Const.Int(most, IntTy.U64))
+			let rest := body.blocks[b].stmts[k..].clone()
+			body.blocks[b].stmts.truncate(k)
+			body.blocks[b].stmts.append(Stmt{kind: StmtKind.Set(wide, Value.Cast(n, whole)), span: span})
+			body.blocks[b].stmts.append(Stmt{kind: StmtKind.Set(is_bad, Value.Binary(BinaryOp.Gt, Operand.Local(wide, span), limit)), span: span})
+			let next := len(body.blocks)
+			body.blocks.append(mir.Block{stmts: rest, end: body.blocks[b].end.clone(), unwind: body.blocks[b].unwind, owed: body.blocks[b].owed.clone()})
+			body.blocks[b].end = End.PanicIf(Operand.Local(is_bad, span), RAW_LENGTH, span, next as mir.BlockId)
+			from[next] = 1
+		}
+		b += 1
+	}
+}
+
+// The type of the items of the slice that a statement makes of a pointer, and
+// its length.
+fn raw_slice(p: Program, body: Body, s: Stmt) -> ?(TyId, Operand) {
+	match s.kind {
+		Set(to, v) => match v {
+			Intrinsic(op, _, args) => match op {
+				SliceFromPtr => match p.types.get(body.locals[to as i64].ty) {
+					Slice(item, _) => (item, args[1])
+					_ => none
+				}
+				_ => none
+			}
+			_ => none
+		}
+		_ => none
+	}
+}
