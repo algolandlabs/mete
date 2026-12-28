@@ -67,4 +67,20 @@ Where this package has no way to the sound card (Linux)
 tests.
 
 `AudioError.Unsupported(what)` is a file of another format (MP3 and Ogg
-are not read), `Corrupt` a damaged one. Recording is not in std.
+are not read), `Corrupt` a damaged one.
+
+## Recording {#std-audio.record}
+
+```mete {.fragment}
+let mut mic := try audio.input.open(48000, 1)
+while recording {
+	keep(mic.read_samples())
+}
+mic.close()
+```
+
+`read_samples` gives what came since the last time, from -1 to 1, often nothing: it does
+not wait. The program has half a second to take it; `mic.lost()` counts what it did not.
+The user is asked the first time, and `mic.is_allowed()` is `none` until the answer. It
+works on iOS, where the `Info.plist` must say what for (`NSMicrophoneUsageDescription`),
+together with an output; elsewhere `open` is an error.
