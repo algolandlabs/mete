@@ -1,0 +1,734 @@
+// How HTTP/3 writes header fields (QPACK, RFC
+// 9204): HPACK for streams that do not wait for each other.
+//
+// There is a table both sides know, and one each direction builds. What is
+// put into the built one goes over a stream of its own, so a block of fields
+// may come before the entries it names. Then its stream waits (`decode` gives
+// none), and a side says how many streams may. The way back tells the encoder
+// what has come, which is when an entry may be thrown out.
+//
+//     Encoder    `encode` a block; `take_instructions` for the encoder stream;
+//                `feed` with what came on the other side's decoder stream
+//     Decoder    `feed` with what came on the encoder stream; `decode` a
+//                block; `take_instructions` for the decoder stream
+//
+// Entries are numbered from 0 as they were added, for ever; on the wire a
+// number is counted back from the newest, or from a block's `base`.
+
+const hpack := @import("../h2/hpack.mete")
+const errors := @import("error.mete")
+const wire := @import("std/quic").wire
+const Deque := @import("std/collections").Deque
+const mem := @import("std/mem")
+const H3Error := errors.H3Error
+pub const Header := hpack.Header
+pub const Block := hpack.Block
+
+// The table both sides know (RFC 9204, appendix A).
+const NAMES: [99]str = [
+	":authority", ":path", "age", "content-disposition", "content-length",
+	"cookie", "date", "etag", "if-modified-since", "if-none-match",
+	"last-modified", "link", "location", "referer", "set-cookie",
+	":method", ":method", ":method", ":method", ":method",
+	":method", ":method", ":scheme", ":scheme", ":status",
+	":status", ":status", ":status", ":status", "accept",
+	"accept", "accept-encoding", "accept-ranges", "access-control-allow-headers", "access-control-allow-headers",
+	"access-control-allow-origin", "cache-control", "cache-control", "cache-control", "cache-control",
+	"cache-control", "cache-control", "content-encoding", "content-encoding", "content-type",
+	"content-type", "content-type", "content-type", "content-type", "content-type",
+	"content-type", "content-type", "content-type", "content-type", "content-type",
+	"range", "strict-transport-security", "strict-transport-security", "strict-transport-security", "vary",
+	"vary", "x-content-type-options", "x-xss-protection", ":status", ":status",
+	":status", ":status", ":status", ":status", ":status",
+	":status", ":status", "accept-language", "access-control-allow-credentials", "access-control-allow-credentials",
+	"access-control-allow-headers", "access-control-allow-methods", "access-control-allow-methods", "access-control-allow-methods", "access-control-expose-headers",
+	"access-control-request-headers", "access-control-request-method", "access-control-request-method", "alt-svc", "authorization",
+	"content-security-policy", "early-data", "expect-ct", "forwarded", "if-range",
+	"origin", "purpose", "server", "timing-allow-origin", "upgrade-insecure-requests",
+	"user-agent", "x-forwarded-for", "x-frame-options", "x-frame-options",
+]
+const VALUES: [99]str = [
+	"", "/", "0", "", "0",
+	"", "", "", "", "",
+	"", "", "", "", "",
+	"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS",
+	"POST", "PUT", "http", "https", "103",
+	"200", "304", "404", "503", "*/*",
+	"application/dns-message", "gzip, deflate, br", "bytes", "cache-control", "content-type",
+	"*", "max-age=0", "max-age=2592000", "max-age=604800", "no-cache",
+	"no-store", "public, max-age=31536000", "br", "gzip", "application/dns-message",
+	"application/javascript", "application/json", "application/x-www-form-urlencoded", "image/gif", "image/jpeg",
+	"image/png", "text/css", "text/html; charset=utf-8", "text/plain", "text/plain;charset=utf-8",
+	"bytes=0-", "max-age=31536000", "max-age=31536000; includesubdomains", "max-age=31536000; includesubdomains; preload", "accept-encoding",
+	"origin", "nosniff", "1; mode=block", "100", "204",
+	"206", "302", "400", "403", "421",
+	"425", "500", "", "FALSE", "TRUE",
+	"*", "get", "get, post, options", "options", "content-length",
+	"content-type", "get", "post", "clear", "",
+	"script-src 'none'; object-src 'none'; base-uri 'none'", "1", "", "", "",
+	"", "prefetch", "", "*", "1",
+	"", "", "deny", "sameorigin",
+]
+
+// What an entry costs beside its two texts (§3.2.1).
+const OVERHEAD: i64 = 32
+// An instruction longer than this is none: no entry can be so large.
+const MOST_WAITING: i64 = 1 << 20
+
+struct Entry {
+	header: Header
+	// By the bytes on the wire: both sides must count alike.
+	size: i64
+	name_size: i64
+	// Blocks on their way that name it (the encoder's).
+	used: i64 = 0
+}
+
+// The table that is built, the oldest first.
+struct Table {
+	entries: Deque[Entry]
+	// How many were ever dropped: the number of the oldest one here.
+	dropped: i64 = 0
+	size: i64 = 0
+	most: i64 = 0
+
+	// How many were ever added: the number of the next.
+	fn count(self) -> i64 {
+		self.dropped + self.entries.len()
+	}
+
+	fn get(self, n: i64) -> ?Entry {
+		if n < self.dropped { none } else { self.entries.get(n - self.dropped) }
+	}
+
+	// Drops the oldest until it holds `room` less than it may.
+	fn make_room(mut self, room: i64) {
+		while self.size > self.most - room {
+			let old := self.entries.pop_front() else break
+			self.size -= old.size
+			self.dropped += 1
+		}
+	}
+
+	fn add(mut self, e: own Entry) {
+		self.make_room(e.size)
+		self.size += e.size
+		self.entries.push_back(e)
+	}
+}
+
+fn new_table() -> Table {
+	Table{entries: Deque[Entry].new()}
+}
+
+// A place in bytes of which more may come: `short` when they ended too soon.
+struct Input {
+	at: i64 = 0
+	short: bool = false
+	bad: bool = false
+
+	fn next(mut self, b: []u8) -> i64 {
+		if self.at >= len(b) {
+			self.short = true
+			return 0
+		}
+		self.at += 1
+		b[self.at - 1] as i64
+	}
+
+	// A number in the low `bits` bits of the next byte and those after it.
+	fn int(mut self, b: []u8, bits: i64) -> i64 {
+		let most := (1 << bits) - 1
+		let mut v := self.next(b) & most
+		if v < most or self.short {
+			return v
+		}
+		let mut shift := 0
+		while shift < 62 {
+			let one := self.next(b)
+			if self.short {
+				return 0
+			}
+			let part := one & 127
+			// (Nothing above 62 bits is a number here, §4.1.1.)
+			if shift > 55 and part >> (62 - shift) != 0 {
+				break
+			}
+			v += part << shift
+			if v > wire.MOST {
+				break
+			}
+			if one < 128 {
+				return v
+			}
+			shift += 7
+		}
+		self.bad = true
+		0
+	}
+
+	// A text whose length has `bits` bits, with the bit for the code above
+	// them; and its length.
+	fn text(mut self, b: []u8, bits: i64) -> (str, i64) {
+		if self.at >= len(b) {
+			self.short = true
+			return ("", 0)
+		}
+		let coded := b[self.at] as i64 & (1 << bits) != 0
+		let n := self.int(b, bits)
+		if self.short or self.bad {
+			return ("", 0)
+		}
+		if n > len(b) - self.at {
+			self.short = true
+			// (Before it is waited for.)
+			self.bad = n > MOST_WAITING
+			return ("", 0)
+		}
+		let raw := b[self.at..self.at + n]
+		self.at += n
+		if not coded {
+			return (hpack.text_of(raw), n)
+		}
+		let out := hpack.decode_text(raw) else {
+			self.bad = true
+			return ("", 0)
+		}
+		(hpack.text_of(out), len(out))
+	}
+}
+
+// --- Writing ------------------------------------------------------------------------------
+
+// A block that is on its way: the entries it names, and the largest number of
+// them and one.
+struct Sent {
+	stream: i64
+	entries: [..]i64
+	needs: i64
+}
+
+/// Writes the blocks of fields of one side of a connection.
+pub struct Encoder {
+	table: Table
+	// The most this side wants to keep.
+	limit: i64
+	// The other side's settings: its largest table, the streams that may wait.
+	their_most: i64 = 0
+	their_blocked: i64 = 0
+	// How many entries the other side is known to have.
+	known: i64 = 0
+	sent: [..]Sent = []
+	out: [..]u8 = []
+	input: [..]u8 = []
+
+	/// An encoder that keeps a table of `limit` bytes at most (0: none).
+	/// Until `set_peer` it uses none.
+	pub fn new(limit: i64 = hpack.DEFAULT_TABLE) -> Encoder {
+		Encoder{table: new_table(), limit: limit}
+	}
+
+	/// What the other side's settings say: the largest table it keeps, and how
+	/// many streams may wait there for entries. To be called once.
+	pub fn set_peer(mut self, table: i64, blocked: i64) {
+		self.their_most = table
+		self.their_blocked = blocked
+		self.table.most = if table < self.limit { table } else { self.limit }
+		if self.table.most > 0 {
+			hpack.put_int(self.out, 0x20, 5, self.table.most)
+		}
+	}
+
+	/// What is to go on this side's encoder stream, before the blocks that
+	/// were made since the last call if it can.
+	pub fn take_instructions(mut self) -> [..]u8 {
+		mem.take(self.out)
+	}
+
+	// How many streams may be waiting for entries now.
+	fn blocked(self) -> i64 {
+		let mut streams: [..]i64
+		for s in self.sent {
+			if s.needs > self.known and not streams.contains(s.stream) {
+				streams.append(s.stream)
+			}
+		}
+		len(streams)
+	}
+
+	/// Adds `headers` to `out` as the block of fields of the stream `id`.
+	pub fn encode(mut self, id: i64, headers: []Header, out: mut [..]u8) {
+		// A block may name entries that are not known to be there only while
+		// the other side lets one more stream wait.
+		let mut brave := false
+		if self.table.most > 0 {
+			let mut waits := false
+			for s in self.sent {
+				waits = waits or (s.stream == id and s.needs > self.known)
+			}
+			brave = waits or self.blocked() < self.their_blocked
+		}
+		let base := self.table.count()
+		let mut mine := Sent{stream: id, entries: [], needs: 0}
+		let mut body: [..]u8
+		for h in headers {
+			self.encode_one(h, brave, base, mine, body)
+		}
+		// The head (§4.5.1): what it needs, and `base` as told from that.
+		if mine.needs == 0 {
+			hpack.put_int(out, 0, 8, 0)
+			hpack.put_int(out, 0, 7, 0)
+		} else {
+			hpack.put_int(out, 0, 8, mine.needs % (2 * (self.their_most / OVERHEAD)) + 1)
+			if base >= mine.needs {
+				hpack.put_int(out, 0, 7, base - mine.needs)
+			} else {
+				hpack.put_int(out, 0x80, 7, mine.needs - base - 1)
+			}
+			self.sent.append(mine)
+		}
+		out.append_all(body)
+	}
+
+	fn encode_one(mut self, h: Header, brave: bool, base: i64, mine: mut Sent, body: mut [..]u8) {
+		let secret := h.sensitive or hpack.is_secret(h.name)
+		let mut name_at := -1
+		for i in 0..99 {
+			if NAMES[i] == h.name {
+				if name_at < 0 {
+					name_at = i
+				}
+				if not secret and VALUES[i] == h.value {
+					hpack.put_int(body, 0xc0, 6, i)
+					return
+				}
+			}
+		}
+		let mut whole := -1
+		let mut named := -1
+		// (The newest first: the oldest are to go.)
+		let mut n := self.table.count() - 1
+		while n >= self.table.dropped and not secret {
+			let e := self.table.get(n) else break
+			if e.header.name == h.name {
+				if named < 0 and (brave or n < self.known) {
+					named = n
+				}
+				if e.header.value == h.value {
+					whole = n
+					break
+				}
+			}
+			n -= 1
+		}
+		let size := len(h.name) + len(h.value) + OVERHEAD
+		if whole < 0 and not secret and not hpack.changes_often(h.name) and size <= self.table.most / 2 and self.can_add(size) {
+			// Into the table: the name by number where there is one.
+			if name_at >= 0 {
+				hpack.put_int(self.out, 0xc0, 6, name_at)
+			} else if named >= self.table.dropped and named >= 0 {
+				hpack.put_int(self.out, 0x80, 6, self.table.count() - 1 - named)
+			} else {
+				hpack.put_text(self.out, h.name, first: 0x40, bits: 5)
+			}
+			hpack.put_text(self.out, h.value)
+			whole = self.table.count()
+			self.table.add(Entry{header: h.clone(), size: size, name_size: len(h.name)})
+		}
+		if whole >= 0 and (brave or whole < self.known) {
+			self.uses(mine, whole)
+			if whole < base {
+				hpack.put_int(body, 0x80, 6, base - 1 - whole)
+			} else {
+				hpack.put_int(body, 0x10, 4, whole - base)
+			}
+			return
+		}
+		// Written out. (`N`, never to be kept: a secret.)
+		if name_at >= 0 {
+			hpack.put_int(body, 0x50 | (if secret { 0x20 } else { 0 }), 4, name_at)
+		} else if named >= self.table.dropped and named >= 0 and named < base {
+			self.uses(mine, named)
+			hpack.put_int(body, 0x40, 4, base - 1 - named)
+		} else {
+			hpack.put_text(body, h.name, first: 0x20 | (if secret { 0x10 } else { 0 }), bits: 3)
+		}
+		hpack.put_text(body, h.value)
+	}
+
+	fn uses(mut self, mine: mut Sent, n: i64) {
+		if n + 1 > mine.needs {
+			mine.needs = n + 1
+		}
+		mine.entries.append(n)
+		self.count_use(n, 1)
+	}
+
+	fn count_use(mut self, n: i64, by: i64) {
+		let mut e := self.table.get(n) else return
+		e.used += by
+		self.table.entries.set(n - self.table.dropped, e)
+	}
+
+	// Whether an entry of `size` bytes fits when the oldest go, none of which
+	// may be named by a block on its way, the one being made among them, or be
+	// unknown to the other side (§2.1.1).
+	fn can_add(self, size: i64) -> bool {
+		let mut free := self.table.most - self.table.size
+		let mut n := self.table.dropped
+		while free < size {
+			let e := self.table.get(n) else return false
+			if e.used > 0 or n >= self.known {
+				return false
+			}
+			free += e.size
+			n += 1
+		}
+		true
+	}
+
+	/// What came on the other side's decoder stream. Any error ends the
+	/// connection.
+	pub fn feed(mut self, data: []u8) -> H3Error! {
+		self.input.append_all(data)
+		let mut r := Input{}
+		let mut done := 0
+		while done < len(self.input) {
+			let first := self.input[done] as i64
+			let n := r.int(self.input, if first & 0x80 != 0 { 7 } else { 6 })
+			if r.bad {
+				return H3Error.Connection(errors.QPACK_DECODER_STREAM_ERROR, "a number too large")
+			}
+			if r.short {
+				break
+			}
+			done = r.at
+			if first & 0x80 != 0 {
+				try self.acknowledged(n)
+			} else if first & 0x40 != 0 {
+				self.forget(n)
+			} else {
+				if n == 0 or n > self.table.count() - self.known {
+					return H3Error.Connection(errors.QPACK_DECODER_STREAM_ERROR, "{n} entries more than were sent")
+				}
+				self.known += n
+			}
+		}
+		self.input = self.input[done..].clone()
+	}
+
+	// The oldest block of the stream `id` that named entries was read.
+	fn acknowledged(mut self, id: i64) -> H3Error! {
+		for i in 0..len(self.sent) {
+			if self.sent[i].stream == id {
+				let s := self.sent[i].clone()
+				self.sent.remove(i)
+				if s.needs > self.known {
+					self.known = s.needs
+				}
+				for n in s.entries {
+					self.count_use(n, -1)
+				}
+				return
+			}
+		}
+		H3Error.Connection(errors.QPACK_DECODER_STREAM_ERROR, "a block of stream {id} that was not sent")
+	}
+
+	// The stream `id` was given up: its blocks will not be read.
+	fn forget(mut self, id: i64) {
+		let mut left: [..]Sent
+		for s in mem.take(self.sent) {
+			if s.stream == id {
+				for n in s.entries {
+					self.count_use(n, -1)
+				}
+			} else {
+				left.append(s)
+			}
+		}
+		self.sent = left
+	}
+}
+
+// --- Reading ------------------------------------------------------------------------------
+
+/// Reads the blocks of fields the other side of a connection writes.
+pub struct Decoder {
+	table: Table
+	// This side's settings.
+	limit: i64
+	max_blocked: i64
+	max_list: i64
+	// Streams whose block waits for entries, and how many there must be.
+	waiting: [..](i64, i64) = []
+	// How many entries the other side knows we have.
+	told: i64 = 0
+	out: [..]u8 = []
+	input: [..]u8 = []
+
+	/// A decoder that keeps a table of `limit` bytes at most and lets `blocked`
+	/// streams wait, as this side's settings say; `max_list` as of
+	/// `hpack.Decoder`.
+	pub fn new(limit: i64 = hpack.DEFAULT_TABLE, blocked: i64 = 100, max_list: i64 = 65536) -> Decoder {
+		Decoder{table: new_table(), limit: limit, max_blocked: blocked, max_list: max_list}
+	}
+
+	/// What is to go on this side's decoder stream.
+	pub fn take_instructions(mut self) -> [..]u8 {
+		// What no block has told of (§4.4.3).
+		if self.table.count() > self.told {
+			hpack.put_int(self.out, 0, 6, self.table.count() - self.told)
+			self.told = self.table.count()
+		}
+		mem.take(self.out)
+	}
+
+	/// What came on the other side's encoder stream. Afterwards blocks that
+	/// waited may be read. Any error ends the connection.
+	pub fn feed(mut self, data: []u8) -> H3Error! {
+		self.input.append_all(data)
+		let mut done := 0
+		while done < len(self.input) {
+			let mut r := Input{at: done}
+			try self.instruction(r)
+			if r.bad {
+				return broken_stream("an instruction that is none")
+			}
+			if r.short {
+				break
+			}
+			done = r.at
+		}
+		self.input = self.input[done..].clone()
+		// (No entry is larger than the table, and so no instruction much.)
+		if len(self.input) > self.limit + 64 {
+			return broken_stream("an entry larger than the table")
+		}
+	}
+
+	// One instruction (§4.3); nothing is changed when it is not whole.
+	fn instruction(mut self, r: mut Input) -> H3Error! {
+		let b := self.input[r.at] as i64
+		if b & 0xe0 == 0x20 {
+			let most := r.int(self.input, 5)
+			if r.short or r.bad {
+				return
+			}
+			if most > self.limit {
+				return broken_stream("a table of {most} bytes, above the {self.limit} allowed")
+			}
+			self.table.most = most
+			self.table.make_room(0)
+			return
+		}
+		let mut name := ""
+		let mut name_size := 0
+		if b & 0xc0 == 0x40 {
+			let text, size := r.text(self.input, 5)
+			name = text
+			name_size = size
+		} else {
+			let known := b & 0xc0 == 0xc0
+			let i := r.int(self.input, if b & 0x80 != 0 { 6 } else { 5 })
+			if r.short or r.bad {
+				return
+			}
+			if known {
+				if i >= 99 {
+					return broken_stream("entry {i} of the known table")
+				}
+				name = NAMES[i]
+				name_size = len(name)
+			} else {
+				let e := self.table.get(self.table.count() - 1 - i) else return broken_stream("an entry that is not there")
+				if b & 0x80 == 0 {
+					// The same entry again, so that it is among the newest.
+					return self.insert(e)
+				}
+				name = e.header.name
+				name_size = e.name_size
+			}
+		}
+		let value, value_size := r.text(self.input, 7)
+		if r.short or r.bad {
+			return
+		}
+		self.insert(Entry{header: Header{name: name, value: value}, size: name_size + value_size + OVERHEAD, name_size: name_size})
+	}
+
+	fn insert(mut self, e: Entry) -> H3Error! {
+		if e.size > self.table.most {
+			return broken_stream("an entry larger than the table")
+		}
+		self.table.add(e.clone())
+	}
+
+	/// The fields of the whole block of the stream `id`; none when it needs
+	/// entries that have not come: again after the next `feed`. Any error ends
+	/// the connection.
+	pub fn decode(mut self, id: i64, block: []u8) -> H3Error!?Block {
+		let mut r := Input{}
+		let coded := r.int(block, 8)
+		let below := r.at < len(block) and block[r.at] & 0x80 != 0
+		let delta := r.int(block, 7)
+		if r.short or r.bad {
+			return broken("it ends inside its head")
+		}
+		let needs := try self.needs_of(coded)
+		if needs > self.table.count() {
+			self.stops_waiting(id)
+			// (Those whose entries have come and that were not read again yet
+			// do not wait: the other side may count on that.)
+			let mut others := 0
+			for w in self.waiting {
+				if w.1 > self.table.count() {
+					others += 1
+				}
+			}
+			if others >= self.max_blocked {
+				return broken("more streams wait than may")
+			}
+			self.waiting.append((id, needs))
+			return none
+		}
+		self.stops_waiting(id)
+		let base := if below { needs - delta - 1 } else { needs + delta }
+		if base < 0 {
+			return broken("a base below nothing")
+		}
+		let mut out := Block{}
+		let mut total := 0
+		while r.at < len(block) {
+			let e := try self.field(block, r, base, needs)
+			total += e.size
+			// (A few bytes can name one large entry thousands of times. The
+			// table does not change here, so the rest need not be read.)
+			if total > self.max_list {
+				out.too_large = true
+				break
+			}
+			out.headers.append(e.header)
+		}
+		if needs > 0 {
+			hpack.put_int(self.out, 0x80, 7, id)
+			if needs > self.told {
+				self.told = needs
+			}
+		}
+		out
+	}
+
+	/// The stream `id` was given up, whatever of it was read: no block of it
+	/// will be.
+	pub fn cancel(mut self, id: i64) {
+		self.stops_waiting(id)
+		// (Without a table the other side has nothing to forget, §2.2.2.2.)
+		if self.limit > 0 {
+			hpack.put_int(self.out, 0x40, 6, id)
+		}
+	}
+
+	fn stops_waiting(mut self, id: i64) {
+		for i in 0..len(self.waiting) {
+			if self.waiting[i].0 == id {
+				self.waiting.remove(i)
+				return
+			}
+		}
+	}
+
+	// How many entries there must be, of which the block says only the rest
+	// (§4.5.1.1).
+	fn needs_of(self, coded: i64) -> H3Error!i64 {
+		if coded == 0 {
+			return 0
+		}
+		let entries := self.limit / OVERHEAD
+		let full := 2 * entries
+		if coded > full {
+			return broken("it needs entries that cannot be")
+		}
+		let most := self.table.count() + entries
+		let mut n := most / full * full + coded - 1
+		if n > most {
+			if n <= full {
+				return broken("it needs entries that cannot be")
+			}
+			n -= full
+		}
+		if n == 0 {
+			return broken("it needs entries that cannot be")
+		}
+		n
+	}
+
+	// One field (§4.5.2 to §4.5.6).
+	fn field(self, block: []u8, r: mut Input, base: i64, needs: i64) -> H3Error!Entry {
+		let b := block[r.at] as i64
+		let mut e := Entry{header: Header{name: "", value: ""}, size: 0, name_size: 0}
+		let mut whole := false
+		if b & 0x80 != 0 {
+			let i := r.int(block, 6)
+			whole = true
+			if not r.short and not r.bad {
+				e = try (if b & 0x40 != 0 { known(i) } else { self.entry(base - 1 - i, needs) })
+			}
+		} else if b & 0xf0 == 0x10 {
+			let i := r.int(block, 4)
+			whole = true
+			if not r.short and not r.bad {
+				e = try self.entry(base + i, needs)
+			}
+		} else if b & 0xc0 == 0x40 {
+			let i := r.int(block, 4)
+			if not r.short and not r.bad {
+				e = try (if b & 0x10 != 0 { known(i) } else { self.entry(base - 1 - i, needs) })
+			}
+			e.header.sensitive = b & 0x20 != 0
+		} else if b & 0xf0 == 0 {
+			let i := r.int(block, 3)
+			if not r.short and not r.bad {
+				e = try self.entry(base + i, needs)
+			}
+			e.header.sensitive = b & 0x08 != 0
+		} else {
+			let name, size := r.text(block, 3)
+			e.header.name = name
+			e.name_size = size
+			e.header.sensitive = b & 0x10 != 0
+		}
+		if not whole and not r.short and not r.bad {
+			let value, size := r.text(block, 7)
+			e.header.value = value
+			e.size = e.name_size + size + OVERHEAD
+		}
+		if r.short or r.bad {
+			return broken("it ends inside a field")
+		}
+		e
+	}
+
+	fn entry(self, n: i64, needs: i64) -> H3Error!Entry {
+		// (Above what the head said it needs: it could not have waited.)
+		if n >= needs or n < 0 {
+			return broken("an entry above what it needs")
+		}
+		self.table.get(n) else return broken("an entry that is gone")
+	}
+}
+
+fn known(i: i64) -> H3Error!Entry {
+	if i >= 99 {
+		return broken("entry {i} of the known table")
+	}
+	Entry{header: Header{name: NAMES[i], value: VALUES[i]}, size: len(NAMES[i]) + len(VALUES[i]) + OVERHEAD, name_size: len(NAMES[i])}
+}
+
+fn broken(why: str) -> H3Error {
+	H3Error.Connection(errors.QPACK_DECOMPRESSION_FAILED, "a block of fields: {why}")
+}
+
+fn broken_stream(why: str) -> H3Error {
+	H3Error.Connection(errors.QPACK_ENCODER_STREAM_ERROR, "the encoder stream: {why}")
+}

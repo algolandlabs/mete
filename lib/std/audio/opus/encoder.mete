@@ -1,0 +1,407 @@
+// The Opus encoder (RFC 6716): from a sound to packets.
+//
+// Opus has two coders: SILK, for speech at low rates, and CELT, for all
+// else. Here is CELT, at the full band and in frames of 20 ms. A frame:
+//
+//   1. The high frequencies raised (`EMPHASIS`), a steady pitch taken out
+//      (pitch.mete).
+//   2. The spectrum (mdct.mete): one long block, or eight short ones if
+//      there is an attack (analysis.mete).
+//   3. The loudness of 21 bands (energy.mete), the choices of how the rest
+//      is written, the size of the packet.
+//   4. What each band gets of the packet (alloc.mete), and with that its
+//      shape (shapes.mete).
+//
+// The rate is variable: a frame gets what the bit rate asks for, more if it
+// has an attack or bands that stand out, less if the channels are alike or
+// there is little in it. Long sounds come close to the bit rate; single
+// frames may take twice as much.
+
+const snd := @import("../sound.mete")
+const alloc := @import("alloc.mete")
+const analysis := @import("analysis.mete")
+const energy := @import("energy.mete")
+const mdct := @import("mdct.mete")
+const pitch := @import("pitch.mete")
+const pulses := @import("pulses.mete")
+const range := @import("range.mete")
+const shapes := @import("shapes.mete")
+const math := @import("std/math")
+const tables := @import("tables.mete")
+
+const BANDS := tables.BANDS
+const LINES := tables.LINES
+const SHORT := tables.SHORT
+const BLOCKS := tables.BLOCKS
+const OVERLAP := tables.OVERLAP
+
+/// The rate all Opus sound has.
+pub const RATE := 48000
+/// The samples a decoder gives before the sound: a frame ends only with
+/// the start of the next.
+pub const DELAY := OVERLAP
+/// The largest packet, without its first byte.
+const LARGEST := 1275
+/// How much of the sample before is taken from each.
+const EMPHASIS := 0.8500061035
+
+// The bit rates, in kbit/s, from which on 1, 2, 3 … bands have a shape for
+// each channel.
+const TOGETHER: [21]i64 = [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134]
+
+/// Encodes one sound, frame after frame.
+pub struct Encoder {
+	channels: i64
+	bitrate: i64
+	// The bits of a frame at that rate, in eighths.
+	rate: i64
+	// From this band on both channels share a shape.
+	together: i64
+	long: mdct.Plan
+	short: mdct.Plan
+	window: [..]f64
+	shapes: shapes.Shapes
+	energy: energy.Energy
+	// Of each channel: the last sample; the samples before the frame, with
+	// the pitch; the end of the last frame, without it.
+	sample: [..]f64 = []
+	past: [..][..]f64 = []
+	tail: [..][..]f64 = []
+	filter: pitch.Filter = pitch.Filter{}
+	spreading: analysis.Spreading
+	// The bands that had shapes in the last frame (0: none yet).
+	coded: i64 = 0
+	// The attacks in a row up to it.
+	attacks: i64 = 0
+	// The bits a line saved by the channels being alike.
+	alike: f64 = 0.0
+	// How loud the sound is over some time.
+	mean: f64 = 0.0
+	/// The range coder's last state: the same in a decoder that read the
+	/// packet as it was meant. For tests.
+	pub state: i64 = 0
+
+	/// An encoder for one or two channels.
+	pub fn new(channels: i64, bitrate: i64) -> Encoder {
+		let mut together := 0
+		while together < BANDS and bitrate / 1000 >= TOGETHER[together] {
+			together += 1
+		}
+		let mut e := Encoder{channels: channels, bitrate: bitrate, rate: (bitrate * LINES * 8 + RATE / 2) / RATE, together: together, long: mdct.Plan.new(LINES), short: mdct.Plan.new(SHORT), window: mdct.window(), shapes: shapes.Shapes.new(), energy: energy.Energy.new(channels), spreading: analysis.Spreading.new()}
+		for _ in 0..channels {
+			e.sample.append(0.0)
+			e.past.append(filled(pitch.BEFORE))
+			e.tail.append(filled(OVERLAP))
+		}
+		e
+	}
+
+	/// A packet of the next frame: 960 samples of each channel, full scale
+	/// 1.0.
+	pub fn packet(mut self, x: [][..]f64) -> [..]u8 {
+		// The kind of all packets here: CELT, full band, 20 ms, one frame.
+		let mut out: [..]u8 = [if self.channels == 2 { 0xfc } else { 0xf8 }]
+		out.append_all(self.frame(x))
+		out
+	}
+
+	fn frame(mut self, x: [][..]f64) -> [..]u8 {
+		@fuse(false)
+		let ch := self.channels
+		let mut silent := true
+		let mut now: [..][..]f64
+		for c in 0..ch {
+			let mut all := self.past[c].clone()
+			for v in x[c] {
+				let s := 32768.0 * v
+				all.append(s - EMPHASIS * self.sample[c])
+				self.sample[c] = s
+			}
+			// The end of the last frame sounds in this one too.
+			for v in all[pitch.BEFORE - OVERLAP - 1..] {
+				if v != 0.0 {
+					silent = false
+				}
+			}
+			now.append(all)
+		}
+
+		// The pitch, and the samples without it, after those of the last
+		// frame that this one's blocks reach back to.
+		let mut filter := if silent { pitch.Filter{} } else { pitch.choose(now, self.filter) }
+		if not silent {
+			filter.shape = self.spreading.shape
+		}
+		let mut y: [..][..]f64
+		for c in 0..ch {
+			let mut z := self.tail[c].clone()
+			z.append_all(pitch.comb(now[c], self.filter, filter, self.window))
+			self.tail[c].clear()
+			self.tail[c].append_all(z[LINES..])
+			self.past[c].clear()
+			self.past[c].append_all(now[c][LINES..])
+			y.append(z)
+		}
+		self.filter = filter
+		if silent {
+			return self.silence()
+		}
+
+		let mut ec := range.Encoder.new(LARGEST)
+		ec.flag(false, 15)
+		self.say_filter(ec)
+
+		// The blocks. Eight short ones if there is an attack in the samples,
+		// or in the energies.
+		let mut attack := analysis.attacks(y)
+		let mut lines := self.spectrum(y, attack.sudden)
+		let mut loud := loudness(lines, ch)
+		let mut e := levels(loud)
+		// What stands out is judged by a long block. A short one's lines
+		// are √8 smaller.
+		let mut of_long := e.clone()
+		if attack.sudden {
+			of_long = levels(loudness(self.spectrum(y, false), ch))
+		} else if analysis.risen(e, self.energy.known, ch) {
+			attack.sudden = true
+			attack.sharp = 0.2
+			lines = self.spectrum(y, true)
+			loud = loudness(lines, ch)
+			e = levels(loud)
+		}
+		if attack.sudden {
+			for i in 0..len(of_long) {
+				of_long[i] = of_long[i] + 1.5
+			}
+		}
+		let short := attack.sudden
+		ec.flag(short, 3)
+		for c in 0..ch {
+			for b in 0..BANDS {
+				let l := loud[c * BANDS + b]
+				for i in tables.START[b] * BLOCKS..tables.START[b + 1] * BLOCKS {
+					lines[c * LINES + i] = lines[c * LINES + i] / l
+				}
+			}
+		}
+
+		let bytes := self.rate / 64
+		let louder := self.louder(e, short)
+		let boosts := analysis.boosts(e, of_long, ch, bytes >= 45)
+		// A steady energy rather stays a little off than to and fro.
+		for i in 0..len(e) {
+			if math.abs(e[i] - self.energy.known[i]) < 2.0 {
+				e[i] = e[i] - 0.25 * self.energy.off[i]
+			}
+		}
+		self.energy.coarse(ec, e)
+		let by := attack.channel * LINES
+		let steps := analysis.resolutions(ec, lines[by..by + LINES], short, attack.sharp, boosts.weight, math.max(80, 20480 / bytes + 2))
+		if short {
+			self.spreading.now = pulses.NORMAL
+		} else {
+			self.spreading.follow(lines, ch, boosts.heard, filter.gain > 0.0)
+		}
+		ec.choice(self.spreading.now, tables.SPREAD_CHANCE, 5)
+
+		let mut wish := alloc.Wish{channels: ch, total: 0, together: self.together, before: self.coded}
+		wish.boost = say_boosts(ec, boosts.steps, ch)
+		if ch == 2 {
+			wish.apart = analysis.apart(lines)
+		}
+		wish.tilt = analysis.tilt(lines, e, ch, self.together, attack.sharp, self.bitrate, self.alike)
+		ec.choice(wish.tilt, tables.TILT_CHANCE, 7)
+
+		// Now the packet's size is known. From here on a decoder must count
+		// the same bits.
+		let mut given := 0
+		for v in wish.boost {
+			given += v
+		}
+		let used := ec.used_eighths()
+		let want := used + self.wanted(boosts, attack.sharp, louder)
+		// At least what is spoken for: then nothing before this was cut short.
+		let least := (used + given + 63) / 64 + 2
+		ec.size = math.min(LARGEST, math.max(least, (want + 32) / 64))
+
+		wish.total = ec.size * 64 - ec.used_eighths() - 1
+		// A flag for noise in short blocks that got no pulses.
+		let fill := if short and wish.total >= 40 { 8 } else { 0 }
+		wish.total -= fill
+		let shares := alloc.share(ec, wish)
+		self.coded = if self.coded == 0 { shares.coded } else { math.clamp(shares.coded, self.coded - 1, self.coded + 1) }
+		self.energy.fine(ec, shares.fine)
+		let f := shapes.Frame{channels: ch, short: short, spread: self.spreading.now, steps: steps, total: ec.size * 64 - fill, loud: loud}
+		self.shapes.code(ec, lines, f, shares)
+		if fill > 0 {
+			// Not in a row of attacks: there it is heard as noise.
+			ec.plain(if self.attacks < 2 { 1 } else { 0 }, 1)
+		}
+		self.attacks = if short { self.attacks + 1 } else { 0 }
+		self.energy.last(ec, shares.fine, shares.first)
+		self.state = ec.state()
+		ec.finish()
+	}
+
+	// A frame of nothing: one flag.
+	fn silence(mut self) -> [..]u8 {
+		let mut ec := range.Encoder.new(2)
+		ec.flag(true, 15)
+		self.energy.silence()
+		self.attacks = 0
+		self.state = ec.state()
+		ec.finish()
+	}
+
+	// Writes the pitch filter.
+	fn say_filter(self, ec: mut range.Encoder) {
+		let f := self.filter
+		ec.flag(f.gain > 0.0, 1)
+		if f.gain > 0.0 {
+			// The octave, then the place in it.
+			let octave := range.width(f.period + 1) - 5
+			ec.below(octave, 6)
+			ec.plain(f.period + 1 - (16 << octave), 4 + octave)
+			ec.plain(pitch.step_of(f.gain), 3)
+			ec.choice(f.shape, tables.THREE_CHANCE, 2)
+		}
+	}
+
+	// Each channel's lines; those of short blocks interleaved.
+	fn spectrum(self, y: [][..]f64, short: bool) -> [..]f64 {
+		let mut out := filled(self.channels * LINES)
+		for c in 0..self.channels {
+			let blocks := if short { BLOCKS } else { 1 }
+			for b in 0..blocks {
+				let l := if short { self.short.lines(y[c], b * SHORT) } else { self.long.lines(y[c], 0) }
+				for i, v in l {
+					out[c * LINES + i * blocks + b] = v
+				}
+			}
+		}
+		out
+	}
+
+	// How much louder a frame is than those before.
+	fn louder(mut self, e: []f64, short: bool) -> f64 {
+		@fuse(false)
+		let less := if short { 1.5 } else { 0.0 }
+		let mut line := -10.0
+		let mut sum := 0.0
+		for b in 0..BANDS {
+			line = math.max(line - 1.0, e[b] - less)
+			if self.channels == 2 {
+				line = math.max(line, e[BANDS + b] - less)
+			}
+			sum += line
+		}
+		let d := math.clamp(sum / BANDS as f64 - self.mean, -1.5, 3.0)
+		self.mean += 0.02 * d
+		d
+	}
+
+	// The bits this frame should take after its choices, in eighths.
+	fn wanted(self, boosts: analysis.Boosts, sharp: f64, louder: f64) -> i64 {
+		@fuse(false)
+		let ch := self.channels
+		// Less what the choices take in a usual frame.
+		let base := (self.rate - (40 * ch + 20) * 8) as f64
+		let mut t := base
+		if ch == 2 {
+			// The channels alike: what that saves of the lines of both.
+			let coded := if self.coded == 0 { BANDS } else { self.coded }
+			let both := math.min(self.together, coded)
+			let free := (tables.START[both] * BLOCKS - both) as f64
+			let all := ((tables.START[coded] + tables.START[both]) * BLOCKS) as f64
+			t -= math.min(0.8 * free / all * t, (math.min(self.alike, 1.0) - 0.1) * free * 8.0)
+		}
+		// Boosts and attacks take more; a frame with neither gives for them.
+		t += (boosts.total - 152) as f64
+		t += (sharp - 0.044) * t
+		// No more than the sound is above the rounding noise.
+		let deep := (ch * tables.START[BANDS - 2] * BLOCKS * 8) as f64 * boosts.depth
+		t = math.min(t, math.max(deep, 0.25 * t))
+		if sharp < 0.2 {
+			// At low rates loud moments get more than quiet ones.
+			t += t * louder * 0.0000031 * math.clamp(96000 - self.bitrate, 0, 32000) as f64
+		}
+		math.min(t, 2.0 * base) as i64
+	}
+}
+
+// Writes the boosts and gives them in eighths of a bit. After the first
+// boost others are thought likelier.
+fn say_boosts(ec: mut range.Encoder, steps: [21]i64, channels: i64) -> [21]i64 {
+	let mut out: [21]i64 = [0; 21]
+	let mut chance := 6
+	for b in 0..BANDS {
+		let mut n := 0
+		while out[b] < alloc.most(b, channels) {
+			let more := n < steps[b]
+			ec.flag(more, if n == 0 { chance } else { 1 })
+			if not more {
+				break
+			}
+			out[b] += analysis.quantum(b, channels)
+			n += 1
+		}
+		if n > 0 {
+			chance = math.max(2, chance - 1)
+		}
+	}
+	out
+}
+
+// The amplitude of every band.
+fn loudness(lines: []f64, channels: i64) -> [..]f64 {
+	@fuse(false)
+	let mut out: [..]f64
+	for c in 0..channels {
+		for b in 0..BANDS {
+			let mut e := 0.000000000000000000000000001
+			for i in tables.START[b] * BLOCKS..tables.START[b + 1] * BLOCKS {
+				let v := lines[c * LINES + i]
+				e += v * v
+			}
+			out.append(math.sqrt(e))
+		}
+	}
+	out
+}
+
+// Amplitudes as energies.
+fn levels(loud: []f64) -> [..]f64 {
+	@fuse(false)
+	let mut out: [..]f64
+	for i, l in loud {
+		out.append(math.log2(l) - tables.MEAN[i % BANDS])
+	}
+	out
+}
+
+fn filled(n: i64) -> [..]f64 {
+	let mut out: [..]f64
+	out.resize(n, 0.0)
+	out
+}
+
+/// The packets of a sound at 48 kHz: enough that all of it comes out.
+pub fn packets(s: snd.Sound, bitrate: i64) -> [..][..]u8 {
+	@fuse(false)
+	let mut e := Encoder.new(s.channels, bitrate)
+	let n := math.max(1, (s.frames() + DELAY + LINES - 1) / LINES)
+	let mut out: [..][..]u8
+	out.reserve(n)
+	for f in 0..n {
+		let mut x: [..][..]f64
+		for c in 0..s.channels {
+			let mut v := filled(LINES)
+			for i in 0..math.min(LINES, s.frames() - f * LINES) {
+				v[i] = s.at(f * LINES + i, c) as f64 / (snd.FULL + 1) as f64
+			}
+			x.append(v)
+		}
+		out.append(e.packet(x))
+	}
+	out
+}

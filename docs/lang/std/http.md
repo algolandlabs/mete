@@ -81,7 +81,7 @@ unpacked.
 | `timeout` | how long the server may be silent: 30 seconds |
 | `max_body` | the largest answer taken: 64 MiB |
 | `max_redirects`, `follow_redirects` | 10, on |
-| `versions` | HTTP/2 or HTTP/1.1: [below](#std-http.versions) |
+| `versions` | HTTP/3, HTTP/2 or HTTP/1.1: [below](#std-http.versions) |
 
 `client.send(method, url, headers, body)` is the general form, and
 `client.post_form`, `client.post_multipart` send forms. A body too large
@@ -138,10 +138,11 @@ stay. A header
 gives its connection back when `next()` has given `none`; one left in the
 middle closes it.
 
-### HTTP/1.1 and HTTP/2 {#std-http.versions also=http.Versions}
+### HTTP/1.1, HTTP/2, HTTP/3 {#std-http.versions also=http.Versions}
 
-Client and server speak both, and there is nothing to do for it: over
-`https://` HTTP/2 is taken when both sides have it. `reply.version` and
+Client and server speak the first two, and there is nothing to do for it: over
+`https://` HTTP/2 is taken when both sides have it. HTTP/3 has [a part of its
+own](#std-http.http3). `reply.version` and
 `req.major` say which it was. Everything else is the same: the methods, the errors, `client.open`.
 
 Over HTTP/2 the requests of all tasks to one server share one connection,
@@ -150,9 +151,11 @@ at once another is opened, up to `max_idle_per_host`, then they wait.
 
 | `client.versions` | `https://` | `http://` |
 |---|---|---|
-| `http.Versions.Best`, the default | HTTP/2, or HTTP/1.1 when the server has no other | HTTP/1.1 |
+| `http.Versions.Best`, the default | HTTP/2, or HTTP/1.1 when the server has no other; HTTP/3 with a server that says it has it | HTTP/1.1 |
+| `http.Versions.Tcp` | as `Best`, never HTTP/3 | HTTP/1.1 |
 | `http.Versions.Http1` | HTTP/1.1 | HTTP/1.1 |
 | `http.Versions.Http2` | HTTP/2, else `Tls` | HTTP/2 from the first byte, for a server known to speak it |
+| `http.Versions.Http3` | HTTP/3 at once, for a server known to speak it; needs a client that keeps connections | `Unsupported` |
 
 ```mete
 const http := @import("std").http
@@ -386,11 +389,18 @@ fn main() -> ! {
 | `limits.max_body` | 1 MiB; more is answered 413 |
 | `limits.max_head`, `limits.max_headers` | 16 KiB, 100; more is 431 |
 | `max_connections` | 10 000; more get 503 (over TLS: closed without a word) |
-| `max_streams` | 100: requests at once on one HTTP/2 connection; 0: no HTTP/2 |
+| `http3` | off: HTTP/3 too, at the same port of UDP ([HTTP/3](#std-http.http3)) |
+| `max_streams` | 100: requests at once on one HTTP/2 or HTTP/3 connection; 0: neither |
 | `tls`, `handshake_timeout` | none: plain HTTP; 10 s for the handshake ([HTTPS](#std-http.https)) |
-| `head_timeout`, `stall_timeout`, `idle_timeout` | 10 s for the head of a request, 30 s of silence in a body, 60 s between requests (over HTTP/2: with none open) |
+| `head_timeout`, `stall_timeout`, `idle_timeout` | 10 s for the head of a request, 30 s of silence in a body, 60 s between requests (over HTTP/2 and HTTP/3: with none open) |
 | `stop_timeout` | 30 s: how long `run` waits, after `stop`, for the requests that have begun; an idle connection or a WebSocket is not waited for |
 | `trusted_proxies` | none: the proxies whose word on the client's address is taken |
+
+Choosing the limits: of one HTTP/2 connection the server may hold
+`max_streams` answers that nobody takes and 8 bodies of `max_body`. With the
+defaults that is 8 MiB of bodies, and 100 MB of answers when each has 1 MB;
+lower `max_streams`, or give large answers as files or streams. What the
+server withstands by itself: [attacks](#security.http2).
 
 A server behind a proxy lists it in `trusted_proxies`. Build with
 `--release`; the `server` profile ([profiles](#profiles)) suits many
@@ -442,10 +452,70 @@ fn main() -> ! {
 - The handshake runs in the connection's own task: a client that stops in the
   middle holds up nobody, and is dropped after `handshake_timeout`.
 - `server.stop()` ends connections that wait for a request with TLS's goodbye;
-  over HTTP/2 it says that no more are taken, and answers those that have begun.
+  over HTTP/2 and HTTP/3 it says that no more are taken, and answers those that have begun.
 - HTTP/2 comes with it ([versions](#std-http.versions)).
 - Behind a proxy `req.scheme` is what `X-Forwarded-Proto` says, if the proxy is
   in `trusted_proxies`; without that header, what this connection is.
+
+## HTTP/3 {#std-http.http3 also=http.ServerOptions.http3,http.h3}
+
+HTTP/3 is HTTP over [QUIC](#std-quic): UDP in place of TCP. A lost packet
+holds up only the request it belongs to, a connection is there after one
+round trip, and it goes on when a phone moves from Wi-Fi to the mobile
+network. On a good line it is no faster than HTTP/2, and costs the server
+more work for each byte. Turn it on when your users have bad networks.
+
+```mete
+const std := @import("std")
+const http := std.http
+const tls := std.tls
+
+fn main() -> ! {
+	let mut app := http.App.new()
+	app.get("/", fn(req: http.Request) -> http.Response {
+		http.Response.text("HTTP/{req.major}")
+	})
+	let me := try tls.Identity.self_signed(["localhost"])
+	let options := http.ServerOptions{
+		tls: tls.ServerConfig{identities: tls.Identities.new([me.clone()])},
+		http3: true,
+	}
+	let server := try http.Server.listen("127.0.0.1:0", app, options)
+	let port := server.port()
+	std.task.spawn(fn() { server.run() })
+
+	let mut client := http.Client.new()
+	client.roots = me.pool()                    // only for a certificate of our own
+	client.versions = http.Versions.Http3       // at once, without asking over TCP first
+	let reply := try client.get("https://localhost:{port}/")
+	print(reply.version)                        // HTTP/3
+	print(try reply.text())                     // HTTP/3
+}
+```
+
+**A server** needs `tls`, and the port open for UDP as for TCP, in the
+firewall and in the container (`443/udp`). It goes on answering HTTP/1.1 and
+HTTP/2, and tells their clients of HTTP/3 with the header `Alt-Svc`. A browser
+comes by it next time, and only when it trusts the certificate: one of your own
+is not enough. The handlers, the limits and `server.stop()` are the same.
+`req.remote` is where the client was when its connection began.
+
+**A client** needs nothing. It keeps what a server has said with its
+connections; the next request goes by the old way while a connection of HTTP/3
+is made beside it, and those after go over that. So it takes a
+`http.Client.new()`: `http.get` keeps nothing from one call to the next, and
+stays with HTTP/2.
+
+| Case | What happens |
+|---|---|
+| the network lets no UDP through | requests go by HTTP/2 and wait for nothing; the server is asked again after 5 minutes, then ever more seldom |
+| UDP stops coming through later | the requests under way fail with `Timeout`; the next go by HTTP/2 |
+| HTTP/3 is not wanted | `client.versions = http.Versions.Tcp` |
+| a proxy or a load balancer in front of the server | it has to speak HTTP/3 itself, or pass UDP on; behind one that does neither leave `http3` off |
+
+`http.h3` is HTTP/3 below requests, as `http.h2` is HTTP/2: `h3.Connection`
+and `h3.Stream` have the methods of [theirs](#std-http.h2-connection) and give
+the same errors; `h3.frame` and `h3.qpack` are the bytes.
 
 ## The pieces of HTTP/2 {#std-http.h2 also=http.h2}
 
@@ -658,6 +728,6 @@ fn main() {
 | Express's `req.body`, `res.send`, `res.status(…).json(…)` | `req.json()`; the handler returns a `http.Response` |
 | `async fn` handlers | plain functions: each connection has its own task |
 | HTTP/2 in the server | on by itself over TLS ([versions](#std-http.versions)); without TLS: `http.h2`, a connection of your own |
-| HTTP/3 | not spoken |
+| HTTP/3 | spoken: a client by itself, a server with `http3: true` ([HTTP/3](#std-http.http3)); no server push, no 0-RTT |
 | templates for pages | build the text, `std.text.escape_html` for what users wrote |
 | a request from a web page (WASM) | `std.web.http` |

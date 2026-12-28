@@ -1,0 +1,1079 @@
+// One HTTP/3 connection (RFC 9114) over `std.quic`: many exchanges at once,
+// each a stream of QUIC. The same code is the client's side and the server's.
+//
+// Who does what:
+//
+//   - whoever works with a stream reads and writes it itself: QUIC keeps the
+//     streams apart, so nobody sorts what comes;
+//   - one task, the pump, looks after what belongs to all: the streams the
+//     other side opens, its settings, its table of fields (QPACK), the end;
+//   - what this side has to say for all of them (its settings, its table) goes
+//     on three streams of its own, never waiting for the other side: one that
+//     does not read those is cut off.
+//
+// A `Stream` speaks as `h2.Stream` does, its errors and its numbers those of
+// HTTP/2, so that the client and the server above do not ask which it is.
+//
+// Locks: a stream's first, then the connection's, then QUIC's.
+
+const h2 := @import("../h2/connection.mete")
+const fields := @import("../h2/fields.mete")
+const hpack := @import("../h2/hpack.mete")
+const headers := @import("../headers.mete")
+const errors := @import("error.mete")
+const frame := @import("frame.mete")
+const qpack := @import("qpack.mete")
+const Deque := @import("std/collections").Deque
+const quic := @import("std/quic")
+const task := @import("std/task")
+const time := @import("std/time")
+const tls := @import("std/tls")
+const H3Error := errors.H3Error
+const Header := hpack.Header
+const Headers := headers.Headers
+const StreamError := h2.StreamError
+
+/// The name of the protocol in TLS.
+pub const ALPN: str = "h3"
+
+// The largest frame taken on the control stream: settings, and numbers.
+const MOST_CONTROL: i64 = 16384
+// How much of a body goes with the head in one write.
+const TOGETHER: i64 = 16384
+// Streams one way: three are needed, others are passed over.
+const UNI_STREAMS: i64 = 8
+
+/// The limits of a connection. The defaults suit a client.
+pub struct Options {
+	/// How many streams the other side may have open at once (a server's).
+	pub max_streams: i64 = 100
+	/// How many bytes of a body are held for a reader that is slow, on one
+	/// stream and on all of them; and how many of what is sent, on one, until
+	/// they are there.
+	pub window: i64 = 1048576
+	pub connection_window: i64 = 16777216
+	pub held: i64 = 1048576
+	/// The largest list of header fields taken.
+	pub max_header_list: i64 = 65536
+	/// The table of fields the other side may build here, and how many streams
+	/// may wait for entries of it.
+	pub table: i64 = 4096
+	pub blocked: i64 = 16
+	/// How long the other side may keep a task waiting: a reply, more of a
+	/// body, room to send. Zero: for ever.
+	pub stall: time.Duration = time.Duration{ns: 30000000000}
+	/// Of a server: how long a client may keep the connection with no stream
+	/// open, and how long the head of a request may take. Zero: for ever.
+	pub idle: time.Duration = time.Duration{ns: 0}
+	pub head: time.Duration = time.Duration{ns: 0}
+	/// How many streams the other side may give up or spoil at a stretch; a
+	/// tenth of the number comes back every second.
+	pub max_resets: i64 = 500
+	/// The same for frames that carry nothing.
+	pub max_empty: i64 = 1000
+
+	/// Those of QUIC that go with them.
+	pub fn quic(self) -> quic.Options {
+		quic.Options{idle_ms: 30000, ping_ms: 10000, window: self.window, connection_window: self.connection_window, held: self.held, streams: if self.max_streams < 1 { 1 } else { self.max_streams }, uni_streams: UNI_STREAMS}
+	}
+}
+
+// What the tasks of a connection share.
+struct State {
+	encoder: qpack.Encoder
+	decoder: qpack.Decoder
+	// Our three streams.
+	control: ?quic.Stream = none
+	to_decoder: ?quic.Stream = none
+	to_encoder: ?quic.Stream = none
+	// Theirs that have come, by kind.
+	seen: [4]bool = [false, false, false, false]
+	greeted: bool = false
+	// Requests that have come and nobody took yet.
+	accepted: Deque[Stream]
+	// Streams that are open, and since when there are none.
+	active: i64 = 0
+	idle_since: time.Instant
+	// The next request of the client's that has not come yet.
+	next: i64 = 0
+	// This side takes no new streams; the other does not. From which on none
+	// was begun.
+	refusing: bool = false
+	going: bool = false
+	refused_from: i64 = 1 << 62
+	closed: bool = false
+	why: str = ""
+	resets: h2.Bucket
+	empty: h2.Bucket
+}
+
+/// One HTTP/3 connection: a handle, its copies are the same connection. It has
+/// a task that looks after it, so it lives until `close`, or until the other
+/// side ends it.
+pub struct Connection {
+	conn: quic.Conn
+	// Whether this is the server's side.
+	serves: bool
+	opts: Options
+	state: task.Mutex[State]
+	// Waited on: a new stream; entries of the table.
+	arrivals: task.Condvar
+	entries: task.Condvar
+
+	/// Connects to `addr`, `host:port` by UDP, whose certificate must be
+	/// `name`'s, within `limit`.
+	pub fn client(addr: str, name: str, config: tls.Config, opts: Options, limit: time.Duration) -> quic.ConnectError!Connection {
+		let mut c := config.clone()
+		c.alpn = [ALPN]
+		start(try quic.connect(addr, name, c, opts: opts.quic(), limit: limit), false, opts)
+	}
+
+	/// Begins HTTP/3 on a connection a `quic.Listener` has accepted, which
+	/// listens with `opts.quic()`.
+	pub fn server(conn: quic.Conn, opts: Options) -> Connection {
+		start(conn, true, opts)
+	}
+
+	// ---- Streams ----
+
+	/// Opens a stream with the request `list` (`fields.request`) and the first
+	/// of its body; `end` when that is all. Waits while the other side has as
+	/// many streams open as it takes. `stall` is this stream's in place of the
+	/// connection's. (The client's side.)
+	///
+	/// An error means that nothing is open. When the other side wanted no more
+	/// of the body, `reply` tells what it said.
+	pub fn open(self, list: []Header, body: []u8 = [], end: bool = false, stall: ?time.Duration = none) -> StreamError!Stream {
+		assert(not self.serves and len(list) > 0)
+		let patience := stall else self.opts.stall
+		{
+			let st := self.state.lock()
+			if st.closed or st.going or st.refusing {
+				return StreamError.Refused(if st.closed { st.why } else { "the connection takes no new streams" })
+			}
+		}
+		let inner := self.conn.open_within(patience) else |e| {
+			return match e {
+				TimedOut => StreamError.Timeout
+				_ => StreamError.Refused("the connection has ended")
+			}
+		}
+		{
+			let mut st := self.state.lock()
+			st.active += 1
+		}
+		let s := new_stream(self, inner, patience, list[0].name == ":method" and list[0].value == "HEAD")
+		match s.send(list, body: body, end: end) {
+			ok => {}
+			err(e) => {
+				// It wants no more of the body: what it says is the reply.
+				if s.inner.is_wanted() or self.is_closed() {
+					s.close()
+					return e
+				}
+			}
+		}
+		s
+	}
+
+	/// The next stream the other side opened, waiting for one; none when the
+	/// connection has ended. Its head may be on its way still. (The server's
+	/// side.)
+	pub fn accept(self) -> ?Stream {
+		let mut st := self.state.lock()
+		while true {
+			if let s := st.accepted.pop_front() {
+				return s
+			}
+			if st.closed {
+				return none
+			}
+			self.arrivals.wait(st)
+		}
+		none
+	}
+
+	/// How many streams are open.
+	pub fn active(self) -> i64 {
+		let st := self.state.lock()
+		st.active
+	}
+
+	/// How many streams `open` would open now without waiting; 0 when the
+	/// connection takes no more.
+	pub fn free(self) -> i64 {
+		if self.is_open() { self.conn.room() } else { 0 }
+	}
+
+	/// Whether it takes new streams, now or when others have ended.
+	pub fn is_open(self) -> bool {
+		let st := self.state.lock()
+		not (st.closed or st.going or st.refusing) and self.conn.ended() == none
+	}
+
+	/// How long no stream has been open; none while one is.
+	pub fn idle_for(self) -> ?time.Duration {
+		let st := self.state.lock()
+		if st.active > 0 { none } else { st.idle_since.elapsed() }
+	}
+
+	/// Whether it has ended.
+	pub fn is_closed(self) -> bool {
+		let st := self.state.lock()
+		st.closed
+	}
+
+	/// Why it ended; empty while it has not.
+	pub fn why(self) -> str {
+		let st := self.state.lock()
+		st.why
+	}
+
+	/// The other side's address.
+	pub fn peer(self) -> str {
+		if let a := self.conn.peer_addr() { "{a}" } else { "" }
+	}
+
+	// ---- The end ----
+
+	/// Takes no new streams, lets the open ones finish, then closes. It does
+	/// not wait for that.
+	pub fn drain(self) {
+		let mut st := self.state.lock()
+		if st.closed or st.refusing {
+			return
+		}
+		st.refusing = true
+		if self.serves {
+			// (§5.2: those from this one on were not begun, and may be asked
+			// again elsewhere.)
+			st.refused_from = st.next
+			let mut out: [..]u8
+			frame.put_number(out, frame.GOAWAY, st.next)
+			if let c := st.control {
+				let _ := c.try_write(out) else false
+			}
+		}
+		self.end_if_done(st.*)
+	}
+
+	/// Ends it now, and every stream on it.
+	pub fn close(self) {
+		let mut st := self.state.lock()
+		self.end(st.*, errors.NO_ERROR, "the connection was closed", "")
+	}
+
+	fn end_if_done(self, st: mut State) {
+		if st.active == 0 and (st.refusing or st.going) {
+			self.end(st, errors.NO_ERROR, "the connection takes no new streams", "")
+		}
+	}
+
+	// Marks the connection over, tells the other side `code` and `said`, and
+	// wakes everyone who waits.
+	fn end(self, st: mut State, code: i64, why: str, said: str) {
+		if st.closed {
+			return
+		}
+		st.closed = true
+		st.why = why
+		self.conn.close(code: code, why: said)
+		self.arrivals.notify_all()
+		self.entries.notify_all()
+	}
+
+	// Ends the connection because of what the other side did.
+	fn die(self, st: mut State, code: i64, why: str) {
+		self.end(st, code, "{errors.code_name(code)}: {why}", why)
+	}
+
+	// A mistake of the other side, as the stream `s` tells it.
+	fn punish(self, st: mut State, e: H3Error, s: ?quic.Stream) -> StreamError {
+		match e {
+			Connection(code, why) => {
+				self.die(st, code, why)
+				StreamError.Gone(st.why)
+			}
+			Stream(_, code, why) => {
+				if let x := s {
+					x.reset(code)
+					x.stop(code)
+				}
+				if not st.resets.take() {
+					self.die(st, errors.EXCESSIVE_LOAD, "too many streams spoiled")
+				}
+				StreamError.Broken(why)
+			}
+		}
+	}
+
+	// ---- Fields ----
+
+	// Sends what the two tables have to say.
+	fn tell_tables(self, st: mut State) {
+		let to_decoder := st.encoder.take_instructions()
+		let to_encoder := st.decoder.take_instructions()
+		let mut fine := true
+		if len(to_decoder) > 0 {
+			if let s := st.to_decoder {
+				fine = s.try_write(to_decoder) else true
+			}
+		}
+		if len(to_encoder) > 0 {
+			if let s := st.to_encoder {
+				fine = fine and (s.try_write(to_encoder) else true)
+			}
+		}
+		if not fine {
+			self.die(st, errors.EXCESSIVE_LOAD, "a table's stream nobody reads")
+		}
+	}
+
+	// ---- The pump ----
+
+	fn pump(self) {
+		let mut sides: [..]Side
+		while true {
+			let seen := self.conn.changes()
+			while true {
+				let s := self.conn.try_accept() else break
+				if s.is_uni() {
+					s.watch()
+					sides.append(Side{s: s})
+				} else {
+					self.arrive(s)
+				}
+			}
+			let mut left: [..]Side
+			while len(sides) > 0 {
+				let mut x := sides.pop()
+				match self.listen(x) {
+					ok(more) => {
+						if more {
+							left.append(x)
+						}
+					}
+					err(e) => {
+						let mut st := self.state.lock()
+						let _ := self.punish(st.*, e, none)
+					}
+				}
+			}
+			sides = left
+			if let e := self.conn.ended() {
+				let mut st := self.state.lock()
+				self.end(st.*, errors.NO_ERROR, e.describe(), "")
+				return
+			}
+			let mut wait := time.Duration.zero()
+			if self.serves and self.opts.idle.as_nanos() > 0 {
+				let mut st := self.state.lock()
+				wait = self.opts.idle
+				if st.active == 0 {
+					wait = time.Duration.nanos(self.opts.idle.as_nanos() - st.idle_since.elapsed().as_nanos())
+					if wait.as_nanos() <= 0 {
+						self.end(st.*, errors.NO_ERROR, "nothing was asked for a while", "")
+						continue
+					}
+				}
+			}
+			let _ := self.conn.wait_change(seen, wait)
+		}
+	}
+
+	// A stream both sides write on.
+	fn arrive(self, s: quic.Stream) {
+		let mut st := self.state.lock()
+		if not self.serves {
+			self.die(st.*, errors.STREAM_CREATION_ERROR, "a server that opens a request's stream")
+			return
+		}
+		if st.closed or st.refusing {
+			s.reset(errors.REQUEST_REJECTED)
+			s.stop(errors.REQUEST_REJECTED)
+			return
+		}
+		st.next = s.id() + 4
+		st.active += 1
+		st.accepted.push_back(new_stream(self, s, self.opts.stall, false))
+		self.arrivals.notify_one()
+	}
+
+	// Takes in what has come on a stream only the other side writes on;
+	// whether more may.
+	fn listen(self, x: mut Side) -> H3Error!bool {
+		let mut buf: [4096]u8
+		while true {
+			let got := x.s.try_read(buf[..]) else |e| {
+				return match e {
+					Reset(_) => x.is_over()
+					_ => false
+				}
+			}
+			let n := got else return true
+			if n == 0 {
+				return x.is_over()
+			}
+			x.buf.append_all(buf[..n])
+			let mut st := self.state.lock()
+			if not try self.sort(st.*, x) {
+				return false
+			}
+		}
+		true
+	}
+
+	// What is in `x.buf`, as far as it is whole; false when nothing of that
+	// stream is wanted.
+	fn sort(self, st: mut State, x: mut Side) -> H3Error!bool {
+		if x.kind < 0 {
+			let kind, size := frame.read_number(x.buf) else return true
+			x.kind = kind
+			x.cut(size)
+			if kind == frame.PUSH {
+				// (We never said that we take any, §4.6.)
+				return if self.serves { creation("a client that pushes") } else { H3Error.Connection(errors.ID_ERROR, "a push nobody asked for") }
+			}
+			if kind > frame.QPACK_DECODER {
+				// (§6.2: unknown ones are passed over.)
+				x.s.stop(errors.STREAM_CREATION_ERROR)
+				return false
+			}
+			if st.seen[kind] {
+				return creation("a second stream of kind {kind}")
+			}
+			st.seen[kind] = true
+		}
+		match x.kind {
+			frame.QPACK_ENCODER => {
+				try st.decoder.feed(x.buf)
+				x.buf = []
+				self.tell_tables(st)
+				self.entries.notify_all()
+			}
+			frame.QPACK_DECODER => {
+				try st.encoder.feed(x.buf)
+				x.buf = []
+			}
+			_ => {
+				while try self.control(st, x) {}
+			}
+		}
+		true
+	}
+
+	// One frame of the control stream; false when none is whole.
+	fn control(self, st: mut State, x: mut Side) -> H3Error!bool {
+		if x.skip > 0 {
+			let n := if x.skip < len(x.buf) { x.skip } else { len(x.buf) }
+			x.cut(n)
+			x.skip -= n
+			if x.skip > 0 {
+				return false
+			}
+		}
+		let h := frame.read_head(x.buf) else return false
+		if not try frame.check_on_control(h.kind, not st.greeted) {
+			try nothing(st)
+			x.cut(h.size)
+			x.skip = h.length
+			return true
+		}
+		if h.length > MOST_CONTROL {
+			return H3Error.Connection(errors.EXCESSIVE_LOAD, "a control frame of {h.length} bytes")
+		}
+		if len(x.buf) < h.size + h.length {
+			return false
+		}
+		let payload := x.buf[h.size..h.size + h.length].clone()
+		x.cut(h.size + h.length)
+		if h.kind == frame.SETTINGS {
+			let s := try frame.Settings.read(payload)
+			st.greeted = true
+			st.encoder.set_peer(s.table, s.blocked)
+			self.tell_tables(st)
+			return true
+		}
+		try nothing(st)
+		let n := try frame.read_only_number(h.kind, payload)
+		match h.kind {
+			frame.GOAWAY => {
+				if n > st.refused_from and st.going or (not self.serves and n % 4 != 0) {
+					return H3Error.Connection(errors.ID_ERROR, "GOAWAY with {n}")
+				}
+				st.going = true
+				if not self.serves {
+					st.refused_from = n
+				}
+				self.end_if_done(st)
+			}
+			frame.MAX_PUSH_ID => {
+				if not self.serves {
+					return H3Error.Connection(errors.FRAME_UNEXPECTED, "a server that takes pushes")
+				}
+			}
+			_ => return H3Error.Connection(errors.ID_ERROR, "CANCEL_PUSH of a push there never was")
+		}
+		true
+	}
+}
+
+// A stream only the other side writes on: its kind (-1 until it is known) and
+// what of it was not looked at.
+struct Side {
+	s: quic.Stream
+	kind: i64 = -1
+	buf: [..]u8 = []
+	skip: i64 = 0
+
+	fn cut(mut self, n: i64) {
+		self.buf = self.buf[n..].clone()
+	}
+
+	// It has ended: the three that matter may not (§6.2.1).
+	fn is_over(self) -> H3Error!bool {
+		if self.kind >= 0 {
+			return H3Error.Connection(errors.CLOSED_CRITICAL_STREAM, "the stream of kind {self.kind} ended")
+		}
+		false
+	}
+}
+
+fn creation(why: str) -> H3Error {
+	H3Error.Connection(errors.STREAM_CREATION_ERROR, why)
+}
+
+// One more frame that carries nothing.
+fn nothing(st: mut State) -> H3Error! {
+	if not st.empty.take() {
+		return H3Error.Connection(errors.EXCESSIVE_LOAD, "too many frames that carry nothing")
+	}
+}
+
+fn start(conn: quic.Conn, server: bool, opts: Options) -> Connection {
+	let now := time.Instant.now()
+	let mut st := State{
+		encoder: qpack.Encoder.new(),
+		decoder: qpack.Decoder.new(limit: opts.table, blocked: opts.blocked, max_list: opts.max_header_list),
+		accepted: Deque[Stream].new(),
+		idle_since: now,
+		resets: h2.Bucket.new(opts.max_resets),
+		empty: h2.Bucket.new(opts.max_empty),
+	}
+	// (§6.2: every side lets the other open these; one that does not is as
+	// good as gone, and the pump finds the end.)
+	let mut hello: [..]u8 = [frame.CONTROL as u8]
+	frame.Settings{table: opts.table, blocked: opts.blocked, max_fields: opts.max_header_list}.put(hello)
+	st.control = own_stream(conn, hello)
+	st.to_decoder = own_stream(conn, [frame.QPACK_ENCODER as u8])
+	st.to_encoder = own_stream(conn, [frame.QPACK_DECODER as u8])
+	let c := Connection{conn: conn, serves: server, opts: opts, state: task.Mutex[State].new(st), arrivals: task.Condvar.new(), entries: task.Condvar.new()}
+	let me := c
+	task.spawn(fn() { me.pump() })
+	c
+}
+
+fn own_stream(conn: quic.Conn, first: []u8) -> ?quic.Stream {
+	if conn.ended() != none {
+		return none
+	}
+	let s := conn.open_within(time.Duration.secs(1), uni: true) else {
+		conn.close(code: errors.GENERAL_PROTOCOL_ERROR, why: "three streams one way are needed")
+		return none
+	}
+	let _ := s.try_write(first) else false
+	s
+}
+
+// --- A stream -----------------------------------------------------------------------------
+
+// What was read of a stream.
+struct Track {
+	// What came and was not looked at yet: `buf` from `at` on.
+	buf: [..]u8 = []
+	at: i64 = 0
+	// What is left of the DATA frame, or of an unknown one, that is being read.
+	left: i64 = 0
+	skip: i64 = 0
+	request: ?fields.RequestHead = none
+	reply: ?fields.ReplyHead = none
+	trailers: ?Headers = none
+	// Whether the head was read, and the end.
+	begun: bool = false
+	ended: bool = false
+	// What `Content-Length` leaves to come, -1 when it said nothing.
+	expected: i64 = -1
+	// The reply to a HEAD has a length and no body.
+	bodiless: bool
+	// It is spoiled: nothing more comes of it.
+	failed: ?StreamError = none
+
+	fn have(self) -> i64 {
+		len(self.buf) - self.at
+	}
+
+	fn take(mut self, n: i64) -> [..]u8 {
+		let out := self.buf[self.at..self.at + n].clone()
+		self.at += n
+		if self.at == len(self.buf) {
+			self.buf.clear()
+			self.at = 0
+		}
+		out
+	}
+}
+
+// What comes next on a stream.
+enum Next {
+	Block(data: [..]u8)
+	Body
+	End
+}
+
+/// One exchange: a request and its reply, each with a body. A handle; call
+/// `close` when done with it, or the connection keeps its place. One task
+/// reads it at a time.
+pub struct Stream {
+	conn: Connection
+	inner: quic.Stream
+	track: task.Mutex[Track]
+	stall: time.Duration
+	// 1 when this side has said all, and when it has let go of the stream.
+	said: task.Atomic[i64]
+	left: task.Atomic[i64]
+
+	/// Its number on the connection.
+	pub fn id(self) -> i64 {
+		self.inner.id()
+	}
+
+	/// The request, waiting for all of its head (the server's side).
+	pub fn request(self) -> StreamError!fields.RequestHead {
+		let mut t := self.track.lock()
+		if not t.begun {
+			let until := deadline(self.conn.opts.head)
+			try self.read_begin(t.*, until)
+		}
+		t.request else return StreamError.Gone("not a request")
+	}
+
+	/// The reply, waiting for it (the client's side). Those before it (103) are
+	/// passed over.
+	pub fn reply(self) -> StreamError!fields.ReplyHead {
+		let mut t := self.track.lock()
+		if not t.begun {
+			try self.read_begin(t.*, -1)
+		}
+		t.reply else return StreamError.Gone("not a reply")
+	}
+
+	/// The next piece of the body as it came, waiting for it; none at its end.
+	/// Taking it gives the other side room for as much.
+	pub fn read(self) -> StreamError!?[..]u8 {
+		let mut t := self.track.lock()
+		if not t.begun {
+			try self.read_begin(t.*, if self.conn.serves { deadline(self.conn.opts.head) } else { -1 })
+		}
+		while true {
+			if t.left > 0 {
+				if t.have() == 0 and not try self.fetch(t.*, -1) {
+					return self.cut_short()
+				}
+				let n := if t.have() < t.left { t.have() } else { t.left }
+				t.left -= n
+				return t.take(n)
+			}
+			if t.ended {
+				return none
+			}
+			match try self.next(t.*, -1) {
+				Body => {}
+				Block(data) => {
+					let list := try self.decode(data, -1)
+					t.trailers = fields.read_trailers(self.id(), list) else |e| return self.spoiled(t.*, errors.of_message(e))
+				}
+				End => {
+					if t.expected > 0 {
+						return self.wrong(t.*, "a body that is not as long as Content-Length says")
+					}
+					t.ended = true
+				}
+			}
+		}
+		none
+	}
+
+	/// The whole body that is still to come, `max` bytes at most.
+	pub fn read_all(self, max: i64) -> StreamError![..]u8 {
+		let mut out: [..]u8
+		while true {
+			let piece := try self.read() else break
+			if len(out) + len(piece) > max {
+				return StreamError.TooLarge
+			}
+			out.append_all(piece)
+		}
+		out
+	}
+
+	/// The fields that came after the body, whose rest is passed over; no
+	/// fields when there were none.
+	pub fn trailers(self) -> StreamError!Headers {
+		while true {
+			let _ := try self.read() else break
+		}
+		let t := self.track.lock()
+		t.trailers else Headers.new()
+	}
+
+	/// Sends a header block, and the first of the body that follows: the reply
+	/// (`fields.reply`), or with `end` and no body what comes after it
+	/// (`fields.trailers`). `end` when nothing more is to come.
+	pub fn send(self, list: []Header, body: []u8 = [], end: bool = false) -> StreamError! {
+		let mut block: [..]u8
+		{
+			let mut st := self.conn.state.lock()
+			if st.closed {
+				return self.gone(st.*)
+			}
+			st.encoder.encode(self.id(), list, block)
+			self.conn.tell_tables(st.*)
+		}
+		let mut out: [..]u8
+		frame.put(out, frame.HEADERS, block)
+		let mut rest := 0
+		if len(body) > 0 {
+			frame.put_head(out, frame.DATA, len(body))
+			rest = if len(body) < TOGETHER { len(body) } else { TOGETHER }
+			out.append_all(body[..rest])
+		}
+		try self.put(out)
+		if rest < len(body) {
+			try self.put(body[rest..])
+		}
+		if end {
+			try self.finish()
+		}
+	}
+
+	/// Sends `data` as part of the body, waiting while the other side has no
+	/// room for it; `end` when nothing more is to come.
+	pub fn write(self, data: []u8, end: bool = false) -> StreamError! {
+		if len(data) > 0 {
+			let mut head: [..]u8
+			frame.put_head(head, frame.DATA, len(data))
+			if len(data) <= TOGETHER {
+				head.append_all(data)
+				try self.put(head)
+			} else {
+				try self.put(head)
+				try self.put(data)
+			}
+		}
+		if end {
+			try self.finish()
+		}
+	}
+
+	fn put(self, data: []u8) -> StreamError! {
+		self.inner.write_all(data) else |e| return self.word_of(e)
+	}
+
+	fn finish(self) -> StreamError! {
+		self.said.store(1)
+		self.inner.finish() else |e| return self.word_of(e)
+	}
+
+	/// Whether all the other side has to say has come and was read.
+	pub fn is_whole(self) -> bool {
+		let t := self.track.lock()
+		t.ended or (t.failed == none and t.left == 0 and t.have() == 0 and self.inner.is_read())
+	}
+
+	/// Whether somebody waits for what is sent on it: false when the other side
+	/// gave it up or the connection ended.
+	pub fn is_open(self) -> bool {
+		self.left.load() == 0 and self.inner.is_wanted()
+	}
+
+	/// Gives it up, and says why (`h2.errors.CANCEL`).
+	pub fn reset(self, code: i64) {
+		self.leave(errors.of_h2(code))
+	}
+
+	/// Done with it. When the other side is still sending it is told to stop;
+	/// when this one had not said all, that it never will. A server's waits
+	/// until the client has the answer: the program may end next.
+	pub fn close(self) {
+		self.leave(-1)
+	}
+
+	fn leave(self, given: i64) {
+		{
+			let _st := self.conn.state.lock()
+			if self.left.load() != 0 {
+				return
+			}
+			self.left.store(1)
+		}
+		let whole := self.inner.is_read()
+		let said := given < 0 and self.said.load() != 0
+		// (A server that has answered wants no more of the request: nothing
+		// went wrong, §4.1.)
+		let code := if given >= 0 {
+			given
+		} else if self.conn.serves and said {
+			errors.NO_ERROR
+		} else {
+			errors.REQUEST_CANCELLED
+		}
+		if not said {
+			self.inner.reset(code)
+		}
+		self.inner.stop(code)
+		if said and self.conn.serves {
+			self.inner.wait_delivered() else self.inner.reset(errors.REQUEST_CANCELLED)
+		}
+		let mut st := self.conn.state.lock()
+		if not whole {
+			// (Blocks of it that were not read never will be.)
+			st.decoder.cancel(self.id())
+			if not st.closed {
+				self.conn.tell_tables(st.*)
+			}
+		}
+		st.active -= 1
+		if st.active == 0 {
+			st.idle_since = time.Instant.now()
+		}
+		self.conn.end_if_done(st.*)
+	}
+
+	// ---- Reading ----
+
+	// Reads up to the end of the head. `until` as of `fetch`.
+	fn read_begin(self, t: mut Track, until: i64) -> StreamError! {
+		while true {
+			let data := match try self.next(t, until) {
+				Block(data) => data
+				// (`check_on_request` lets no body come before.)
+				Body => continue
+				End => {
+					if self.conn.serves {
+						return self.spoiled(t, H3Error.Stream(self.id(), errors.REQUEST_INCOMPLETE, "the stream ended before the request"))
+					}
+					return self.wrong(t, "the stream ended before the reply")
+				}
+			}
+			let list := try self.decode(data, until)
+			if self.conn.serves {
+				let r := fields.read_request(self.id(), list) else |e| return self.spoiled(t, errors.of_message(e))
+				t.expected = r.length else -1
+				t.request = r
+				t.begun = true
+				return
+			}
+			let r := fields.read_reply(self.id(), list) else |e| return self.spoiled(t, errors.of_message(e))
+			if r.code < 200 {
+				try self.count_nothing()
+				continue
+			}
+			t.expected = if t.bodiless or r.code == 204 or r.code == 304 { 0 } else { r.length else -1 }
+			t.reply = r
+			t.begun = true
+			return
+		}
+	}
+
+	// What comes next, passing over what is unknown.
+	fn next(self, t: mut Track, until: i64) -> StreamError!Next {
+		if let e := t.failed {
+			return e
+		}
+		while true {
+			if t.skip > 0 {
+				if t.have() == 0 and not try self.fetch(t, until) {
+					return self.cut_short()
+				}
+				let n := if t.have() < t.skip { t.have() } else { t.skip }
+				let _ := t.take(n)
+				t.skip -= n
+				continue
+			}
+			let h := frame.read_head(t.buf[t.at..]) else {
+				if not try self.fetch(t, until) {
+					return if t.have() == 0 { Next.End } else { self.cut_short() }
+				}
+				continue
+			}
+			let known := frame.check_on_request(h.kind, t.begun, t.trailers != none) else |e| return self.spoiled(t, e)
+			if h.kind == frame.HEADERS {
+				// (Packed it is never longer than its list, but for a few bytes
+				// a field. Before it is waited for.)
+				if h.length > self.conn.opts.max_header_list {
+					return self.spoiled(t, H3Error.Stream(self.id(), errors.EXCESSIVE_LOAD, "a header block of {h.length} bytes"))
+				}
+				while t.have() < h.size + h.length {
+					if not try self.fetch(t, until) {
+						return self.cut_short()
+					}
+				}
+				let _ := t.take(h.size)
+				return Next.Block(t.take(h.length))
+			}
+			let _ := t.take(h.size)
+			if not known {
+				try self.count_nothing()
+				t.skip = h.length
+				continue
+			}
+			if h.length == 0 {
+				try self.count_nothing()
+				continue
+			}
+			if t.expected >= 0 {
+				if h.length > t.expected {
+					return self.wrong(t, "a body that is not as long as Content-Length says")
+				}
+				t.expected -= h.length
+			}
+			t.left = h.length
+			return Next.Body
+		}
+		Next.End
+	}
+
+	// More of the stream into `t.buf`; false at its end. `until`: a time of
+	// `time.now`, 0 for none; -1: `stall` from now.
+	fn fetch(self, t: mut Track, until: i64) -> StreamError!bool {
+		if let e := t.failed {
+			return e
+		}
+		let mut s := self.inner.clone()
+		if until > 0 {
+			let left := until - time.now()
+			if left <= 0 {
+				return StreamError.Timeout
+			}
+			s.set_read_timeout(time.Duration.nanos(left))
+		} else if until == 0 {
+			s.set_read_timeout(time.Duration.zero())
+		}
+		if t.at > 0 {
+			t.buf = t.buf[t.at..].clone()
+			t.at = 0
+		}
+		let mut buf: [16384]u8
+		let n := s.read(buf[..]) else |e| {
+			let word := self.word_of(e)
+			match e {
+				Reset(_) => {
+					t.failed = word
+					// Asking and giving up at once costs the other side nothing.
+					let mut st := self.conn.state.lock()
+					if self.conn.serves and not st.resets.take() {
+						self.conn.die(st.*, errors.EXCESSIVE_LOAD, "too many streams given up")
+					}
+				}
+				_ => {}
+			}
+			return word
+		}
+		t.buf.append_all(buf[..n])
+		n > 0
+	}
+
+	// The fields of a block, waiting for the entries it needs.
+	fn decode(self, block: []u8, until: i64) -> StreamError![..]Header {
+		let limit := if until < 0 { deadline(self.stall) } else { until }
+		let mut st := self.conn.state.lock()
+		while true {
+			if st.closed {
+				return self.gone(st.*)
+			}
+			let got := st.decoder.decode(self.id(), block) else |e| return self.conn.punish(st.*, e, none)
+			if let b := got {
+				self.conn.tell_tables(st.*)
+				if b.too_large {
+					return self.conn.punish(st.*, H3Error.Stream(self.id(), errors.EXCESSIVE_LOAD, "header fields of more than {self.conn.opts.max_header_list} bytes"), self.inner)
+				}
+				return b.headers.clone()
+			}
+			if limit == 0 {
+				self.conn.entries.wait(st)
+				continue
+			}
+			let left := limit - time.now()
+			if left <= 0 {
+				return StreamError.Timeout
+			}
+			let _ := self.conn.entries.wait_timeout(st, left)
+		}
+		StreamError.Timeout
+	}
+
+	// ---- Errors ----
+
+	fn count_nothing(self) -> StreamError! {
+		let mut st := self.conn.state.lock()
+		nothing(st.*) else |e| return self.conn.punish(st.*, e, none)
+	}
+
+	// What came is no HTTP message.
+	fn wrong(self, t: mut Track, why: str) -> StreamError {
+		self.spoiled(t, H3Error.Stream(self.id(), errors.MESSAGE_ERROR, why))
+	}
+
+	fn spoiled(self, t: mut Track, e: H3Error) -> StreamError {
+		let mut st := self.conn.state.lock()
+		let word := self.conn.punish(st.*, e, self.inner)
+		t.failed = word
+		word
+	}
+
+	// The stream ended inside a frame (§7.1).
+	fn cut_short(self) -> StreamError {
+		let mut st := self.conn.state.lock()
+		self.conn.punish(st.*, H3Error.Connection(errors.FRAME_ERROR, "a stream that ends inside a frame"), none)
+	}
+
+	fn gone(self, st: State) -> StreamError {
+		// (§5.2: not begun, whatever it was.)
+		if not self.conn.serves and self.id() >= st.refused_from { StreamError.Refused(st.why) } else { StreamError.Gone(st.why) }
+	}
+
+	// QUIC's error on this stream, as HTTP/2 says it.
+	fn word_of(self, e: quic.StreamError) -> StreamError {
+		match e {
+			Reset(code) => word_of_code(code)
+			Stopped(code) => word_of_code(code)
+			TimedOut => StreamError.Timeout
+			TooLong => StreamError.TooLarge
+			Closed => StreamError.Gone("the stream is over")
+			Gone => {
+				let st := self.conn.state.lock()
+				if st.closed {
+					return self.gone(st.*)
+				}
+				let why := if let end := self.conn.conn.ended() { end.describe() } else { "the connection ended" }
+				if not self.conn.serves and self.id() >= st.refused_from { StreamError.Refused(why) } else { StreamError.Gone(why) }
+			}
+		}
+	}
+}
+
+fn word_of_code(code: i64) -> StreamError {
+	if code == errors.REQUEST_REJECTED { StreamError.Refused("the other side takes no more now") } else { StreamError.Reset(errors.to_h2(code)) }
+}
+
+// When a wait of at most `d` that begins now ends; 0 for a `d` of zero, which
+// is no limit.
+fn deadline(d: time.Duration) -> i64 {
+	if d.as_nanos() <= 0 { 0 } else { time.now() + d.as_nanos() }
+}
+
+fn new_stream(c: Connection, inner: quic.Stream, stall: time.Duration, bodiless: bool) -> Stream {
+	let mut s := inner.clone()
+	s.set_timeout(stall)
+	Stream{conn: c, inner: s, track: task.Mutex[Track].new(Track{bodiless: bodiless}), stall: stall, said: task.Atomic[i64].new(0), left: task.Atomic[i64].new(0)}
+}

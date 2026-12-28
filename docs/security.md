@@ -81,3 +81,53 @@ a server with it. The readers of std have limits for that (*attacks*):
 
 A function of your own that calls itself for each level of its input needs
 such a limit too.
+
+## Attacks on an HTTP/2 server {#security.http2}
+
+What `http.Server` does by itself, over TLS. While each of these attacks goes
+on, other clients are answered. "Ends the connection" is a GOAWAY with
+ENHANCE_YOUR_CALM.
+
+| Attack | What the server does |
+|---|---|
+| streams opened and given up at once (rapid reset, CVE-2023-44487) | 500 at a stretch, 50 more a second; then ends the connection |
+| streams the server is made to give up (CVE-2025-8671) | the same count |
+| a header block without an end (CONTINUATION, CVE-2024-27316) | ends the connection past the size a head may have, or past `head_timeout` |
+| empty frames, settings (CVE-2019-9515, 9518) | 1000 at a stretch; then ends the connection |
+| PING (CVE-2019-9512) | answered; ends the connection when 64 KiB of answers wait for a reader |
+| the order of streams changed (CVE-2019-9513) | not kept, so it costs nothing |
+| a large answer asked for and not read, or a byte at a time (CVE-2019-9511, 9517) | the answer is given up when less than 1400 bytes were taken in `stall_timeout` |
+| a few bytes that unpack to a long header list | what is over the limit is not kept; the stream is given up, and counts as above |
+| bodies announced and not sent | `stall_timeout`: 408 |
+| a request that would be two behind another server (CWE-444): line ends, `Transfer-Encoding`, `Connection`, a second `Host`, a `Content-Length` that is not the body's | that request is refused |
+
+## Attacks on an HTTP/3 server {#security.http3}
+
+What `http.Server` does with `http3: true`, besides the counts above, which are
+the same. "Ends the connection" is a CONNECTION_CLOSE with the number the
+standards give the mistake.
+
+| Attack | What the server does |
+|---|---|
+| hellos from made-up addresses, to have the answers sent there (amplification) | no more than three times what came, until the address is proven |
+| a flood of hellos that are never followed up | past 100 of them each new client has to come again with a token first; past `max_connections` it is turned away |
+| ACKs of packets that were never sent | ends the connection |
+| a stream sent as pieces with holes | past 1000 holes ends the connection; no more is held than the window |
+| connection ids given and taken back without end (CVE-2024-22189) | past 32 that wait to be told ends the connection |
+| a connection's packets sent again from another address, to take it over | the new address is asked; without an answer the server goes back |
+| path challenges without end | 8 at a time are answered, the others forgotten |
+| requests opened and given up at once (rapid reset) | 500 at a stretch, 50 more a second; then ends the connection |
+| a few bytes that unpack to a long header list (QPACK) | what is over the limit is not kept; the request is given up, and counts as above |
+| requests that wait for entries of the table that never come | 16 at most, for `head_timeout` |
+| empty and unknown frames | 1000 at a stretch; then ends the connection |
+| answers asked for and not read | 256 KiB of each are held; given up after `stall_timeout` |
+
+## What stays yours {#security.http-yours}
+
+- An answer made whole (`Response.text`, `json`, `bytes`) is in memory until it
+  is taken: `max_streams` of them for each connection. Give large ones as a file
+  or a `Response.stream`, which hold a piece at a time.
+- Many connections: `max_connections`, and a limit for each address
+  (`http.middleware.rate_limit`) or in front of the server.
+- The work of a handler: a request that was given up has begun, and its handler
+  runs to its end.

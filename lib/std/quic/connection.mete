@@ -7,10 +7,13 @@
 //     next_datagram(now)          until there is none, after anything was done
 //     timer()                     when to call `tick(now)`
 //
-// and works with the streams in between. Times are nanoseconds of any clock
+// and works with the streams in between. The two sides may change where they
+// are: each way there is between them has a number of the driver's, told with
+// what came (`receive`) and asked for with what goes (`way`). Times are nanoseconds of any clock
 // that only goes forward.
 
 const crypto := @import("std/crypto")
+const mem := @import("std/mem")
 const Deque := @import("std/collections").Deque
 const buffers := @import("buffers.mete")
 const errors := @import("error.mete")
@@ -52,15 +55,37 @@ const MOST_RETIRING: i64 = 32
 const MOST_RANGES: i64 = 64
 // How long we wait with an ACK.
 const ACK_DELAY_MS: i64 = 25
+// Challenges of a path that wait to be answered: whoever sends more is not
+// asking.
+const MOST_ANSWERS: i64 = 8
+// The sizes of datagrams that are tried, the best first: what Ethernet carries
+// over IPv6, what is left of it in a tunnel, the least of IPv6 (RFC 8899). Each
+// is tried so often, and only once so many bytes have gone: for a short
+// exchange it is not worth it.
+const SIZES: [3]i64 = [1452, 1372, 1280]
+const SIZE_TRIES: i64 = 3
+const WORTH_IT: i64 = 30000
+// How long until larger ones are tried again.
+const SIZE_REST: i64 = 600000 * MS
+// What may go at once although it is ahead of its time (`Congestion.pace`): a
+// timer wakes no sooner than this.
+const AHEAD: i64 = 4 * MS
+// How often a client looks for another way without hearing anything.
+const MOST_MOVES: i64 = 3
 
 /// The limits of one side.
 pub struct Options {
 	/// How long the connection may be silent; 0: for ever.
 	pub idle_ms: i64 = 30000
+	/// While streams are open and nothing is heard for this long, the other
+	/// side is asked whether it is there, which keeps the connection; 0: never.
+	pub ping_ms: i64 = 0
 	/// How many bytes are held for a reader that is slow, on one stream and on
-	/// all of them, and how many of a writer on one stream.
+	/// all of them.
 	pub window: i64 = 1048576
 	pub connection_window: i64 = 16777216
+	/// How many bytes of a writer are held on one stream until they are there.
+	pub held: i64 = 1048576
 	/// How many streams the other side may have open at once.
 	pub streams: i64 = 100
 	pub uni_streams: i64 = 100
@@ -78,6 +103,10 @@ pub error StreamError {
 	Closed
 	/// The connection has ended.
 	Gone
+	/// The time set for it has passed.
+	TimedOut
+	/// More bytes than `read_all` was to take.
+	TooLong
 }
 
 /// How a connection ended.
@@ -150,6 +179,8 @@ struct Stream {
 	peer_stop: i64 = -1
 	// It is in `ready`.
 	queued: bool = false
+	// Nobody holds it any more: it is forgotten as soon as it is over.
+	released: bool = false
 
 	// Whether the way in, and the way out, is over.
 	fn is_over(self) -> bool {
@@ -157,6 +188,34 @@ struct Stream {
 		let written := not self.writes or self.reset_there or self.outgoing.is_done()
 		read and written
 	}
+}
+
+// Whether the other side is at the end of a new path (§8.2): what it was asked,
+// when to ask again and when to give up.
+struct Trial {
+	asked: [..][..]u8 = []
+	again_at: i64
+	until: i64
+	tell: bool = true
+	// Whether all that was asked went in datagrams of full size: else the
+	// answer does not say that the path carries them.
+	full: bool = true
+}
+
+// The path before, which was fine: where to go back to.
+struct Before {
+	way: i64
+	rtt: recovery.Rtt
+	congestion: recovery.Congestion
+	datagram: i64
+}
+
+// A challenge to answer: on the way it came, with no more than three times the
+// bytes it came with.
+struct Answer {
+	way: i64
+	data: [..]u8
+	most: i64
 }
 
 // A connection id, with what a stateless reset for it ends with.
@@ -175,8 +234,31 @@ pub struct Connection {
 	theirs: Params
 	spaces: [3]Space
 	recovery: Recovery
-	// The size of datagrams.
+	// The size of datagrams; the sizes to try, the one under way (0: none),
+	// how often it was lost, and when to begin again (0: not yet done).
 	datagram: i64 = params.LEAST_DATAGRAM
+	sizes: [..]i64
+	trying: i64 = 0
+	size_lost: i64 = 0
+	sizes_at: i64 = 0
+	// When the next datagram is due, and whether it, or the window, held back
+	// what there was to send.
+	due_at: i64 = 0
+	held_by_pace: bool = false
+	held_back: bool = false
+
+	// The way in use, the one the last datagram is to go, and the one that
+	// what is being read came.
+	path: i64 = 0
+	goes: i64 = 0
+	coming: i64 = 0
+	coming_size: i64 = 0
+	trial: ?Trial = none
+	before_it: ?Before = none
+	// How often the client has moved without an answer; whether the system
+	// has said that this way leads nowhere.
+	moves: i64 = 0
+	broken_way: bool = false
 
 	// Ids: ours, theirs, and the numbers of theirs we are done with and have
 	// to say so.
@@ -231,11 +313,27 @@ pub struct Connection {
 	data_in_limit: i64
 	tell_data: bool = false
 	// Challenges of the path to be answered.
-	answers: Deque[[..]u8]
+	answers: Deque[Answer]
+
+	// What the driver has not been told: streams something changed on, and
+	// whether something of the connection itself did.
+	news: [..]i64 = []
+	stirred: bool = false
+	// How often our ids changed.
+	id_turn: i64 = 0
+	// Whether new ids wait to be told until the driver knows them, and whether it
+	// does.
+	shy: bool = false
+	ids_known: bool = false
 
 	// When something last came, or first went after that.
 	alive: i64
 	asked_since: bool = false
+	// When something last came; whether the other side was asked since if it
+	// is there, and whether that is to go.
+	heard_at: i64 = 0
+	pinged: bool = false
+	tell_ping: bool = false
 	// The end: how, until when it is remembered, whether it is to be told.
 	end: ?End = none
 	end_frame: i64 = 0
@@ -293,6 +391,41 @@ pub struct Connection {
 		out
 	}
 
+	/// How often `ids` has changed.
+	pub fn ids_turn(self) -> i64 {
+		self.id_turn
+	}
+
+	/// For a driver that looks up connections by their ids: from now on the
+	/// other side is told of new ones only once the driver has said that it
+	/// knows them all (`know_ids`). It may use one at once.
+	pub fn hold_ids(mut self) {
+		self.shy = true
+	}
+
+	/// The driver knows the ids of the turn `turn`.
+	pub fn know_ids(mut self, turn: i64) {
+		self.ids_known = turn == self.id_turn
+	}
+
+	fn may_tell_ids(self) -> bool {
+		len(self.tell_ids) > 0 and (not self.shy or self.ids_known)
+	}
+
+	/// The streams on which something changed since the last call: there is
+	/// more to read, or room to write, or it ended.
+	pub fn take_news(mut self) -> [..]i64 {
+		mem.take(self.news)
+	}
+
+	/// Whether something of the connection changed since the last call: the
+	/// handshake, a stream to accept, room to open one, the end.
+	pub fn take_stirred(mut self) -> bool {
+		let was := self.stirred
+		self.stirred = false
+		was
+	}
+
 	/// Whether the handshake is done.
 	pub fn is_connected(self) -> bool {
 		self.connected
@@ -335,6 +468,20 @@ pub struct Connection {
 		if idle > 0 {
 			at = self.alive + idle
 		}
+		if let t := self.ping_at() {
+			if at == 0 or t < at {
+				at = t
+			}
+		}
+		if let t := self.trial {
+			let next := if t.until < t.again_at { t.until } else { t.again_at }
+			if at == 0 or next < at {
+				at = next
+			}
+		}
+		if self.held_by_pace and (at == 0 or self.due_at < at) {
+			at = self.due_at
+		}
 		for s in 0..3 {
 			let t := self.spaces[s].ack_at
 			if t != 0 and (at == 0 or t < at) {
@@ -349,6 +496,75 @@ pub struct Connection {
 			}
 		}
 		if at == 0 { none } else { at }
+	}
+
+	/// The number of the way the datagram goes that `next_datagram` gave last.
+	pub fn way(self) -> i64 {
+		self.goes
+	}
+
+	/// Whether something may still come or go by the way `n`.
+	pub fn uses(self, n: i64) -> bool {
+		if n == self.path {
+			return true
+		}
+		if let b := self.before_it {
+			if b.way == n {
+				return true
+			}
+		}
+		for i in 0..self.answers.len() {
+			if (self.answers.get(i) else continue).way == n {
+				return true
+			}
+		}
+		false
+	}
+
+	/// The way in use.
+	pub fn current_way(self) -> i64 {
+		self.path
+	}
+
+	/// The largest datagram sent now.
+	pub fn datagram_size(self) -> i64 {
+		self.datagram
+	}
+
+	/// Whether a client should look for another way: nothing comes back by
+	/// this one.
+	pub fn is_stuck(self) -> bool {
+		self.can_move() and self.moves < MOST_MOVES and self.trial == none and (self.broken_way or self.recovery.probes >= 4)
+	}
+
+	/// The system says that nothing can go this way any more.
+	pub fn way_is_broken(mut self) {
+		self.broken_way = true
+	}
+
+	// (§9: not before the handshake is confirmed, not when the server asks not
+	// to, and not under an id somebody may have seen on the way before.)
+	fn can_move(self) -> bool {
+		not self.serves and self.confirmed and self.end == none and not self.theirs.stays and len(self.peers) > 1
+	}
+
+	/// The client goes on by another way, whose number is `way`; false when it
+	/// cannot now. When nothing comes back by it, it returns to the one before.
+	pub fn move_to(mut self, way: i64, now: i64) -> bool {
+		if not self.can_move() or way == self.path {
+			return false
+		}
+		self.moves += 1
+		self.switch(way, now)
+		true
+	}
+
+	// When to ask whether the other side is there.
+	fn ping_at(self) -> ?i64 {
+		if self.opts.ping_ms == 0 or self.pinged or not self.connected or len(self.streams) == 0 {
+			return none
+		}
+		self.heard_at + self.opts.ping_ms * MS
 	}
 
 	// The recovery's timer. A client whose server may be held back until it
@@ -385,6 +601,7 @@ pub struct Connection {
 		if self.end != none {
 			if now >= self.gone_at {
 				self.gone = true
+				self.stirred = true
 			}
 			return
 		}
@@ -392,8 +609,16 @@ pub struct Connection {
 		if idle > 0 and now >= self.alive + idle {
 			self.end = End{remote: false, app: false, code: errors.NO_ERROR, why: "nothing was heard for {idle / MS} ms"}
 			self.gone = true
+			self.stirred = true
 			return
 		}
+		if let t := self.ping_at() {
+			if now >= t {
+				self.pinged = true
+				self.tell_ping = true
+			}
+		}
+		self.tick_path(now)
 		for s in 0..3 {
 			if self.spaces[s].ack_at != 0 and now >= self.spaces[s].ack_at {
 				// (Two are always answered at once.)
@@ -415,6 +640,11 @@ pub struct Connection {
 				return
 			}
 			self.recovery.probes += 1
+			if self.recovery.probes == 2 and self.datagram > params.LEAST_DATAGRAM {
+				// The path may have changed, and carry less than it did.
+				self.set_datagram(params.LEAST_DATAGRAM)
+				self.sizes_at = now + SIZE_REST
+			}
 			self.spaces[space].probes = 2
 			// The oldest goes again: new data may be none, or wait for it.
 			self.lost(space, self.recovery.oldest(space))
@@ -436,6 +666,12 @@ pub struct Connection {
 		id
 	}
 
+	/// How many streams `open` would open now.
+	pub fn room(self, uni: bool) -> i64 {
+		let kind := (if self.serves { 1 } else { 0 }) | (if uni { 2 } else { 0 })
+		if not self.connected or self.end != none { 0 } else { self.allowed[kind] - self.opened[kind] }
+	}
+
 	/// The next stream the other side has opened; none when there is none now.
 	pub fn accept(mut self) -> ?i64 {
 		self.accepted.pop_front()
@@ -445,7 +681,7 @@ pub struct Connection {
 	/// waits already that the writer has to.
 	pub fn write(mut self, id: i64, data: []u8) -> StreamError!i64 {
 		try self.may_write(id)
-		let free := self.opts.window - self.streams[id].outgoing.held()
+		let free := self.opts.held - self.streams[id].outgoing.held()
 		let n := if len(data) < free { len(data) } else if free > 0 { free } else { 0 }
 		self.streams[id].outgoing.write(data[..n])
 		self.make_ready(id)
@@ -477,6 +713,28 @@ pub struct Connection {
 	/// Whether everything written on the stream is there.
 	pub fn is_delivered(self, id: i64) -> bool {
 		not (id in self.streams) or not self.streams[id].writes or self.streams[id].outgoing.is_done()
+	}
+
+	/// How many bytes of a writer are held on one stream.
+	pub fn most_held(self) -> i64 {
+		self.opts.held
+	}
+
+	/// How many bytes written on the stream are not there yet.
+	pub fn held(self, id: i64) -> i64 {
+		if id in self.streams { self.streams[id].outgoing.held() } else { 0 }
+	}
+
+	/// Whether everything the other side will ever send on the stream was
+	/// read, its end too, or was given up.
+	pub fn is_read(self, id: i64) -> bool {
+		not (id in self.streams) or not self.streams[id].reads or self.streams[id].peer_reset >= 0 or self.streams[id].incoming.is_read()
+	}
+
+	/// The code with which the other side has said that it reads no more of the
+	/// stream.
+	pub fn stopped(self, id: i64) -> ?i64 {
+		if id in self.streams and self.streams[id].peer_stop >= 0 { self.streams[id].peer_stop } else { none }
 	}
 
 	/// Moves what came on a stream to `buf`; the count, 0 at its end, none
@@ -555,6 +813,24 @@ pub struct Connection {
 		len(self.streams)
 	}
 
+	/// The network says that nobody is there: before the first answer that
+	/// ends it. Whether it did.
+	pub fn lose_hope(mut self, now: i64) -> bool {
+		if self.heard or self.end != none {
+			return false
+		}
+		self.finish_with(End{remote: true, app: false, code: errors.CONNECTION_REFUSED, why: "nobody listens there"}, now)
+		self.gone = true
+		true
+	}
+
+	/// Turns a client away: a server that takes no more. `next_datagram` then
+	/// says so to the client, whose first datagram had `size` bytes.
+	pub fn refuse(mut self, size: i64, now: i64) {
+		self.bytes_in += size
+		self.fail(QuicError.Transport(errors.CONNECTION_REFUSED, 0, "the server takes no more connections"), now)
+	}
+
 	/// Ends the connection with a code of the application's.
 	pub fn close(mut self, code: i64, why: str, now: i64) {
 		if self.end == none {
@@ -567,6 +843,7 @@ pub struct Connection {
 	// its way is answered and not taken for something new (§10.2).
 	fn finish_with(mut self, e: End, now: i64) {
 		self.end = e.clone()
+		self.stirred = true
 		self.gone_at = now + 3 * self.recovery.probe_wait(self.theirs.ack_delay_ms * MS)
 	}
 
@@ -587,6 +864,37 @@ pub struct Connection {
 		let uni := id & 2 != 0
 		let send := if uni { self.theirs.max_uni } else if ours { self.theirs.max_peer } else { self.theirs.max_own }
 		self.streams[id] = Stream{incoming: Incoming.new(), outgoing: Outgoing.new(), reads: not uni or not ours, writes: not uni or ours, send_limit: send, recv_limit: self.opts.window}
+	}
+
+	fn tell(mut self, id: i64) {
+		if len(self.news) == 0 or self.news[len(self.news) - 1] != id {
+			self.news.append(id)
+		}
+	}
+
+	// Something came for a stream: the driver is told, or, when nobody holds
+	// the stream any more, it may be over now.
+	fn touched(mut self, id: i64) {
+		if id in self.streams and self.streams[id].released {
+			self.forget(id)
+		} else {
+			self.tell(id)
+		}
+	}
+
+	/// Nobody holds the stream any more: what was not read is not wanted, and
+	/// what has no end (`finish`) is given up, both with `code`. It is
+	/// forgotten once the other side knows.
+	pub fn release(mut self, id: i64, code: i64) {
+		if not (id in self.streams) {
+			return
+		}
+		self.stop(id, code)
+		if self.streams[id].writes and not self.streams[id].outgoing.ended {
+			self.reset(id, code)
+		}
+		self.streams[id].released = true
+		self.forget(id)
 	}
 
 	fn make_ready(mut self, id: i64) {
@@ -621,12 +929,16 @@ pub struct Connection {
 
 	// ---- What comes ----
 
-	/// A datagram from the other side's address.
-	pub fn receive(mut self, b: []u8, now: i64) {
+	/// A datagram, which came by the way `from`.
+	pub fn receive(mut self, b: []u8, now: i64, from: i64 = 0) {
 		if self.gone {
 			return
 		}
-		self.bytes_in += len(b)
+		self.coming = from
+		self.coming_size = len(b)
+		if from == self.path {
+			self.bytes_in += len(b)
+		}
 		let mut at := 0
 		let mut opened := false
 		while true {
@@ -647,6 +959,7 @@ pub struct Connection {
 			self.tell_end = false
 			self.gone_at = now
 			self.gone = true
+			self.stirred = true
 		}
 	}
 
@@ -679,6 +992,7 @@ pub struct Connection {
 					self.end = End{remote: true, app: false, code: errors.CONNECTION_REFUSED, why: "the server does not speak version 1 of QUIC"}
 					self.gone_at = now
 					self.gone = true
+					self.stirred = true
 				}
 				return false
 			}
@@ -717,6 +1031,8 @@ pub struct Connection {
 		}
 		self.alive = now
 		self.asked_since = false
+		self.heard_at = now
+		self.pinged = false
 		if self.serves and space == HANDSHAKE {
 			// It has our keys: it is where it says. Nothing goes in Initial
 			// packets any more.
@@ -733,14 +1049,21 @@ pub struct Connection {
 			self.spaces[space].floor = self.spaces[space].came.at(0).low
 		}
 		let mut elicits := false
+		let mut probing := true
 		let mut r := wire.Reader.of(o.payload)
 		while true {
 			let f := try frame.next(o.payload, r) else break
+			probing = probing and f.is_probing()
 			if space != DATA and not f.is_early() {
 				return broken("a frame of data in a packet of the handshake")
 			}
 			elicits = elicits or f.elicits()
 			try self.on_frame(f, space, now)
+		}
+		// A client that is somewhere else now (§9.3): its newest packet says
+		// so, unless it only asks how that way is.
+		if self.serves and self.confirmed and space == DATA and self.coming != self.path and not probing and o.pn > largest and self.end == none {
+			self.switch(self.coming, now)
 		}
 		// (Its keys may be gone by now.)
 		if elicits and self.spaces[space].read != none {
@@ -867,6 +1190,7 @@ pub struct Connection {
 				Close(_, _, _, _) => {
 					self.gone_at = now
 					self.gone = true
+					self.stirred = true
 				}
 				_ => {}
 			}
@@ -899,6 +1223,7 @@ pub struct Connection {
 				if self.streams[id].stop >= 0 {
 					self.used(more)
 				}
+				self.touched(id)
 			}
 			ResetStream(id, code, size) => {
 				if not try self.find(id, true, frame.RESET_STREAM) {
@@ -914,6 +1239,7 @@ pub struct Connection {
 					self.streams[id].incoming.size = size
 					self.streams[id].peer_reset = code
 				}
+				self.touched(id)
 			}
 			StopSending(id, code) => {
 				if not try self.find(id, false, frame.STOP_SENDING) {
@@ -924,6 +1250,7 @@ pub struct Connection {
 					// (§3.5: it is answered with a reset of the same code.)
 					self.reset(id, code)
 				}
+				self.touched(id)
 			}
 			MaxData(most) => {
 				if most > self.data_out_limit {
@@ -944,6 +1271,7 @@ pub struct Connection {
 				let kind := (if self.serves { 1 } else { 0 }) | (if uni { 2 } else { 0 })
 				if most > self.allowed[kind] {
 					self.allowed[kind] = most
+					self.stirred = true
 				}
 			}
 			DataBlocked(_) => {}
@@ -953,9 +1281,13 @@ pub struct Connection {
 			StreamsBlocked(_, _) => {}
 			NewConnectionId(seq, retire, id, token) => try self.on_new_id(seq, retire, id, token)
 			RetireConnectionId(seq) => try self.on_retire(seq)
-			// (Moving is not done yet: what asks whether we are here is told.)
-			PathChallenge(data) => self.answers.push_back(data.clone())
-			PathResponse(_) => {}
+			PathChallenge(data) => {
+				if self.answers.len() >= MOST_ANSWERS {
+					let _ := self.answers.pop_front()
+				}
+				self.answers.push_back(Answer{way: self.coming, data: data.clone(), most: 3 * self.coming_size})
+			}
+			PathResponse(data) => self.on_answer(data, now)
 			NewToken(_) => {
 				if self.serves {
 					return broken("a token from a client")
@@ -1016,6 +1348,7 @@ pub struct Connection {
 			self.opened[kind] += 1
 			self.add_stream(n)
 			self.accepted.push_back(n)
+			self.stirred = true
 		}
 		true
 	}
@@ -1026,7 +1359,7 @@ pub struct Connection {
 		let most := self.theirs.ack_delay_ms * MS
 		let said := if delay > 1 << 32 { most } else { (delay << self.theirs.ack_exponent) * 1000 }
 		let waited := if space != DATA { 0 } else if said < most { said } else { most }
-		let full := self.recovery.congestion.room() < 2 * self.datagram
+		let full := self.held_back or self.recovery.congestion.room() < 2 * self.datagram
 		let o := try self.recovery.acknowledge(space, list, waited, ce, full, now)
 		if len(o.acked) > 0 {
 			// (A client that is not sure of being let in keeps its patience.)
@@ -1050,11 +1383,22 @@ pub struct Connection {
 				Stream(id, offset, size, end) => {
 					if id in self.streams {
 						self.streams[id].outgoing.acknowledge(offset, size, end)
+						self.touched(id)
 					}
 				}
 				Reset(id) => {
 					if id in self.streams {
 						self.streams[id].reset_there = true
+						self.touched(id)
+					}
+				}
+				Probe(size) => {
+					self.trying = 0
+					if size > self.datagram {
+						self.set_datagram(size)
+						// (Smaller ones need not be tried, larger ones were.)
+						self.sizes = []
+						self.size_lost = 0
 					}
 				}
 				Ack(largest) => {
@@ -1108,10 +1452,211 @@ pub struct Connection {
 					}
 				}
 				RetireId(seq) => self.retiring.append(seq)
+				Probe(size) => {
+					if size == self.trying {
+						self.trying = 0
+						self.size_lost += 1
+						if self.size_lost >= SIZE_TRIES and len(self.sizes) > 0 {
+							self.sizes.remove(0)
+							self.size_lost = 0
+						}
+					}
+				}
 				Done => self.tell_done = true
 				_ => {}
 			}
 		}
+	}
+
+	// ---- Paths ----
+
+	// From now on by the way `way`: nothing is known of it, and only once the
+	// other side has answered there is it known that it is its own (§9.3, §9.4).
+	fn switch(mut self, way: i64, now: i64) {
+		if let b := self.before_it {
+			if b.way == way {
+				self.go_back()
+				return
+			}
+		}
+		if self.trial == none {
+			self.before_it = Before{way: self.path, rtt: self.recovery.rtt.clone(), congestion: self.recovery.congestion.clone(), datagram: self.datagram}
+		}
+		self.path = way
+		if len(self.peers) > 1 {
+			// (§9.5: whoever watches both ways shall not see that it is the same
+			// connection.)
+			self.retiring.append(self.peers[0].seq)
+			self.peers.remove(0)
+		}
+		self.leave()
+		if self.serves {
+			self.proven = false
+			self.bytes_in = self.coming_size
+			self.bytes_out = 0
+		}
+		self.ask_path(now)
+	}
+
+	fn ask_path(mut self, now: i64) {
+		let wait := self.recovery.probe_wait(self.theirs.ack_delay_ms * MS)
+		self.trial = Trial{again_at: now + wait, until: now + 3 * wait}
+	}
+
+	// What was on its way by the old one goes again, at the pace of a beginner.
+	fn leave(mut self) {
+		self.datagram = params.LEAST_DATAGRAM
+		for p in self.recovery.begin_anew(self.datagram) {
+			self.lost(DATA, p.carried)
+		}
+		self.sizes = all_sizes()
+		self.trying = 0
+		self.size_lost = 0
+		self.sizes_at = 0
+		self.due_at = 0
+		self.broken_way = false
+		self.stirred = true
+	}
+
+	// Back to the way before, which was proven.
+	fn go_back(mut self) {
+		let b := self.before_it.clone() else return
+		self.leave()
+		self.path = b.way
+		self.recovery.rtt = b.rtt.clone()
+		self.recovery.congestion = b.congestion.clone()
+		self.recovery.congestion.in_flight = 0
+		self.set_datagram(b.datagram)
+		self.proven = true
+		self.trial = none
+		self.before_it = none
+	}
+
+	fn on_answer(mut self, data: []u8, now: i64) {
+		let t := self.trial.clone() else return
+		let mut ours := false
+		for a in t.asked {
+			ours = ours or a == data
+		}
+		if not ours {
+			return
+		}
+		self.proven = true
+		self.before_it = none
+		self.moves = 0
+		self.trial = none
+		if not t.full {
+			// It is there; whether the path carries full datagrams is asked now
+			// that they may be sent (§8.2.1).
+			self.ask_path(now)
+		}
+	}
+
+	fn tick_path(mut self, now: i64) {
+		let mut t := self.trial.clone() else return
+		if now >= t.until {
+			self.trial = none
+			// (With nowhere to go back to, the connection's silence ends it.)
+			self.go_back()
+			return
+		}
+		if now >= t.again_at {
+			t.tell = true
+			t.again_at = now + self.recovery.probe_wait(self.theirs.ack_delay_ms * MS)
+			self.trial = t
+		}
+	}
+
+	fn set_datagram(mut self, size: i64) {
+		self.datagram = size
+		self.recovery.congestion.resize(size)
+	}
+
+	// The size to try now, if any.
+	fn size_to_try(mut self, now: i64) -> ?i64 {
+		if not self.confirmed or not self.proven or self.trial != none or self.trying != 0 or self.bytes_out < WORTH_IT {
+			return none
+		}
+		if self.sizes_at != 0 and now >= self.sizes_at {
+			self.sizes_at = 0
+			self.sizes = all_sizes()
+		}
+		while len(self.sizes) > 0 and (self.sizes[0] > self.theirs.max_datagram or self.sizes[0] <= self.datagram) {
+			self.sizes.remove(0)
+		}
+		if len(self.sizes) == 0 {
+			if self.sizes_at == 0 and self.datagram < SIZES[0] {
+				self.sizes_at = now + SIZE_REST
+			}
+			return none
+		}
+		if self.recovery.congestion.room() < self.sizes[0] { none } else { self.sizes[0] }
+	}
+
+	// A datagram that is about a path, not of the connection's work: an answer,
+	// a question, a size that is tried.
+	fn path_datagram(mut self, now: i64) -> ?[..]u8 {
+		if self.spaces[DATA].write == none or not self.connected {
+			return none
+		}
+		if let a := self.answers.pop_front() {
+			let mut p := self.data_part()
+			frame.put_path(p.payload, frame.PATH_RESPONSE, a.data)
+			let most := if a.way == self.path { self.may_send() } else { a.most }
+			return self.path_part(p, a.way, if most < params.LEAST_DATAGRAM { most } else { params.LEAST_DATAGRAM }, now)
+		}
+		if let t := self.trial {
+			let most := self.may_send()
+			if t.tell and most >= 64 {
+				let mut mine := t.clone()
+				let data := crypto.random.bytes(8)
+				let size := if most < params.LEAST_DATAGRAM { most } else { params.LEAST_DATAGRAM }
+				mine.tell = false
+				mine.full = mine.full and size == params.LEAST_DATAGRAM
+				mine.asked.append(data.clone())
+				self.trial = mine
+				let mut p := self.data_part()
+				frame.put_path(p.payload, frame.PATH_CHALLENGE, data)
+				return self.path_part(p, self.path, size, now)
+			}
+		}
+		if let size := self.size_to_try(now) {
+			self.trying = size
+			let mut p := self.data_part()
+			p.payload.append(frame.PING as u8)
+			p.add(Carried.Probe(size))
+			return self.path_part(p, self.path, size, now)
+		}
+		none
+	}
+
+	// How many bytes may go to an address that may not be the other side's.
+	fn may_send(self) -> i64 {
+		if self.proven { 1 << 40 } else { 3 * self.bytes_in - self.bytes_out }
+	}
+
+	fn data_part(self) -> Part {
+		let pn := self.recovery.next_pn(DATA)
+		Part{space: DATA, pn: pn, pn_size: packet.pn_size(pn, self.recovery.largest_acked(DATA))}
+	}
+
+	// The datagram of `size` bytes with this one packet, for the way `way`.
+	fn path_part(mut self, p: own Part, way: i64, size: i64, now: i64) -> [..]u8 {
+		let mut p := p
+		let room := size - self.overhead(DATA, p.pn_size)
+		if len(p.payload) < room {
+			p.payload.resize(room, 0)
+		}
+		let mut out: [..]u8
+		self.seal(out, DATA, p.pn, p.pn_size, p.payload)
+		// (Questions and answers are not sent again, whoever wants them asks: so
+		// only a size that is tried is waited for.)
+		self.recovery.sent(DATA, Sent{pn: p.pn, time: now, size: len(out), elicits: p.elicits, carried: p.carried.clone()})
+		if way == self.path {
+			self.bytes_out += len(out)
+		}
+		self.goes = way
+		out
 	}
 
 	// ---- Ids ----
@@ -1163,6 +1708,7 @@ pub struct Connection {
 		for i in 0..len(self.mine) {
 			if self.mine[i].seq == seq {
 				self.mine.remove(i)
+				self.id_turn += 1
 				self.give_ids()
 				return
 			}
@@ -1178,6 +1724,8 @@ pub struct Connection {
 			self.mine.append(Id{seq: self.next_id, id: id, token: token})
 			self.tell_ids.append(self.next_id)
 			self.next_id += 1
+			self.id_turn += 1
+			self.ids_known = false
 		}
 	}
 
@@ -1262,6 +1810,7 @@ pub struct Connection {
 		self.allowed[mine] = p.streams
 		self.allowed[mine | 2] = p.uni_streams
 		self.connected = true
+		self.stirred = true
 		if self.serves {
 			self.tell_done = true
 			self.confirm()
@@ -1298,6 +1847,14 @@ pub struct Connection {
 		if self.gone {
 			return none
 		}
+		if self.end == none {
+			if let d := self.path_datagram(now) {
+				return d
+			}
+		}
+		self.goes = self.path
+		self.held_by_pace = false
+		self.held_back = false
 		let mut most := self.datagram
 		if not self.proven and 3 * self.bytes_in - self.bytes_out < most {
 			most = 3 * self.bytes_in - self.bytes_out
@@ -1350,7 +1907,9 @@ pub struct Connection {
 			}
 		}
 		let mut out: [..]u8
+		let mut asks := false
 		for p in parts {
+			asks = asks or p.elicits
 			let start := len(out)
 			self.seal(out, p.space, p.pn, p.pn_size, p.payload)
 			self.recovery.sent(p.space, Sent{pn: p.pn, time: now, size: len(out) - start, elicits: p.elicits, carried: p.carried.clone()})
@@ -1364,6 +1923,10 @@ pub struct Connection {
 			}
 		}
 		self.bytes_out += len(out)
+		if asks {
+			// (An ACK alone waits for nothing, and nothing waits for it.)
+			self.count_pace(len(out), now)
+		}
 		if let w := self.spaces[DATA].write {
 			// (Early: the other side needs time to follow.)
 			if self.recovery.next_pn(DATA) - self.write_from > w.most_sealed() / 2 {
@@ -1371,6 +1934,17 @@ pub struct Connection {
 			}
 		}
 		out
+	}
+
+	// A datagram went: when the next is due. What was not used of the time
+	// before is made up for, up to `AHEAD` or ten datagrams.
+	fn count_pace(mut self, size: i64, now: i64) {
+		if self.recovery.rtt.since < 0 {
+			return
+		}
+		let each := self.recovery.congestion.pace(size, self.recovery.rtt.smoothed)
+		let ahead := if 10 * each > AHEAD { 10 * each } else { AHEAD }
+		self.due_at = (if self.due_at < now - ahead { now - ahead } else { self.due_at }) + each
 	}
 
 	fn overhead(self, space: i64, pn_size: i64) -> i64 {
@@ -1436,7 +2010,13 @@ pub struct Connection {
 		// data is not asked about before the handshake is confirmed (RFC 9002
 		// §6.2.1), so both would wait for ever. One packet at a time.
 		let first := s != DATA and self.spaces[s].crypto_out.has_work(wire.MOST) and not self.recovery.is_waiting(s)
-		let may := probing or first or self.recovery.congestion.room() >= self.datagram
+		let open := self.recovery.congestion.room() >= self.datagram
+		let on_time := s != DATA or self.due_at <= now
+		let may := probing or first or (open and on_time)
+		if not may and self.has_work(s) {
+			self.held_back = true
+			self.held_by_pace = open
+		}
 		let due := self.spaces[s].unanswered >= 2 or (self.spaces[s].ack_at != 0 and now >= self.spaces[s].ack_at)
 		// An ACK goes when it is due, or along with anything else.
 		if due or (self.spaces[s].unanswered > 0 and may and self.has_work(s)) {
@@ -1476,7 +2056,7 @@ pub struct Connection {
 	}
 
 	fn has_work(self, s: i64) -> bool {
-		self.spaces[s].probes > 0 or self.spaces[s].crypto_out.has_work(wire.MOST) or (s == DATA and (self.ready.len() > 0 or self.tell_done or self.tell_data or self.tell_streams[0] or self.tell_streams[1] or len(self.tell_ids) > 0 or len(self.retiring) > 0 or self.answers.len() > 0))
+		self.spaces[s].probes > 0 or self.spaces[s].crypto_out.has_work(wire.MOST) or (s == DATA and (self.ready.len() > 0 or self.tell_done or self.tell_data or self.tell_streams[0] or self.tell_streams[1] or self.may_tell_ids() or self.tell_ping or len(self.retiring) > 0))
 	}
 
 	// Frames of the connection itself. (The largest takes 45 bytes.)
@@ -1485,6 +2065,11 @@ pub struct Connection {
 			self.tell_done = false
 			frame.put_numbers(p.payload, frame.HANDSHAKE_DONE, [])
 			p.add(Carried.Done)
+		}
+		if self.tell_ping and room - len(p.payload) > 45 {
+			self.tell_ping = false
+			p.payload.append(frame.PING as u8)
+			p.elicits = true
 		}
 		if self.tell_data and room - len(p.payload) > 45 {
 			self.tell_data = false
@@ -1499,7 +2084,7 @@ pub struct Connection {
 				p.add(Carried.MaxStreams(uni == 1))
 			}
 		}
-		while len(self.tell_ids) > 0 and room - len(p.payload) > 45 {
+		while self.may_tell_ids() and room - len(p.payload) > 45 {
 			let seq := self.tell_ids.pop()
 			for i in self.mine {
 				if i.seq == seq {
@@ -1512,12 +2097,6 @@ pub struct Connection {
 			let seq := self.retiring.pop()
 			frame.put_numbers(p.payload, frame.RETIRE_CONNECTION_ID, [seq])
 			p.add(Carried.RetireId(seq))
-		}
-		while self.answers.len() > 0 and room - len(p.payload) > 45 {
-			let data := self.answers.pop_front() else break
-			// (Not sent again: who asked asks again.)
-			frame.put_path(p.payload, frame.PATH_RESPONSE, data)
-			p.elicits = true
 		}
 	}
 
@@ -1603,8 +2182,14 @@ pub fn reset_token(key: []u8, id: []u8) -> [..]u8 {
 	crypto.hmac(crypto.Algorithm.Sha256, key, id)[..16].clone()
 }
 
+fn all_sizes() -> [..]i64 {
+	let mut out: [..]i64
+	out.append_all(SIZES)
+	out
+}
+
 fn our_params(opts: Options, id: []u8) -> Params {
-	Params{idle_ms: opts.idle_ms, max_data: opts.connection_window, max_own: opts.window, max_peer: opts.window, max_uni: opts.window, streams: opts.streams, uni_streams: opts.uni_streams, ack_delay_ms: ACK_DELAY_MS, ids: KEPT_IDS, stays: true, from: id.clone()}
+	Params{idle_ms: opts.idle_ms, max_data: opts.connection_window, max_own: opts.window, max_peer: opts.window, max_uni: opts.window, streams: opts.streams, uni_streams: opts.uni_streams, ack_delay_ms: ACK_DELAY_MS, ids: KEPT_IDS, from: id.clone()}
 }
 
 fn new_connection(server: bool, side: own Side, opts: Options, ours: Params, id: []u8, to: []u8, first_to: []u8, now: i64) -> Connection {
@@ -1612,5 +2197,5 @@ fn new_connection(server: bool, side: own Side, opts: Options, ours: Params, id:
 	let theirs := if server { 0 } else { 1 }
 	allowed[theirs] = opts.streams
 	allowed[theirs | 2] = opts.uni_streams
-	Connection{serves: server, side: side, opts: opts.clone(), ours: ours.clone(), theirs: Params{}, spaces: [new_space(), new_space(), new_space()], recovery: Recovery.new(params.LEAST_DATAGRAM), mine: [Id{seq: 0, id: id.clone()}], peers: [Id{seq: 0, id: to.clone()}], first_to: first_to.clone(), proven: not server, allowed: allowed, accepted: Deque[i64].new(), ready: Deque[i64].new(), answers: Deque[[..]u8].new(), data_in_limit: opts.connection_window, alive: now}
+	Connection{serves: server, side: side, opts: opts.clone(), ours: ours.clone(), theirs: Params{}, spaces: [new_space(), new_space(), new_space()], recovery: Recovery.new(params.LEAST_DATAGRAM), mine: [Id{seq: 0, id: id.clone()}], peers: [Id{seq: 0, id: to.clone()}], first_to: first_to.clone(), proven: not server, allowed: allowed, accepted: Deque[i64].new(), ready: Deque[i64].new(), answers: Deque[Answer].new(), sizes: all_sizes(), data_in_limit: opts.connection_window, alive: now, heard_at: now}
 }

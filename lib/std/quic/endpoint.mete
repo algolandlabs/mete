@@ -1,0 +1,1187 @@
+// Connections over UDP, for tasks that wait: the
+// machine of connection.mete with a socket and a clock.
+//
+// Who does what:
+//
+//   - one task reads the socket. A client's gives each datagram to its one
+//     connection; a server's finds the connection by the id in the datagram,
+//     and answers by itself what belongs to none;
+//   - each connection has a task, its keeper, which takes in what came and
+//     looks after the time. So a handshake, which is slow, holds up nobody
+//     else;
+//   - whoever does something with a stream sends, under the connection's
+//     lock, all there is to send. A datagram the system does not take is lost,
+//     as others are on the way, and goes again.
+//
+// Locks: a connection's first, then its listener's; never the other way.
+
+const crypto := @import("std/crypto")
+const Deque := @import("std/collections").Deque
+const connection := @import("connection.mete")
+const packet := @import("packet.mete")
+const params := @import("params.mete")
+const encoding := @import("std/encoding")
+const net := @import("std/net")
+const task := @import("std/task")
+const time := @import("std/time")
+const tls := @import("std/tls")
+const tokens := @import("token.mete")
+const Connection := connection.Connection
+const End := connection.End
+const Options := connection.Options
+const StreamError := connection.StreamError
+
+// Datagrams that may wait for a connection's keeper: more are lost.
+const WAITING: i64 = 1024
+// How many of them the keeper takes in before it answers.
+const AT_ONCE: i64 = 32
+// The socket's buffers we ask for: a burst waits there and is not lost.
+const SOCKET_BUFFER: i64 = 4194304
+// How long a keeper sleeps when nothing is due, and at least.
+const LONG: i64 = 3600000000000
+const SHORT: i64 = 1000000
+// A writer that waits gets its time again when the other side took so much, not
+// for each byte: one that takes a byte at a time would keep it for ever.
+const PAID: i64 = 1200
+
+/// Why there is no connection.
+pub error ConnectError {
+	/// The network, or the name.
+	Net(e: net.NetError)
+	/// It ended before it was there: the server's certificate, the protocol, a
+	/// server that takes no more.
+	Refused(end: End)
+	/// Nobody answered in time.
+	TimedOut
+}
+
+/// How a server listens.
+pub struct ServerOptions {
+	/// Each connection's limits.
+	pub each: Options = Options{}
+	/// How many connections there may be; more are turned away. 0: any number.
+	pub most: i64 = 0
+	/// With this many clients whose address is not proven yet, new ones are
+	/// asked to come again with a token first. 0: always.
+	pub trusting: i64 = 100
+}
+
+// --- One connection ---------------------------------------------------------------------------
+
+// What the tasks of a connection share.
+struct State {
+	c: Connection
+	// What the tasks of each stream that somebody holds wait on.
+	wakes: map[i64]task.Condvar = {}
+	// When the keeper will wake by itself.
+	wakes_at: i64 = 0
+	// How often `changed` was told, and the streams whose news it is told of.
+	turn: i64 = 0
+	watched: map[i64]bool = {}
+	// The ways there are to the other side, by their numbers.
+	ways: map[i64]Way = {}
+	next_way: i64 = 1
+}
+
+// One way to the other side: from which socket, and to where; none for a
+// client, whose socket knows it.
+struct Way {
+	socket: net.UdpSocket
+	to: ?net.SocketAddr
+
+	// Whether it went; false when the system says that nothing goes that way.
+	fn send(self, d: []u8) -> bool {
+		let r := if let to := self.to { self.socket.send_to(d, to) } else { self.socket.send(d) }
+		match r {
+			Unreachable(_) => false
+			AddrNotAvailable(_) => false
+			// (Lost, as any may be.)
+			_ => true
+		}
+	}
+}
+
+// What came: for a client by which of its ways, for a server from whom.
+struct Came {
+	data: [..]u8
+	way: i64 = 0
+	from: ?net.SocketAddr = none
+}
+
+// A connection with its socket: a handle, its copies are the same.
+struct Link {
+	// Whether it is the server's side.
+	serves: bool
+	state: task.Mutex[State]
+	// Waited on: the handshake, a stream to accept, room to open one, the end.
+	changed: task.Condvar
+	// Datagrams for the keeper; an empty one only wakes it.
+	inbox: task.Channel[Came]
+
+	// Sends what there is, tells who waits, and has the keeper look at the
+	// time again when it would sleep too long. After everything that is done
+	// with `st.c`.
+	fn settle(self, st: mut State) {
+		let now := time.now()
+		while true {
+			let d := st.c.next_datagram(now) else break
+			let n := st.c.way()
+			if n in st.ways and not st.ways[n].send(d) and n == st.c.current_way() {
+				st.c.way_is_broken()
+			}
+		}
+		let mut stirred := false
+		for id in st.c.take_news() {
+			if id in st.wakes {
+				st.wakes[id].notify_all()
+			}
+			stirred = stirred or id in st.watched
+		}
+		if stirred {
+			st.turn += 1
+			self.changed.notify_all()
+		}
+		if st.c.take_stirred() {
+			st.turn += 1
+			self.changed.notify_all()
+			if st.c.ended() != none {
+				for _, w in st.wakes {
+					w.notify_all()
+				}
+			}
+		}
+		if let at := st.c.timer() {
+			if at < st.wakes_at {
+				st.wakes_at = at
+				let _ := self.inbox.try_send(Came{data: []})
+			}
+		}
+	}
+
+	// The keeper's turn: takes in `first` and what else waits, does what is
+	// due. How long it may sleep; -1 when the connection is over.
+	fn turn(self, first: own ?Came) -> i64 {
+		let mut st := self.state.lock()
+		let mut next := first
+		let mut n := 0
+		while true {
+			let d := next else break
+			if len(d.data) > 0 {
+				self.take(st.*, d)
+			}
+			n += 1
+			if n == AT_ONCE {
+				break
+			}
+			next = self.inbox.try_recv()
+		}
+		st.c.tick(time.now())
+		if st.c.is_stuck() {
+			self.move_on(st.*)
+		}
+		// (Not to be woken for what is worked out just below.)
+		st.wakes_at = 0
+		self.settle(st.*)
+		self.tidy(st.*)
+		if st.c.is_gone() {
+			return -1
+		}
+		let now := time.now()
+		let at := st.c.timer() else now + LONG
+		st.wakes_at = at
+		// (What is due and cannot go now, for want of leave to send, is not
+		// asked for without rest.)
+		if at - now < SHORT { SHORT } else { at - now }
+	}
+
+	// One datagram, by its way. A client's that come from another address than
+	// before get a number, which they keep when the connection goes there.
+	fn take(self, st: mut State, d: Came) {
+		let mut way := d.way
+		if let from := d.from {
+			way = -1
+			for n, w in st.ways {
+				if w.to == from {
+					way = n
+				}
+			}
+			if way < 0 {
+				way = st.next_way
+				st.next_way += 1
+				let socket := st.ways[st.c.current_way()].socket
+				st.ways[way] = Way{socket: socket, to: from}
+			}
+		}
+		st.c.receive(d.data, time.now(), from: way)
+		if d.from != none and not st.c.uses(way) {
+			st.ways.remove(way)
+		}
+	}
+
+	// Forgets the ways nothing goes any more; a client's have a socket each.
+	fn tidy(self, st: mut State) {
+		if len(st.ways) == 1 {
+			return
+		}
+		let mut old: [..]i64
+		for n, _ in st.ways {
+			if not st.c.uses(n) {
+				old.append(n)
+			}
+		}
+		for n in old {
+			if not self.serves {
+				st.ways[n].socket.close()
+			}
+			st.ways.remove(n)
+		}
+	}
+
+	// A client goes on from another socket: the system gives it the address of
+	// the network there is now. Whether it does.
+	fn move_on(self, st: mut State) -> bool {
+		let to := st.ways[st.c.current_way()].socket.peer_addr() else return false
+		let socket := open_socket(to) else return false
+		let n := st.next_way
+		if not st.c.move_to(n, time.now()) {
+			socket.close()
+			return false
+		}
+		st.next_way += 1
+		st.ways[n] = Way{socket: socket, to: none}
+		let me := self
+		task.spawn(fn() { read_client(me, socket, n) })
+		true
+	}
+
+	// Waits on `w` until `until` (0: for ever); false when that has passed.
+	fn wait(self, w: task.Condvar, st: task.Guard[State], until: i64) -> bool {
+		if until == 0 {
+			w.wait(st)
+			return true
+		}
+		let left := until - time.now()
+		if left <= 0 {
+			return false
+		}
+		let _ := w.wait_timeout(st, left)
+		true
+	}
+}
+
+fn new_link(c: own Connection, socket: net.UdpSocket, to: ?net.SocketAddr) -> Link {
+	let mut st := State{c: c}
+	st.ways[0] = Way{socket: socket, to: to}
+	Link{serves: to != none, state: task.Mutex[State].new(st), changed: task.Condvar.new(), inbox: task.Channel[Came].new(capacity: WAITING)}
+}
+
+// The keeper of a client's connection.
+fn keep_client(l: Link) {
+	let mut wait := l.turn(none)
+	while wait >= 0 {
+		let d := l.inbox.recv_timeout(wait)
+		wait = l.turn(d)
+	}
+	let st := l.state.lock()
+	for _, w in st.ways {
+		w.socket.close()
+	}
+}
+
+// The reader of a client's socket, that of the way `way`.
+fn read_client(l: Link, socket: net.UdpSocket, way: i64) {
+	let mut buf: [65536]u8
+	while true {
+		let n := socket.recv(buf[..]) else |e| {
+			match e {
+				// (Whoever sent it could have made it up: it is no proof that
+				// nobody is there. But before the first answer it most likely
+				// is so, and nobody has to wait for the time to pass.)
+				Refused(_) => {
+					let mut st := l.state.lock()
+					if st.c.lose_hope(time.now()) {
+						l.settle(st.*)
+					}
+					continue
+				}
+				TimedOut => continue
+				_ => {}
+			}
+			// The keeper has closed the socket, or the system has.
+			let mut st := l.state.lock()
+			if not st.c.is_gone() and way in st.ways and socket.port() != 0 {
+				task_rest()
+				continue
+			}
+			return
+		}
+		if n > 0 {
+			let _ := l.inbox.try_send(Came{data: buf[..n].clone(), way: way})
+		}
+	}
+}
+
+// (An error of the socket that does not pass must not be a loop without rest.)
+fn task_rest() {
+	time.sleep(time.Duration.millis(10))
+}
+
+/// A connection: a handle, its copies are the same connection. It lives until
+/// `close`, until the other side ends it, or until nothing is heard for
+/// `Options.idle_ms`.
+pub struct Conn {
+	link: Link
+
+	/// Opens a stream both sides write on. Waits while the other side has as
+	/// many open as it takes. The other side hears of it with the first bytes.
+	pub fn open(self) -> StreamError!Stream {
+		self.open_as(false, 0)
+	}
+
+	/// The same, waiting `limit` at most (zero: for ever); `TimedOut` then.
+	pub fn open_within(self, limit: time.Duration, uni: bool = false) -> StreamError!Stream {
+		self.open_as(uni, until_of(limit.as_nanos()))
+	}
+
+	/// How many streams `open` would open now without waiting.
+	pub fn room(self) -> i64 {
+		let mut st := self.link.state.lock()
+		st.c.room(false)
+	}
+
+	/// Opens a stream only this side writes on.
+	pub fn open_uni(self) -> StreamError!Stream {
+		self.open_as(true, 0)
+	}
+
+	fn open_as(self, uni: bool, until: i64) -> StreamError!Stream {
+		let l := self.link
+		let mut id := 0
+		{
+			let mut st := l.state.lock()
+			while true {
+				if let n := st.c.open(uni) {
+					id = n
+					break
+				}
+				if st.c.ended() != none {
+					return StreamError.Gone
+				}
+				if not l.wait(l.changed, st, until) {
+					return StreamError.TimedOut
+				}
+			}
+			st.wakes[id] = task.Condvar.new()
+		}
+		new_stream(l, id)
+	}
+
+	/// The next stream the other side has opened, waiting for one; none when
+	/// the connection has ended.
+	pub fn accept(self) -> ?Stream {
+		self.accept_until(0)
+	}
+
+	/// The same, waiting `limit` at most: none when that has passed, too
+	/// (`ended` tells the two apart).
+	pub fn accept_within(self, limit: time.Duration) -> ?Stream {
+		self.accept_until(until_of(limit.as_nanos()))
+	}
+
+	fn accept_until(self, until: i64) -> ?Stream {
+		let l := self.link
+		let mut id := 0
+		{
+			let mut st := l.state.lock()
+			while true {
+				if let n := st.c.accept() {
+					id = n
+					break
+				}
+				if st.c.ended() != none {
+					return none
+				}
+				if not l.wait(l.changed, st, until) {
+					return none
+				}
+			}
+			st.wakes[id] = task.Condvar.new()
+		}
+		new_stream(l, id)
+	}
+
+	/// The next stream the other side has opened, none when there is none now.
+	pub fn try_accept(self) -> ?Stream {
+		let l := self.link
+		let mut id := 0
+		{
+			let mut st := l.state.lock()
+			id = st.c.accept() else return none
+			st.wakes[id] = task.Condvar.new()
+		}
+		new_stream(l, id)
+	}
+
+	/// For one task that looks after many streams: a number that grows with
+	/// every change of the connection (a stream to accept, the end) and of the
+	/// streams that are watched (`Stream.watch`). It asks the number, does what
+	/// there is to do without waiting, and waits with `wait_change`.
+	pub fn changes(self) -> i64 {
+		let st := self.link.state.lock()
+		st.turn
+	}
+
+	/// Waits until `changes` is not `seen` any more; false when `limit` (zero:
+	/// none) passed first.
+	pub fn wait_change(self, seen: i64, limit: time.Duration) -> bool {
+		let l := self.link
+		let until := until_of(limit.as_nanos())
+		let mut st := l.state.lock()
+		while st.turn == seen {
+			if not l.wait(l.changed, st, until) {
+				return false
+			}
+		}
+		true
+	}
+
+	/// `for s in conn`: every stream the other side opens.
+	pub fn next(mut self) -> ?Stream {
+		self.accept()
+	}
+
+	/// Ends the connection and every stream on it, and tells the other side
+	/// `code`, a number of the application's, and why. What was written and is
+	/// not there yet is lost: `Stream.wait_delivered` before.
+	pub fn close(self, code: i64 = 0, why: str = "") {
+		let mut st := self.link.state.lock()
+		st.c.close(code, why, time.now())
+		self.link.settle(st.*)
+	}
+
+	/// How the connection ended; none while it has not.
+	pub fn ended(self) -> ?End {
+		let mut st := self.link.state.lock()
+		st.c.ended()
+	}
+
+	/// Waits until the connection ends, and says how.
+	pub fn wait_ended(self) -> End {
+		let mut st := self.link.state.lock()
+		while true {
+			if let e := st.c.ended() {
+				return e
+			}
+			self.link.changed.wait(st)
+		}
+		panic("unreachable")
+	}
+
+	/// The protocol both sides agreed on.
+	pub fn alpn(self) -> str {
+		let mut st := self.link.state.lock()
+		st.c.alpn()
+	}
+
+	/// The other side's address.
+	pub fn peer_addr(self) -> ?net.SocketAddr {
+		let st := self.link.state.lock()
+		let n := st.c.current_way()
+		if not (n in st.ways) {
+			return none
+		}
+		if let a := st.ways[n].to {
+			return a
+		}
+		st.ways[n].socket.peer_addr()
+	}
+
+	/// A client's: goes on from a new socket, whose address the system chooses
+	/// anew: for a program that knows that the network is another now. False
+	/// when it cannot: a server's side, one that has just begun, a server that
+	/// wants none of it. (When nothing comes back any more it happens by
+	/// itself.) Streams do not notice.
+	pub fn move_on(self) -> bool {
+		let l := self.link
+		let mut st := l.state.lock()
+		if l.serves or not l.move_on(st.*) {
+			return false
+		}
+		l.settle(st.*)
+		true
+	}
+
+	/// How long a round trip takes now.
+	pub fn round_trip(self) -> time.Duration {
+		let mut st := self.link.state.lock()
+		time.Duration.nanos(st.c.round_trip())
+	}
+
+	/// What a `print` shows.
+	pub fn format(self) -> str {
+		let mut st := self.link.state.lock()
+		"{st.c}"
+	}
+}
+
+// --- A stream ---------------------------------------------------------------------------------
+
+// Lets go of a stream with its last handle.
+struct Hold {
+	link: Link
+	id: i64
+
+	fn drop(mut self) {
+		let mut st := self.link.state.lock()
+		st.c.release(self.id, 0)
+		st.wakes.remove(self.id)
+		st.watched.remove(self.id)
+		self.link.settle(st.*)
+	}
+}
+
+/// A stream: bytes in order, one way or both. Its clones are the same stream.
+/// When the last is dropped, what was not read is given up, and so is what was
+/// written when it was not ended with `finish`.
+pub struct Stream {
+	hold: task.Shared[Hold]
+	wake: task.Condvar
+	// How long a read and a write may wait, in nanoseconds (0: for ever).
+	read_wait: i64 = 0
+	write_wait: i64 = 0
+
+	/// Its number in the connection.
+	pub fn id(self) -> i64 {
+		self.hold.id
+	}
+
+	/// Whether the other side can write on it, and whether this side can.
+	pub fn is_uni(self) -> bool {
+		self.hold.id & 2 != 0
+	}
+
+	/// How long each read and each write of this handle may wait for the other
+	/// side; zero: for ever.
+	pub fn set_timeout(mut self, d: time.Duration) {
+		self.set_read_timeout(d)
+		self.set_write_timeout(d)
+	}
+
+	/// The same for reads only.
+	pub fn set_read_timeout(mut self, d: time.Duration) {
+		self.read_wait = d.as_nanos()
+	}
+
+	/// The same for writes only.
+	pub fn set_write_timeout(mut self, d: time.Duration) {
+		self.write_wait = d.as_nanos()
+	}
+
+	/// Reads what has come into `buf`, waiting for at least one byte; the
+	/// count, 0 at the end (and for an empty `buf`).
+	pub fn read(self, buf: []mut u8) -> StreamError!i64 {
+		if len(buf) == 0 {
+			return 0
+		}
+		let l := self.hold.link
+		let until := until_of(self.read_wait)
+		let mut st := l.state.lock()
+		while true {
+			if let n := try st.c.read(self.hold.id, buf) {
+				// (There may be room to tell of.)
+				l.settle(st.*)
+				return n
+			}
+			if not l.wait(self.wake, st, until) {
+				return StreamError.TimedOut
+			}
+		}
+		0
+	}
+
+	/// Reads what has come into `buf` without waiting; none when there is
+	/// nothing now, 0 at the end.
+	pub fn try_read(self, buf: []mut u8) -> StreamError!?i64 {
+		let mut st := self.hold.link.state.lock()
+		let n := try st.c.read(self.hold.id, buf)
+		if n != none {
+			self.hold.link.settle(st.*)
+		}
+		n
+	}
+
+	/// What comes on it is told of by `Conn.wait_change` from now on.
+	pub fn watch(self) {
+		let mut st := self.hold.link.state.lock()
+		st.watched[self.hold.id] = true
+		// (Something may have come already.)
+		st.turn += 1
+	}
+
+	/// Reads to the end; `TooLong` past `max` bytes.
+	pub fn read_all(self, max: i64) -> StreamError![..]u8 {
+		let mut out: [..]u8
+		let mut buf: [16384]u8
+		while true {
+			let n := try self.read(buf[..])
+			if n == 0 {
+				return out
+			}
+			if len(out) + n > max {
+				return StreamError.TooLong
+			}
+			out.append_all(buf[..n])
+		}
+		out
+	}
+
+	/// Writes all of `data`. It waits while the other side reads too little
+	/// and `Options.held` bytes are held already.
+	pub fn write_all(self, data: []u8) -> StreamError! {
+		let l := self.hold.link
+		let mut st := l.state.lock()
+		let mut at := 0
+		let mut paid := 0
+		let mut until := until_of(self.write_wait)
+		while at < len(data) {
+			let n := try st.c.write(self.hold.id, data[at..])
+			at += n
+			l.settle(st.*)
+			if at - paid >= PAID {
+				paid = at
+				until = until_of(self.write_wait)
+			}
+			if n > 0 {
+				continue
+			}
+			if not l.wait(self.wake, st, until) {
+				return StreamError.TimedOut
+			}
+		}
+	}
+
+	/// Writes all of `data` without waiting, or, when there is no room for it
+	/// now, nothing: false.
+	pub fn try_write(self, data: []u8) -> StreamError!bool {
+		let mut st := self.hold.link.state.lock()
+		if st.c.held(self.hold.id) + len(data) > st.c.most_held() {
+			return false
+		}
+		let _ := try st.c.write(self.hold.id, data)
+		self.hold.link.settle(st.*)
+		true
+	}
+
+	/// Whether everything the other side will ever send on it was read, its end
+	/// too, or it gave that up.
+	pub fn is_read(self) -> bool {
+		let mut st := self.hold.link.state.lock()
+		st.c.is_read(self.hold.id)
+	}
+
+	/// Whether the other side may still want what is written: it has not said
+	/// `stop`, and the connection goes on.
+	pub fn is_wanted(self) -> bool {
+		let mut st := self.hold.link.state.lock()
+		st.c.ended() == none and st.c.stopped(self.hold.id) == none
+	}
+
+	/// Nothing more is written: the other side reads the end after the last
+	/// byte.
+	pub fn finish(self) -> StreamError! {
+		let mut st := self.hold.link.state.lock()
+		try st.c.finish(self.hold.id)
+		self.hold.link.settle(st.*)
+	}
+
+	/// Waits until the other side has everything up to the end (`finish`). Its
+	/// system has it, which does not say that anybody read it.
+	pub fn wait_delivered(self) -> StreamError! {
+		let l := self.hold.link
+		let mut until := until_of(self.write_wait)
+		let mut st := l.state.lock()
+		let mut left := st.c.held(self.hold.id)
+		while not st.c.is_delivered(self.hold.id) {
+			if st.c.ended() != none {
+				return StreamError.Gone
+			}
+			if let code := st.c.stopped(self.hold.id) {
+				return StreamError.Stopped(code)
+			}
+			if left - st.c.held(self.hold.id) >= PAID {
+				left = st.c.held(self.hold.id)
+				until = until_of(self.write_wait)
+			}
+			if not l.wait(self.wake, st, until) {
+				return StreamError.TimedOut
+			}
+		}
+	}
+
+	/// Gives up writing: the other side's reads fail with `Reset(code)`.
+	pub fn reset(self, code: i64) {
+		let mut st := self.hold.link.state.lock()
+		st.c.reset(self.hold.id, code)
+		self.hold.link.settle(st.*)
+	}
+
+	/// Gives up reading: the other side's writes fail with `Stopped(code)`.
+	pub fn stop(self, code: i64) {
+		let mut st := self.hold.link.state.lock()
+		st.c.stop(self.hold.id, code)
+		self.hold.link.settle(st.*)
+	}
+}
+
+fn new_stream(l: Link, id: i64) -> Stream {
+	let mut wake := task.Condvar.new()
+	{
+		let mut st := l.state.lock()
+		if id in st.wakes {
+			wake = st.wakes[id]
+		}
+	}
+	Stream{hold: task.Shared.new(Hold{link: l, id: id}), wake: wake}
+}
+
+fn until_of(wait: i64) -> i64 {
+	if wait <= 0 { 0 } else { time.now() + wait }
+}
+
+// --- The client -------------------------------------------------------------------------------
+
+/// Connects to `addr`, `host:port`, and checks that its certificate is
+/// `name`'s; `config.alpn` must name the protocol. Each address of a name is
+/// tried; `limit` is for all of it (zero: as long as `opts.idle_ms`).
+pub fn connect(addr: str, name: str, config: tls.Config, opts: Options = Options{}, limit: time.Duration = time.Duration{ns: 10000000000}) -> ConnectError!Conn {
+	let until := until_of(limit.as_nanos())
+	let list := addresses(addr) else |e| return ConnectError.Net(e)
+	let mut why := ConnectError.Net(net.NetError.CannotConnect(addr))
+	for i in 0..len(list) {
+		// One that does not answer leaves half of the time to those after it.
+		let mut to := until
+		if until != 0 and i < len(list) - 1 {
+			let now := time.now()
+			to = now + (until - now) / 2
+		}
+		match connect_one(list[i], name, config, opts, to) {
+			ok(c) => return c
+			err(e) => why = e
+		}
+		if until != 0 and time.now() >= until {
+			break
+		}
+	}
+	why
+}
+
+fn addresses(a: str) -> net.NetError![..]net.SocketAddr {
+	match net.SocketAddr.parse(a) {
+		ok(one) => {
+			let mut out: [..]net.SocketAddr
+			out.append(one)
+			return out
+		}
+		err(_) => {}
+	}
+	let colon := a.rfind(":") else return net.NetError.InvalidAddress(a, "no port (`host:port`)")
+	// (The port is read as that of an address.)
+	let port := (net.SocketAddr.parse("0.0.0.0{a[colon..]}") else return net.NetError.InvalidAddress(a, "no port (`host:port`)")).port
+	let mut out: [..]net.SocketAddr
+	for ip in try net.lookup_host(a[..colon]) {
+		out.append(net.SocketAddr.new(ip, port))
+	}
+	out
+}
+
+fn connect_one(to: net.SocketAddr, name: str, config: tls.Config, opts: Options, until: i64) -> ConnectError!Conn {
+	let socket := open_socket(to) else |e| return ConnectError.Net(e)
+	let l := new_link(Connection.client(name, config, opts, time.now()), socket, none)
+	task.spawn(fn() { keep_client(l) })
+	task.spawn(fn() { read_client(l, socket, 0) })
+	let mut st := l.state.lock()
+	while not st.c.is_connected() {
+		if let e := st.c.ended() {
+			return ConnectError.Refused(e)
+		}
+		if not l.wait(l.changed, st, until) {
+			st.c.close(0, "", time.now())
+			l.settle(st.*)
+			return ConnectError.TimedOut
+		}
+	}
+	Conn{link: l}
+}
+
+fn open_socket(to: net.SocketAddr) -> net.NetError!net.UdpSocket {
+	let socket := try net.UdpSocket.bind(if to.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
+	widen(socket)
+	socket.connect_addr(to) else |e| {
+		socket.close()
+		return e
+	}
+	socket
+}
+
+// (The system may give less: then more is lost in a burst, and goes again.)
+fn widen(s: net.UdpSocket) {
+	s.set_recv_buffer_size(SOCKET_BUFFER) else {}
+	s.set_send_buffer_size(SOCKET_BUFFER) else {}
+	// (The sizes of datagrams are found by trying: in pieces all would do.)
+	s.set_dont_fragment(true) else {}
+}
+
+// --- The server -------------------------------------------------------------------------------
+
+// What the tasks of a listener share.
+struct Hub {
+	config: tls.ServerConfig
+	opts: ServerOptions
+	// What the tokens of Retry are made with.
+	token_key: [..]u8
+	// Connections by the ids we gave them; those whose client still sends to
+	// the id it made up, by its address and that id.
+	links: map[u64]Link = {}
+	firsts: map[str]Link = {}
+	// How many there are, and how many whose client is not proven.
+	count: i64 = 0
+	unproven: i64 = 0
+	// Connected, and not accepted yet.
+	arrived: Deque[Conn]
+	closed: bool = false
+	// The socket is closed too.
+	over: bool = false
+}
+
+/// A server's socket: `for conn in listener` takes its connections. A handle,
+/// its copies are the same listener.
+pub struct Listener {
+	socket: net.UdpSocket
+	hub: task.Mutex[Hub]
+	arrivals: task.Condvar
+
+	/// The next connection whose handshake is done, waiting for one; none when
+	/// the listener is closed.
+	pub fn accept(self) -> ?Conn {
+		let mut h := self.hub.lock()
+		while true {
+			if let c := h.arrived.pop_front() {
+				return c
+			}
+			if h.closed {
+				return none
+			}
+			self.arrivals.wait(h)
+		}
+		none
+	}
+
+	/// `for conn in listener`.
+	pub fn next(mut self) -> ?Conn {
+		self.accept()
+	}
+
+	/// The port it listens on.
+	pub fn port(self) -> i64 {
+		self.socket.port()
+	}
+
+	/// The address it listens on.
+	pub fn local_addr(self) -> ?net.SocketAddr {
+		self.socket.local_addr()
+	}
+
+	/// How many connections there are.
+	pub fn count(self) -> i64 {
+		let h := self.hub.lock()
+		h.count
+	}
+
+	/// Takes no more connections: new ones are turned away. Those there are go
+	/// on; the socket closes with the last of them.
+	pub fn close(self) {
+		let mut last := false
+		{
+			let mut h := self.hub.lock()
+			h.closed = true
+			last = h.count == 0
+			self.arrivals.notify_all()
+		}
+		if last {
+			self.end()
+		}
+	}
+
+	/// Waits until the last connection has gone after `close`, and the port is
+	/// free, for `limit` at most (zero: for ever); whether it is.
+	pub fn wait_closed(self, limit: time.Duration) -> bool {
+		let until := until_of(limit.as_nanos())
+		let mut h := self.hub.lock()
+		while not h.over {
+			if until == 0 {
+				self.arrivals.wait(h)
+				continue
+			}
+			let left := until - time.now()
+			if left <= 0 {
+				return false
+			}
+			let _ := self.arrivals.wait_timeout(h, left)
+		}
+		true
+	}
+
+	// The last connection has gone.
+	fn end(self) {
+		self.socket.close()
+		let mut h := self.hub.lock()
+		h.over = true
+		self.arrivals.notify_all()
+	}
+
+	// Reads the socket.
+	fn read(self) {
+		let mut buf: [65536]u8
+		while true {
+			let n, from := self.socket.recv_from(buf[..]) else {
+				// (Closed, or an error that an earlier datagram has caused.)
+				let mut h := self.hub.lock()
+				if h.closed and h.count == 0 {
+					return
+				}
+				task_rest()
+				continue
+			}
+			if n > 0 {
+				self.sort(buf[..n], from)
+			}
+		}
+	}
+
+	// One datagram: to its connection, or answered here.
+	fn sort(self, b: []u8, from: net.SocketAddr) {
+		let h := packet.read_head(b, 0, connection.ID_SIZE) else return
+		if let l := self.find(h, from) {
+			let _ := l.inbox.try_send(Came{data: b.clone(), from: from})
+			return
+		}
+		match h.kind {
+			Initial => {
+				// (§14.1: a client's first datagram is a full one.)
+				if len(b) >= params.LEAST_DATAGRAM and len(h.to) >= 8 {
+					self.greet(b, h, from)
+				}
+			}
+			Foreign => {
+				if len(b) >= params.LEAST_DATAGRAM {
+					self.answer(packet.versions(h), from)
+				}
+			}
+			Short => {
+				// A connection nobody knows here, of one before us perhaps.
+				// The answer is shorter than what it answers: two that forgot
+				// each other come to an end (§10.3.3).
+				if len(b) > 22 {
+					let size := if len(b) > 43 { 43 } else { len(b) - 1 }
+					let mut key: [..]u8
+					{
+						let hub := self.hub.lock()
+						key = hub.opts.each.reset_key.clone()
+					}
+					let mut out := crypto.random.bytes(size - 16)
+					out[0] = 0x40 | (out[0] & 0x3f)
+					out.append_all(connection.reset_token(key, h.to))
+					self.answer(out, from)
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fn answer(self, b: []u8, to: net.SocketAddr) {
+		let _ := self.socket.send_to(b, to) else 0
+	}
+
+	fn find(self, h: packet.Head, from: net.SocketAddr) -> ?Link {
+		let mut hub := self.hub.lock()
+		if len(h.to) == connection.ID_SIZE {
+			let id := number_of(h.to)
+			if id in hub.links {
+				return hub.links[id]
+			}
+		}
+		if h.kind == packet.Kind.Initial or h.kind == packet.Kind.ZeroRtt {
+			return hub.firsts.get(first_key(from, h.to))
+		}
+		none
+	}
+
+	// A client that begins.
+	fn greet(self, b: []u8, h: packet.Head, from: net.SocketAddr) {
+		let now := time.now()
+		let mut wary := false
+		let mut refuse := false
+		let mut key: [..]u8
+		{
+			let hub := self.hub.lock()
+			refuse = hub.closed or (hub.opts.most > 0 and hub.count >= hub.opts.most)
+			wary = hub.unproven >= hub.opts.trusting
+			key = hub.token_key.clone()
+		}
+		let mut first_to: ?[..]u8 = none
+		if len(h.token) > 0 {
+			first_to = tokens.check(key, "{from}", h.to, h.token, now)
+		}
+		if first_to == none and wary {
+			let id := crypto.random.bytes(connection.ID_SIZE)
+			let token := tokens.make(key, "{from}", h.to, id, now)
+			self.answer(packet.retry(h.to, h.from, id, token), from)
+			return
+		}
+		let mut c := self.begin(h, first_to, now)
+		if refuse {
+			c.refuse(len(b), now)
+			if let d := c.next_datagram(now) {
+				self.answer(d, from)
+			}
+			return
+		}
+		let proven := first_to != none
+		let id := number_of(c.ids()[0])
+		let l := new_link(c, self.socket, from)
+		{
+			let mut hub := self.hub.lock()
+			hub.count += 1
+			if not proven {
+				hub.unproven += 1
+			}
+			hub.firsts[first_key(from, h.to)] = l
+			hub.links[id] = l
+		}
+		let _ := l.inbox.try_send(Came{data: b.clone(), from: from})
+		let me := self
+		let name := first_key(from, h.to)
+		task.spawn(fn() { me.keep(l, name, proven) })
+	}
+
+	fn begin(self, h: packet.Head, first_to: ?[..]u8, now: i64) -> Connection {
+		let hub := self.hub.lock()
+		let mut c := Connection.server(hub.config, hub.opts.each, h, first_to, now)
+		c.hold_ids()
+		c
+	}
+
+	// The connection is found by the ids `new` from now on, not by those of `old`
+	// that are not among them; none in `new`: nothing changes.
+	fn enter(self, l: Link, old: []u64, new: []u64) {
+		if len(new) == 0 {
+			return
+		}
+		let mut hub := self.hub.lock()
+		for id in old {
+			if not new.contains(id) {
+				hub.links.remove(id)
+			}
+		}
+		for id in new {
+			hub.links[id] = l
+		}
+	}
+
+	// The keeper of one connection.
+	fn keep(self, l: Link, key: str, proven_at_first: bool) {
+		let mut proven := proven_at_first
+		let mut handed := false
+		let mut turn := -1
+		let mut ids: [..]u64
+		let mut wait := 0
+		while wait >= 0 {
+			let d := l.inbox.recv_timeout(wait)
+			wait = l.turn(d)
+			let mut now_ids: [..]u64
+			let mut connected := false
+			{
+				let mut st := l.state.lock()
+				connected = st.c.is_connected()
+				if st.c.ids_turn() != turn {
+					turn = st.c.ids_turn()
+					for id in st.c.ids() {
+						now_ids.append(number_of(id))
+					}
+				}
+			}
+			if len(now_ids) == 0 and (handed or not connected) {
+				continue
+			}
+			self.enter(l, ids, now_ids)
+			if len(now_ids) > 0 {
+				ids = now_ids
+				// (Only now may the client hear of them: it may use one at once.)
+				let mut st := l.state.lock()
+				st.c.know_ids(turn)
+				l.settle(st.*)
+			}
+			if connected and not handed {
+				handed = true
+				let mut hub := self.hub.lock()
+				// (From now on the client knows our ids.)
+				hub.firsts.remove(key)
+				if not proven {
+					proven = true
+					hub.unproven -= 1
+				}
+				if not hub.closed {
+					hub.arrived.push_back(Conn{link: l})
+					self.arrivals.notify_one()
+				}
+			}
+		}
+		let mut last := false
+		{
+			let mut hub := self.hub.lock()
+			for id in ids {
+				hub.links.remove(id)
+			}
+			hub.firsts.remove(key)
+			if not proven {
+				hub.unproven -= 1
+			}
+			hub.count -= 1
+			last = hub.closed and hub.count == 0
+		}
+		if last {
+			self.end()
+		}
+	}
+}
+
+// An id of ours as a number: they all have 8 bytes.
+fn number_of(id: []u8) -> u64 {
+	let mut n: u64 = 0
+	for b in id {
+		n = n << 8 | b as u64
+	}
+	n
+}
+
+fn first_key(from: net.SocketAddr, to: []u8) -> str {
+	"{from} {encoding.hex.encode(to)}"
+}
+
+/// Listens on `addr`, `host:port` (port 0: any free one), with the
+/// certificates of `config`; `config.alpn` must name the protocols.
+pub fn listen(addr: str, config: tls.ServerConfig, opts: ServerOptions = ServerOptions{}) -> net.NetError!Listener {
+	let list := try addresses(addr)
+	if len(list) == 0 {
+		return net.NetError.CannotListen(addr)
+	}
+	let socket := try net.UdpSocket.bind_addr(list[0])
+	widen(socket)
+	let mut mine := opts.clone()
+	if len(mine.each.reset_key) == 0 {
+		mine.each.reset_key = crypto.random.bytes(32)
+	}
+	let l := Listener{socket: socket, hub: task.Mutex[Hub].new(Hub{config: config.clone(), opts: mine, token_key: crypto.random.bytes(32), arrived: Deque[Conn].new()}), arrivals: task.Condvar.new()}
+	task.spawn(fn() { l.read() })
+	l
+}

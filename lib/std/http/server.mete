@@ -16,14 +16,19 @@
 // being handled; bodies, headers and the number of connections are limited
 // (`ServerOptions`, `parse.Limits`).
 //
-// Over TLS a client may choose HTTP/2 (`serve_two`): then the requests of a
+// Over TLS a client may choose HTTP/2 (`serve_many`): then the requests of a
 // connection come side by side, and each is a task of its own. What happens
-// to a request between its head and its answer is the same.
+// to a request between its head and its answer is the same. With
+// `ServerOptions.http3` a second listener takes HTTP/3 at the same port of UDP,
+// whose connections are served the same way.
 
+const altsvc := @import("altsvc.mete")
 const app_lib := @import("app.mete")
 const h2 := @import("h2/connection.mete")
 const h2_errors := @import("h2/error.mete")
 const h2_fields := @import("h2/fields.mete")
+const h3 := @import("h3/connection.mete")
+const h3_errors := @import("h3/error.mete")
 const headers := @import("headers.mete")
 const message := @import("message.mete")
 const parse := @import("parse.mete")
@@ -32,10 +37,13 @@ const status := @import("status.mete")
 const fs := @import("std/fs")
 const io := @import("std/io")
 const net := @import("std/net")
+const quic := @import("std/quic")
 const task := @import("std/task")
 const time := @import("std/time")
 const tls := @import("std/tls")
+const streams := @import("streams.mete")
 const sys := @import("sys.mete")
+const three := @import("three.mete")
 const timeouts := @import("timeouts.mete")
 const wires := @import("wire.mete")
 const write := @import("write.mete")
@@ -64,9 +72,13 @@ pub struct ServerOptions {
 	/// A connection is closed after this many requests (so a long-lived one
 	/// does not hold buffers for ever).
 	pub max_requests: i64 = 100000
-	/// How many requests one HTTP/2 connection may have at once, each a task of
-	/// its own; one more is refused, and the client asks again later. 0: no
-	/// HTTP/2.
+	/// Whether to speak HTTP/3 too, at the same port of UDP, which a firewall
+	/// must let through. It needs `tls`. Clients hear of it from `Alt-Svc` in the
+	/// answers over TCP, and come by it next time.
+	pub http3: bool = false
+	/// How many requests one HTTP/2 or HTTP/3 connection may have at once, each a task of
+	/// its own; one more is refused, and the client asks again later. 0: neither
+	/// of them.
 	pub max_streams: i64 = 100
 	/// Bytes read from the socket at a time; also the room for the head of a
 	/// request that arrives in one piece.
@@ -109,6 +121,10 @@ struct State {
 	// those nobody else will. (Plain ones have no goodbye and are not here.)
 	secure: task.Mutex[map[i64]Open]
 	numbers: task.Atomic[i64]
+	// Those many requests share, by the same numbers.
+	shared: task.Mutex[map[i64]streams.Connection]
+	// What `Alt-Svc` says, "" without HTTP/3.
+	alternative: str
 
 	// The connection `number` is not `stop`'s to end any more.
 	fn forget(self, number: i64) {
@@ -116,25 +132,27 @@ struct State {
 		open.remove(number)
 	}
 
-	// Tells the HTTP/2 clients that this server takes no more (GOAWAY); each
+	// The answer with what this server has to say of itself.
+	fn with_alternative(self, res: own message.Response) -> message.Response {
+		let mut r := res
+		if len(self.alternative) > 0 {
+			r.headers.set_default("Alt-Svc", self.alternative)
+		}
+		r
+	}
+
+	// Tells the HTTP/2 and HTTP/3 clients that this server takes no more (GOAWAY); each
 	// connection ends after the requests it has.
 	fn drain_all(self) {
-		let mut all: [..]h2.Connection
+		let mut all: [..]streams.Connection
 		{
-			let mut open := self.secure.lock()
-			for _, o in open.* {
-				if let two := o.two {
-					all.append(two)
-				}
+			let shared := self.shared.lock()
+			for _, c in shared.* {
+				all.append(c.clone())
 			}
 		}
 		for c in all {
-			// (One that reads nothing would hold up the others.)
-			if c.is_writable() {
-				c.drain()
-			} else {
-				c.cut()
-			}
+			c.part()
 		}
 	}
 
@@ -144,7 +162,7 @@ struct State {
 		{
 			let mut open := self.secure.lock()
 			for _, o in open.* {
-				if o.two == none and o.started.load() == 0 {
+				if o.started.load() == 0 {
 					idle.append(o.wire.clone())
 				}
 			}
@@ -161,17 +179,17 @@ struct State {
 	}
 }
 
-// An open TLS connection; `started` is 1 while it has a request. One that
-// speaks HTTP/2 is ended through `two`.
+// An open TLS connection; `started` is 1 while it has a request.
 struct Open {
 	wire: Wire
 	started: task.Atomic[i64]
-	two: ?h2.Connection = none
 }
 
 /// An HTTP server: a listener and the app it serves.
 pub struct Server {
 	listener: net.Listener
+	// The one of HTTP/3.
+	quic: ?quic.Listener
 	app: task.Shared[app_lib.Compiled]
 	state: task.Shared[State]
 	opts: ServerOptions
@@ -188,7 +206,19 @@ pub struct Server {
 			}
 			proxies.append(net)
 		}
-		let state := State{stopping: task.Atomic[i64].new(0), active: task.Atomic[i64].new(0), served: task.Atomic[i64].new(0), busy: task.Atomic[i64].new(0), proxies: proxies, secure: task.Mutex[map[i64]Open].new({}), numbers: task.Atomic[i64].new(0)}
+		let mut listener_three: ?quic.Listener = none
+		if opts.http3 and opts.max_streams > 0 {
+			if let t := opts.tls {
+				let mut ours := t.clone()
+				ours.alpn = [h3.ALPN]
+				let colon := addr.rfind(":") else len(addr)
+				let host := addr[..colon]
+				listener_three = try quic.listen("{host}:{listener.port()}", ours, opts: quic.ServerOptions{each: three_options(opts).quic(), most: opts.max_connections})
+			} else {
+				panic("ServerOptions.http3 needs `tls`: there is no HTTP/3 without it")
+			}
+		}
+		let state := State{shared: task.Mutex[map[i64]streams.Connection].new({}), alternative: if listener_three == none { "" } else { altsvc.of_port(listener.port()) }, stopping: task.Atomic[i64].new(0), active: task.Atomic[i64].new(0), served: task.Atomic[i64].new(0), busy: task.Atomic[i64].new(0), proxies: proxies, secure: task.Mutex[map[i64]Open].new({}), numbers: task.Atomic[i64].new(0)}
 		let mut opts := opts
 		if let t := opts.tls {
 			// What we speak; a client that wants something else only is told so.
@@ -196,7 +226,7 @@ pub struct Server {
 			ours.alpn = if opts.max_streams > 0 { ["h2", "http/1.1"] } else { ["http/1.1"] }
 			opts.tls = ours
 		}
-		Server{listener: listener, app: task.Shared.new(app.compile()), state: task.Shared.new(state), opts: opts}
+		Server{listener: listener, quic: listener_three, app: task.Shared.new(app.compile()), state: task.Shared.new(state), opts: opts}
 	}
 
 	/// The port it listens on.
@@ -219,6 +249,10 @@ pub struct Server {
 	/// are answered first, for `stop_timeout` at most. Each connection runs in
 	/// a task of its own.
 	pub fn run(self) {
+		if let l := self.quic {
+			let me := self.clone()
+			task.spawn(fn() { me.run_three(l) })
+		}
 		while self.state.stopping.load() == 0 {
 			// A wait with a limit, so that `stop` is seen even when the wake-up
 			// connection cannot be made (a listener on another interface).
@@ -250,6 +284,9 @@ pub struct Server {
 		// Copies of the server keep the handle: the port would take connections
 		// nobody answers.
 		self.listener.close()
+		if let l := self.quic {
+			l.close()
+		}
 		self.state.drain_all()
 		self.state.close_idle()
 		// The program often ends when `run` returns: an answer on its way would
@@ -260,6 +297,31 @@ pub struct Server {
 		}
 		// Those that ended a request as we looked.
 		self.state.close_idle()
+		if let l := self.quic {
+			// (The goodbyes of HTTP/3 go while its connections close, and the
+			// port is free after them.)
+			let _ := l.wait_closed(GOODBYE)
+		}
+	}
+
+	// Takes the connections of HTTP/3 until the listener closes. Each counts as
+	// one of TCP does.
+	fn run_three(self, l: quic.Listener) {
+		for q in l {
+			if self.state.active.load() >= self.opts.max_connections {
+				q.close(code: h3_errors.EXCESSIVE_LOAD, why: "the server is busy")
+				continue
+			}
+			self.state.active.add(1)
+			let app := self.app.clone()
+			let state := self.state.clone()
+			let opts := self.opts.clone()
+			task.spawn(fn() {
+				defer state.active.sub(1)
+				let conn := three.connection(h3.Connection.server(q, three_options(opts)))
+				serve_many(conn, app, state, opts, state.numbers.add(1))
+			})
+		}
 	}
 
 	/// Stops accepting and asks the open connections to end after the request
@@ -286,6 +348,9 @@ pub fn serve_with(addr: str, app: app_lib.App, opts: own ServerOptions) -> net.N
 	server.run()
 }
 
+// How long the last goodbyes of HTTP/3 may take.
+const GOODBYE: time.Duration = time.Duration{ns: 1000000000}
+
 // Tells a client there is no room, and lets the connection go.
 fn refuse(conn: net.Conn) {
 	let res := message.Response.text("the server is busy\n").status(status.SERVICE_UNAVAILABLE).header("Retry-After", "1")
@@ -303,7 +368,7 @@ fn serve_connection(tcp: net.Conn, app: task.Shared[app_lib.Compiled], state: ta
 	}
 	let number := state.numbers.add(1)
 	if two {
-		serve_two(conn, app, state, opts, number)
+		serve_many(streams.Connection.Two(h2.Connection.server(conn, two_options(opts))), app, state, opts, number)
 		return
 	}
 	let started := task.Atomic[i64].new(0)
@@ -468,7 +533,7 @@ fn serve_one[B: io.BufRead](conn: Wire, reader: mut B, app: task.Shared[app_lib.
 	let is_head := req.method == status.Method.Head
 	let wants_keep := req.keep_alive() and state.stopping.load() == 0 and served + 1 < opts.max_requests
 	let minor := req.minor
-	let res := answer(app, req)
+	let res := state.with_alternative(answer(app, req))
 	state.served.add(1)
 	// An upgrade (WebSocket): the head goes out, and the connection is the
 	// program's from then on (`serve_connection` runs it).
@@ -482,19 +547,21 @@ fn serve_one[B: io.BufRead](conn: Wire, reader: mut B, app: task.Shared[app_lib.
 	respond(conn, res, minor, wants_keep, is_head, opts)
 }
 
-// --- HTTP/2 -------------------------------------------------------------------------------
+// --- HTTP/2, HTTP/3 -----------------------------------------------------------------------
 
-// Serves a connection that speaks HTTP/2: each stream is a request, in a task
+// Serves a connection many requests share: each stream is a request, in a task
 // of its own, `max_streams` of them at once.
-fn serve_two(wire: Wire, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, number: i64) {
+fn serve_many(conn: streams.Connection, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, number: i64) {
 	let limits := opts.limits
-	let conn := h2.Connection.server(wire, two_options(opts))
 	let remote := conn.peer()
 	{
-		let mut open := state.secure.lock()
-		open[number] = Open{wire: wire, started: task.Atomic[i64].new(0), two: conn}
+		let mut shared := state.shared.lock()
+		shared[number] = conn.clone()
 	}
-	defer state.forget(number)
+	defer {
+		let mut shared := state.shared.lock()
+		shared.remove(number)
+	}
 	// (`stop` tells those it finds in the list; one that came after it looked
 	// tells itself.)
 	if state.stopping.load() != 0 {
@@ -548,8 +615,24 @@ fn two_options(opts: ServerOptions) -> h2.Options {
 	o
 }
 
-// One request over HTTP/2, from its head to the end of its answer.
-fn serve_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, remote: str, room: task.Semaphore, most: i64) {
+// The same for HTTP/3.
+fn three_options(opts: ServerOptions) -> h3.Options {
+	let two := two_options(opts)
+	h3.Options{
+		max_streams: opts.max_streams,
+		window: two.window,
+		connection_window: two.connection_window,
+		// (For a client that reads nothing no more than this is kept.)
+		held: 262144,
+		max_header_list: two.max_header_list,
+		stall: two.stall,
+		head: two.head,
+		idle: two.idle,
+	}
+}
+
+// One request over HTTP/2 or HTTP/3, from its head to the end of its answer.
+fn serve_stream(s: streams.Stream, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, remote: str, room: task.Semaphore, most: i64) {
 	let head := s.request() else return
 	// (How long a body may be is known after the head: see below.)
 	let mut first := opts.limits
@@ -562,6 +645,10 @@ fn serve_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], state: task.Sh
 			fail_stream(s, app, e)
 			return
 		}
+	}
+	match s {
+		Two(_) => {}
+		Three(_) => req.major = 3
 	}
 	about_client(req, remote, state.proxies, true)
 	let longest := limits_of(opts, req).max_body
@@ -608,9 +695,13 @@ fn serve_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], state: task.Sh
 		}
 	}
 	let is_head := req.method == status.Method.Head
-	let res := answer(app, req)
+	let mut res := answer(app, req)
+	match s {
+		Two(_) => res = state.with_alternative(res)
+		Three(_) => {}
+	}
 	state.served.add(1)
-	send_two(s, res, is_head, opts.server_name) else {}
+	send_on(s, res, is_head, opts.server_name) else {}
 }
 
 // The limits for one request, whose head is there.
@@ -632,17 +723,17 @@ fn about_client(req: mut message.Request, remote: str, proxies: []proxy.Network,
 }
 
 // Answers a stream whose request could not be read.
-fn fail_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], e: parse.ParseError) {
+fn fail_stream(s: streams.Stream, app: task.Shared[app_lib.Compiled], e: parse.ParseError) {
 	let code := parse.code_of(e)
 	if code == 0 {
 		return
 	}
 	let probe := message.Request.new(status.Method.Get, "/")
-	send_two(s, app.error_response(probe, code, parse.describe(e)), false, "") else {}
+	send_on(s, app.error_response(probe, code, parse.describe(e)), false, "") else {}
 }
 
 // Sends the response as the client's windows let it.
-fn send_two(s: h2.Stream, res: message.Response, is_head: bool, name: str) -> h2.StreamError! {
+fn send_on(s: streams.Stream, res: message.Response, is_head: bool, name: str) -> h2.StreamError! {
 	let list := h2_fields.reply(res.code, write.reply_fields(res, time.unix_now() / 1000000000, name))
 	if is_head or status.has_no_body(res.code) {
 		match res.body {
@@ -672,8 +763,9 @@ fn send_two(s: h2.Stream, res: message.Response, is_head: bool, name: str) -> h2
 		}
 		Stream(run) => {
 			try s.send(list)
+			let mine := s.clone()
 			let mut writer := message.BodyWriter.new(fn(data: []u8) -> bool {
-				s.write(data) else return false
+				mine.write(data) else return false
 				true
 			})
 			run(writer)

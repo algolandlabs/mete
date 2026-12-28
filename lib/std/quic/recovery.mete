@@ -4,6 +4,7 @@
 
 const errors := @import("error.mete")
 const frame := @import("frame.mete")
+const math := @import("std/math")
 const QuicError := errors.QuicError
 const Range := frame.Range
 
@@ -37,6 +38,8 @@ pub enum Carried {
 	RetireId(seq: i64)
 	NewToken
 	Done
+	/// Nothing: whether a datagram of this size gets through is what is asked.
+	Probe(size: i64)
 }
 
 /// A packet on its way.
@@ -47,6 +50,18 @@ pub struct Sent {
 	/// Whether it asks for an ACK; only such packets count as on their way.
 	pub elicits: bool
 	pub carried: [..]Carried
+
+	// Whether it only asks how large a datagram may be: that it is lost says
+	// nothing of how full the network is.
+	fn is_probe(self) -> bool {
+		if len(self.carried) != 1 {
+			return false
+		}
+		match self.carried[0] {
+			Probe(_) => true
+			_ => false
+		}
+	}
 }
 
 /// How long a round trip takes.
@@ -89,7 +104,15 @@ pub struct Rtt {
 	}
 }
 
-/// How much may be on its way: NewReno (§7).
+// CUBIC's numbers (RFC 9438 §4): how steep the curve is, what is left of the
+// window after a loss, and how fast NewReno would grow from there.
+const STEEP: f64 = 0.4
+const LEFT: f64 = 0.7
+const RENO: f64 = 3.0 * (1.0 - LEFT) / (1.0 + LEFT)
+
+/// How much may be on its way: CUBIC (RFC 9438). After a loss the window comes
+/// back to where it was along a curve of the time that has passed, not of the
+/// round trips, so that a long line is filled as fast as a short one.
 pub struct Congestion {
 	/// The largest datagram sent.
 	datagram: i64
@@ -98,6 +121,13 @@ pub struct Congestion {
 	threshold: i64 = 1 << 62
 	// Since when losses are of one and the same event, -1 for none.
 	recovering: i64 = -1
+	// The window at the last loss; since when it grows along the curve, -1
+	// before that; how many seconds after it the curve is there again; and what
+	// NewReno's window would be.
+	top: f64 = 0.0
+	since: i64 = -1
+	back: f64 = 0.0
+	reno: f64 = 0.0
 
 	/// At the start (§7.2).
 	pub fn new(datagram: i64) -> Congestion {
@@ -112,20 +142,49 @@ pub struct Congestion {
 	}
 
 	// `full`: the window was what held us back, else it proves nothing.
-	fn acked(mut self, p: Sent, full: bool) {
+	fn acked(mut self, p: Sent, full: bool, rtt: i64, now: i64) {
 		if not p.elicits {
 			return
 		}
 		self.in_flight -= p.size
-		if not full or p.time <= self.recovering {
+		if p.time <= self.recovering {
+			return
+		}
+		if not full {
+			// (The time in which nothing was tried is not on the curve.)
+			self.since = -1
 			return
 		}
 		if self.window < self.threshold {
 			self.window += p.size
-		} else {
-			// (One byte at least, or a large window would never grow by small
-			// packets.)
-			let more := self.datagram * p.size / self.window
+			return
+		}
+		let one := self.datagram as f64
+		let now_is := self.window as f64
+		if self.since < 0 {
+			self.since = now
+			self.reno = now_is
+			if now_is < self.top {
+				self.back = math.pow((self.top - now_is) / one / STEEP, 1.0 / 3.0)
+			} else {
+				self.top = now_is
+				self.back = 0.0
+			}
+		}
+		self.reno += (if self.reno < self.top { RENO } else { 1.0 }) * one * p.size as f64 / now_is
+		// Where the curve is a round trip from now.
+		let t := (now - self.since + rtt) as f64 / 1000000000.0 - self.back
+		let mut to := self.top + STEEP * t * t * t * one
+		if to > 1.5 * now_is {
+			to = 1.5 * now_is
+		}
+		if to < self.reno {
+			to = self.reno
+			if to > now_is {
+				self.window = to as i64
+			}
+		} else if to > now_is {
+			let more := ((to - now_is) * p.size as f64 / now_is) as i64
 			self.window += if more > 0 { more } else { 1 }
 		}
 	}
@@ -136,7 +195,12 @@ pub struct Congestion {
 			return
 		}
 		self.recovering = now
-		self.window = if self.window / 2 > 2 * self.datagram { self.window / 2 } else { 2 * self.datagram }
+		// (Below the last top: somebody else came, and is left some room, §4.7.)
+		let was := self.window as f64
+		self.top = if was < self.top { was * (1.0 + LEFT) / 2.0 } else { was }
+		self.since = -1
+		let left := (was * LEFT) as i64
+		self.window = if left > 2 * self.datagram { left } else { 2 * self.datagram }
 		self.threshold = self.window
 	}
 
@@ -144,6 +208,14 @@ pub struct Congestion {
 	fn collapse(mut self) {
 		self.window = 2 * self.datagram
 		self.recovering = -1
+		self.since = -1
+	}
+
+	/// How long a datagram of `size` bytes takes when a window goes evenly
+	/// spread over a round trip (§7.7 of RFC 9002): a little faster than that,
+	/// or it would never be full; twice as fast while it doubles.
+	pub fn pace(self, size: i64, rtt: i64) -> i64 {
+		if self.window < self.threshold { size * rtt / (2 * self.window) } else { size * rtt * 4 / (5 * self.window) }
 	}
 
 	/// Datagrams of another size from now on.
@@ -268,7 +340,7 @@ pub struct Recovery {
 		}
 		out.lost = self.find_lost(space, now)
 		for p in out.acked {
-			self.congestion.acked(p, full)
+			self.congestion.acked(p, full, self.rtt.smoothed, now)
 		}
 		self.move_first(space)
 		out
@@ -305,6 +377,9 @@ pub struct Recovery {
 			}
 			self.spaces[space].waiting -= 1
 			self.congestion.in_flight -= p.size
+			if p.is_probe() {
+				continue
+			}
 			last = p.time
 			if self.rtt.since >= 0 and p.time > self.rtt.since {
 				// All between the two must be lost as well (§7.6.2).
@@ -385,6 +460,24 @@ pub struct Recovery {
 			}
 		}
 		[]
+	}
+
+	/// The connection goes another way: nothing is known of it, and what is
+	/// under way counts as lost. That is given back, to be sent again.
+	pub fn begin_anew(mut self, datagram: i64) -> [..]Sent {
+		let mut out: [..]Sent
+		for pn in self.spaces[DATA].first..self.spaces[DATA].next {
+			if let p := self.spaces[DATA].take(pn) {
+				out.append(p)
+			}
+		}
+		self.spaces[DATA].first = self.spaces[DATA].next
+		self.spaces[DATA].waiting = 0
+		self.spaces[DATA].loss_time = 0
+		self.rtt = Rtt{}
+		self.congestion = Congestion.new(datagram)
+		self.probes = 0
+		out
 	}
 
 	/// The keys of a space are gone, its packets with them (§6.4).

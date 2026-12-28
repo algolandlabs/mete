@@ -1,4 +1,4 @@
-// A client of HTTP/1.1 and HTTP/2.
+// A client of HTTP/1.1, HTTP/2 and HTTP/3.
 //
 //     let reply := try http.get("http://example.com/api/items?limit=5")
 //     if reply.ok() { let items := try reply.json() }
@@ -7,7 +7,9 @@
 //     let made := try client.post_json("http://localhost:8080/items", doc)
 //
 // Over TLS the server chooses the version (ALPN), and `Client.versions` what it
-// may choose from; requests of many tasks share one HTTP/2 connection.
+// may choose from; requests of many tasks share one HTTP/2 connection. A server
+// that says that it speaks HTTP/3 (`Alt-Svc`) is asked by it from then on, when
+// the network lets it (`Connections.three`).
 //
 // A client made by `Client.new` keeps its connections for the next request to
 // the same place (connections.mete); `http.get` and a `Client{…}` written out
@@ -36,6 +38,7 @@ const net := @import("std/net")
 const path_lib := @import("std/path")
 const time := @import("std/time")
 const tls := @import("std/tls")
+const streams := @import("streams.mete")
 const Xxh64 := @import("std/hash").Xxh64
 const sys := @import("sys.mete")
 const timeouts := @import("timeouts.mete")
@@ -83,13 +86,19 @@ pub fn describe(e: ClientError) -> str {
 /// Which versions of HTTP a client speaks.
 pub enum Versions {
 	/// The best the server has: over TLS HTTP/2 or HTTP/1.1, without it
-	/// HTTP/1.1.
+	/// HTTP/1.1. A client that keeps its connections goes over to HTTP/3 with
+	/// a server that says it has it.
 	Best
+	/// As `Best`, but never HTTP/3: over TCP only.
+	Tcp
 	/// HTTP/1.1 only.
 	Http1
 	/// HTTP/2 only; without TLS too, where the server is known to speak it
 	/// ("prior knowledge").
 	Http2
+	/// HTTP/3 only, at the URL's port by UDP: for a server known to speak it.
+	/// Only a client that keeps its connections has it (`Client.new`).
+	Http3
 }
 
 /// What came back.
@@ -100,7 +109,7 @@ pub struct Reply {
 	pub body: [..]u8
 	/// The URL the reply came from (after redirects).
 	pub url: str
-	/// The version it came by: `HTTP/1.1`, `HTTP/2`.
+	/// The version it came by: `HTTP/1.1`, `HTTP/2`, `HTTP/3`.
 	pub version: str = "HTTP/1.1"
 
 	/// The media type of the body, without parameters, lower case ("" when
@@ -345,6 +354,7 @@ pub struct Client {
 			Old(link) => try link.whole(method, self.max_body, target)
 			New(x) => try whole_of(x, self.max_body, target)
 		}
+		self.learn(u, reply.headers)
 		// An encoded body is unpacked (when we asked for it), up to `max_body`.
 		if self.compress and len(reply.body) > 0 {
 			if let coding := reply.headers.get("content-encoding") {
@@ -379,7 +389,8 @@ pub struct Client {
 			Old(link) => link
 			New(x) => {
 				let code := x.head.code
-				return Streamed{code: code, reason: status.reason(code), headers: x.head.fields.clone(), url: target, version: "HTTP/2", link: none, stream: x, keep: true, mode: BodyEnd.Close, left: 0, done: false}
+				self.learn(u, x.head.fields)
+				return Streamed{code: code, reason: status.reason(code), headers: x.head.fields.clone(), url: target, version: x.stream.version(), link: none, stream: x, keep: true, mode: BodyEnd.Close, left: 0, done: false}
 			}
 		}
 		let limits := parse.Limits{max_head: 65536, max_headers: 200, max_target: 8192, max_body: 1 << 62}
@@ -387,6 +398,7 @@ pub struct Client {
 			Plain(mut r) => try read_head_of(r, limits)
 			Secure(mut r) => try read_head_of(r, limits)
 		}
+		self.learn(u, head.fields)
 		// How the body ends: its length, its last chunk, or the close.
 		let version := head.version
 		let mut mode := BodyEnd.Close
@@ -427,18 +439,31 @@ pub struct Client {
 	// connection; but only a method that may be repeated (RFC 9110 §9.2.2):
 	// the server may have acted on the first one.
 	fn ask(self, u: url.Url, method: status.Method, fields: headers.Headers, body: []u8) -> ClientError!Answer {
-		let host := if u.host.contains(":") { "[{u.host}]" } else { u.host }
+		let host := bracketed(u.host)
 		let authority := if u.port >= 0 { "{host}:{u.port}" } else { host }
 		// `Connection: close` of the caller: this one is not to be connections.
 		let home := if fields.has_token("connection", "close") { none } else { self.home_of(u) }
-		let mut one := self.versions != Versions.Http2
-		let mut two := self.versions == Versions.Http2 or (self.versions == Versions.Best and u.scheme == "https")
+		if self.versions == Versions.Http3 and u.scheme != "https" {
+			return ClientError.Unsupported("HTTP/3 without https")
+		}
+		let mut one := self.versions != Versions.Http2 and self.versions != Versions.Http3
+		let mut two := self.versions == Versions.Http2 or (self.versions != Versions.Http1 and u.scheme == "https")
+		// Whether HTTP/3 may be used where it is to be had. (A proven way over TCP
+		// is the way out when anything goes wrong with it.)
+		let mut three := self.versions == Versions.Best and u.scheme == "https"
 		let mut tries := 0
 		while true {
 			tries += 1
 			// (After a kept connection that was dead, no other kept one of
 			// HTTP/1.1: it is likely to be dead for the same reason.)
-			let way := try self.way_to(u, home, one, two, tries == 1)
+			let mut found: ?Way = none
+			if three {
+				if let c := self.three_to(u, home) {
+					found = Way.New(c, true, [])
+				}
+			}
+			let by_three := found != none
+			let way := found else try self.way_to(u, home, one, two, tries == 1)
 			match way {
 				Old(link, kept) => {
 					let mut l := link
@@ -458,6 +483,16 @@ pub struct Client {
 					match exchange(conn, alone, list, body, self.timeout) {
 						ok(x) => return Answer.New(x)
 						err(e) => match e {
+							Timeout => {
+								// It answered before, and UDP does not come through
+								// now: the next requests go another way.
+								if by_three {
+									if let h := home {
+										h.idle.tried(h.place, false)
+									}
+								}
+								return words_of(e)
+							}
 							Refused(_) => if tries >= MOST_TRIES {
 								return words_of(e)
 							}
@@ -469,15 +504,40 @@ pub struct Client {
 								if code != h2_errors.HTTP_1_1_REQUIRED or not one {
 									return words_of(e)
 								}
-								two = false
+								two = by_three
 							}
 							_ => return words_of(e)
 						}
 					}
+					three = three and not by_three
 				}
 			}
 		}
 		ClientError.Failed("no connection")
+	}
+
+	// The HTTP/3 connection to the URL's place, when there is one to be had
+	// without waiting for it.
+	fn three_to(self, u: url.Url, home: ?Home) -> ?streams.Connection {
+		let h := home else return none
+		h.idle.three(h.place, h.limits, self.three_dial(u, h.idle))
+	}
+
+	// How an HTTP/3 connection to the URL's host is made.
+	fn three_dial(self, u: url.Url, kept: connections.Connections) -> connections.ThreeDial {
+		let mut config := tls.Config{roots: self.roots.clone()}
+		config.tickets = kept.tickets.clone()
+		connections.ThreeDial{host: bracketed(u.host), name: u.host, config: config, stall: self.timeout, limit: self.connect_timeout}
+	}
+
+	// What the reply says of HTTP/3 is kept with the connections.
+	fn learn(self, u: url.Url, fields: headers.Headers) {
+		if u.scheme != "https" or self.versions != Versions.Best {
+			return
+		}
+		if let h := self.home_of(u) {
+			h.idle.learn(h.place, fields)
+		}
 	}
 
 	// A connection for one request: a kept one, or a new one. `idle`: also one
@@ -512,6 +572,16 @@ pub struct Client {
 
 	// A new connection to the URL's place, by the best version both sides have.
 	fn dial(self, u: url.Url, home: ?Home, one: bool, two: bool) -> ClientError!Way {
+		if self.versions == Versions.Http3 {
+			let k := self.connections else return ClientError.Unsupported("HTTP/3 by a client that keeps no connections (`Client.new` makes one that does)")
+			let addr := "{bracketed(u.host)}:{u.default_port()}"
+			return match k.make_three(self.three_dial(u, k), addr) {
+				ok(c) => new_way(c, home)
+				TimedOut => ClientError.Timeout
+				Net(_) => ClientError.Connect(addr)
+				Refused(why) => ClientError.Failed(why.describe())
+			}
+		}
 		let conn := try self.connect(u)
 		if u.scheme != "https" {
 			if two {
@@ -540,8 +610,7 @@ pub struct Client {
 	// (One that `find` asked for is kept by `dialed`; any other goes with its
 	// request.)
 	fn begin_h2(self, wire: h2.Wire, home: ?Home) -> Way {
-		let conn := h2.Connection.client(wire, h2.Options{stall: self.timeout})
-		Way.New(conn, false, if home == none { [connections.Held{conn: conn}] } else { [] })
+		new_way(streams.Connection.Two(h2.Connection.client(wire, h2.Options{stall: self.timeout})), home)
 	}
 
 	// Where connections to the URL are kept, none when they are not. Two
@@ -553,6 +622,11 @@ pub struct Client {
 			return none
 		}
 		let mut place := "{u.scheme}://{u.host.lower()}:{u.default_port()}"
+		if self.versions == Versions.Http3 {
+			// (Clients that share the connections and ask for other versions
+			// find others.)
+			place = "{place} only h3"
+		}
 		if u.scheme == "https" {
 			if let roots := self.roots {
 				let mut h := Xxh64.new(0)
@@ -567,7 +641,7 @@ pub struct Client {
 
 	// A connection to the URL's host, its timeouts set.
 	fn connect(self, u: url.Url) -> ClientError!net.Conn {
-		let host := if u.host.contains(":") { "[{u.host}]" } else { u.host }
+		let host := bracketed(u.host)
 		let addr := "{host}:{u.default_port()}"
 		let conn := match net.connect_timeout(addr, self.connect_timeout) {
 			ok(c) => c
@@ -692,11 +766,20 @@ struct Home {
 // How often a request is sent when a server refuses to begin on it.
 const MOST_TRIES: i64 = 3
 
+fn new_way(conn: streams.Connection, home: ?Home) -> Way {
+	Way.New(conn.clone(), false, if home == none { [connections.Held{conn: conn.clone()}] } else { [] })
+}
+
+// A host as it stands in an address: IPv6 in brackets.
+fn bracketed(host: str) -> str {
+	if host.contains(":") { "[{host}]" } else { host }
+}
+
 // A connection for a request; `kept`: others went over it before. `alone`
-// ends a connection of HTTP/2 that is this request's only.
+// ends a connection of HTTP/2 or HTTP/3 that is this request's only.
 enum Way {
 	Old(link: Link, kept: bool)
-	New(conn: h2.Connection, kept: bool, alone: [..]connections.Held)
+	New(conn: streams.Connection, kept: bool, alone: [..]connections.Held)
 }
 
 // A reply that has begun, by the version it came.
@@ -705,9 +788,9 @@ enum Answer {
 	New(x: Exchange)
 }
 
-// A request and its reply over HTTP/2.
+// A request and its reply over HTTP/2 or HTTP/3.
 struct Exchange {
-	stream: h2.Stream
+	stream: streams.Stream
 	head: h2_fields.ReplyHead
 	// The connection, when it is this request's only: it ends after it.
 	alone: [..]connections.Held
@@ -719,8 +802,8 @@ struct Exchange {
 }
 
 // Sends the request `list` and waits for the reply to begin.
-fn exchange(conn: h2.Connection, alone: own [..]connections.Held, list: []hpack.Header, body: []u8, stall: time.Duration) -> h2.StreamError!Exchange {
-	let s := try conn.open(list, body: body, end: true, stall: stall)
+fn exchange(conn: streams.Connection, alone: own [..]connections.Held, list: []hpack.Header, body: []u8, stall: time.Duration) -> h2.StreamError!Exchange {
+	let s := try conn.open(list, body, true, stall)
 	match s.reply() {
 		ok(head) => Exchange{stream: s, head: head, alone: alone}
 		err(e) => {
@@ -749,7 +832,7 @@ fn words_of(e: h2.StreamError) -> ClientError {
 	}
 }
 
-// The whole reply that came over HTTP/2.
+// The whole reply that came over HTTP/2 or HTTP/3.
 fn whole_of(x: own Exchange, max_body: i64, from: str) -> ClientError!Reply {
 	let mut body: [..]u8
 	while true {
@@ -763,7 +846,7 @@ fn whole_of(x: own Exchange, max_body: i64, from: str) -> ClientError!Reply {
 		}
 		body.append_all(more)
 	}
-	Reply{code: x.head.code, reason: status.reason(x.head.code), headers: x.head.fields.clone(), body: body, url: from, version: "HTTP/2"}
+	Reply{code: x.head.code, reason: status.reason(x.head.code), headers: x.head.fields.clone(), body: body, url: from, version: x.stream.version()}
 }
 
 // A connection of HTTP/1.1 with a request on it.
@@ -923,7 +1006,7 @@ pub struct Streamed {
 	/// As `Reply.version`.
 	pub version: str
 	// The connection it comes on, none once the body has ended; or the stream
-	// of HTTP/2.
+	// of HTTP/2 or HTTP/3.
 	link: ?Link
 	stream: ?Exchange
 	// Whether the connection can be used again after the body.
@@ -950,7 +1033,7 @@ pub struct Streamed {
 		got
 	}
 
-	// The next piece of HTTP/2's. (Taken out and put back as below.)
+	// The next piece of a stream's. (Taken out and put back as below.)
 	fn piece_of_stream(mut self) -> ClientError!?[..]u8 {
 		let x := mem.take(self.stream) else return none
 		let got := match x.stream.read() {

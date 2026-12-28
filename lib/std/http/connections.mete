@@ -10,15 +10,25 @@
 // here from the moment it is made. Whether a server speaks HTTP/2 is known
 // only when a connection is made: so one task makes the first one to a place
 // (`Dial`), and the others wait to see whether they can share it.
+//
+// HTTP/3 is known of only when a server says so (`Alt-Svc`), and the network
+// between may let no UDP through. So nobody waits for it: a task of its own
+// connects while requests go by HTTP/2, and once there is a connection they
+// go over that (`three`). Only a place that has answered before is waited for,
+// and shortly.
 
 const array := @import("std/collections").array
-const h2 := @import("h2/connection.mete")
+const altsvc := @import("altsvc.mete")
+const headers := @import("headers.mete")
 const io := @import("std/io")
 const net := @import("std/net")
+const quic := @import("std/quic")
 const task := @import("std/task")
 const time := @import("std/time")
 const tls := @import("std/tls")
+const streams := @import("streams.mete")
 const sys := @import("sys.mete")
+const three := @import("three.mete")
 
 // --- A connection -------------------------------------------------------------------------
 
@@ -86,11 +96,11 @@ pub struct Limits {
 	pub time: time.Duration
 }
 
-/// An HTTP/2 connection and the one who has to end it: it goes when this
+/// An HTTP/2 or HTTP/3 connection and the one who has to end it: it goes when this
 /// does, after the streams that are open. (The connection has a task of its
 /// own, so letting go of the handle would leave it open for ever.)
 pub struct Held {
-	pub conn: h2.Connection
+	pub conn: streams.Connection
 
 	fn drop(mut self) {
 		self.conn.drain()
@@ -138,8 +148,8 @@ pub struct Dial {
 pub enum Found {
 	/// An HTTP/1.1 connection nobody uses.
 	One(wire: Wire)
-	/// An HTTP/2 connection to share.
-	Shared(conn: h2.Connection)
+	/// An HTTP/2 connection to share, or an HTTP/3 one.
+	Shared(conn: streams.Connection)
 	/// Nothing: make one, and tell the others (`dialed`).
 	Make(dial: Dial)
 	/// Nothing: make one for yourself.
@@ -153,10 +163,37 @@ struct Waiting {
 	many: [..]Many = []
 	dials: map[str]Dial = {}
 	old: map[str]bool = {}
+	alternatives: map[str]Alternative = {}
+}
+
+// Where a place speaks HTTP/3, as it said.
+struct Alternative {
+	at: altsvc.Place
+	until: time.Instant
+	// It has answered there.
+	proven: bool = false
+	// It did not: how often on end, and until when it is left alone.
+	failed: i64 = 0
+	rest: time.Instant
+}
+
+/// What it takes to make an HTTP/3 connection: the host as an address writes
+/// it, the name its certificate must have, and the rest as `three.dial`.
+pub struct ThreeDial {
+	pub host: str
+	pub name: str
+	pub config: tls.Config
+	pub stall: time.Duration
+	pub limit: time.Duration
 }
 
 // More places than this are forgotten: a crawler sees many.
 const MOST_OLD: i64 = 1000
+// How long a request waits for HTTP/3 with a place that has it for sure.
+const SHORTLY: time.Duration = time.Duration{ns: 300000000}
+// How long a place that did not answer by UDP is left alone: this, then twice
+// as long each time, up to 64 times.
+const REST: time.Duration = time.Duration{ns: 300000000000}
 
 /// The connections a client keeps for its next requests: a handle, its
 /// copies are the same ones.
@@ -164,10 +201,13 @@ pub struct Connections {
 	idle: task.Mutex[Waiting]
 	/// What TLS servers gave us to come back by without their certificate.
 	pub tickets: tls.Tickets
+	/// How an HTTP/3 connection is made (`three.dial`). It is here so that only
+	/// a program that keeps connections, and so may come to use HTTP/3, has it.
+	pub dial_three: fn(str, str, tls.Config, time.Duration, time.Duration) -> quic.ConnectError!streams.Connection
 
 	/// None yet.
 	pub fn new() -> Connections {
-		Connections{idle: task.Mutex[Waiting].new(Waiting{}), tickets: tls.Tickets.new()}
+		Connections{idle: task.Mutex[Waiting].new(Waiting{}), tickets: tls.Tickets.new(), dial_three: three.dial}
 	}
 
 	/// A connection to `place` that can carry a request, none when there is
@@ -222,13 +262,13 @@ pub struct Connections {
 							last = i
 							// (Made since the look above.)
 							if idle.many[i].held.conn.free() > 0 {
-								return Found.Shared(idle.many[i].held.conn)
+								return Found.Shared(idle.many[i].held.conn.clone())
 							}
 						}
 					}
 					// As many as may be, and all full: wait on one of them.
 					if here >= limits.per_place {
-						return Found.Shared(idle.many[last].held.conn)
+						return Found.Shared(idle.many[last].held.conn.clone())
 					}
 					let mine := Dial.new()
 					idle.dials[place] = mine
@@ -246,7 +286,7 @@ pub struct Connections {
 
 	/// The dial of `find` has ended: with an HTTP/2 connection, which is kept
 	/// here, with another (`made`), or with none.
-	pub fn dialed(self, place: str, dial: Dial, conn: ?h2.Connection, made: bool, limits: Limits) {
+	pub fn dialed(self, place: str, dial: Dial, conn: ?streams.Connection, made: bool, limits: Limits) {
 		let mut out: [..]Many = []
 		{
 			let mut idle := self.idle.lock()
@@ -268,12 +308,121 @@ pub struct Connections {
 		// (`out` goes here, outside the lock: a goodbye may wait.)
 	}
 
+	// ---- HTTP/3 ----
+
+	/// What a reply of `place` has said with `Alt-Svc`. (Only one that came
+	/// over TLS may say it.)
+	pub fn learn(self, place: str, fields: headers.Headers) {
+		let value := fields.get("alt-svc") else return
+		match altsvc.read(value) {
+			Nothing => {}
+			Clear => {
+				let mut idle := self.idle.lock()
+				idle.alternatives.remove(place)
+			}
+			At(at) => {
+				let now := time.Instant.now()
+				let until := now.add(time.Duration.secs(at.seconds))
+				let mut idle := self.idle.lock()
+				if place in idle.alternatives and idle.alternatives[place].at == at {
+					idle.alternatives[place].until = until
+					return
+				}
+				if len(idle.alternatives) >= MOST_OLD {
+					idle.alternatives = {}
+				}
+				idle.alternatives[place] = Alternative{at: at, until: until, rest: now}
+			}
+		}
+	}
+
+	/// The HTTP/3 connection for a request to `place`, none when it is to go
+	/// another way. When there could be one and is none, it is made as
+	/// `dial` says, in a task of its own.
+	pub fn three(self, place: str, limits: Limits, dial: ThreeDial) -> ?streams.Connection {
+		let key := "{place} h3"
+		let mut wait: ?Dial = none
+		{
+			let mut idle := self.idle.lock()
+			if not (place in idle.alternatives) {
+				return none
+			}
+			let a := idle.alternatives[place].clone()
+			let now := time.Instant.now().as_nanos()
+			if a.until.as_nanos() <= now {
+				idle.alternatives.remove(place)
+				return none
+			}
+			if a.rest.as_nanos() > now {
+				return none
+			}
+			let mut here := 0
+			for m in idle.many {
+				if m.place == key and m.held.conn.is_open() {
+					if m.held.conn.free() > 0 {
+						return m.held.conn.clone()
+					}
+					here += 1
+				}
+			}
+			if key in idle.dials {
+				wait = idle.dials[key]
+			} else if here < limits.per_place {
+				let d := Dial.new()
+				idle.dials[key] = d
+				wait = d
+				let me := self.clone()
+				let how := dial.clone()
+				let host := if len(a.at.host) > 0 { a.at.host } else { dial.host }
+				let addr := "{host}:{a.at.port}"
+				task.spawn(fn() {
+					let mut made: ?streams.Connection = none
+					match me.make_three(how, addr) {
+						ok(c) => made = c
+						err(_) => {}
+					}
+					me.tried(place, made != none)
+					me.dialed(key, d, made, made != none, limits)
+				})
+			}
+			if not a.proven {
+				return none
+			}
+		}
+		let d := wait else return none
+		if d.wait(SHORTLY) { self.shared_of(key) } else { none }
+	}
+
+	/// Makes an HTTP/3 connection to `addr`.
+	pub fn make_three(self, dial: ThreeDial, addr: str) -> quic.ConnectError!streams.Connection {
+		let make := self.dial_three
+		make(addr, dial.name, dial.config, dial.stall, dial.limit)
+	}
+
+	/// Whether `place` answered by HTTP/3 when it was asked to.
+	pub fn tried(self, place: str, answered: bool) {
+		let mut idle := self.idle.lock()
+		if not (place in idle.alternatives) {
+			return
+		}
+		let mut a := idle.alternatives[place].clone()
+		a.proven = answered
+		if answered {
+			a.failed = 0
+		} else {
+			let times := if a.failed < 6 { a.failed } else { 6 }
+			a.rest = time.Instant.now().add(time.Duration.nanos(REST.as_nanos() << times))
+			a.failed += 1
+		}
+		idle.alternatives[place] = a
+	}
+
 	// The HTTP/2 connection to `place` with room for a stream.
-	fn shared_of(self, place: str) -> ?h2.Connection {
+	fn shared_of(self, place: str) -> ?streams.Connection {
 		let idle := self.idle.lock()
 		for m in idle.many {
 			if m.place == place and m.held.conn.free() > 0 {
-				return m.held.conn
+				return m.held.conn.clone()
 			}
 		}
 		none
@@ -343,7 +492,7 @@ pub struct Connections {
 			let mut idle := self.idle.lock()
 			let mut i := len(idle.many) - 1
 			while i >= 0 {
-				let c := idle.many[i].held.conn
+				let c := idle.many[i].held.conn.clone()
 				let mut old := not c.is_open()
 				if let d := c.idle_for() {
 					old = old or d.as_nanos() >= limit.as_nanos()

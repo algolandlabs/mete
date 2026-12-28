@@ -35,6 +35,7 @@ channels one after another in each frame, so channel `c` of frame `f` is
 | WAV, AIFF, FLAC read | `audio.read_file`, `audio.decode(bytes)` |
 | WAV, FLAC, AAC written | `audio.write_file`, `audio.flac.encode`, `audio.aac.encode_adts` |
 | MP3 written | `audio.mp3.encode(s, 192000, title: "Song")`, or `audio.mp3.encode_vbr(s, 2)`: a variable rate, quality 0 (best) to 9 |
+| Opus written | `audio.opus.encode_ogg(s, 96000, title: "Song")`: an `.opus` file of about that many bits a second |
 | another rate, other channels | `audio.resample`, `audio.channels(s, 2)` |
 | filters, reverb, delay, compressor, loudness | `audio.fx`, on channels of `f64` |
 | to play it | below |
