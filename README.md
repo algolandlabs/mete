@@ -24,6 +24,15 @@ Then:
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
+Without a `mete`, or to be sure that the compiler comes from this source alone:
+
+    scripts/bootstrap.sh
+
+It begins with one binary, an earlier compiler that `bootstrap.toml` names with its
+SHA-256. That one builds the source here, the result builds it again, and so does
+that one: the last two have the same bytes, or the script says that something is
+wrong.
+
 ## Layout
 
 | Path | What it is |
