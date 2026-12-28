@@ -5,7 +5,7 @@ lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
 Version 1.0.0 is in development: the compiler builds programs for macOS, Linux and
-Windows, itself among them.
+Windows, itself among them, and for iOS and Android.
 
 ## Installing
 

@@ -158,7 +158,8 @@ task cannot be stopped from outside.
 ## Where zones come from {#std-time.zones}
 
 `Zone.named` reads the zone files of the system (`$TZDIR`, else
-`/usr/share/zoneinfo`). `Zone.local` is what `TZ` says, else the machine's.
+`/usr/share/zoneinfo`; on Android its one file of all zones). `Zone.local` is what
+`TZ` says, else the machine's.
 
 ## Errors {#std-time.errors}
 

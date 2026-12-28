@@ -52,7 +52,9 @@ clear and changes: `STARTTLS`).
 The system's are, in this order: the files `SSL_CERT_FILE` and
 `SSL_CERT_DIR` name; on macOS its own roots, with what you or an
 administrator trust or distrust for SSL in Keychain Access; elsewhere the
-bundle the system keeps in `/etc`.
+bundle the system keeps in `/etc`, on Android the folder of its own. iOS
+tells its roots to no program: there the system is asked about each server's
+chain (`Pool.asks_system`).
 
 `tls.x509` reads certificates and checks chains:
 `tls.x509.system_roots()` is the system's pool,

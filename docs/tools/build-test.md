@@ -106,6 +106,7 @@ programs, their C files, `mete build --lib`, tests and WebAssembly.
 | Target | Where from |
 |---|---|
 | macOS, Linux on x86-64 and 64-bit Arm, Windows on x86-64 | `--target`, or this machine |
+| iOS and Android on 64-bit Arm | `--target` |
 | `wasm32` | the profiles `wasi` and `web` |
 
 Programs without an OS (the profile `bare` with a `target`) are checked by
