@@ -42,7 +42,8 @@ cannot be given a type argument.
   CPU's memory (for tests). Every std.gpu test
   runs on both (`Device.pipeline_from_msl`, MSL text of another
   translator, is Metal's alone). A surface on a native view is
-  macOS's (an NSView) and Windows' (a window's `HWND`) for now; an
+  macOS's (an NSView), iOS's (a UIView), Windows' (a window's `HWND`) and
+  Android's for now; an
   offscreen one works everywhere.
 - The browser's WebGPU in a `web` module ([WebAssembly](#wasm)); WGSL
   goes to the browser as it is.
@@ -247,6 +248,10 @@ let frame := try surface.get_current_texture()
 frame.present()
 ```
 
+A frame can be copied (`TEX_COPY_SRC`) unless `configure` is told
+`usage: gpu.RENDER_ATTACHMENT`: it can then only be drawn into, which lets some
+GPUs keep it in a form that suits them better.
+
 ## Shaders {#gpu.shaders}
 
 Shaders are WGSL, WebGPU's language, checked by `std.gpu.wgsl` before
@@ -386,6 +391,13 @@ decide how many samples it covers. A shader reads the samples as
 `texture_multisampled_2d`. A pipeline's `sample_mask` says which samples
 it writes (bit `i` for sample `i`), together with the mask a fragment
 shader writes itself (`@builtin(sample_mask)`).
+
+The samples are seldom wanted once they are resolved, nor the depths once
+the pass has ended. A texture with
+`usage: gpu.RENDER_ATTACHMENT | gpu.TRANSIENT_ATTACHMENT` says so: each pass
+clears it, and nothing of it is kept. On Apple's GPUs it takes no memory (in
+the full screen of a phone, four samples of color and depth are about 100 MB);
+elsewhere it is a texture like any other. It has one mip level and one layer.
 
 ### Layouts {#gpu.layouts}
 

@@ -55,7 +55,14 @@ fn main() -> ! {
 
 `write` waits while the card has enough; `drain` waits until all has been
 heard. Without it the program ends and the sound with it. One output is
-open at a time. Where this package has no way to the sound card (Linux)
+open at a time. `out.latency()` is the time until a sample written now is heard: what
+waits in the output, and what the card holds. On iOS the card holds about 20 ms.
+
+On iOS a call or an alarm takes the sound away; it is started again when that is over or
+when the application is in front again. The switch at the phone's side silences it, and
+it stops in the background, unless the `Info.plist` has `audio` in `UIBackgroundModes`.
+
+Where this package has no way to the sound card (Linux)
 `device.open` is an error. `device.open_virtual` is an output with no card, for
 tests.
 

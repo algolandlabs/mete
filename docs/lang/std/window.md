@@ -4,7 +4,8 @@
 program, and shows its pixels. It is the platform layer under a GUI: no
 widgets, no layout; a toolkit is a package over it. macOS has it
 (AppKit, opened when the first window opens, nothing linked) and Linux
-(Wayland and X11, both spoken in Mete, no C library: [Linux](#std-window.linux));
+(Wayland and X11, both spoken in Mete, no C library: [Linux](#std-window.linux)),
+and iOS (UIKit) and Android ([phones](#std-window.phones));
 on other systems `open` finds no display yet.
 
 | Function | What it gives |
@@ -20,8 +21,9 @@ on other systems `open` finds no display yet.
 | `w.request_frame()` | one `Frame` event when the display next refreshes: [smooth frames](#std-window.frames); false where the system does not tell |
 | `w.set_title(s)`, `w.close()`, `w.is_open()` | the title bar; closing; whether it is still open |
 | `w.set_cursor(c)` | the pointer's shape over the content: [the pointer](#std-window.cursor) |
-| `w.system()` | `"macos"`, `"wayland"` or `"x11"`: which system shows the window |
-| `w.view()` | the system's view, for a `std.gpu` surface: `NSView *` on macOS; the surface's (Wayland) or the window's (X11) id |
+| `w.system()` | `"macos"`, `"ios"`, `"android"`, `"wayland"` or `"x11"`: which system shows the window |
+| `w.view()` | the system's view, for a `std.gpu` surface: `NSView *` on macOS, `UIView *` on iOS, the place where the `ANativeWindow *` is on Android; the surface's (Wayland) or the window's (X11) id |
+| `w.safe_area()` | the edges of the content to keep free, in points: [phones](#std-window.phones) |
 | `window.connect()` | `WindowError!App`: the display, for [several windows](#std-window.several) |
 | `app.open(title, w, h)` | another window, as `window.open` |
 | `app.wait()`, `app.poll()`, `app.wait_for(ms)` | the next event of any window, with its window's id: `?(i64, Event)` |
@@ -31,6 +33,8 @@ on other systems `open` finds no display yet.
 | `app.set_menu(menus)` | the application's menu, on macOS: [the menu](#std-window.menu); false where the system has none |
 | `window.wake()` | from any thread: the loop's wait ends with a `Wake` event: [other threads](#std-window.wake) |
 | `w.set_text_input(on)`, `w.set_text_area(x, y, w, h)` | the input method: [text input](#std-window.text-input) |
+| `w.set_text_field(text, from, to)`, `w.set_text_kind(kind)` | for a phone's keyboard, that corrects words: [a phone's keyboard](#std-window.phone-keyboard) |
+| `w.show_edit_menu(x, y)` | the system's menu to copy and paste, on iOS; false elsewhere |
 
 `WindowError` is `NoDisplay`, `Busy` (the display is in use: another
 `App`, or a window `window.open` made, is alive) or `BadSize(what)` (1 …
@@ -79,6 +83,7 @@ fn main() {
 |---|---|
 | `Key(key)` | a key pressed, repeated or let go: a `term.KeyEvent`, as `std.term` reads the terminal's, so a program reads both alike; `key.text` is the text a press typed (none while Command or Control is held) |
 | `Mouse(mouse)` | `Down`, `Up`, `Move` (over the content), `Drag` (anywhere, once begun on it): `x`, `y` in points from the content's top left, y down; the button, the modifiers |
+| `Touch(touch)` | a finger on a touch screen: [phones](#std-window.phones) |
 | `Scroll(dx, dy, precise)` | how far the content follows (up and left positive); `precise`: points from a trackpad, else lines from a wheel |
 | `Resize(w, h)` | the content's new size in points (then `Redraw`) |
 | `Redraw` | the content needs drawing |
@@ -92,6 +97,58 @@ fn main() {
 On macOS, Option is `Mods.ALT` and Command `Mods.SUPER`; on Linux, Mod1
 is `Mods.ALT` and Mod4 `Mods.SUPER`. A modifier key alone is
 `KeyCode.Modifier(…)`, pressed and released.
+
+## Phones {#std-window.phones}
+
+On iOS and Android the same program has one window, the whole screen, whatever size
+it asks for; a second one is `NoDisplay`. The program must be in an application
+([how](#howto-targets.ios)), and on iOS open the window from the main thread: else
+`NoDisplay` too.
+
+A finger is `Touch(touch)`: `touch.id` tells the fingers apart from `Down` to `Up`,
+`x` and `y` are points as a `Mouse`'s. `Cancel` in place of `Up` says that the
+system took the finger for a gesture of its own: what it did is not to count.
+
+The first finger is told as the mouse too, right after its `Touch`: its left button
+`Down`, `Drag` and `Up`, then `PointerLeft`. So a program made for a mouse works,
+and one that reads `Touch` leaves `Mouse` alone.
+
+`w.safe_area()` has the `top`, `left`, `bottom` and `right` that the camera, the
+round corners and the system's bar take: draw under them, but put nothing there to
+read or press. Turning the phone is a `Resize` and a `Redraw`.
+
+`FocusLost` comes when the program leaves the front. In the background the system
+stops it and may end it without a word: keep then what must not be lost. The loop's
+wait goes on when the program is in front again, with `FocusGained`. On Android other
+tasks go on in the background; a GPU surface has no frames there
+(`get_current_texture` fails), and goes on by itself with the next window.
+
+A point is seldom a whole number of pixels on Android (2.625): `w.pixel_size()` is
+exact, `w.size()` rounded. The key and the gesture that go back are the key `Esc`.
+`Close` comes when the system ends the application: the program has a second for it.
+An application of Android ends when `main` returns, and `print` writes to the system's
+log (`adb logcat -s Mete`).
+
+On iOS `w.set_text_input(true)` brings the keyboard on the screen, `false` takes it
+away. What it types is `Text`; its keys that end a line and delete are the keys `Enter`
+and `Backspace`. While it is there `w.safe_area().bottom` is what it covers, and a
+`Redraw` tells of the change. More of it: [a phone's keyboard](#std-window.phone-keyboard).
+`w.set_full_screen(true)` hides the bars of the system, and the first swipe from an edge
+is the program's. `app.notify` and `app.set_badge` (a number) ask the user the first
+time; `app.choose_file` shows the system's files and gives a copy of the one chosen, or a
+folder, but does not ask where to save (`NoDialog`). `Frame` comes 120 times a second
+where the screen has them, if the `Info.plist` allows it
+(`CADisableMinimumFrameDurationOnPhone`). When a GPU surface has its frames waiting in a
+row, one `Frame` is left out now and then, so that each is seen sooner. `show` with `changed` copies only that.
+
+In the background a program stands still at its wait, and goes on when it is in front
+again; `FocusLost` came before, the time to keep what is to be kept. One whose
+`Info.plist` has `audio` or `location` in `UIBackgroundModes`, and that plays, records or
+follows a way, goes on: it gets its events but `Redraw` and `Frame`, and its waits end in
+time. It draws nothing then: the system ends a program whose GPU works in the background.
+
+On Android keys come from a keyboard joined to the phone: the keyboard on the screen, the
+input method and notifications are not there yet. Popups and menus are on neither.
 
 ## Smooth frames {#std-window.frames}
 
@@ -299,6 +356,36 @@ the text being composed (on-the-spot; Fcitx 5's `UseOnTheSpot`), else
 it shows it itself at the text area and only `Text` comes; a key's
 release is a `Key` event even when its press was the input method's
 (as on macOS). Without `XMODIFIERS`, keys stay keys.
+
+### A phone's keyboard {#std-window.phone-keyboard}
+
+On iOS Chinese and Japanese are composed as above, with no more said. To correct a
+word the keyboard must read it, and the text is the program's. So the program says it,
+with the selection, after each change of it, whoever made it:
+
+```mete {.fragment}
+w.set_text_kind(window.TextKind.Prose)
+w.set_text_input(true)
+w.set_text_field(text, from, to)
+match e {
+	Text(t) => put(from, to, t)
+	Replace(a, b, t) => put(a, b, t)
+	Select(a, b) => select(a, b)
+	_ => {}
+}
+```
+
+All places are characters, and two equal ones are the caret. `Replace` puts a text in
+place of what is between two of them, the caret after it: a corrected word, or a
+selection that makes room for a composed text. Text that is being composed (`Preedit`)
+is not a part of what the program says. Of a long text the paragraph of the caret is
+enough. The kinds: `Plain` (letters as they are typed, the default), `Prose` (capitals,
+corrections), `Number`, `Decimal`, `Phone`, `Email`, `Url`, `Password`.
+
+A finger that glides over the space bar comes as the arrow keys.
+`w.show_edit_menu(x, y)` opens the system's menu at a point: what is chosen comes as the
+keys `Super+c`, `Super+x` and `Super+a`, and what is pasted as `Text`, for which the
+system does not ask the user again.
 
 ## The clipboard {#std-window.clipboard}
 

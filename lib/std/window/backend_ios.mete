@@ -1,0 +1,1354 @@
+// A window through UIKit: one, the whole screen of the phone.
+//
+// UIKit wants to own the program: `UIApplicationMain` starts the application and
+// never comes back. A Mete program owns its loop. So `Display.open` calls it on a
+// stack of its own; when the application has started, a method called by its run
+// loop switches back to the program's stack, once, and the other one waits there
+// for ever. From then on `next` runs the run loop itself, inside that method
+// (`CFRunLoopRunInMode`), as SDL does. All of it is the main thread.
+//
+// Touches, keys and what happens to the application come as methods of classes made
+// here at run time; they are called while `next` runs the loop, find the display by
+// its address (`WAITING`) and put events into its queue. A handler ends the run of
+// the loop (`CFRunLoopStop`), so the program gets its event at once.
+//
+// In the background the system stops the program, and drawing there is forbidden:
+// `next` comes back only when the application is in front again. `FocusLost` comes
+// before that: the time to keep what must not be lost.
+//
+// The window lives in a scene (`UIWindowScene`) when the `Info.plist` speaks of scenes:
+// then the scene's delegate hears what the application's does without them.
+//
+// A program outside an application's bundle has no display: UIKit would end it.
+//
+// Pixels: IOSurfaces taking turns as the contents of the view's layer, as on macOS
+// (`surface_macos.mete`): only what changed is written, and nothing is made for a
+// frame. In the background, and when the system is short of memory, they are let go.
+// A GPU surface has a layer of its own over it, which gets each new size here.
+//
+// The keyboard on the screen is there while a view that takes text (`MeteInput`) is
+// the first responder: `set_text_input`. What it covers is a part of `safe_area`.
+
+const sys_mac := @import("appkit_system.mete")
+const ev := @import("event.mete")
+const files := @import("files.mete")
+const touch := @import("fingers.mete")
+const hid := @import("hid.mete")
+const holes := @import("holes.mete")
+const typing_ios := @import("input_ios.mete")
+const keys := @import("keys.mete")
+const menu := @import("menu.mete")
+const pacing := @import("pace.mete")
+const q := @import("queue.mete")
+const atomic := @import("std/atomic")
+const surface := @import("surface_macos.mete")
+const sys := @import("system.mete")
+const typing := @import("typing.mete")
+const uikit := @import("uikit.mete")
+const objc := @import("std/gpu").objc_internal
+const image := @import("std/image")
+const math := @import("std/math")
+const term := @import("std/term")
+const time := @import("std/time")
+
+extern fn pthread_main_np() -> i32
+extern fn mmap(at: usize, size: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize
+extern fn _NSGetArgc() -> *i32
+extern fn _NSGetArgv() -> **any
+// The runtime's: this stack left, another gone on with.
+extern fn mete_switch(save: **any, load: *any)
+extern fn mete_switch_first_frame(top: usize, arg: *any, entry: extern fn(*any)) -> *any
+
+// `CGRect`, `CGPoint`, `UIEdgeInsets`.
+extern struct Rect {
+	x: f64
+	y: f64
+	w: f64
+	h: f64
+}
+
+extern struct Point {
+	x: f64
+	y: f64
+}
+
+extern struct Edges {
+	top: f64
+	left: f64
+	bottom: f64
+	right: f64
+}
+
+// The stack of `UIApplicationMain`, as large as the main thread's on a phone.
+const STACK: usize = 1 << 20
+// `PROT_READ | PROT_WRITE`, `MAP_PRIVATE | MAP_ANON`.
+const READ_WRITE: i32 = 3
+const PRIVATE_ANON: i32 = 0x1002
+// `UIUserInterfaceStyleDark`.
+const DARK: i64 = 2
+// Longer than any wait.
+const FOR_EVER: f64 = 1.0e9
+
+// The two stacks: where each goes on.
+struct Stacks {
+	program: *any
+	system: *any
+}
+
+// The address of the `Stacks`; 0 before the application has started.
+let STACKS := atomic.Atomic[usize].new(0)
+// The address of the display whose `next` runs; 0: none.
+let WAITING := atomic.Atomic[usize].new(0)
+// The application's delegate, for `wake`.
+let DELEGATE := atomic.Atomic[usize].new(0)
+// The place on the screen (a UIWindowScene, counted) that the window is put into; 0: the
+// application has none, and the window is the screen's.
+let SCENE := atomic.Atomic[usize].new(0)
+// The calls of `wake`, the ticks of the display link.
+let WAKES := atomic.Atomic[i64].new(0)
+let TICKS := atomic.Atomic[i64].new(0)
+// Whether the application is in front, and whether it is in the background.
+let IS_ACTIVE := atomic.Atomic[bool].new(false)
+let IS_AWAY := atomic.Atomic[bool].new(false)
+// The calls of the system for memory; going to the background is one.
+let SHORTAGES := atomic.Atomic[i64].new(0)
+// The points that the keyboard covers from below.
+let KEYBOARD := atomic.Atomic[i64].new(0)
+// Whether the system's bars are hidden.
+let IS_BARE := atomic.Atomic[bool].new(false)
+// The answer of the list of files (an NSArray of NSURL, counted): 0 none yet, 1
+// that nothing was chosen.
+let PICKED := atomic.Atomic[usize].new(0)
+// The identifier of a notification that was pressed (an NSString, counted).
+let PRESSED := atomic.Atomic[usize].new(0)
+// The links and files that the program was opened with (an NSString, counted).
+let OPENED := atomic.Atomic[usize].new(0)
+
+// --- What UIKit calls ---------------------------------------------------------
+
+// `application:didFinishLaunchingWithOptions:`: the program goes on when this has
+// returned, from the run loop.
+extern fn on_launched(obj: *any, _cmd: *any, _app: *any, _options: ?*any) -> bool {
+	DELEGATE.store(@intFromPtr(obj))
+	if let rt := objc.Runtime.load() {
+		uikit.watch_keyboard(rt, obj, "meteKeyboard:")
+		// With scenes there is no place for a window before `on_scene`.
+		if objc.plist(rt, "UIApplicationSceneManifest") == none {
+			start_soon(rt, obj)
+		}
+	}
+	true
+}
+
+fn start_soon(rt: objc.Runtime, delegate: *any) {
+	let after := rt.msg as extern fn(*any, *any, *any, ?*any, f64)
+	after(delegate, rt.sel("performSelector:withObject:afterDelay:"), rt.sel("meteStart"), none, 0.0)
+}
+
+// `application:configurationForConnectingSceneSession:options:`.
+extern fn on_scene_wanted(_obj: *any, _cmd: *any, _app: *any, session: *any, _options: ?*any) -> ?*any {
+	let rt := objc.Runtime.load() else return none
+	let make := rt.msg as extern fn(*any, *any, ?*any, ?*any) -> ?*any
+	let how := make(rt.class("UISceneConfiguration") else return none, rt.sel("configurationWithName:sessionRole:"), none, send(rt, session, "role")) else return none
+	send_obj(rt, how, "setDelegateClass:", rt.class("MeteSceneDelegate"))
+	how
+}
+
+// `scene:willConnectToSession:options:`: the program goes on, at the first one.
+extern fn on_scene(_obj: *any, _cmd: *any, scene: *any, _session: *any, options: *any) {
+	let rt := objc.Runtime.load() else return
+	let _pool := rt.pool()
+	let is_first := SCENE.load() == 0
+	keep(rt, SCENE, scene)
+	if let urls := send(rt, options, "URLContexts") {
+		open_all(rt, urls)
+	}
+	if is_first and DELEGATE.load() != 0 {
+		start_soon(rt, @ptr(DELEGATE.load()))
+	} else {
+		stop_loop()
+	}
+}
+
+// `scene:openURLContexts:`.
+extern fn on_scene_open(_obj: *any, _cmd: *any, _scene: *any, urls: *any) {
+	if let rt := objc.Runtime.load() {
+		let _pool := rt.pool()
+		open_all(rt, urls)
+	}
+	stop_loop()
+}
+
+// The links and files of a set of UIOpenURLContext.
+fn open_all(rt: objc.Runtime, urls: *any) {
+	let list := send(rt, urls, "allObjects") else return
+	for x in items(rt, list) {
+		let url := send(rt, x, "URL") else continue
+		if let s := send(rt, url, "absoluteString") {
+			keep(rt, OPENED, s)
+		}
+	}
+}
+
+extern fn on_start(_obj: *any, _cmd: *any) {
+	let s: *Stacks = @ptr(STACKS.load())
+	mete_switch(&s.*.system, s.*.program)
+}
+
+extern fn on_active(_obj: *any, _cmd: *any, _app: *any) {
+	IS_ACTIVE.store(true)
+	stop_loop()
+}
+
+extern fn on_inactive(_obj: *any, _cmd: *any, _app: *any) {
+	IS_ACTIVE.store(false)
+	stop_loop()
+}
+
+extern fn on_away(_obj: *any, _cmd: *any, _app: *any) {
+	IS_AWAY.store(true)
+	let _ := SHORTAGES.add(1)
+	// The loop goes round once more, to let go of the surfaces.
+	stop_loop()
+}
+
+extern fn on_shortage(_obj: *any, _cmd: *any, _app: *any) {
+	let _ := SHORTAGES.add(1)
+	stop_loop()
+}
+
+extern fn on_keyboard(_obj: *any, _cmd: *any, note: *any) {
+	if let rt := objc.Runtime.load() {
+		if let screen := send(rt, (rt.class("UIScreen") else { return }), "mainScreen") {
+			KEYBOARD.store(math.round(uikit.keyboard_cover(rt, note, get_rect(rt, screen, "bounds").h)) as i64)
+		}
+	}
+	stop_loop()
+}
+
+extern fn on_is_bare(_obj: *any, _cmd: *any) -> bool {
+	IS_BARE.load()
+}
+
+// `UIRectEdgeAll`: the first swipe from an edge is the program's.
+extern fn on_edges(_obj: *any, _cmd: *any) -> u64 {
+	if IS_BARE.load() { 15 } else { 0 }
+}
+
+extern fn on_picked(_obj: *any, _cmd: *any, _picker: *any, urls: *any) {
+	if let rt := objc.Runtime.load() {
+		keep(rt, PICKED, urls)
+	}
+	stop_loop()
+}
+
+extern fn on_not_picked(_obj: *any, _cmd: *any, _picker: *any) {
+	PICKED.store(1)
+	stop_loop()
+}
+
+extern fn on_note_pressed(_obj: *any, _cmd: *any, _center: *any, response: *any, handler: *any) {
+	if let rt := objc.Runtime.load() {
+		let _pool := rt.pool()
+		if let id := sys_mac.response_id(rt, response) {
+			let_go(rt, swap(PRESSED, @intFromPtr(id)))
+		}
+	}
+	sys_mac.call_block(handler)
+	stop_loop()
+}
+
+extern fn on_note_shown(_obj: *any, _cmd: *any, _center: *any, _note: *any, handler: *any) {
+	sys_mac.call_present(handler)
+}
+
+// `application:openURL:options:`.
+extern fn on_open(_obj: *any, _cmd: *any, _app: *any, url: *any, _options: ?*any) -> bool {
+	if let rt := objc.Runtime.load() {
+		let _pool := rt.pool()
+		if let s := send(rt, url, "absoluteString") {
+			keep(rt, OPENED, s)
+		}
+	}
+	stop_loop()
+	true
+}
+
+// `o` counted and put into `place`, in place of what was there.
+fn keep(rt: objc.Runtime, place: mut atomic.Atomic[usize], o: *any) {
+	let _ := send(rt, o, "retain")
+	let_go(rt, swap(place, @intFromPtr(o)))
+}
+
+// What was in `place`, `v` there now. All of it is the main thread's.
+fn swap(place: mut atomic.Atomic[usize], v: usize) -> usize {
+	let was := place.load()
+	place.store(v)
+	was
+}
+
+fn let_go(rt: objc.Runtime, at: usize) {
+	if at > 1 {
+		let _ := send(rt, @ptr(at), "release")
+	}
+}
+
+extern fn on_back(_obj: *any, _cmd: *any, _app: *any) {
+	IS_AWAY.store(false)
+	stop_loop()
+}
+
+extern fn on_wake(_obj: *any, _cmd: *any) {
+	stop_loop()
+}
+
+extern fn on_tick(_obj: *any, _cmd: *any, _link: *any) {
+	let _ := TICKS.add(1)
+	stop_loop()
+}
+
+extern fn on_touch_down(_obj: *any, _cmd: *any, touches: *any, _event: ?*any) {
+	touched(touches, ev.TouchPhase.Down)
+}
+
+extern fn on_touch_move(_obj: *any, _cmd: *any, touches: *any, _event: ?*any) {
+	touched(touches, ev.TouchPhase.Move)
+}
+
+extern fn on_touch_up(_obj: *any, _cmd: *any, touches: *any, _event: ?*any) {
+	touched(touches, ev.TouchPhase.Up)
+}
+
+extern fn on_touch_cancel(_obj: *any, _cmd: *any, touches: *any, _event: ?*any) {
+	touched(touches, ev.TouchPhase.Cancel)
+}
+
+extern fn on_press_down(obj: *any, cmd: *any, presses: *any, event: ?*any) {
+	if pressed(presses, term.KeyKind.Press) {
+		pass_on(obj, cmd, presses, event)
+	}
+}
+
+extern fn on_press_up(obj: *any, cmd: *any, presses: *any, event: ?*any) {
+	if pressed(presses, term.KeyKind.Release) {
+		pass_on(obj, cmd, presses, event)
+	}
+}
+
+// While text is asked for the system makes it of the keys that nobody kept.
+fn pass_on(obj: *any, cmd: *any, presses: *any, event: ?*any) {
+	let at := WAITING.load()
+	if at == 0 {
+		return
+	}
+	let d: *Display = @ptr(at)
+	if not d.*.is_typing() {
+		return
+	}
+	let rt := objc.Runtime.load() else return
+	let next := send(rt, obj, "nextResponder") else return
+	let f := rt.msg as extern fn(*any, *any, *any, ?*any)
+	f(next, cmd, presses, event)
+}
+
+// A view gets keys only as the first responder.
+extern fn on_can_be_first(_obj: *any, _cmd: *any) -> bool {
+	true
+}
+
+fn touched(touches: *any, phase: ev.TouchPhase) {
+	let at := WAITING.load()
+	if at != 0 {
+		let d: *Display = @ptr(at)
+		d.*.touches(touches, phase)
+	}
+	stop_loop()
+}
+
+// Whether the system has something to make of them.
+fn pressed(presses: *any, kind: term.KeyKind) -> bool {
+	let at := WAITING.load()
+	if at == 0 {
+		return false
+	}
+	let d: *Display = @ptr(at)
+	let is_left := d.*.presses(presses, kind)
+	stop_loop()
+	is_left
+}
+
+fn stop_loop() {
+	uikit.stop_loop()
+}
+
+// The other stack's function: the application, which never ends.
+extern fn system_main(_arg: *any) {
+	let rt := objc.Runtime.load() else return
+	let ui := objc.open_framework("UIKit") else return
+	let start := (objc.symbol(ui, "UIApplicationMain") else { return }) as extern fn(i32, *any, ?*any, ?*any) -> i32
+	let _ := start(_NSGetArgc().*, _NSGetArgv().*, none, ns_string(rt, "MeteAppDelegate"))
+}
+
+// --- The display --------------------------------------------------------------
+
+// The functions called at each turn or frame.
+struct Functions {
+	run: extern fn(*any, f64, bool) -> i32
+	mode: *any
+	surfaces: surface.Functions
+
+	fn load() -> ?Functions {
+		let cf := objc.open_framework("CoreFoundation") else return none
+		Functions{
+			run: (objc.symbol(cf, "CFRunLoopRunInMode") else return none) as extern fn(*any, f64, bool) -> i32,
+			mode: ((objc.symbol(cf, "kCFRunLoopDefaultMode") else return none) as **any).*,
+			surfaces: surface.Functions.load() else return none,
+		}
+	}
+}
+
+// The window: what it was when last looked at.
+struct Win {
+	id: i64
+	window: objc.Id
+	view: objc.Id
+	controller: objc.Id
+	// What takes the text of the keyboard on the screen.
+	input: objc.Id
+	surfaces: surface.Surfaces
+	/// Whether text is asked for.
+	is_typing: bool = false
+	w: i64 = 0
+	h: i64 = 0
+	scale: f64 = 0.0
+	is_dark: bool = false
+	safe: ev.Insets = ev.Insets{}
+	has_focus: bool = false
+	/// Whether a `Frame` was asked for.
+	is_asked: bool = false
+}
+
+/// The application, its window, its events.
+pub struct Display {
+	rt: objc.Runtime
+	f: Functions
+	// At most one: a phone has one screen.
+	wins: [..]Win = []
+	next_id: i64 = 1
+	queue: q.Queue = q.Queue{items: []}
+	fingers: touch.Fingers = touch.Fingers.new()
+	// At most one: made when a frame is first asked for.
+	link: [..]objc.Id = []
+	wakes: i64 = 0
+	ticks: i64 = 0
+	shortages: i64 = 0
+	pace: pacing.Pace = pacing.Pace.new(60)
+	// Whether the program goes on in the background: it plays, or follows a way.
+	runs_away: bool = false
+	// The text that the keyboard works on.
+	field: typing.Field = typing.Field.new()
+	// The center of notifications, when one was wanted.
+	notes: ?*any = none
+
+	/// The application, started; none outside a bundle or the main thread.
+	pub fn open() -> ?Display {
+		let rt := objc.Runtime.load() else return none
+		let _ui := objc.open_framework("UIKit") else return none
+		let f := Functions.load() else return none
+		if pthread_main_np() != 1 {
+			return none
+		}
+		if STACKS.load() == 0 {
+			let _pool := rt.pool()
+			let bundle := send(rt, rt.class("NSBundle") else return none, "mainBundle") else return none
+			let _id := send(rt, bundle, "bundleIdentifier") else return none
+			if not make_classes(rt) {
+				return none
+			}
+		}
+		// With no pool open: those of the other stack begin after it.
+		if STACKS.load() == 0 and not start() {
+			return none
+		}
+		Display{rt: rt, f: f, wakes: WAKES.load(), ticks: TICKS.load(), shortages: SHORTAGES.load(), runs_away: objc.has_background(rt, "audio") or objc.has_background(rt, "location")}
+	}
+
+	/// The window, the whole screen whatever size is asked for; none when there
+	/// is one.
+	pub fn open_window(mut self, _title: str, _w: i64, _h: i64) -> ?i64 {
+		if len(self.wins) > 0 {
+			return none
+		}
+		let rt := self.rt
+		let _pool := rt.pool()
+		let screen := send(rt, rt.class("UIScreen") else return none, "mainScreen") else return none
+		let area := get_rect(rt, screen, "bounds")
+		let window := framed(rt, "UIWindow", area) else return none
+		if SCENE.load() != 0 {
+			let scene: *any = @ptr(SCENE.load())
+			send_obj(rt, window.raw(), "setWindowScene:", scene)
+		}
+		let view := framed(rt, "MeteView", area) else return none
+		send_bool(rt, view.raw(), "setMultipleTouchEnabled:", true)
+		if let layer := send(rt, view.raw(), "layer") {
+			send_obj(rt, layer, "setContentsGravity:", ns_string(rt, "topLeft"))
+		}
+		let alloc := send(rt, rt.class("MeteController") else return none, "alloc") else return none
+		let controller := rt.owned(send(rt, alloc, "init") else return none)
+		send_obj(rt, controller.raw(), "setView:", view.raw())
+		send_obj(rt, window.raw(), "setRootViewController:", controller.raw())
+		let _ := send(rt, window.raw(), "makeKeyAndVisible")
+		// Under nothing and of no size: only the keyboard knows of it.
+		let input := framed(rt, "MeteInput", Rect{x: 0.0, y: 0.0, w: 0.0, h: 0.0}) else return none
+		send_bool(rt, input.raw(), "setUserInteractionEnabled:", false)
+		send_obj(rt, view.raw(), "addSubview:", input.raw())
+		become_first(rt, view.raw())
+		let id := self.next_id
+		self.next_id += 1
+		self.wins.append(Win{id: id, window: window, view: view, controller: controller, input: input, surfaces: surface.Surfaces.new()})
+		self.look()
+		self.queue.drop_window(id)
+		self.queue.push(id, ev.Event.Redraw)
+		id
+	}
+
+	/// The next event of window `id` (below 0: of any window): waiting up to
+	/// `seconds` (below 0: for ever; 0: only one there now).
+	pub fn next(mut self, id: i64, seconds: f64) -> ?q.Tagged {
+		let deadline := time.now() + (math.max(seconds, 0.0) * 1.0e9) as i64
+		WAITING.store(@intFromPtr(&self) as usize)
+		defer WAITING.store(0)
+		typing_ios.work_on(@intFromPtr(&self.field) as usize)
+		defer typing_ios.work_on(0)
+		let mut has_run := false
+		self.pace.end(time.now())
+		while len(self.wins) > 0 {
+			self.look()
+			self.woken()
+			self.ticked()
+			self.saved()
+			self.told()
+			self.typed()
+			self.compared()
+			self.typed()
+			let is_away := IS_AWAY.load()
+			if not is_away {
+				if let t := self.queue.take(id) {
+					if t.event == ev.Event.Frame {
+						self.pace.begin(time.now())
+					}
+					return t
+				}
+			} else if self.runs_away {
+				if let t := self.queue.take_unseen(id) {
+					return t
+				}
+			}
+			if id >= 0 and not self.is_open(id) {
+				return none
+			}
+			let left := if seconds < 0.0 or (is_away and not self.runs_away) { FOR_EVER } else { math.max((deadline - time.now()) as f64 / 1.0e9, 0.0) }
+			if has_run and left == 0.0 {
+				return none
+			}
+			let _pool := self.rt.pool()
+			let run := self.f.run
+			let _ := run(self.f.mode, left, true)
+			has_run = true
+		}
+		self.queue.take(id)
+	}
+
+	// What changed of the window since the last look.
+	fn look(mut self) {
+		if len(self.wins) == 0 {
+			return
+		}
+		let _pool := self.rt.pool()
+		let rt := self.rt
+		let view := self.wins[0].view.raw()
+		let id := self.wins[0].id
+		let area := get_rect(rt, view, "bounds")
+		let w, h := math.round(area.w) as i64, math.round(area.h) as i64
+		let scale := self.screen_scale()
+		let mut safe := edges(rt, view)
+		safe.bottom = math.max(safe.bottom, KEYBOARD.load() as f64)
+		let is_dark := if let t := send(rt, view, "traitCollection") { get_i64(rt, t, "userInterfaceStyle") == DARK } else { false }
+		let is_new_size := w != self.wins[0].w or h != self.wins[0].h
+		if is_new_size {
+			self.queue.push(id, ev.Event.Resize(w, h))
+			self.fit_layers(view, area)
+		}
+		if is_new_size or scale != self.wins[0].scale or is_dark != self.wins[0].is_dark or safe != self.wins[0].safe {
+			self.queue.push(id, ev.Event.Redraw)
+		}
+		self.wins[0].w = w
+		self.wins[0].h = h
+		self.wins[0].scale = scale
+		self.wins[0].is_dark = is_dark
+		self.wins[0].safe = safe
+		let has_focus := IS_ACTIVE.load()
+		if has_focus != self.wins[0].has_focus {
+			self.wins[0].has_focus = has_focus
+			self.queue.push(id, if has_focus { ev.Event.FocusGained } else { ev.Event.FocusLost })
+		}
+	}
+
+	// The layers of GPU surfaces as large as the view.
+	fn fit_layers(self, view: *any, area: Rect) {
+		let layer := send(self.rt, view, "layer") else return
+		let place := self.rt.msg as extern fn(*any, *any, Rect)
+		for x in self.gpu_layers(layer) {
+			place(x, self.rt.sel("setFrame:"), area)
+		}
+	}
+
+	// Memory given back when the system wants it: the layer keeps the surface that is
+	// shown, the others are made again.
+	fn saved(mut self) {
+		let n := SHORTAGES.load()
+		if n != self.shortages and len(self.wins) > 0 {
+			self.shortages = n
+			self.wins[0].surfaces = surface.Surfaces.new()
+		}
+	}
+
+	// What the system told of no window: a notification pressed, a link opened.
+	fn told(mut self) {
+		let id := if len(self.wins) > 0 { self.wins[0].id } else { 0 }
+		let note := swap(PRESSED, 0)
+		if note != 0 {
+			self.queue.push(id, ev.Event.Notification(sys_mac.taken_text(self.rt, @ptr(note))))
+		}
+		let link := swap(OPENED, 0)
+		if link != 0 {
+			self.queue.push(id, ev.Event.Opened([..][sys.opened_item(sys_mac.taken_text(self.rt, @ptr(link)))]))
+		}
+	}
+
+	// What the keyboard did to the text.
+	fn typed(mut self) {
+		if len(self.wins) == 0 {
+			return
+		}
+		let id := self.wins[0].id
+		for e in self.field.out {
+			self.queue.push(id, e)
+		}
+		self.field.out.clear()
+	}
+
+	// The program has heard of all that was typed: what it says of its text is news.
+	fn compared(mut self) {
+		if len(self.wins) > 0 and not self.queue.has(-1) {
+			let input := self.wins[0].input.raw()
+			typing_ios.compare(self.rt, input, self.field)
+		}
+	}
+
+	fn woken(mut self) {
+		let n := WAKES.load()
+		if n != self.wakes and len(self.wins) > 0 {
+			self.wakes = n
+			self.queue.push(self.wins[0].id, ev.Event.Wake)
+		}
+	}
+
+	// The display is about to refresh. The link rests when nothing was asked
+	// since the last time.
+	fn ticked(mut self) {
+		let n := TICKS.load()
+		if n == self.ticks or len(self.wins) == 0 {
+			return
+		}
+		self.ticks = n
+		if self.wins[0].is_asked and self.pace.skips() {
+			return
+		}
+		if self.wins[0].is_asked {
+			self.wins[0].is_asked = false
+			self.queue.push(self.wins[0].id, ev.Event.Frame)
+		} else if len(self.link) > 0 {
+			send_bool(self.rt, self.link[0].raw(), "setPaused:", true)
+		}
+	}
+
+	// Fingers that did something: a set of UITouch.
+	fn touches(mut self, set: *any, phase: ev.TouchPhase) {
+		if len(self.wins) == 0 {
+			return
+		}
+		let _pool := self.rt.pool()
+		let rt := self.rt
+		let place := rt.stret as extern fn(*any, *any, *any) -> Point
+		let all := send(rt, set, "allObjects") else return
+		for t in items(rt, all) {
+			let p := place(t, rt.sel("locationInView:"), self.wins[0].view.raw())
+			let most := get_f64(rt, t, "maximumPossibleForce")
+			let is_down := phase == ev.TouchPhase.Down or phase == ev.TouchPhase.Move
+			let pressure := if not is_down { 0.0 } else if most > 0.0 { get_f64(rt, t, "force") / most } else { 1.0 }
+			self.fingers.told(self.queue, self.wins[0].id, @intFromPtr(t) as i64, phase, p.x, p.y, pressure)
+		}
+	}
+
+	// Keys of a keyboard at the phone (or the computer's, in the simulator): a
+	// set of UIPress. Whether one is left for the system to make text of; the others
+	// it does not get, or it would do them once more.
+	fn presses(mut self, set: *any, kind: term.KeyKind) -> bool {
+		if len(self.wins) == 0 {
+			return false
+		}
+		let mut is_left := false
+		let _pool := self.rt.pool()
+		let rt := self.rt
+		let all := send(rt, set, "allObjects") else return false
+		for x in items(rt, all) {
+			// None: a button of a remote control.
+			let key := send(rt, x, "key") else continue
+			let usage := get_i64(rt, key, "keyCode")
+			// The flags have AppKit's bits.
+			let flags := get_i64(rt, key, "modifierFlags") as u64
+			let code := hid.key_code(usage, string_of(rt, send(rt, key, "charactersIgnoringModifiers"))) else continue
+			let text := if kind == term.KeyKind.Press { keys.typed(string_of(rt, send(rt, key, "characters")), flags) } else { "" }
+			// A named key's "characters" are its name (`UIKeyInputUpArrow`).
+			let is_char := match code {
+				Char(_) => true
+				_ => false
+			}
+			let mods := keys.mods(flags)
+			// It comes as a text; while one is composed all keys are for that.
+			let is_text := is_char and not mods.has(term.Mods.CTRL) and not mods.has(term.Mods.SUPER)
+			if self.is_typing() and (is_text or self.field.is_composing()) {
+				is_left = true
+				continue
+			}
+			self.queue.push(self.wins[0].id, ev.Event.Key(term.KeyEvent{code: code, mods: mods, kind: kind, keypad: hid.is_keypad(usage), text: if is_char { text } else { "" }}))
+		}
+		is_left
+	}
+
+	/// Whether window `id` is open.
+	pub fn is_open(self, id: i64) -> bool {
+		len(self.wins) > 0 and self.wins[0].id == id
+	}
+
+	/// Whether events of window `id` wait.
+	pub fn has(self, id: i64) -> bool {
+		self.queue.has(id)
+	}
+
+	/// The content's size in points.
+	pub fn size(self, id: i64) -> (i64, i64) {
+		if self.is_open(id) { (self.wins[0].w, self.wins[0].h) } else { (0, 0) }
+	}
+
+	/// Pixels a point: 2 or 3.
+	pub fn scale(self, id: i64) -> f64 {
+		if self.is_open(id) { self.wins[0].scale } else { 1.0 }
+	}
+
+	fn screen_scale(self) -> f64 {
+		let screen := send(self.rt, self.rt.class("UIScreen") else return 1.0, "mainScreen") else return 1.0
+		get_f64(self.rt, screen, "scale")
+	}
+
+	/// The content's size in pixels where points are not whole ones: not here.
+	pub fn pixel_size(self, _id: i64) -> ?(i64, i64) {
+		none
+	}
+
+	/// The parts of the content under the camera, the corners and the bar.
+	pub fn safe_area(self, id: i64) -> ev.Insets {
+		if self.is_open(id) { self.wins[0].safe } else { ev.Insets{} }
+	}
+
+	/// Whether the user asked for less motion.
+	pub fn reduce_motion(self) -> bool {
+		is_set("UIAccessibilityIsReduceMotionEnabled")
+	}
+
+	/// Whether the system's appearance is dark.
+	pub fn dark(self, id: i64) -> bool {
+		self.is_open(id) and self.wins[0].is_dark
+	}
+
+	/// The user chooses no accent colour on a phone.
+	pub fn accent(self) -> ?ev.Rgb {
+		none
+	}
+
+	/// Whether the user asked for more contrast.
+	pub fn more_contrast(self) -> bool {
+		is_set("UIAccessibilityDarkerSystemColorsEnabled")
+	}
+
+	/// The whole screen.
+	pub fn place(mut self, id: i64) -> ev.Place {
+		let w, h := self.size(id)
+		ev.Place{w: w, h: h, full_screen: true}
+	}
+
+	/// The content's colour where no frame is shown.
+	pub fn set_background(mut self, id: i64, r: u8, g: u8, b: u8) {
+		if not self.is_open(id) {
+			return
+		}
+		let _pool := self.rt.pool()
+		let make := self.rt.msg as extern fn(*any, *any, f64, f64, f64, f64) -> ?*any
+		let colors := self.rt.class("UIColor") else return
+		let c := make(colors, self.rt.sel("colorWithRed:green:blue:alpha:"), r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0)
+		send_obj(self.rt, self.wins[0].view.raw(), "setBackgroundColor:", c)
+	}
+
+	/// The pixels shown: `w` x `h`, RGBA, from the content's top left.
+	pub fn show(mut self, id: i64, w: i64, h: i64, rgba: []u8, changed: ?[]ev.Area) {
+		if not self.is_open(id) or w < 1 or h < 1 or len(rgba) < w * h * 4 {
+			return
+		}
+		let _pool := self.rt.pool()
+		let layer := send(self.rt, self.wins[0].view.raw(), "layer") else return
+		let img := self.wins[0].surfaces.write(self.f.surfaces, self.rt, w, h, rgba, changed, true) else return
+		// The layer of a GPU surface would hide it.
+		self.drop_gpu_layers(layer)
+		let set_scale := self.rt.msg as extern fn(*any, *any, f64)
+		set_scale(layer, self.rt.sel("setContentsScale:"), self.wins[0].scale)
+		send_obj(self.rt, layer, "setContents:", img)
+	}
+
+	fn drop_gpu_layers(self, layer: *any) {
+		for x in self.gpu_layers(layer) {
+			let _ := send(self.rt, x, "removeFromSuperlayer")
+		}
+	}
+
+	// The layers of GPU surfaces in the view's; what takes the text has one there too.
+	fn gpu_layers(self, layer: *any) -> [..]*any {
+		let mut out: [..]*any = []
+		let metal := self.rt.class("CAMetalLayer") else return out
+		let is_kind := self.rt.msg as extern fn(*any, *any, *any) -> bool
+		for x in items(self.rt, send(self.rt, layer, "sublayers") else return out) {
+			if is_kind(x, self.rt.sel("isKindOfClass:"), metal) {
+				out.append(x)
+			}
+		}
+		out
+	}
+
+	/// A `Frame` when the display next refreshes.
+	pub fn request_frame(mut self, id: i64) -> bool {
+		if not self.is_open(id) {
+			return false
+		}
+		let _pool := self.rt.pool()
+		if len(self.link) == 0 {
+			let delegate: *any = @ptr(DELEGATE.load())
+			let make := self.rt.msg as extern fn(*any, *any, *any, *any) -> ?*any
+			let link := make(self.rt.class("CADisplayLink") else return false, self.rt.sel("displayLinkWithTarget:selector:"), delegate, self.rt.sel("meteTick:")) else return false
+			if let screen := send(self.rt, (self.rt.class("UIScreen") else return false), "mainScreen") {
+				self.pace = pacing.Pace.new(uikit.full_rate(self.rt, link, screen))
+			}
+			let loops := send(self.rt, self.rt.class("NSRunLoop") else return false, "mainRunLoop") else return false
+			let add := self.rt.msg as extern fn(*any, *any, *any, *any)
+			add(link, self.rt.sel("addToRunLoop:forMode:"), loops, self.f.mode)
+			self.link.append(self.rt.retained(link))
+		}
+		self.wins[0].is_asked = true
+		send_bool(self.rt, self.link[0].raw(), "setPaused:", false)
+		true
+	}
+
+	/// The system: UIKit.
+	pub fn system(self) -> str {
+		"ios"
+	}
+
+	/// The window's `UIView *`.
+	pub fn view(self, id: i64) -> *any {
+		if self.is_open(id) { self.wins[0].view.raw() } else { @ptr(0) }
+	}
+
+	/// Not told yet.
+	pub fn native(self, _id: i64) -> ev.Native {
+		ev.Native.Headless
+	}
+
+	/// The window gone; the application stays.
+	pub fn close(mut self, id: i64) {
+		if self.is_open(id) {
+			self.close_all()
+		}
+	}
+
+	/// The window closed.
+	pub fn close_all(mut self) {
+		let _pool := self.rt.pool()
+		for l in self.link {
+			let _ := send(self.rt, l.raw(), "invalidate")
+		}
+		self.link.clear()
+		for w in self.wins {
+			send_bool(self.rt, w.window.raw(), "setHidden:", true)
+			self.queue.drop_window(w.id)
+		}
+		typing_ios.drop_menu(self.rt)
+		typing_ios.drop_view(self.rt)
+		self.field.stop()
+		self.field.out.clear()
+		self.wins.clear()
+		self.fingers.clear()
+	}
+
+	/// The clipboard's text. The user is asked when another program put it there.
+	pub fn clipboard(mut self) -> ?str {
+		let _pool := self.rt.pool()
+		let board := send(self.rt, self.rt.class("UIPasteboard") else return none, "generalPasteboard") else return none
+		string_of(self.rt, send(self.rt, board, "string") else return none)
+	}
+
+	/// The clipboard's text set.
+	pub fn set_clipboard(mut self, text: str) {
+		let _pool := self.rt.pool()
+		let board := send(self.rt, self.rt.class("UIPasteboard") else { return }, "generalPasteboard") else return
+		send_obj(self.rt, board, "setString:", ns_string(self.rt, text))
+	}
+
+	/// `url` given to the program that opens such ones. True when it is an
+	/// address: whether one took it is told too late.
+	pub fn open_url(mut self, url: str) -> bool {
+		let _pool := self.rt.pool()
+		let rt := self.rt
+		let app := send(rt, rt.class("UIApplication") else return false, "sharedApplication") else return false
+		let make := rt.msg as extern fn(*any, *any, ?*any) -> ?*any
+		let address := make(rt.class("NSURL") else return false, rt.sel("URLWithString:"), ns_string(rt, url)) else return false
+		let options := send(rt, rt.class("NSDictionary") else return false, "dictionary") else return false
+		let open := rt.msg as extern fn(*any, *any, *any, *any, ?*any)
+		open(app, rt.sel("openURL:options:completionHandler:"), address, options, none)
+		true
+	}
+
+	/// The window fills the screen.
+	pub fn state(mut self, _id: i64) -> ev.WindowState {
+		ev.WindowState{full_screen: true}
+	}
+
+	/// The phone's screen.
+	pub fn screens(mut self) -> [..]ev.Screen {
+		let _pool := self.rt.pool()
+		let screen := send(self.rt, self.rt.class("UIScreen") else return [], "mainScreen") else return []
+		let area := get_rect(self.rt, screen, "bounds")
+		let w, h := math.round(area.w) as i64, math.round(area.h) as i64
+		[..][ev.Screen{w: w, h: h, work: ev.Area{x: 0, y: 0, w: w, h: h}, scale: self.screen_scale()}]
+	}
+
+	/// A popup: none here.
+	pub fn open_popup(mut self, parent: i64, x: i64, y: i64, w: i64, h: i64, kind: ev.PopupKind) -> ?i64 {
+		let _ := parent + x + y + w + h
+		let _k := kind
+		none
+	}
+
+	/// Window `id` moved and sized.
+	pub fn set_place(mut self, id: i64, p: ev.Place) {
+		let _ := id + p.x
+	}
+
+	/// The title shown.
+	pub fn set_title(mut self, id: i64, title: str) {
+		let _ := len(title) + id
+	}
+
+	/// The pointer's shape over the content.
+	pub fn set_cursor(mut self, id: i64, c: ev.Cursor) {
+		let _ := id
+		let _c := c
+	}
+
+	/// The pointer locked: not here.
+	pub fn lock_pointer(mut self, id: i64, on: bool) -> bool {
+		let _ := id
+		let _on := on
+		false
+	}
+
+	/// The keyboard on the screen, there or gone.
+	pub fn set_text_input(mut self, id: i64, on: bool) {
+		if not self.is_open(id) or on == self.wins[0].is_typing {
+			return
+		}
+		let _pool := self.rt.pool()
+		self.wins[0].is_typing = on
+		if not on {
+			self.field.stop()
+		}
+		typing_ios.work_on(@intFromPtr(&self.field) as usize)
+		defer typing_ios.work_on(0)
+		become_first(self.rt, if on { self.wins[0].input.raw() } else { self.wins[0].view.raw() })
+	}
+
+	fn is_typing(self) -> bool {
+		len(self.wins) > 0 and self.wins[0].is_typing
+	}
+
+	/// Where the text being typed is.
+	pub fn set_text_area(mut self, id: i64, x: i64, y: i64, w: i64, h: i64) {
+		if self.is_open(id) {
+			typing_ios.set_area(x, y, w, h)
+		}
+	}
+
+	/// The text that is typed into, compared with what the keyboard made of it when the
+	/// program has heard of all that.
+	pub fn set_text_field(mut self, id: i64, text: str, from: i64, to: i64) {
+		if self.is_open(id) {
+			self.field.give(text, from, to)
+		}
+	}
+
+	/// The keyboard's keys and its help.
+	pub fn set_text_kind(mut self, id: i64, kind: ev.TextKind) {
+		if not self.is_open(id) {
+			return
+		}
+		let _pool := self.rt.pool()
+		typing_ios.work_on(@intFromPtr(&self.field) as usize)
+		defer typing_ios.work_on(0)
+		typing_ios.set_kind(self.rt, self.wins[0].input.raw(), kind)
+	}
+
+	/// The system's menu to copy and paste.
+	pub fn show_edit_menu(mut self, id: i64, x: i64, y: i64) -> bool {
+		if not self.is_open(id) {
+			return false
+		}
+		typing_ios.work_on(@intFromPtr(&self.field) as usize)
+		defer typing_ios.work_on(0)
+		typing_ios.show_menu(self.rt, self.wins[0].view.raw(), x as f64, y as f64)
+	}
+
+	/// The clipboard's bytes in a form.
+	pub fn clipboard_data(mut self, mime: str) -> ?[..]u8 {
+		uikit.clipboard_data(self.rt, mime)
+	}
+
+	/// No other views here.
+	pub fn set_holes(mut self, id: i64, list: [..]holes.Hole) {
+		let _ := id + len(list)
+	}
+
+	/// A drag to other programs: none here.
+	pub fn start_drag(mut self, id: i64, items: [..]ev.ClipItem, icon: ?image.Image) -> bool {
+		let _ := len(items)
+		let _ := icon == none
+		id < 0
+	}
+
+	/// The clipboard's forms set.
+	pub fn set_clipboard_data(mut self, items: [..]ev.ClipItem) {
+		uikit.set_clipboard_data(self.rt, items)
+	}
+
+	/// The application's menu: none here.
+	pub fn set_menu(mut self, menus: [..]menu.Menu, quit: ?i64) -> bool {
+		len(menus) < 0 and quit != none
+	}
+
+	/// `n` shown by the system; the user is asked the first time.
+	pub fn notify(mut self, n: sys.Notification) -> bool {
+		let c := self.center() else return false
+		sys_mac.notify(self.rt, c, n)
+	}
+
+	/// The notification taken back.
+	pub fn withdraw(mut self, id: str) {
+		if let c := self.notes {
+			sys_mac.withdraw(self.rt, c, id)
+		}
+	}
+
+	/// The number on the icon; false for a text that is none.
+	pub fn set_badge(mut self, text: str) -> bool {
+		let c := self.center() else return false
+		uikit.set_badge(self.rt, c, text)
+	}
+
+	fn center(mut self) -> ?*any {
+		if self.notes == none {
+			self.notes = sys_mac.center(self.rt, @ptr(DELEGATE.load()))
+		}
+		self.notes
+	}
+
+	/// No attention asked here.
+	pub fn request_attention(mut self, _critical: bool) -> bool {
+		false
+	}
+
+	/// No tray here.
+	pub fn set_tray(mut self, t: ?sys.Tray) -> bool {
+		t == none and false
+	}
+
+	/// No file manager here.
+	pub fn show_file(mut self, path: str) -> bool {
+		path == "" and false
+	}
+
+	/// No window to raise here.
+	pub fn raise(mut self, id: i64) -> bool {
+		id < 0 and false
+	}
+
+	/// A title bar of the program's own: none here.
+	pub fn set_title_bar(mut self, id: i64, on: bool) -> bool {
+		id < 0 and on
+	}
+
+	/// No system's buttons here.
+	pub fn bar_insets(mut self, _id: i64) -> ev.BarInsets {
+		ev.BarInsets{}
+	}
+
+	/// No system to move a window here.
+	pub fn start_move(mut self, id: i64) -> bool {
+		id < 0 and false
+	}
+
+	/// No system to resize a window here.
+	pub fn start_resize(mut self, id: i64, _edge: ev.Edge) -> bool {
+		id < 0 and false
+	}
+
+	/// Nothing here.
+	pub fn bar_double_click(mut self, _id: i64) {}
+
+	/// The bars of the system hidden, or there; the first swipe from an edge is then
+	/// the program's.
+	pub fn set_full_screen(mut self, id: i64, on: bool) -> bool {
+		if not self.is_open(id) {
+			return false
+		}
+		let _pool := self.rt.pool()
+		IS_BARE.store(on)
+		uikit.bars_changed(self.rt, self.wins[0].controller.raw())
+		true
+	}
+
+	/// No minimised window here.
+	pub fn minimize(mut self, id: i64) -> bool {
+		id < 0 and false
+	}
+
+	/// No maximised window here.
+	pub fn zoom(mut self, id: i64) -> bool {
+		id < 0 and false
+	}
+
+	/// No window on top here.
+	pub fn set_on_top(mut self, id: i64, on: bool) -> bool {
+		id < 0 and on
+	}
+
+	/// A file of the system's list, or a folder. Where to save is not asked here: the
+	/// list wants a file that is there.
+	pub fn choose_file(mut self, ask: files.FileAsk) -> files.FileChoice {
+		if ask.save or len(self.wins) == 0 {
+			return files.FileChoice.NoDialog
+		}
+		let_go(self.rt, swap(PICKED, 0))
+		if not uikit.pick_file(self.rt, self.wins[0].controller.raw(), @ptr(DELEGATE.load()), ask) {
+			return files.FileChoice.NoDialog
+		}
+		while PICKED.load() == 0 {
+			let _pool := self.rt.pool()
+			let run := self.f.run
+			let _ := run(self.f.mode, FOR_EVER, true)
+		}
+		let at := swap(PICKED, 0)
+		if at == 1 {
+			return files.FileChoice.Cancelled
+		}
+		let path := uikit.first_path(self.rt, @ptr(at))
+		let_go(self.rt, at)
+		if path == "" { files.FileChoice.Cancelled } else { files.FileChoice.Picked(path) }
+	}
+}
+
+/// The loop's wait ended, from any thread.
+pub fn wake() {
+	let _ := WAKES.add(1)
+	let at := DELEGATE.load()
+	let rt := objc.Runtime.load() else return
+	if at != 0 {
+		let _pool := rt.pool()
+		let on_main := rt.msg as extern fn(*any, *any, *any, ?*any, bool)
+		on_main(@ptr(at), rt.sel("performSelectorOnMainThread:withObject:waitUntilDone:"), rt.sel("meteWake"), none, false)
+	}
+}
+
+/// The languages the user's settings prefer, the first most.
+pub fn languages() -> [..]str {
+	let mut out: [..]str = []
+	let rt := objc.Runtime.load() else return out
+	let _foundation := objc.open_framework("Foundation") else return out
+	let _pool := rt.pool()
+	let all := send(rt, rt.class("NSLocale") else return out, "preferredLanguages") else return out
+	for x in items(rt, all) {
+		out.append(string_of(rt, x))
+	}
+	out
+}
+
+// --- The start ----------------------------------------------------------------
+
+// Starts the application on a stack of its own; comes back when it has started.
+fn start() -> bool {
+	let base := mmap(0, STACK, READ_WRITE, PRIVATE_ANON, -1, 0)
+	if base == ~(0 as usize) {
+		return false
+	}
+	// The `Stacks` lie above the stack.
+	let top := base + STACK - 64
+	STACKS.store(top)
+	let s: *Stacks = @ptr(top)
+	let first := mete_switch_first_frame(top, s as *any, system_main)
+	mete_switch(&s.*.program, first)
+	true
+}
+
+// The classes UIKit makes objects of: the application's delegate, the view.
+fn make_classes(rt: objc.Runtime) -> bool {
+	if rt.class("MeteView") != none {
+		return true
+	}
+	let lib := objc.open_library("/usr/lib/libobjc.A.dylib") else return false
+	let allocate := (objc.symbol(lib, "objc_allocateClassPair") else return false) as extern fn(*any, *u8, u64) -> ?*any
+	let add := (objc.symbol(lib, "class_addMethod") else return false) as extern fn(*any, *any, *any, *u8) -> bool
+	let register := (objc.symbol(lib, "objc_registerClassPair") else return false) as extern fn(*any)
+	// "v@:@": nothing back, the object, the message, an object given; B a BOOL.
+	let delegate := allocate(rt.class("UIResponder") else return false, "MeteAppDelegate".c_str(), 0) else return false
+	let _ := add(delegate, rt.sel("application:didFinishLaunchingWithOptions:"), on_launched as *any, "B@:@@".c_str())
+	let _ := add(delegate, rt.sel("applicationDidBecomeActive:"), on_active as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("applicationWillResignActive:"), on_inactive as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("applicationDidEnterBackground:"), on_away as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("applicationWillEnterForeground:"), on_back as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("applicationDidReceiveMemoryWarning:"), on_shortage as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("application:openURL:options:"), on_open as *any, "B@:@@@".c_str())
+	let _ := add(delegate, rt.sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"), on_note_pressed as *any, "v@:@@@?".c_str())
+	let _ := add(delegate, rt.sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"), on_note_shown as *any, "v@:@@@?".c_str())
+	let _ := add(delegate, rt.sel("documentPicker:didPickDocumentsAtURLs:"), on_picked as *any, "v@:@@".c_str())
+	let _ := add(delegate, rt.sel("documentPickerWasCancelled:"), on_not_picked as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("meteKeyboard:"), on_keyboard as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("meteStart"), on_start as *any, "v@:".c_str())
+	let _ := add(delegate, rt.sel("meteWake"), on_wake as *any, "v@:".c_str())
+	let _ := add(delegate, rt.sel("meteTick:"), on_tick as *any, "v@:@".c_str())
+	let _ := add(delegate, rt.sel("application:configurationForConnectingSceneSession:options:"), on_scene_wanted as *any, "@@:@@@".c_str())
+	register(delegate)
+	let scene := allocate(rt.class("UIResponder") else return false, "MeteSceneDelegate".c_str(), 0) else return false
+	let protocol := (objc.symbol(lib, "objc_getProtocol") else return false) as extern fn(*u8) -> ?*any
+	let conform := (objc.symbol(lib, "class_addProtocol") else return false) as extern fn(*any, *any) -> bool
+	if let p := protocol("UIWindowSceneDelegate".c_str()) {
+		let _ := conform(scene, p)
+	}
+	let _ := add(scene, rt.sel("scene:willConnectToSession:options:"), on_scene as *any, "v@:@@@".c_str())
+	let _ := add(scene, rt.sel("scene:openURLContexts:"), on_scene_open as *any, "v@:@@".c_str())
+	let _ := add(scene, rt.sel("sceneDidBecomeActive:"), on_active as *any, "v@:@".c_str())
+	let _ := add(scene, rt.sel("sceneWillResignActive:"), on_inactive as *any, "v@:@".c_str())
+	let _ := add(scene, rt.sel("sceneDidEnterBackground:"), on_away as *any, "v@:@".c_str())
+	let _ := add(scene, rt.sel("sceneWillEnterForeground:"), on_back as *any, "v@:@".c_str())
+	register(scene)
+	let view := allocate(rt.class("UIView") else return false, "MeteView".c_str(), 0) else return false
+	let _ := add(view, rt.sel("canBecomeFirstResponder"), on_can_be_first as *any, "B@:".c_str())
+	let _ := add(view, rt.sel("touchesBegan:withEvent:"), on_touch_down as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("touchesMoved:withEvent:"), on_touch_move as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("touchesEnded:withEvent:"), on_touch_up as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("touchesCancelled:withEvent:"), on_touch_cancel as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("pressesBegan:withEvent:"), on_press_down as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("pressesEnded:withEvent:"), on_press_up as *any, "v@:@@".c_str())
+	let _ := add(view, rt.sel("pressesCancelled:withEvent:"), on_press_up as *any, "v@:@@".c_str())
+	typing_ios.view_methods(rt, view)
+	register(view)
+	let controller := allocate(rt.class("UIViewController") else return false, "MeteController".c_str(), 0) else return false
+	let _ := add(controller, rt.sel("prefersStatusBarHidden"), on_is_bare as *any, "B@:".c_str())
+	let _ := add(controller, rt.sel("prefersHomeIndicatorAutoHidden"), on_is_bare as *any, "B@:".c_str())
+	let _ := add(controller, rt.sel("preferredScreenEdgesDeferringSystemGestures"), on_edges as *any, "Q@:".c_str())
+	register(controller)
+	typing_ios.make_classes(rt)
+}
+
+// The keys go to `view` from now on.
+fn become_first(rt: objc.Runtime, view: *any) {
+	let f := rt.msg as extern fn(*any, *any) -> bool
+	let _ := f(view, rt.sel("becomeFirstResponder"))
+}
+
+// --- Messages -----------------------------------------------------------------
+
+fn send(rt: objc.Runtime, o: *any, name: str) -> ?*any {
+	let f := rt.msg as extern fn(*any, *any) -> ?*any
+	f(o, rt.sel(name))
+}
+
+fn send_obj(rt: objc.Runtime, o: *any, name: str, arg: ?*any) {
+	let f := rt.msg as extern fn(*any, *any, ?*any)
+	f(o, rt.sel(name), arg)
+}
+
+fn send_bool(rt: objc.Runtime, o: *any, name: str, b: bool) {
+	let f := rt.msg as extern fn(*any, *any, bool)
+	f(o, rt.sel(name), b)
+}
+
+fn get_i64(rt: objc.Runtime, o: *any, name: str) -> i64 {
+	let f := rt.msg as extern fn(*any, *any) -> i64
+	f(o, rt.sel(name))
+}
+
+fn get_f64(rt: objc.Runtime, o: *any, name: str) -> f64 {
+	let f := rt.msg as extern fn(*any, *any) -> f64
+	f(o, rt.sel(name))
+}
+
+fn get_rect(rt: objc.Runtime, o: *any, name: str) -> Rect {
+	let f := rt.stret as extern fn(*any, *any) -> Rect
+	f(o, rt.sel(name))
+}
+
+fn edges(rt: objc.Runtime, view: *any) -> ev.Insets {
+	let f := rt.stret as extern fn(*any, *any) -> Edges
+	let e := f(view, rt.sel("safeAreaInsets"))
+	ev.Insets{top: e.top, left: e.left, bottom: e.bottom, right: e.right}
+}
+
+// A new object of `class`, a view with a frame.
+fn framed(rt: objc.Runtime, class: str, area: Rect) -> ?objc.Id {
+	let alloc := send(rt, rt.class(class) else return none, "alloc") else return none
+	let init := rt.msg as extern fn(*any, *any, Rect) -> ?*any
+	rt.owned(init(alloc, rt.sel("initWithFrame:"), area) else return none)
+}
+
+// The objects of an NSArray.
+fn items(rt: objc.Runtime, array: *any) -> [..]*any {
+	let mut out: [..]*any = []
+	let at := rt.msg as extern fn(*any, *any, u64) -> ?*any
+	for i in 0..get_i64(rt, array, "count") {
+		out.append(at(array, rt.sel("objectAtIndex:"), i as u64) else continue)
+	}
+	out
+}
+
+fn ns_string(rt: objc.Runtime, s: str) -> ?*any {
+	let f := rt.msg as extern fn(*any, *any, *u8) -> ?*any
+	f(rt.class("NSString") else return none, rt.sel("stringWithUTF8String:"), s.c_str())
+}
+
+fn string_of(rt: objc.Runtime, s: ?*any) -> str {
+	let f := rt.msg as extern fn(*any, *any) -> ?*u8
+	str.from_c(f(s else return "", rt.sel("UTF8String")) else return "")
+}
+
+// A switch of the accessibility settings.
+fn is_set(name: str) -> bool {
+	let ui := objc.open_framework("UIKit") else return false
+	let f := (objc.symbol(ui, name) else return false) as extern fn() -> bool
+	f()
+}

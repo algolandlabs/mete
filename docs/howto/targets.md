@@ -42,7 +42,9 @@ The program asks for iOS 16 or later. `std.os.name()` is `"ios"`, and a file
 simulator. Nothing of Xcode is needed to build; the simulator comes with it.
 
 What is written is a program, not an app: a device starts only one that is in an
-`.app` and signed for it. `mete run` and `mete test` do not start programs of iOS.
+`.app` and signed for it, and only one in an `.app` opens a window
+([phones](#std-window.phones)). `mete run` and `mete test` do not start
+programs of iOS.
 
 ## For Android {#howto-targets.android}
 
@@ -61,8 +63,18 @@ own C library; any other is one file that asks only the kernel. Names are looked
 by the system, which knows the network in use; the zones, the machine's zone and the
 trusted certificates are Android's.
 
-`mete build --lib` writes a `.so` that an application may load. C in the project is not
-there for Android yet. `mete run` and `mete test` do not start programs of Android.
+`mete build --lib` writes a `.so` that an application may load. Of a program with a
+`main` that opens a window ([phones](#std-window.phones)) it is the whole application:
+
+```text
+$ mete build --lib --target aarch64-linux-android -o game main.mete
+```
+
+Put `libgame.so` into an APK as `lib/arm64-v8a/libgame.so`, with a manifest whose
+activity is Android's own `android.app.NativeActivity` and names the library
+(`android.app.lib_name`: `game`). It needs no Java: `android:hasCode="false"`. The APK
+itself is not made here. C in the project is not there for Android yet. `mete run` and
+`mete test` do not start programs of Android.
 
 ## In a web page {#howto-targets.web}
 
