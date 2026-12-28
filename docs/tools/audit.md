@@ -139,6 +139,8 @@ the low-level `@` builtins ([low-level control](../lang/lowlevel.md#lowlevel)),
 which code to read with care. `mete lint --deny lowlevel` forbids the first
 two in a package.
 
+`x.*` on a box, a `task.Shared` or the guard of a lock is safe and is not told.
+
 ## Following data {#audit.data}
 
 These rules follow a value from where it begins to where it must not come:
