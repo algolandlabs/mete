@@ -12,18 +12,14 @@ Windows, itself among them.
 A `mete` that is already installed builds the compiler:
 
     mete build --release compiler/main.mete -o build/mete
-    build/mete build --release FILE -o OUT
-    build/mete dump tokens FILE
-    build/mete dump ast FILE
-    build/mete dump manifest FILE
-    build/mete dump modules FILE
-    build/mete dump names FILE
-    build/mete dump types FILE
-    build/mete dump consts FILE
-    build/mete dump bodies FILE
-    build/mete dump lowered FILE
-    build/mete dump mir FILE
-    build/mete dump khan FILE
+
+Then:
+
+    build/mete new hello          # a project
+    build/mete run FILE           # builds and starts a program
+    build/mete build --release    # a program to keep
+    build/mete check              # only what is wrong
+    build/mete --help             # all of the commands
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
@@ -45,4 +41,5 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/objfile/` | the formats of object files |
 | `compiler/ld/` | the linker: object files to a program |
 | `compiler/cc/` | the C compiler: the C files of a program to khan's text |
-| `compiler/driver/` | the commands: the stages one after another |
+| `compiler/cli/` | the commands and their options |
+| `compiler/driver/` | the stages of a build one after another |
