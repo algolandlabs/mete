@@ -63,3 +63,5 @@ wrong.
 | `lib/std/` | the standard library, and in `rt/` the runtime of every program |
 | `lib/sys/` | what the libraries of each system give, for the linker; the C headers of Windows |
 | `lib/vendor/` | packages around C libraries: raylib, SQLite |
+| `docs/` | the documentation, which `mete doc` and `mete guide` show |
+| `branding/` | the logo and the colours |
