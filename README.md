@@ -15,6 +15,7 @@ ownership without lifetimes or a garbage collector, compile-time code instead of
 <p align="center">
 <a href="#install">Install</a> ·
 <a href="#a-first-look">A first look</a> ·
+<a href="#proofs">Proofs</a> ·
 <a href="docs/guide.md">The language on one page</a> ·
 <a href="docs/tutorial">Tutorial</a> ·
 <a href="docs/lang/std">Standard library</a>
@@ -51,7 +52,10 @@ Hello, Ali!
 - **Mistakes are part of the types.** There is no `null` and there are no exceptions: `?T` may
   be nothing, `E!T` may be an error, and neither can be forgotten.
 - **Checked when it runs, too.** An index out of range or an overflow stops the program
-  in `--release` as well. Checks the compiler can prove needless are left out.
+  in `--release` as well. A check that is proven needless costs nothing: it is left out.
+- **Proven, not only tested.** Say what a function needs and promises, and `mete prove`
+  shows that it holds for every input, or names the values that break it. The solver is built
+  in. [An example](#proofs).
 - **One tool, and nothing else to install.** The compiler, linker, C compiler, tests,
   formatter, documentation, language server and packages are one program. No LLVM, no Xcode,
   no Visual Studio.
@@ -160,8 +164,61 @@ fn main() {
 }
 ```
 
-More: [the guide](docs/guide.md) has the whole language on one page, and there is a page for those
-who come from [Python](docs/from/python.md), [TypeScript](docs/from/typescript.md),
+## Proofs
+
+A test tries some inputs; a proof is for all of them. This function finds the middle of a range, as
+binary search does. It works for every number a test is likely to try:
+
+```mete
+fn middle(lo: i64, hi: i64) -> i64 {
+	@requires(0 <= lo and lo <= hi)
+	@ensures(lo <= @result and @result <= hi)
+	(lo + hi) / 2
+}
+
+fn main() {
+	print(middle(2, 6))    // 4
+}
+```
+
+`mete prove` finds where it does not:
+
+```text
+$ mete prove middle.mete
+fn middle
+  middle.mete:4:2  overflow  `(lo + hi)`  refuted
+    lo → 4611686018427387904
+    hi → 4611686018427387904
+    fails: `middle(4611686018427387904, 4611686018427387904)`
+  middle.mete:4:2  contract  `@ensures(lo <= @result and @result <= hi)`  proven
+
+2 conditions in 1 function: 1 proven, 1 refuted
+```
+
+With `lo + (hi - lo) / 2` in its place:
+
+```text
+3 conditions in 1 function: 3 proven
+```
+
+- **Contracts are part of the language**: `@requires`, `@ensures`, `@invariant` for loops and structs,
+  `@forall` and `@sum` over items, lemmas proven by induction, `@decreases` for calls that end.
+- **They are useful before any proof.** What is not proven is checked while the program runs, in
+  `--release` too (`@forall` and `@sum` only in `--dev`; `--fast` checks no contracts).
+- **Proofs make a program faster.** A `--release` build leaves out the checks that `mete prove` has
+  proven, contracts and indexes alike.
+- **Without contracts too:** `mete prove --all` looks at the overflows, indexes, divisions and shifts of
+  every function, and `--suggest` writes the `@requires` that seems to be missing.
+- **Its answers are checked.** A small separate checker goes over each step of the solver.
+
+Not everything can be proven: a condition may come back `not proven`, with the reason, and then its
+check stays. How the program becomes the solver's question is not itself checked by a proof.
+More: [contracts and proofs](docs/lang/contracts.md).
+
+## Learn more
+
+[The guide](docs/guide.md) has the whole language on one page, and [the tutorial](docs/tutorial) goes step
+by step. There is a page for those who come from [Python](docs/from/python.md), [TypeScript](docs/from/typescript.md),
 [Go](docs/from/go.md), [Rust](docs/from/rust.md), [C](docs/from/c.md) or [Zig](docs/from/zig.md).
 
 ## The commands
@@ -177,6 +234,7 @@ who come from [Python](docs/from/python.md), [TypeScript](docs/from/typescript.m
 | `mete fmt FILE` | lays a file out in the one way |
 | `mete add` | adds a package from Git |
 | `mete doc str.split`, `mete explain E0061` | the documentation of a name, of an error |
+| `mete prove` | [proves](#proofs) that checks and contracts never fail |
 | `mete audit` | looks for known weaknesses: secrets in the code, weak hashes, raw memory |
 | `mete lsp` | the language server, for [Neovim, Helix, Emacs and others](docs/tools/editors.md) |
 
