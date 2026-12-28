@@ -394,11 +394,38 @@ Safety comes from rules that already exist:
   that already started reads.
 - `split_mut` gives non-overlapping `[]mut` views.
 
-One data race is left to you. Two `[]mut` views taken by hand from one
-array (`let a := xs[0..5]`, `let b := xs[3..8]`) and changed by two tasks of
-a scope are not compared: whether their ranges meet is not known when the
-program is compiled. Take them from `split_mut`, which cannot overlap.
-Any other race needs raw pointers.
+Two views taken by hand from one array are another matter: whether
+`xs[0..5]` and `xs[3..8]` meet is not known when the program is compiled.
+`--dev` looks when a task starts: a `[]mut` view that shares items with a view
+or an array of a task started before in the scope (or a view or an array that
+shares items with a `[]mut` view of one) panics. `--release` does not look.
+
+```mete
+const task := @import("std").task
+
+fn double(xs: []mut i64) {
+	for i in 0..len(xs) {
+		xs[i] *= 2
+	}
+}
+
+fn main() {
+	let mut xs := [..][1, 2, 3, 4, 5, 6]
+	let a: []mut i64 = xs[0..4]
+	let b: []mut i64 = xs[3..6]
+	let left, right := xs.split_mut(3)
+	task.scope(fn(sc: task.Scope) {
+		sc.spawn(fn() { double(left) })
+		sc.spawn(fn() { double(right) })
+		// sc.spawn(fn() { double(a) }); sc.spawn(fn() { double(b) })   // PANIC: shares items with a view or an array of another task
+	})
+	print(xs)                       // [2, 4, 6, 8, 10, 12]
+}
+```
+
+What the scope's block itself does with a view while the tasks run is not
+compared. Take the parts from `split_mut`, which cannot overlap. Any other
+race needs raw pointers.
 
 ## Shared state {#concurrency.shared also=task.Shared,std.task.Shared,task.Guard,std.task.Guard}
 
