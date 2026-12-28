@@ -4,8 +4,8 @@ A statically typed, compiled programming language: ownership without
 lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
-Version 1.0.0 is in development: the compiler builds programs for macOS, itself
-among them.
+Version 1.0.0 is in development: the compiler builds programs for macOS, Linux and
+Windows, itself among them.
 
 ## Building
 
@@ -44,4 +44,5 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/khan/` | khan, the back end: a program to machine code in an object file |
 | `compiler/objfile/` | the formats of object files |
 | `compiler/ld/` | the linker: object files to a program |
+| `compiler/cc/` | the C compiler: the C files of a program to khan's text |
 | `compiler/driver/` | the commands: the stages one after another |

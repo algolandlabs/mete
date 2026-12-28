@@ -3,15 +3,20 @@
 const std := @import("std")
 const mem := std.mem
 const os := std.os
-const diagnostic := @import("../diag/diagnostic.mete")
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
 const c_names := @import("../emit/c_names.mete")
 const program := @import("../emit/program.mete")
 const writer := @import("../emit/writer.mete")
+const c_files := @import("c_files.mete")
+const CBuild := c_files.CBuild
 const check := @import("check.mete")
+const libraries := @import("libraries.mete")
 const link := @import("link.mete")
 const Given := @import("../emit/writer.mete").Given
 const khan := @import("../khan/build.mete")
 const high := @import("../khan/ir/high.mete")
+const types := @import("../khan/ir/types.mete")
 const linker := @import("../ld/link.mete")
 const loader := @import("../load/loader.mete")
 const prepare := @import("../mir/prepare.mete")
@@ -21,21 +26,181 @@ const Panic := @import("../project/profile.mete").Panic
 const Threads := @import("../project/profile.mete").Threads
 const Sched := @import("../project/profile.mete").Sched
 const Session := @import("../session.mete").Session
+const SourceMap := @import("../source.mete").SourceMap
 
 /// Builds the program at `path` into the file `output`. False after a mistake,
 /// which is reported.
 pub fn program_at(s: mut Session, path: str, output: str) -> bool {
 	let project := locate.locate(s, path) else { return false }
 	let modules := loader.load(s, project) else { return false }
+	let c := c_files.gather(s, project, modules) else { return false }
 	let given := given(s, check.run(s, project, modules, check.Depth.All)) else { return false }
-	let bytes := object(s, given) else { return false }
-	link.program(s, [linker.File{path: "the program", data: bytes}], output)
+	let mut made := for_target(s, project, c, given) else { return false }
+	s.sources = mem.take(made.sources)
+	let target := target_of(s)
+	let mut files := c_files.compile(s, c, made.program, target) else { return false }
+	if s.profile.platform().os == "windows" and made.libc == linker.Libc.Linked {
+		files.append_all((c_files.for_windows(s, target) else { return false })[..])
+	}
+	// A program's own libraries before the system's.
+	let mut lists: [..]linker.File = []
+	if not libraries.find(s, c, s.profile.platform(), files, lists) {
+		return false
+	}
+	keep(made.program, linker.taken(files[..]))
+	let bytes := object(s, mem.take(made.program)) else { return false }
+	files.append(linker.File{path: "the program", data: bytes})
+	link.program(s, files, lists, made.libc, output)
 }
 
-/// The object of a checked program. None after a mistake, which is reported.
-pub fn object(s: mut Session, given: own Given) -> ?[..]u8 {
-	let made := program.write(given, options_of(s))
-	s.sources = given.sources
+// Marks the functions that are called by their symbols: by objects apart from the
+// program, and by the program where its declaration is not of the same words as
+// the function of C (such a call is not bound to the function itself).
+fn keep(p: mut high.Program, taken: map[str]bool) {
+	let mut declared: map[str]u32 = {}
+	for x in p.externs {
+		declared[if x.symbol == "" { x.name } else { x.symbol }] = x.ty
+	}
+	for i in 0..len(p.fns) {
+		let symbol := p.fns[i].symbol
+		if symbol == "" {
+			continue
+		}
+		let mut is_called := symbol in taken
+		if let ty := declared.get(symbol) {
+			is_called = is_called or not has_same_words(p, ty, p.fn_types[i])
+		}
+		if is_called {
+			p.fns[i].root = true
+		}
+	}
+}
+
+// Whether two functions take and give the same numbers and addresses.
+fn has_same_words(p: high.Program, a: u32, b: u32) -> bool {
+	let n := p.types.arity(a)
+	if n != p.types.arity(b) or p.types.get(a).variadic or p.types.get(b).variadic {
+		return false
+	}
+	for i in 0..n {
+		if not is_same_word(p, p.types.part(a, i), p.types.part(b, i)) {
+			return false
+		}
+	}
+	is_same_word(p, p.types.elem(a), p.types.elem(b))
+}
+
+fn is_same_word(p: high.Program, a: u32, b: u32) -> bool {
+	let addresses := [types.Kind.Ptr, types.Kind.CFn]
+	let x := p.types.kind(a)
+	let y := p.types.kind(b)
+	if x in addresses and y in addresses {
+		return true
+	}
+	if x in [types.Kind.Struct, types.Kind.Array, types.Kind.Tuple] or x != y {
+		return false
+	}
+	p.types.bits(a) == p.types.bits(b)
+}
+
+// The program of the back end, and how the link treats the C library.
+struct Made {
+	program: high.Program
+	libc: linker.Libc = linker.Libc.Linked
+	sources: SourceMap
+}
+
+// The program with the C library or without it. Only macOS always has it: there
+// the system is called through it. A Linux program links it when it calls C, as
+// the runtime has what it needs itself, and so does one for Windows.
+fn for_target(s: mut Session, project: locate.Project, c: CBuild, given: own Given) -> ?Made {
+	let mut given := given
+	let mut libc := asked_libc(s, project)
+	if libc != none and libc != linker.Libc.Linked and not c.is_empty() {
+		let mut d := Diagnostic.new_error(codes.INVALID_MANIFEST, "a program without the C library links no C")
+		d.help = "take `libc = \"none\"` out of `[build]`, or the C out of `[c]`"
+		s.sink.emit(d)
+		return none
+	}
+	if libc == none and not c.is_empty() {
+		libc = linker.Libc.Linked
+	}
+	let mut made := program.write(given, options_of(s, has_libc: libc == linker.Libc.Linked))
+	if libc == none {
+		libc = linker.Libc.None
+		if link.needs_c(s.profile.platform(), taken_from_c(made)[..]) {
+			libc = linker.Libc.Linked
+			made = program.write(given, options_of(s, has_libc: true))
+		}
+	}
+	Made{program: made, libc: libc else linker.Libc.None, sources: mem.take(given.sources)}
+}
+
+// Whether the program links the C library, when that is known before it is
+// written.
+fn asked_libc(s: Session, project: locate.Project) -> ?linker.Libc {
+	match s.profile.platform().os {
+		"macos" => return linker.Libc.Linked
+		"linux" => {}
+		"windows" => return none
+		_ => return linker.Libc.None
+	}
+	match os.env("METE_NO_LIBC") else "" {
+		"1" => return linker.Libc.None
+		"trap" => return linker.Libc.Trap
+		"0" => return linker.Libc.Linked
+		"auto" => return none
+		_ => {}
+	}
+	match project.libc {
+		Auto => none
+		None => linker.Libc.None
+		System => linker.Libc.Linked
+	}
+}
+
+// The functions and variables that the program declares and nothing in it
+// defines.
+fn taken_from_c(p: high.Program) -> [..]str {
+	let mut defined: map[str]bool = {}
+	for f in p.fns {
+		if f.symbol != "" {
+			defined[f.symbol] = true
+		}
+	}
+	for g in p.globals {
+		if g.symbol != "" {
+			defined[g.symbol] = true
+		}
+	}
+	let mut out: [..]str = []
+	for x in p.externs {
+		let name := if x.symbol == "" { x.name } else { x.symbol }
+		if not name in defined and not name in out {
+			out.append(name)
+		}
+	}
+	out
+}
+
+/// The object of the back end's program. None after a mistake, which is
+/// reported.
+pub fn object(s: mut Session, made: own high.Program) -> ?[..]u8 {
+	let bytes := khan.object(made, target_of(s), os.env("METE_VERIFY") == "1") else |e| {
+		match e {
+			Stage(problems) => {
+				for x in problems {
+					of_program(s, x)
+				}
+			}
+		}
+		return none
+	}
+	bytes
+}
+
+// What the back end calls the target.
+fn target_of(s: Session) -> khan.Target {
 	let platform := s.profile.platform()
 	let system := match platform.os {
 		"macos" => khan.Os.Macos
@@ -48,18 +213,7 @@ pub fn object(s: mut Session, given: own Given) -> ?[..]u8 {
 		"x86_64" => high.Arch.X86_64
 		_ => high.Arch.Wasm32
 	}
-	let how := khan.Target{os: system, arch: arch}
-	let bytes := khan.object(made, how, os.env("METE_VERIFY") == "1") else |e| {
-		match e {
-			Stage(problems) => {
-				for x in problems {
-					of_program(s, x)
-				}
-			}
-		}
-		return none
-	}
-	bytes
+	khan.Target{os: system, arch: arch}
 }
 
 /// What the passes after the checks make of a checked program.
@@ -76,20 +230,32 @@ pub fn given(s: mut Session, c: own check.Checked) -> ?Given {
 	}
 }
 
-/// What the build asks of the back end.
-pub fn options_of(s: Session) -> writer.Options {
+/// What the build asks of the back end; `has_libc`: the program links the C
+/// library.
+pub fn options_of(s: Session, has_libc: bool = true) -> writer.Options {
 	let is_dev := not s.options.release
 	let is_fast := s.options.fast else false
-	writer.Options{
+	let is_windows := s.profile.platform().os == "windows"
+	let mut out := writer.Options{
 		mode: if is_dev { high.Mode.Dev } else if is_fast { high.Mode.Fast } else { high.Mode.Release },
 		pointer: s.profile.platform().pointer_bits(),
 		green: s.profile.threads == Threads.Green,
 		debug: is_dev,
 		frames: is_dev,
 		fuses: not is_dev and os.env("METE_NO_FUSE") == none,
-		c_library: c_names.all(),
 		start: start_of(s),
 	}
+	// Windows' own C library has no `environ` a program could share.
+	out.start.has_environ = is_windows or not has_libc
+	if has_libc {
+		out.c_library = c_names.taken(is_windows)
+		out.hides_c_names = is_windows
+		if is_windows {
+			// No library there has what C calls for wide numbers.
+			out.start.called.append_all(c_names.WIDE[..])
+		}
+	}
+	out
 }
 
 // How the program starts, by its profile.
@@ -116,9 +282,9 @@ fn start_of(s: Session) -> writer.Start {
 fn of_program(s: mut Session, problem: str) {
 	let at := problem.find("fn ") else 0
 	let mut d := if problem.contains("`@asm`") {
-		diagnostic.Diagnostic.new_error("E0021", "the assembly of an `@asm` is not valid for the target")
+		Diagnostic.new_error(codes.TYPE_MISMATCH, "the assembly of an `@asm` is not valid for the target")
 	} else {
-		diagnostic.Diagnostic.new_error("E0087", "the compiler made a program that its back end refuses: this is a bug of the compiler")
+		Diagnostic.new_error(codes.KHAN, "the compiler made a program that its back end refuses: this is a bug of the compiler")
 	}
 	if problem.contains("`@asm`") {
 		d.help = "`@asm` code is written for one CPU: keep it in a function only that target reaches"

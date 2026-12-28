@@ -1,0 +1,4225 @@
+// A typed unit to khan's text (`khan/text/read.mete` has the format): one `fn ... cc` per function definition, an `extern` per
+// function the unit calls but does not define.
+//
+// Each function's locals are named by cc, never by C: a parameter `p0`,
+// its copy that C may assign `p0_n`, a local `l3_x` (`l` and its place
+// in the unit's locals, then its C name), a temporary `t5`. So two C
+// names that shadow each other, or a C name such as `t5`, never meet.
+//
+// C's arithmetic is the machine's (decision 4, as `-fwrapv`): `+ - *`
+// are `.wrap`; `/` and `%` are the plain operations, with no check
+// (decision 5: division by zero is C's undefined behaviour); a shift's
+// count is taken modulo the width, as MIR's shifts do (an out-of-range
+// count is undefined in C).
+
+const std := @import("std")
+const c := std.c
+const fs := std.fs
+const path := std.path
+const ast := c.ast
+const body := c.body
+const builtins := c.builtins
+const ctypes := @import("ctypes.mete")
+const wide := c.wide
+const Pos := c.diag.Pos
+const SK := ast.SK
+const EK := ast.EK
+
+/// The C functions that return a second time, marked `returns_twice` as clang
+/// marks them by name: their callers' values must be where a `longjmp` back
+/// finds them.
+const RETURNS_TWICE := ["setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "savectx", "vfork", "getcontext"]
+
+/// The names the places of the text call its files by: `a.c`, and `a.c.2` for
+/// another folder's `a.c`; each with its path.
+pub struct Sources {
+	pub names: map[str]str
+	pub lines: [..]str
+
+	/// The name of the file at path `file`.
+	pub fn name(mut self, file: str) -> str {
+		if let known := self.names.get(file) {
+			return known
+		}
+		// A name of khan's: letters, digits, `_` and `.`, no digit first.
+		let mut base: [..]u8 = []
+		for b in path.base(file).bytes() {
+			let digit := b >= '0' and b <= '9'
+			if digit and len(base) == 0 {
+				base.append('_')
+			}
+			base.append(if digit or b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b == '.' { b } else { '_' })
+		}
+		let plain := str.from_utf8(base[..]) else "c"
+		let mut name := plain
+		let mut k := 2
+		while self.taken(name) {
+			name = "{plain}.{k}"
+			k += 1
+		}
+		self.names[file] = name
+		self.lines.append("source {name} {quoted(fs.absolute(file) else file)}")
+		name
+	}
+
+	fn taken(self, name: str) -> bool {
+		for _, n in self.names {
+			if n == name {
+				return true
+			}
+		}
+		false
+	}
+}
+
+/// The khan text of `t`'s definitions, for build mode `mode`. The `dev` text
+/// also says what a debugger is told: the place of each statement, and where each variable is known
+/// by its C name. With `sanitize`, what C leaves undefined is checked when the
+/// program runs (`fail_if`).
+pub fn text(t: body.Typed, mode: str, sanitize: bool) -> str {
+	let mut out: [..]str = []
+	let mut called: map[str]bool = {}
+	let mut protoless: map[str]str = {}
+	let mut sources := Sources{names: {}, lines: []}
+	let mut shapes := ctypes.Types.new(t)
+	let mut checked := false
+	// What data holds the address of is needed as what is called.
+	for g in t.globals {
+		if g.defined {
+			for r in g.relocs {
+				if r.function != "" {
+					called[r.function] = true
+				}
+			}
+		}
+	}
+	for _, f in t.fns {
+		if f.linkage.alias != "" {
+			called[f.linkage.alias] = true
+		}
+	}
+	for g in t.globals {
+		if g.linkage.alias != "" {
+			called[g.linkage.alias] = true
+		}
+	}
+	// A `static` function nothing uses is not written, as clang leaves it out
+	// (a header like <arm_neon.h> has thousands): what others see first, then
+	// what those use, until nothing new is.
+	let mut written: map[str][..]str = {}
+	let mut more := true
+	while more {
+		more = false
+		for name in t.order {
+			let f := t.fns.get(name) else continue
+			if f.defined < 0 or written.get(name) != none or not (needed(f) or called.get(name) != none) {
+				continue
+			}
+			more = true
+			let mut w := Writer{t: &t, f: f.clone(), locals: [], blocks: [], cur: 0, temps: 0, called: {}, protoless_externs: protoless, sources: &sources, types: &shapes, debugged: mode == "dev", sanitize: sanitize and not f.linkage.unchecked}
+			w.function(t.u.decls[f.defined].body)
+			checked = checked or w.checked
+			for n, _ in w.called {
+				called[n] = true
+			}
+			protoless = w.protoless_externs.clone()
+			written[name] = w.lines()
+		}
+	}
+	for name in t.order {
+		if let lines := written.get(name) {
+			out.append_all(lines)
+		}
+	}
+	// The unit's objects of static storage duration.
+	let mut globals: [..]str = []
+	for g in t.globals {
+		if g.defined {
+			globals.append(global_line(t, g))
+		}
+	}
+	if len(globals) > 0 {
+		globals.append("")
+	}
+	// What the unit calls and does not define: the program's (a Mete
+	// `export fn`) or a library's.
+	let mut externs: [..]str = []
+	for name in t.order {
+		let f := t.fns.get(name) else continue
+		if (f.defined < 0 or weak(f)) and called.get(name) != none {
+			let mut params: [..]str = []
+			for p in f.params {
+				params.append(abi(p))
+			}
+			// 6.7.6.3p9: a prototype ending in `...` takes more.
+			if f.variadic {
+				params.append("...")
+			}
+			let twice := if RETURNS_TWICE[..].contains(name) { " returns_twice" } else { "" }
+			// Another symbol than its name (an `asm` label, a library builtin).
+			let symbol := if f.symbol == "" { "" } else { " as {quoted(f.symbol)}" }
+			externs.append("extern {name}({params[..].join(", ")}){result(f.ret)}{symbol}{twice}")
+		}
+	}
+	if checked {
+		externs.append("extern {FAILED}(*u8, i64, *u8, i64)")
+	}
+	// The functions with no prototype, one extern a signature called.
+	// Sorted: the text is the same every run (the object cache's key).
+	let mut odd: [..]str = []
+	for key, name in protoless {
+		let symbol, rest := key.cut("(") else continue
+		let sig := "({rest}"
+		odd.append(if name == symbol { "extern {name}{sig}" } else { "extern {name}{sig} as {quoted(symbol)}" })
+	}
+	odd.sort()
+	externs.append_all(odd)
+	if len(externs) > 0 {
+		externs.append("")
+	}
+	// The ABI structs of records passed by value, by record.
+	let mut types: [..]str = []
+	let mut recs: [..]i64 = []
+	for r, _ in t.abi_types {
+		recs.append(r)
+	}
+	recs.sort()
+	for r in recs {
+		types.append(t.abi_types[r])
+		types.append("")
+	}
+	// A global aligned past 8 bytes (`long double`, `__int128`, `_Alignas`) is
+	// its data in a struct marked with the alignment, which the global takes.
+	for g in t.globals {
+		if wrapped(g) {
+			types.append("type {wrapper(g)} struct align {g.align}\n\tfield f0: {data_type(g)}\nend")
+			types.append("")
+		}
+	}
+	let links := links_of(t, called)
+	let mut all: [..]str = ["khan 1", if len(links) > 0 { "mode {mode} alone" } else { "mode {mode}" }]
+	all.append_all(sources.lines)
+	all.append_all(shapes.lines())
+	all.append("")
+	all.append_all(types)
+	all.append_all(externs)
+	all.append_all(globals)
+	all.append_all(links)
+	all.append_all(out)
+	"{all[..].join("\n")}\n"
+}
+
+/// Whether the unit's function `f` is written though nothing in the unit
+/// uses it: others may, or the linker is told of it.
+fn needed(f: body.Fn) -> bool {
+	let l := f.linkage.clone()
+	not f.is_static or l.used or l.retain or l.constructor >= 0 or l.destructor >= 0
+}
+
+/// Whether the unit's definition of `f` may be replaced by another file's: its
+/// uses, this unit's too, are of the symbol.
+fn weak(f: body.Fn) -> bool {
+	f.linkage.weak and f.defined >= 0 and not f.is_static
+}
+
+/// The khan name of the unit's definition of `f`: its C name, which a weak
+/// one leaves to the symbol.
+fn defined_name(f: body.Fn) -> str {
+	if weak(f) { "{f.name}__weak" } else { f.name }
+}
+
+/// What the unit asks of the linker, a line each ("What the linker is asked");
+/// none for nearly every file. With one of them the file is an object of its
+/// own in every build (`mode ... alone`). What is only declared counts when it
+/// is used (`called`, the functions that are): glibc's <pthread.h> declares a
+/// weak one.
+fn links_of(t: body.Typed, called: map[str]bool) -> [..]str {
+	let mut out: [..]str = []
+	let mut named: map[i64]bool = {}
+	for r in t.refs {
+		match r {
+			Global(g) => named[g] = true
+			_ => {}
+		}
+	}
+	for code in t.u.file_asm {
+		out.append("asm {khan_string(body.string_bytes(code.0) else [])}")
+	}
+	for name in t.order {
+		let f := t.fns.get(name) else continue
+		let l := f.linkage.clone()
+		let symbol := if f.symbol == "" { name } else { f.symbol }
+		let counts := f.defined >= 0 or l.alias != "" or called.get(name) != none
+		if counts and (l.weakref != "" or (l.weak and not f.is_static)) {
+			out.append("weak {quoted(symbol)}")
+		}
+		if l.alias != "" {
+			out.append("alias {quoted(symbol)} = {alias_of(t, l.alias)}{if f.is_static { " local" } else { "" }}")
+		}
+		if f.defined < 0 or not (needed(f) or called.get(name) != none) {
+			continue
+		}
+		let here := defined_name(f)
+		if l.used or l.retain {
+			out.append("used {here}{if l.retain { " retain" } else { "" }}")
+		}
+		if l.section != "" {
+			out.append("section {here} {quoted(l.section)}")
+		}
+		if l.align > 0 {
+			out.append("align {here} {l.align}")
+		}
+		if l.constructor >= 0 {
+			out.append("constructor {here} {l.constructor}")
+		}
+		if l.destructor >= 0 {
+			out.append("destructor {here} {l.destructor}")
+		}
+	}
+	for i, g in t.globals {
+		let l := g.linkage.clone()
+		if l.weak and g.symbol != "" and (g.defined or l.alias != "" or named.get(i) != none) {
+			out.append("weak {quoted(g.symbol)}")
+		}
+		if l.alias != "" {
+			out.append("alias {quoted(g.symbol)} = {alias_of(t, l.alias)}")
+		}
+		if g.defined and (l.used or l.retain) {
+			out.append("used {g.khan}{if l.retain { " retain" } else { "" }}")
+		}
+		if g.defined and l.section != "" {
+			out.append("section {g.khan} {quoted(l.section)}")
+		}
+	}
+	if len(out) > 0 {
+		out.append("")
+	}
+	out
+}
+
+/// The khan name of what the unit defines as `of`.
+fn alias_of(t: body.Typed, of: str) -> str {
+	if let f := t.fns.get(of) {
+		if f.defined >= 0 {
+			return defined_name(f)
+		}
+	}
+	for g in t.globals {
+		if g.name == of and g.defined {
+			return g.khan
+		}
+	}
+	panic("cc: alias of `{of}`, which body.check did not refuse")
+}
+
+/// Global `g`'s line: its bytes as integers of its alignment (`[n]uA`, `zero`
+/// when all are 0); with addresses in them, as 8-byte slots, `*u8` where an
+/// address is (`addr NAME + N`), `u64` elsewhere. `mut` unless `const`; a
+/// symbol of its own unless `static`.
+fn global_line(t: body.Typed, g: body.Global) -> str {
+	let mut marks := if g.writable { " mut" } else { "" }
+	// C's `_Thread_local`: each thread's own.
+	if g.thread_local {
+		marks = "{marks} thread_local"
+	}
+	if g.symbol != "" {
+		marks = "{marks} export {quoted(g.symbol)}"
+	}
+	let data := if wrapped(g) { "({global_data(t, g)})" } else { global_data(t, g) }
+	"global {g.khan}: {global_type(g)}{marks} = {data}"
+}
+
+/// Whether global `g` is defined here with an alignment its data's
+/// integers do not give (past 8 bytes): its type is a `wrapper`.
+fn wrapped(g: body.Global) -> bool {
+	g.defined and g.align > 8
+}
+
+/// The name of the struct that gives global `g` its alignment.
+fn wrapper(g: body.Global) -> str {
+	"A_{g.khan}"
+}
+
+/// The bytes per integer of global `g`'s data: its alignment, 8 with
+/// addresses in it.
+fn unit_of(g: body.Global) -> i64 {
+	if len(g.relocs) > 0 {
+		return 8
+	}
+	let mut a := if g.align >= 8 { 8 } else if g.align >= 4 { 4 } else if g.align >= 2 { 2 } else { 1 }
+	// An alignment asked past the type's (`_Alignas(16) char c[3]`): the
+	// integers still cover the bytes exactly.
+	while a > 1 and len(g.bytes) % a != 0 {
+		a = a / 2
+	}
+	a
+}
+
+/// Global `g`'s khan type.
+fn global_type(g: body.Global) -> str {
+	if wrapped(g) { wrapper(g) } else { data_type(g) }
+}
+
+/// The khan type of global `g`'s data: integers of its alignment, or
+/// 8-byte slots with addresses.
+fn data_type(g: body.Global) -> str {
+	let a := unit_of(g)
+	let n := len(g.bytes) / a
+	if len(g.relocs) == 0 {
+		return "[{n}]u{a * 8}"
+	}
+	let mut functions := false
+	for r in g.relocs {
+		functions = functions or r.function != ""
+	}
+	if len(g.relocs) == n and not functions {
+		return "[{n}]*u8"
+	}
+	// A function's address is a slot of khan's function pointer type: its data
+	// is the C entry's address.
+	let mut slots: [..]str = []
+	for i in 0..n {
+		let r := reloc_at(g, i * 8)
+		slots.append(if r < 0 { "u64" } else if g.relocs[r].function != "" { "extern fn()" } else { "*u8" })
+	}
+	// khan's tuple of one item is `(T,)`.
+	if n == 1 {
+		return "({slots[0]},)"
+	}
+	"({slots[..].join(", ")})"
+}
+
+/// The place in `g.relocs` of the address at byte `at`, or -1.
+fn reloc_at(g: body.Global, at: i64) -> i64 {
+	for i in 0..len(g.relocs) {
+		if g.relocs[i].at == at {
+			return i
+		}
+	}
+	-1
+}
+
+/// Global `g`'s data, as `global_type` lays it out.
+fn global_data(t: body.Typed, g: body.Global) -> str {
+	let a := unit_of(g)
+	let mut zero := len(g.relocs) == 0
+	for b in g.bytes {
+		zero = zero and b == 0
+	}
+	if zero {
+		return "zero"
+	}
+	let mut words: [..]str = []
+	for i in 0..len(g.bytes) / a {
+		let r := reloc_at(g, i * a)
+		if len(g.relocs) > 0 and r >= 0 {
+			let rel := g.relocs[r]
+			if rel.function != "" {
+				words.append("cfn {rel.function}")
+				continue
+			}
+			// Another unit's object is reached by its symbol.
+			let to := t.globals[rel.global].clone()
+			let target := if to.defined { "addr {to.khan}" } else { "symbol {quoted(to.symbol)}" }
+			words.append(if rel.offset == 0 { target } else { "{target} + {rel.offset}" })
+			continue
+		}
+		let mut w: u64 = 0
+		for k in 0..a {
+			w = w | (g.bytes[i * a + k] as u64 << (k * 8) as u64)
+		}
+		words.append("{w}_u{a * 8}")
+	}
+	"({words[..].join(", ")})"
+}
+
+/// ` -> T` for a result, nothing for `void`.
+fn result(t: body.CType) -> str {
+	if t.is_value() { " -> {t.mete}" } else if t.kind == body.Kind.Record { " -> {abi(t)}" } else { "" }
+}
+
+/// A number's parts, operands of one scalar type; `im` is "" for a real one.
+struct Parts {
+	re: str
+	im: str
+}
+
+/// The khan type a value of type `t` is passed by: a record's ABI struct
+/// (`C{n}`, body.check's `abi_types`), anything else's own.
+fn abi(t: body.CType) -> str {
+	if t.kind == body.Kind.Record { "C{t.record}" } else { t.mete }
+}
+
+/// The constant `bits` of type `t` as khan writes it: an unsigned one
+/// in full, `_Bool`'s as `true` / `false`, a floating one's value.
+fn constant(bits: i64, t: body.CType) -> str {
+	if t.is_float() {
+		return float_constant(bits as f64, t)
+	}
+	if t.is_bool() {
+		return if bits != 0 { "true" } else { "false" }
+	}
+	if not t.int.unsigned {
+		return "{bits}_{t.mete}"
+	}
+	// A 128-bit one's bits are sign-extended (body.mete `fold_wide_ints`).
+	if t.int.size == 16 {
+		return "{(bits as i128) as u128}_{t.mete}"
+	}
+	let v := bits as u64
+	let masked := if t.int.size >= 8 { v } else { v & ((1 as u64 << (t.int.size * 8) as u64) - 1) }
+	"{masked}_{t.mete}"
+}
+
+/// The runtime's function a failed check calls (lib/std/rt/ task.mete): its
+/// message and its place, each with its length.
+pub const FAILED := "mete_panic_in_c"
+
+struct Block {
+	name: str
+	/// `loop`: the head of a loop.
+	mark: str
+	lines: [..]str
+	/// Ended by a `goto`, `if`, `return` or a call's `goto`.
+	ended: bool
+	/// The place of its last line (`line.at`), "" before the first.
+	place: str = ""
+}
+
+// ` of N`: the end of the line of a local whose C type is number `n`.
+fn of_type(n: i64) -> str {
+	if n == 0 { "" } else { " of {n}" }
+}
+
+struct Writer {
+	// The unit, the caller's (a copy a function made a big unit slow).
+	t: *body.Typed
+	f: body.Fn
+	locals: [..]str
+	blocks: [..]Block
+	cur: i64
+	temps: i64
+	called: map[str]bool
+	// Where `break` and `continue` go (innermost last; a switch pushes no
+	// `continue`), the block of each label by name, and the block of each
+	// `case` / `default` statement of the switches read.
+	breaks: [..]i64 = []
+	continues: [..]i64 = []
+	labels: map[str]i64 = {}
+	case_blocks: map[i64]i64 = {}
+	// The externs of functions with no prototype called: by name and signature
+	// (`f(i32, f64) -> i32`), the khan name; shared by the unit's writers
+	// (`text`).
+	protoless_externs: map[str]str = {}
+	// The local every `return` of a value returns through (khan's text
+	// names one), made at the first.
+	result: str = ""
+	// The locals declared (`declare`).
+	declared: map[i64]bool = {}
+	// The locals in scope whose scope does something when it is left, declared
+	// first first: a variable-length array, with the stack point saved before
+	// it (`vsave_N`), one with a `cleanup`; how many were in scope where each
+	// `break` and `continue` of `breaks` and `continues` goes; and the ones in
+	// scope at each label.
+	scoped: [..]i64 = []
+	break_live: [..]i64 = []
+	continue_live: [..]i64 = []
+	label_scoped: map[str][..]i64 = {}
+	// The values `a ?: c` uses again, by `a`.
+	held: map[i64]str = {}
+	// The `vlen_N` locals made (`elaborate`).
+	vm_declared: map[i64]bool = {}
+	// The names of the files and the types a debugger is told of, the unit's;
+	// whether places are written; the place of what is written now (`at`); and,
+	// by local, the end of the block it is declared in (`locals_in`).
+	sources: *Sources
+	types: *ctypes.Types
+	debugged: bool
+	here: str = ""
+	ends: map[i64]Pos = {}
+	// Whether undefined behaviour is checked, and whether a check was written
+	// (the unit then needs `FAILED`).
+	sanitize: bool
+	checked: bool = false
+
+	// --- The function ------------------------------------------------------------
+
+	/// The function's head, its locals and its blocks, from its body `s`.
+	fn function(mut self, s: i64) {
+		self.blocks.append(Block{name: "bb0", mark: "", lines: [], ended: false})
+		// `naked`: its `asm` and nothing else; it returns itself.
+		if self.f.linkage.naked {
+			self.stmt(s)
+			self.end("unreachable")
+			return
+		}
+		let start := self.t.u.stmts[s].pos
+		let end := self.t.u.stmts[s].end else start
+		self.at(self.t.u.decls[self.f.defined].pos)
+		// C may assign a parameter: each is copied into a local first.
+		for i in 0..len(self.f.params) {
+			let p := self.f.params[i].clone()
+			let shown := self.shown(if i < len(self.f.param_names) { self.f.param_names[i] } else { "" }, start, end)
+			let of := if shown == "" { 0 } else { self.types.variable(self.param_node(i), p) }
+			self.locals.append("mut  p{i}_n: {p.mete}{shown}{if of == 0 { "" } else { "{of_type(of)} param" }}")
+			// A record arrives as its ABI struct: its bytes are the block's.
+			self.emit(if p.kind == body.Kind.Record { "p{i}_n = bits p{i}, {p.mete}" } else { "p{i}_n = p{i}" })
+		}
+		let mut mine: [..]i64 = []
+		self.locals_in(s, &mine, end)
+		mine.sort()
+		for i in mine {
+			self.declare(i)
+		}
+		let mut live: [..]i64 = []
+		self.scoped_at_labels(s, &live)
+		self.elaborate(self.f.vm.clone())
+		self.stmt(s)
+		// Falling off the end: `void` returns; another result is C's
+		// undefined behaviour when used (6.9.1p12), here 0.
+		self.at(end)
+		if not self.blocks[self.cur].ended {
+			if self.f.ret.is_pointer() {
+				let null := self.convert("0_u64", self.u64_type(), self.f.ret)
+				self.returned(null)
+			} else if self.f.ret.is_value() {
+				let zero := self.nothing(self.f.ret.clone())
+				self.returned(zero)
+			} else {
+				self.end("return")
+			}
+		}
+	}
+
+	/// 0 of type `ty`, all its bytes zero.
+	fn nothing(mut self, ty: body.CType) -> str {
+		if ty.is_arith() {
+			return constant(0, ty)
+		}
+		if ty.is_pointer() {
+			return self.convert("0_u64", self.u64_type(), ty)
+		}
+		let t := self.var(abi(ty))
+		self.emit("{t} = zero")
+		t
+	}
+
+	/// `return v`: khan returns one local of the function's, made at the first.
+	fn returned(mut self, v: str) {
+		let ret := self.f.ret.clone()
+		if self.result == "" {
+			self.result = self.var(abi(ret))
+		}
+		// A record leaves as its ABI struct.
+		self.emit(if ret.kind == body.Kind.Record { "{self.result} = bits {v}, {abi(ret)}" } else { "{self.result} = {v}" })
+		self.leave_function()
+		self.end("return {self.result}")
+	}
+
+	/// A `return` leaves every scope: the cleanups in them run (the stack
+	/// points go with the frame).
+	fn leave_function(mut self) {
+		if self.cleans_after(0) {
+			self.leave(0)
+		}
+	}
+
+	/// Local `i` among the function's khan locals, once; a `static` or `extern`
+	/// one is a global.
+	fn declare(mut self, i: i64) {
+		let storage := self.t.u.locals[i].storage
+		if self.declared.get(i) != none or self.t.locals[i].mete == "" or storage == "static" or storage == "extern" {
+			return
+		}
+		self.declared[i] = true
+		// `_Alignas(N)`: khan's `align N` mark.
+		let align := if let a := self.t.local_aligns.get(i) { " align {a}" } else { "" }
+		// One in a statement expression ends with the function here.
+		let start := self.t.u.locals[i].pos
+		let shown := self.shown(self.t.u.locals[i].name, start, self.ends.get(i) else start)
+		let of := if shown == "" {
+			0
+		} else if let v := self.t.vlas.get(i) {
+			// A variable-length array is the address of its items.
+			let it := self.t.vm_items.get(v.node) else panic("cc: no length of type {v.node}")
+			self.types.pointer(it.item)
+		} else {
+			self.types.variable(self.t.u.locals[i].ty, self.t.locals[i])
+		}
+		self.locals.append("mut  l{i}_{self.t.u.locals[i].name}: {self.t.locals[i].mete}{align}{shown}{of_type(of)}")
+		// A variable-length array: the stack point before it.
+		if self.t.vlas.get(i) != none {
+			self.locals.append("mut  vsave_{i}: *u8")
+		}
+	}
+
+	/// The lengths of variable-length array types `nodes` read (6.7.6.2p5):
+	/// each into its `vlen_N`, made at the first.
+	fn elaborate(mut self, nodes: [..]i64) {
+		for n in nodes {
+			let it := self.t.vm_items.get(n) else panic("cc: no length of type {n}")
+			if it.len < 0 {
+				continue
+			}
+			let m := self.t.types[it.len].mete
+			if self.vm_declared.get(n) == none {
+				self.vm_declared[n] = true
+				self.locals.append("mut  vlen_{n}: {m}")
+			}
+			let v := self.value(it.len)
+			self.emit("vlen_{n} = {v}")
+		}
+	}
+
+	/// The size in bytes of variable-length array type `n` (`size_t`'s
+	/// khan type `m`), from the lengths read: its length times its
+	/// item's size.
+	fn vm_size(mut self, n: i64, m: str) -> str {
+		let it := self.t.vm_items.get(n) else panic("cc: no length of type {n}")
+		let item := if it.item_size >= 0 { "{it.item_size}_{m}" } else { self.vm_size(it.item, m) }
+		let len := if it.len < 0 { "{it.count}_{m}" } else { "vlen_{n}" }
+		let t := self.temp(m)
+		self.emit("{t} = mul.wrap {len}, {item}")
+		t
+	}
+
+	/// The variable-length arrays in scope at each label of statement `s`
+	/// (`label_scoped`), `live` the ones in scope before it: as body.check
+	/// finds them, for the `goto`s that leave a scope.
+	fn scoped_at_labels(mut self, s: i64, live: *[..]i64) {
+		if s < 0 {
+			return
+		}
+		let x := self.t.u.stmts[s].clone()
+		match x.kind {
+			Compound => {
+				let mark := len(live.*)
+				for k in x.items {
+					self.scoped_at_labels(k, live)
+				}
+				live.* = live.*[0..mark].clone()
+			}
+			Decl => {
+				for i in x.items {
+					if self.t.vlas.get(i) != none {
+						live.append(i)
+					}
+					if self.t.cleanups.get(i) != none {
+						live.append(i)
+					}
+				}
+			}
+			For => {
+				let mark := len(live.*)
+				self.scoped_at_labels(x.init, live)
+				self.scoped_at_labels(x.body, live)
+				live.* = live.*[0..mark].clone()
+			}
+			If => {
+				self.scoped_at_labels(x.body, live)
+				self.scoped_at_labels(x.els, live)
+			}
+			Label => {
+				self.label_scoped[x.name] = live.*.clone()
+				self.scoped_at_labels(x.body, live)
+			}
+			While, Do, Switch, Case, Default => self.scoped_at_labels(x.body, live)
+			_ => {}
+		}
+	}
+
+	/// The scopes of the locals of `scoped` after the first `mark` are left,
+	/// the last declared first: one with a `cleanup` is cleaned up; for
+	/// variable-length arrays the stack point before the first of them is given
+	/// back (which frees the later ones too). A jump leaves them on its way;
+	/// the end of their block drops them (`out_of`).
+	fn leave(mut self, mark: i64) {
+		let mut first := len(self.scoped)
+		for k in mark..len(self.scoped) {
+			if not self.cleans(k) {
+				first = k
+				break
+			}
+		}
+		let mut k := len(self.scoped) - 1
+		while k >= mark {
+			if self.cleans(k) {
+				let call := self.t.cleanups.get(self.scoped[k]) else panic("cc: no cleanup")
+				self.value(call)
+			} else if k == first {
+				self.emit("stack.restore vsave_{self.scoped[k]}")
+				// It ends its block: what is left to do is in the next.
+				if k > mark {
+					let next := self.block("")
+					self.end("goto {self.name(next)}")
+					self.cur = next
+				}
+			}
+			k -= 1
+		}
+	}
+
+	/// Whether place `k` of `scoped` is a local's `cleanup`, not a
+	/// variable-length array's stack point (one with both is there twice,
+	/// its `cleanup` second).
+	fn cleans(self, k: i64) -> bool {
+		let i := self.scoped[k]
+		self.t.cleanups.get(i) != none and (self.t.vlas.get(i) == none or (k > 0 and self.scoped[k - 1] == i))
+	}
+
+	/// Whether a local in scope, after the first `mark` of `scoped`, has a
+	/// `cleanup`.
+	fn cleans_after(self, mark: i64) -> bool {
+		for k in mark..len(self.scoped) {
+			if self.cleans(k) {
+				return true
+			}
+		}
+		false
+	}
+
+	/// The end of a block in which `scoped` had `mark` locals: the later ones
+	/// left when it ends by falling through, and
+	/// out of scope.
+	fn out_of(mut self, mark: i64) {
+		if mark < len(self.scoped) {
+			if not self.blocks[self.cur].ended {
+				let next := self.block("")
+				self.leave(mark)
+				self.end("goto {self.name(next)}")
+				self.cur = next
+			}
+			self.scoped = self.scoped[0..mark].clone()
+		}
+	}
+
+	/// The locals declared in statement `s` or inside it, added to `out`;
+	/// `end` is where the block `s` is in ends.
+	fn locals_in(mut self, s: i64, out: *[..]i64, until: Pos) {
+		let x := self.t.u.stmts[s].clone()
+		let end := x.end else until
+		match x.kind {
+			Decl => {
+				out.append_all(x.items)
+				for i in x.items {
+					self.ends[i] = end
+				}
+			}
+			Compound => {
+				for k in x.items {
+					self.locals_in(k, out, end)
+				}
+			}
+			If => {
+				self.locals_in(x.body, out, end)
+				if x.els >= 0 {
+					self.locals_in(x.els, out, end)
+				}
+			}
+			While, Do, Switch, Case, Default, Label => self.locals_in(x.body, out, end)
+			For => {
+				if x.init >= 0 {
+					self.locals_in(x.init, out, self.t.u.stmts[x.body].end else end)
+				}
+				self.locals_in(x.body, out, end)
+			}
+			_ => {}
+		}
+	}
+
+	/// The text: the head, the locals, the blocks.
+	fn lines(mut self) -> [..]str {
+		let mut params: [..]str = []
+		for i in 0..len(self.f.params) {
+			params.append("p{i}: {abi(self.f.params[i])}")
+		}
+		// A variadic function takes a pointer to the `va_list` its C entry
+		// started, then `...`.
+		if self.f.variadic {
+			params.append("p{len(self.f.params)}: *{va_block(self.t.va_list)}")
+			params.append("...")
+		}
+		let exported := if self.f.is_static { "" } else { " export {quoted(if self.f.symbol == "" { self.f.name } else { self.f.symbol })}" }
+		let naked := if self.f.linkage.naked { " naked" } else { "" }
+		// The marks in the order khan reads them.
+		let inline := if self.f.inline == "" { "" } else { " inline {self.f.inline}" }
+		let at := self.place_of(self.t.u.decls[self.f.defined].pos)
+		let mut out: [..]str = ["fn {defined_name(self.f)}({params[..].join(", ")}){result(self.f.ret)} cc{naked}{inline}{exported}{if at == "" { "" } else { " at {at}" }}"]
+		for l in self.locals {
+			out.append("\t{l}")
+		}
+		for b in self.blocks {
+			out.append("")
+			out.append(if b.mark == "" { "block {b.name}" } else { "block {b.name} {b.mark}" })
+			for l in b.lines {
+				out.append("\t{l}")
+			}
+		}
+		out.append("end")
+		out.append("")
+		out
+	}
+
+	// --- Blocks ------------------------------------------------------------------
+
+	/// A new block's name; it is opened with `open`.
+	fn block(mut self, mark: str) -> i64 {
+		self.blocks.append(Block{name: "bb{len(self.blocks)}", mark: mark, lines: [], ended: false})
+		len(self.blocks) - 1
+	}
+
+	/// Makes `b` the block written to; the one before goes to it when it
+	/// has no end of its own.
+	fn open(mut self, b: i64) {
+		if not self.blocks[self.cur].ended {
+			self.end("goto {self.blocks[b].name}")
+		}
+		self.cur = b
+	}
+
+	fn emit(mut self, line: str) {
+		// After a `return`, the rest of a block is read by no one: it gets
+		// a block of its own, which nothing goes to.
+		if self.blocks[self.cur].ended {
+			self.cur = self.block("")
+		}
+		if self.blocks[self.cur].place != self.here {
+			self.blocks[self.cur].place = self.here
+			self.blocks[self.cur].lines.append("line.at {self.here}")
+		}
+		self.blocks[self.cur].lines.append(line)
+	}
+
+	// --- Places ----------------------------------------------------------
+
+	/// `pos` as khan's text writes it (`a.c:7:2`); "" when no debugger is
+	/// told, or for a place in another file than the function's (the body
+	/// of a macro is of the place that uses it).
+	fn place_of(mut self, pos: Pos) -> str {
+		if not self.debugged or pos.line < 1 or pos.file != self.t.u.decls[self.f.defined].pos.file {
+			return ""
+		}
+		"{self.sources.name(pos.file)}:{pos.line}:{pos.col}"
+	}
+
+	/// What is written next is the code of `pos`.
+	fn at(mut self, pos: Pos) {
+		let place := self.place_of(pos)
+		if place != "" {
+			self.here = place
+		}
+	}
+
+	/// The type of parameter `i` as the definition declares it; as a body
+	/// has it when its type is not written there (`typedef int F(int); F f`).
+	fn param_node(self, i: i64) -> i64 {
+		let ty := self.t.u.decls[self.f.defined].ty
+		if ty >= 0 and self.t.u.types[ty].kind == ast.TK.Function and i < len(self.t.u.types[ty].params) {
+			return self.t.u.types[ty].params[i].ty
+		}
+		self.f.params[i].node
+	}
+
+	/// The end of the line of a khan local that is C's variable `name`,
+	/// known from `start` to `end`.
+	fn shown(mut self, name: str, start: Pos, end: Pos) -> str {
+		let from := self.place_of(start)
+		let until := self.place_of(end)
+		if name == "" or from == "" or until == "" {
+			return ""
+		}
+		" at {from} to {until} as {quoted(name)}"
+	}
+
+	fn end(mut self, line: str) {
+		self.emit(line)
+		self.blocks[self.cur].ended = true
+	}
+
+	fn name(self, b: i64) -> str {
+		self.blocks[b].name
+	}
+
+	// --- Statements --------------------------------------------------------------
+
+	fn stmt(mut self, s: i64) {
+		let x := self.t.u.stmts[s].clone()
+		match x.kind {
+			// No code of their own; a loop's is its condition's and its step's.
+			Compound, Decl, Label, Case, Default, Empty, Error, Do => {}
+			_ => self.at(x.pos)
+		}
+		match x.kind {
+			Compound => {
+				let mark := len(self.scoped)
+				for i in x.items {
+					self.stmt(i)
+				}
+				self.out_of(mark)
+			}
+			Decl => {
+				for i in x.items {
+					self.declaration(i)
+					if self.t.cleanups.get(i) != none {
+						self.scoped.append(i)
+					}
+				}
+			}
+			Expr => {
+				self.value(x.a)
+			}
+			If => {
+				let then := self.block("")
+				let after := self.block("")
+				let els := if x.els >= 0 { self.block("") } else { after }
+				self.branch(x.a, then, els)
+				self.open(then)
+				self.stmt(x.body)
+				if x.els >= 0 {
+					self.open(after)
+					self.cur = els
+					self.stmt(x.els)
+				}
+				self.open(after)
+			}
+			While => {
+				let head := self.block("loop")
+				let inside := self.block("")
+				let after := self.block("")
+				self.open(head)
+				self.branch(x.a, inside, after)
+				self.open(inside)
+				self.looped(x.body, after, head)
+				self.at(x.pos)
+				self.open(head)
+				self.cur = after
+			}
+			For => {
+				let mark := len(self.scoped)
+				if x.init >= 0 {
+					self.stmt(x.init)
+				}
+				let head := self.block("loop")
+				let inside := self.block("")
+				let next := self.block("")
+				let after := self.block("")
+				self.open(head)
+				if x.a >= 0 {
+					self.branch(x.a, inside, after)
+				}
+				self.open(inside)
+				// `continue` goes to the step (6.8.5.3p1).
+				self.looped(x.body, after, next)
+				self.open(next)
+				if x.step >= 0 {
+					self.at(self.t.u.exprs[x.step].pos)
+					self.value(x.step)
+				}
+				self.open(head)
+				self.cur = after
+				self.out_of(mark)
+			}
+			Return => {
+				if x.a < 0 {
+					self.leave_function()
+					self.end("return")
+				} else {
+					let v := self.value(x.a)
+					// A `void` expression returned from a `void` function.
+					if not self.f.ret.is_value() and self.f.ret.kind != body.Kind.Record {
+						self.leave_function()
+						self.end("return")
+					} else {
+						self.returned(v)
+					}
+				}
+			}
+			// The body first, then the condition (6.8.5.2); `continue` goes
+			// to the condition.
+			Do => {
+				let inside := self.block("loop")
+				let test := self.block("")
+				let after := self.block("")
+				self.open(inside)
+				self.looped(x.body, after, test)
+				self.open(test)
+				self.at(self.t.u.exprs[x.a].pos)
+				self.branch(x.a, inside, after)
+				self.cur = after
+			}
+			Switch => self.switch_statement(s)
+			Case, Default => {
+				let b := self.case_blocks.get(s) else panic("cc: a case outside a switch (body.check reports it)")
+				self.open(b)
+				self.stmt(x.body)
+			}
+			Break => {
+				let to := self.breaks[len(self.breaks) - 1]
+				self.leave(self.break_live[len(self.break_live) - 1])
+				self.end("goto {self.name(to)}")
+			}
+			Continue => {
+				let to := self.continues[len(self.continues) - 1]
+				self.leave(self.continue_live[len(self.continue_live) - 1])
+				self.end("goto {self.name(to)}")
+			}
+			Goto => {
+				let to := self.label(x.name)
+				// The arrays in scope here and not at the label are left
+				// (body.check refused a jump into one's scope).
+				let there := self.label_scoped.get(x.name) else []
+				for k in 0..len(self.scoped) {
+					if not there[..].contains(self.scoped[k]) {
+						self.leave(k)
+						break
+					}
+				}
+				self.end("goto {self.name(to)}")
+			}
+			Jump => self.jump(x.a)
+			Label => {
+				self.open(self.label(x.name))
+				self.stmt(x.body)
+			}
+			Asm => self.asm_statement(x.a)
+			Empty, Error => {}
+		}
+	}
+
+	/// The declaration of local `i` is reached: its lengths read, its
+	/// initializer stored.
+	fn declaration(mut self, i: i64) {
+		// One in a statement expression, which `belongs` does not look into, is
+		// declared here.
+		self.declare(i)
+		if let vm := self.t.vm_at.get(i) {
+			self.elaborate(vm)
+		}
+		if let v := self.t.vlas.get(i) {
+			self.vla(i, v)
+			return
+		}
+		let l := self.t.u.locals[i].clone()
+		// A `static` local's data is its global's.
+		if l.init < 0 or l.storage == "static" or l.storage == "extern" {
+			return
+		}
+		let name := "l{i}_{l.name}"
+		self.at(l.pos)
+		if self.t.locals[i].is_value() and self.t.u.exprs[l.init].kind != EK.InitList {
+			let v := self.value(l.init)
+			self.emit("{name} = {v}")
+			return
+		}
+		let stores := self.t.inits.get(l.init) else return
+		self.initialize(name, self.t.locals[i].mete, stores)
+	}
+
+	/// GNU's `goto *e`: a label's address is its number among the ones the unit
+	/// takes the address of (body.mete `label_address`), so a switch on it goes
+	/// to the function's own.
+	fn jump(mut self, e: i64) {
+		let p := self.value(e)
+		let n := self.temp("u64")
+		self.emit("{n} = cast {p}, u64")
+		let mut cases: [..]str = []
+		let mut leaving: [..](i64, i64, i64) = []
+		for i in 0..len(self.t.u.label_addrs) {
+			let name := self.t.u.label_addrs[i]
+			let there := self.label_scoped.get(name) else continue
+			let mut to := self.label(name)
+			// One out of a variable-length array's scope leaves it first.
+			for k in 0..len(self.scoped) {
+				if not there[..].contains(self.scoped[k]) {
+					let b := self.block("")
+					leaving.append((b, k, to))
+					to = b
+					break
+				}
+			}
+			cases.append("case {i + 1} goto {self.name(to)}")
+		}
+		let other := self.block("")
+		self.emit("switch {n}")
+		for c in cases {
+			self.emit(c)
+		}
+		self.end("else goto {self.name(other)}")
+		for l in leaving {
+			self.cur = l.0
+			self.leave(l.1)
+			self.end("goto {self.name(l.2)}")
+		}
+		self.cur = other
+		self.end("unreachable")
+	}
+
+	/// GNU `asm` statement `i`: khan's `asm.gnu`. Each output's object is given
+	/// by its address (the code writes it there, or the back end stores its
+	/// register); a `+` one is also an input that matches it, after the others
+	/// (as GCC and clang number them). An input that may only be memory is its
+	/// object's address, one that asks for a constant (`i`, `n`) the constant
+	/// itself.
+	fn asm_statement(mut self, i: i64) {
+		let a := self.t.u.asms[i].clone()
+		let mut outs: [..]str = []
+		let mut ins: [..]str = []
+		let mut ties: [..]str = []
+		for k in 0..len(a.outputs) {
+			let op := a.outputs[k].clone()
+			let ty := self.t.types[op.expr].clone()
+			let at := self.address(op.expr, "*{ty.mete}")
+			outs.append("{quoted(op.constraint[1..])}: {ty.mete} = {at}")
+			if op.constraint.starts_with("+") {
+				// Read where it is: the operand is evaluated once.
+				ties.append("{quoted("{k}")} = {self.load("*{at}", ty)}")
+			}
+		}
+		for op in a.inputs {
+			let ty := self.t.types[op.expr].clone()
+			if c.body.asm_memory_only(op.constraint, self.t.x86) {
+				let at := self.address(op.expr, "*{ty.mete}")
+				ins.append("{quoted(op.constraint)}: {ty.mete} = {at}")
+			} else if let v := self.t.asm_values.get(op.expr) {
+				ins.append("{quoted(op.constraint)} = {v}_{ty.mete}")
+			} else {
+				ins.append("{quoted(op.constraint)} = {self.value(op.expr)}")
+			}
+		}
+		ins.append_all(ties)
+		let mut line := if a.volatile or a.basic { "asm.gnu volatile" } else { "asm.gnu" }
+		line = "{line} {quoted(self.t.asm_code[i])}"
+		if len(outs) > 0 {
+			line = "{line} out({outs.join(", ")})"
+		}
+		if len(ins) > 0 {
+			line = "{line} in({ins.join(", ")})"
+		}
+		if len(a.clobbers) > 0 {
+			let mut names: [..]str = []
+			for r in a.clobbers {
+				names.append(quoted(r))
+			}
+			line = "{line} clobbers({names.join(", ")})"
+		}
+		self.emit(line)
+	}
+
+	/// A loop's body `s`, with `break` going to `out` and `continue` to
+	/// `again`.
+	fn looped(mut self, s: i64, out: i64, again: i64) {
+		self.breaks.append(out)
+		self.continues.append(again)
+		self.break_live.append(len(self.scoped))
+		self.continue_live.append(len(self.scoped))
+		self.stmt(s)
+		self.breaks.pop()
+		self.continues.pop()
+		self.break_live.pop()
+		self.continue_live.pop()
+	}
+
+	/// Variable-length array `i` (`v`) reached (6.7.6.2p5): the stack point
+	/// saved, its length read, its items taken from the frame.
+	fn vla(mut self, i: i64, v: body.Vla) {
+		self.emit("vsave_{i} = stack.save")
+		let bytes := self.vm_size(v.node, self.size_mete())
+		let count := self.temp("i64")
+		self.emit("{count} = cast {bytes}, i64")
+		let p := self.temp("*u8")
+		self.emit("{p} = stack.alloc {count}")
+		let l := self.t.u.locals[i].clone()
+		self.emit("l{i}_{l.name} = cast {p}, {self.t.locals[i].mete}")
+		self.scoped.append(i)
+	}
+
+	/// The block of label `name`, made when first named (by a `goto` or by
+	/// the label itself).
+	fn label(mut self, name: str) -> i64 {
+		if let b := self.labels.get(name) {
+			return b
+		}
+		let b := self.block("")
+		self.labels[name] = b
+		b
+	}
+
+	/// `switch (a) body` (6.8.4.2): a block for each of its `case` and
+	/// `default` labels, then `a` compared: a GNU range by its ends, the
+	/// single values by khan's `switch`; with no value matched, to
+	/// `default`, or past the switch. In the body a label opens its block,
+	/// so the code before it falls through into it.
+	fn switch_statement(mut self, s: i64) {
+		let x := self.t.u.stmts[s].clone()
+		let ty := self.t.types[x.a].clone()
+		let v := self.value(x.a)
+		let after := self.block("")
+		let mut labels: [..]i64 = []
+		self.labels_of(x.body, &labels)
+		let mut otherwise := after
+		let mut singles: [..]str = []
+		for l in labels {
+			let b := self.block("")
+			self.case_blocks[l] = b
+			if self.t.u.stmts[l].kind == SK.Default {
+				otherwise = b
+				continue
+			}
+			let lo := self.t.cases.get(l) else continue
+			if let hi := self.t.case_ends.get(l) {
+				self.in_range(v, ty, lo, hi, b)
+				continue
+			}
+			// khan's `case` is the number alone, of the operand's type.
+			let n := if ty.int.size == 16 { constant(lo, ty).replace("_{ty.mete}", "") } else if ty.int.unsigned { "{lo as u64}" } else { "{lo}" }
+			singles.append("case {n} goto {self.name(b)}")
+		}
+		if len(singles) == 0 {
+			self.end("goto {self.name(otherwise)}")
+		} else {
+			self.emit("switch {v}")
+			for line in singles {
+				self.emit(line)
+			}
+			self.end("else goto {self.name(otherwise)}")
+		}
+		// Code before the first label is reached by no one (6.8.4.2p7): it
+		// gets a block nothing goes to.
+		self.cur = self.block("")
+		self.breaks.append(after)
+		self.break_live.append(len(self.scoped))
+		self.stmt(x.body)
+		self.breaks.pop()
+		self.break_live.pop()
+		self.open(after)
+	}
+
+	/// To `to` when `lo <= v <= hi` (GNU's `case lo ... hi`), compared by
+	/// type `ty`'s signedness; else on in a new block.
+	fn in_range(mut self, v: str, ty: body.CType, lo: i64, hi: i64, to: i64) {
+		let above := self.temp("bool")
+		self.emit("{above} = ge {v}, {constant(lo, ty)}")
+		let check := self.block("")
+		let no := self.block("")
+		self.end("if {above} goto {self.name(check)} else {self.name(no)}")
+		self.cur = check
+		let below := self.temp("bool")
+		self.emit("{below} = le {v}, {constant(hi, ty)}")
+		self.end("if {below} goto {self.name(to)} else {self.name(no)}")
+		self.cur = no
+	}
+
+	/// The `case` and `default` statements of the switch whose body is `s`,
+	/// in order; not those of a switch inside it.
+	fn labels_of(self, s: i64, out: *[..]i64) {
+		if s < 0 {
+			return
+		}
+		let x := self.t.u.stmts[s].clone()
+		match x.kind {
+			Case, Default => {
+				out.append(s)
+				self.labels_of(x.body, out)
+			}
+			Compound => {
+				for k in x.items {
+					self.labels_of(k, out)
+				}
+			}
+			If => {
+				self.labels_of(x.body, out)
+				self.labels_of(x.els, out)
+			}
+			While, Do, For, Label => self.labels_of(x.body, out)
+			_ => {}
+		}
+	}
+
+	/// To `yes` when scalar `e` is not zero (6.8.4.1p2), else to `no`.
+	fn branch(mut self, e: i64, yes: i64, no: i64) {
+		let t := self.truth(e)
+		self.end("if {t} goto {self.name(yes)} else {self.name(no)}")
+	}
+
+	/// Scalar `e` compared with 0 (6.5.3.3p5, 6.8.4.1p2): a `bool`.
+	fn truth(mut self, e: i64) -> str {
+		let v := self.value(e)
+		let ty := self.t.types[e].clone()
+		self.convert(v, ty, self.bool_type())
+	}
+
+	// --- Expressions -------------------------------------------------------------
+
+	fn temp(mut self, ty: str) -> str {
+		let t := "t{self.temps}"
+		self.temps += 1
+		self.locals.append("temp {t}: {ty}")
+		t
+	}
+
+	/// A temporary given its value in more than one block (`?:`, `&&`).
+	fn var(mut self, ty: str) -> str {
+		let t := "t{self.temps}"
+		self.temps += 1
+		self.locals.append("mut  {t}: {ty}")
+		t
+	}
+
+	/// Where lvalue `e` is (6.3.2.1p1): a local's name, or `*` and an
+	/// operand holding its address.
+	fn lvalue(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		match x.kind {
+			Ident => {
+				if let g := self.global_ref(e) {
+					let ty := self.t.types[e].mete
+					return "*{self.global_ptr(g, "*{ty}")}"
+				}
+				self.place(e)
+			}
+			Unary => "*{self.pointer(x.a)}"
+			Index => "*{self.element(e, true)}"
+			Generic => self.lvalue(x.b)
+			Member => {
+				let at := self.member(e)
+				// A bit-field: its access and its unit's address, computed once
+				// (`load` and `store` read them).
+				if self.t.bits.get(e) != none { "#{e}#{at}" } else { "*{at}" }
+			}
+			Compound => self.compound(e)
+			_ => panic("cc: `{ast.expr_text(self.t.u, e)}` is no lvalue (body.check lets only these through)")
+		}
+	}
+
+	/// The value at lvalue `at`, of type `ty`; a volatile one's read is
+	/// one in the code (6.7.3p7: `ptr.read.volatile`).
+	fn load(mut self, at: str, ty: body.CType) -> str {
+		if at.starts_with("#") {
+			return self.bits_read(at, ty)
+		}
+		if ty.volatile {
+			let p := self.pointer_to(at, ty)
+			let t := self.temp(ty.mete)
+			self.emit("{t} = ptr.read.volatile {p}")
+			return t
+		}
+		if ty.atomic {
+			let u := self.atomic_u(ty)
+			let p := self.cast_pointer(self.pointer_to(at, ty), "*{u.mete}")
+			return self.from_u(self.atomic_value("atomic.load {p}, 4_i64", u), u, ty)
+		}
+		if not at.starts_with("*") {
+			return at
+		}
+		let t := self.temp(ty.mete)
+		// A vector may be less aligned than khan's (a packed member, a type
+		// of `aligned(1)`, over 16 bytes on arm64): read as at any address.
+		if ty.kind == body.Kind.Vector {
+			self.emit("{t} = ptr.read.unaligned {at[1..len(at)]}")
+			return t
+		}
+		self.emit("{t} = read {at[1..len(at)]}.*")
+		t
+	}
+
+	/// `v` stored at lvalue `at` of type `ty`; into a volatile object
+	/// with `ptr.write.volatile`, which ends its block.
+	fn store(mut self, at: str, v: str, ty: body.CType) {
+		if at.starts_with("#") {
+			self.bits_write(at, v)
+		} else if ty.atomic {
+			let u := self.atomic_u(ty)
+			let p := self.cast_pointer(self.pointer_to(at, ty), "*{u.mete}")
+			self.atomic_stmt("atomic.store {p}, {self.to_u(v, ty, u)}, 4_i64")
+		} else if ty.volatile or (ty.kind == body.Kind.Vector and at.starts_with("*")) {
+			let p := self.pointer_to(at, ty)
+			let next := self.block("")
+			self.emit("ptr.write.{if ty.volatile { "volatile" } else { "unaligned" }} {p}, {v}")
+			self.end("goto {self.name(next)}")
+			self.cur = next
+		} else if at.starts_with("*") {
+			self.emit("store {at[1..len(at)]}.*, {v}")
+		} else {
+			self.emit("{at} = {v}")
+		}
+	}
+
+	/// The address of lvalue `at` (a local's name or `*` and an address).
+	fn pointer_to(mut self, at: str, ty: body.CType) -> str {
+		if at.starts_with("*") {
+			return at[1..len(at)]
+		}
+		let p := self.temp("*{ty.mete}")
+		self.emit("{p} = addr {at}")
+		p
+	}
+
+	/// A pointer of type `ty` to lvalue `e` (`&e`, an array decaying).
+	fn address(mut self, e: i64, ty: str) -> str {
+		let x := self.t.u.exprs[e].clone()
+		match x.kind {
+			Ident => {
+				if let g := self.global_ref(e) {
+					return self.global_ptr(g, ty)
+				}
+				let t := self.temp(ty)
+				// A variable-length array's local holds its address.
+				if self.vla_ref(e) {
+					self.emit("{t} = cast {self.place(e)}, {ty}")
+					return t
+				}
+				self.emit("{t} = addr {self.place(e)}")
+				t
+			}
+			Unary => self.value(x.a)
+			Index => self.element(e, false)
+			Generic => self.address(x.b, ty)
+			Member => self.member(e)
+			Compound => {
+				let name := self.compound(e)
+				let t := self.temp(ty)
+				self.emit("{t} = addr {name}")
+				t
+			}
+			String => {
+				// A wide one is its global's.
+				if let g := self.global_ref(e) {
+					return self.global_ptr(g, ty)
+				}
+				let bytes := c.body.string_bytes(x.text) else panic("cc: a wide string (body.check reports it)")
+				let t := self.temp(ty)
+				self.emit("{t} = cstr.lit {khan_string(bytes[..])}")
+				t
+			}
+			_ => panic("cc: `{ast.expr_text(self.t.u, e)}` has no address (body.check lets only lvalues through)")
+		}
+	}
+
+	/// Local `name` (of khan type `ty`) given its initializer's stores:
+	/// zeroed (6.7.9p10, p21: what the initializer leaves out), then each
+	/// store done.
+	fn initialize(mut self, name: str, ty: str, stores: [..]body.Store) {
+		self.emit("{name} = zero")
+		if len(stores) == 0 {
+			return
+		}
+		let p := self.temp("*{ty}")
+		self.emit("{p} = addr {name}")
+		let base := self.temp("*u8")
+		self.emit("{base} = cast {p}, *u8")
+		for st in stores {
+			let at := self.byte_at(base, st.at)
+			if st.bytes > 0 {
+				// A string's bytes, but the zeros (the object is zero).
+				let text := self.t.u.exprs[st.e].text
+				let bytes, _ := c.body.literal_bytes(text, self.t.wchar) else panic("cc: a string body.check refused")
+				let n := if st.bytes < len(bytes) { st.bytes } else { len(bytes) }
+				for j in 0..n {
+					if bytes[j] != 0 {
+						let b := self.byte_at(at, j)
+						self.emit("store {b}.*, {bytes[j]}_u8")
+					}
+				}
+				continue
+			}
+			let v := self.value(st.e)
+			if st.bits.width >= 0 {
+				let unit := if st.bits.split { at } else { self.retyped(at, "u{st.bits.size * 8}") }
+				self.bits_put(st.bits, unit, v)
+				continue
+			}
+			let ty := self.t.types[st.e].clone()
+			let to := self.retyped(at, ty.mete)
+			if ty.kind == body.Kind.Vector {
+				self.store("*{to}", v, ty)
+				continue
+			}
+			self.emit("store {to}.*, {v}")
+		}
+	}
+
+	/// Pointer `p` as a pointer to `ty`.
+	fn retyped(mut self, p: str, ty: str) -> str {
+		let t := self.temp("*{ty}")
+		self.emit("{t} = cast {p}, *{ty}")
+		t
+	}
+
+	/// Compound literal `e` (6.5.2.5): a new local, initialized; its name.
+	fn compound(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].mete
+		let name := self.var(ty)
+		let stores := self.t.inits.get(x.a) else []
+		self.initialize(name, ty, stores)
+		name
+	}
+
+	/// The address of `a[i]` (body.check put the pointer first and made
+	/// the index a `long`): `ptr.offset`. `used`: the item is read or
+	/// stored, not only its address taken (6.5.3.2p3: `&a[n]` is the
+	/// array's end).
+	fn element(mut self, e: i64, used: bool) -> str {
+		let x := self.t.u.exprs[e].clone()
+		if self.t.types[x.a].kind == body.Kind.Vector {
+			return self.lane(e)
+		}
+		let p := if used { self.pointer(x.a) } else { self.value(x.a) }
+		let i := self.value(x.b)
+		self.check_index(e, i, used)
+		self.offset(p, self.t.types[x.a], i)
+	}
+
+	/// The address of lane `v[i]` (`e`): in the vector's own object, or in one
+	/// made for a vector that is only a value (`f()[1]`).
+	fn lane(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let vt := self.t.types[x.a].clone()
+		let whole := if self.lvalue_kind(x.a) { self.address(x.a, "*{vt.mete}") } else {
+			let v := self.value(x.a)
+			let held := self.var(vt.mete)
+			self.emit("{held} = {v}")
+			self.pointer_to(held, vt)
+		}
+		let first := self.retyped(whole, self.t.types[e].mete)
+		let i := self.value(x.b)
+		let t := self.temp("*{self.t.types[e].mete}")
+		self.emit("{t} = ptr.offset {first}, {i}")
+		t
+	}
+
+	/// The builtin `name` on vectors (`e`), its operands `args`.
+	fn vector_builtin(mut self, e: i64, name: str, args: []str) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		if name == "__builtin_convertvector" {
+			if self.t.types[x.args[0]].mete == ty.mete {
+				return args[0]
+			}
+			let t := self.temp(ty.mete)
+			self.emit("{t} = simd.convert {args[0]}")
+			return t
+		}
+		if let w := builtins.lane_word(name) {
+			let floats := lane_mete(self.t.types[x.args[0]]).starts_with("f")
+			let num := if floats and (name == "__builtin_elementwise_min" or name == "__builtin_elementwise_max") { "_num" } else { "" }
+			let t := self.temp(ty.mete)
+			self.emit("{t} = simd.{w.0}{num} {args.join(", ")}")
+			return t
+		}
+		if let lanes := self.t.shuffles.get(e) {
+			let mut list := ""
+			for k in lanes {
+				list = "{list}, {k}_i32"
+			}
+			let t := self.temp(ty.mete)
+			self.emit("{t} = simd.shuffle {args[0]}, {args[1]}{list}")
+			return t
+		}
+		// The mask is known when the program runs: both vectors in memory,
+		// each lane read from where the mask says, modulo the lanes.
+		let two := len(args) == 3
+		let mask_t := self.t.types[x.args[len(args) - 1]].clone()
+		let all := "[{if two { 2 } else { 1 }}]{ty.mete}"
+		let held := self.var(all)
+		self.emit("{held} = array {args[0..len(args) - 1].join(", ")}")
+		let whole := self.temp("*{all}")
+		self.emit("{whole} = addr {held}")
+		let lane := lane_mete(ty)
+		let first := self.retyped(whole, lane)
+		let mask := self.var(mask_t.mete)
+		self.emit("{mask} = {args[len(args) - 1]}")
+		let chosen := self.retyped(self.pointer_to(mask, mask_t), lane_mete(mask_t))
+		let mut out: [..]str = []
+		for i in 0..ty.lanes {
+			let at := self.temp("*{lane_mete(mask_t)}")
+			self.emit("{at} = ptr.offset {chosen}, {i}_i64")
+			let raw := self.read_as(at, lane_mete(mask_t))
+			let wide := self.temp("u64")
+			self.emit("{wide} = cast {raw}, u64")
+			let rest := self.temp("u64")
+			self.emit("{rest} = rem {wide}, {ty.lanes * (len(args) - 1)}_u64")
+			let cut := self.temp("i64")
+			self.emit("{cut} = cast {rest}, i64")
+			let from := self.temp("*{lane}")
+			self.emit("{from} = ptr.offset {first}, {cut}")
+			out.append(self.read_as(from, lane))
+		}
+		let t := self.temp(ty.mete)
+		self.emit("{t} = array {out[..].join(", ")}")
+		t
+	}
+
+	/// A vector of type `ty`, every lane `lane`.
+	fn splat(mut self, lane: str, ty: body.CType) -> str {
+		let mut lanes: [..]str = []
+		for _ in 0..ty.lanes {
+			lanes.append(lane)
+		}
+		let t := self.temp(ty.mete)
+		self.emit("{t} = array {lanes[..].join(", ")}")
+		t
+	}
+
+	/// `-v`, `+v`, `~v` lane by lane. A floating lane's sign bit is
+	/// turned over (`0 - v` would lose `-0.0`).
+	fn vector_unary(mut self, op: str, v: str, ty: body.CType) -> str {
+		if op == "+" {
+			return v
+		}
+		let lane := lane_mete(ty)
+		let float := lane.starts_with("f")
+		let word := if float { "i{lane[1..len(lane)]}" } else { lane }
+		let same := "vector[{ty.lanes}]{word}"
+		let ones := body.CType{kind: body.Kind.Vector, int: ty.int, mete: same, name: "", node: -1, lanes: ty.lanes}
+		if op == "-" and not float {
+			let zero := self.nothing(ones)
+			let t := self.temp(same)
+			self.emit("{t} = simd.sub {zero}, {v}")
+			return t
+		}
+		let mask := if not float {
+			match word {
+				"u8" => "255_u8"
+				"u16" => "65535_u16"
+				"u32" => "4294967295_u32"
+				"u64" => "18446744073709551615_u64"
+				"u128" => "340282366920938463463374607431768211455_u128"
+				_ => "-1_{word}"
+			}
+		} else if lane == "f16" {
+			"-32768_i16"
+		} else if lane == "f32" {
+			"-2147483648_i32"
+		} else {
+			"-9223372036854775808_i64"
+		}
+		let flip := self.splat(mask, ones)
+		let mut bits := v
+		if float {
+			bits = self.temp(same)
+			self.emit("{bits} = bits {v}, {same}")
+		}
+		let t := self.temp(same)
+		self.emit("{t} = simd.xor {bits}, {flip}")
+		if not float {
+			return t
+		}
+		let back := self.temp(ty.mete)
+		self.emit("{back} = bits {t}, {ty.mete}")
+		back
+	}
+
+	/// A bit-field lvalue (`#e#unit`) taken apart: the access's place and
+	/// its storage unit's address.
+	fn bits_of(self, at: str) -> (body.Bits, str) {
+		let parts := at.split("#")
+		let e := parts[1].parse_int() else panic("cc: `{at}` is no bit-field lvalue")
+		let b := self.t.bits.get(e) else panic("cc: `{at}` is no bit-field lvalue")
+		(b, parts[2])
+	}
+
+	/// The bit-field at `at`, of type `ty`: its unit read, the field
+	/// shifted down and cut out; a signed one's sign bit spread (shifted
+	/// up to the top, then arithmetically down).
+	fn bits_read(mut self, at: str, ty: body.CType) -> str {
+		let b, unit := self.bits_of(at)
+		let n := if b.split { 64 } else { b.size * 8 }
+		let word := self.unit_read(b, unit)
+		let mut field := ""
+		if ty.int.unsigned or ty.is_bool() {
+			let down := self.temp("u{n}")
+			self.emit("{down} = shr {word}, {b.shift}_u{n}")
+			field = self.temp("u{n}")
+			self.emit("{field} = and {down}, {mask(b.width, 0, n, false)}_u{n}")
+		} else {
+			let signed := self.temp("i{n}")
+			self.emit("{signed} = cast {word}, i{n}")
+			let up := self.temp("i{n}")
+			self.emit("{up} = shl {signed}, {n - b.shift - b.width}_i{n}")
+			field = self.temp("i{n}")
+			self.emit("{field} = shr {up}, {n - b.width}_i{n}")
+		}
+		let t := self.temp(ty.mete)
+		if ty.is_bool() {
+			self.emit("{t} = ne {field}, 0_u{n}")
+		} else {
+			self.emit("{t} = cast {field}, {ty.mete}")
+		}
+		t
+	}
+
+	/// `v` stored in the bit-field at `at`: cut to its width, shifted up,
+	/// put in its unit with the unit's other bits kept.
+	fn bits_write(mut self, at: str, v: str) {
+		let b, unit := self.bits_of(at)
+		self.bits_put(b, unit, v)
+	}
+
+	/// `v` stored in the bit-field at `b` of the unit at `unit` (a `*uN`;
+	/// a split one's a `*u8`).
+	fn bits_put(mut self, b: body.Bits, unit: str, v: str) {
+		let n := if b.split { 64 } else { b.size * 8 }
+		let wide := self.temp("u{n}")
+		self.emit("{wide} = cast {v}, u{n}")
+		let cut := self.temp("u{n}")
+		self.emit("{cut} = and {wide}, {mask(b.width, 0, n, false)}_u{n}")
+		let up := self.temp("u{n}")
+		self.emit("{up} = shl {cut}, {b.shift}_u{n}")
+		let word := self.unit_read(b, unit)
+		let kept := self.temp("u{n}")
+		self.emit("{kept} = and {word}, {mask(b.width, b.shift, n, true)}_u{n}")
+		let both := self.temp("u{n}")
+		self.emit("{both} = or {kept}, {up}")
+		if not b.split {
+			self.emit("store {unit}.*, {both}")
+			return
+		}
+		// A split unit goes back byte by byte.
+		for i in 0..b.size {
+			let byte := self.temp("u64")
+			self.emit("{byte} = shr {both}, {i * 8}_u64")
+			let low := self.temp("u8")
+			self.emit("{low} = cast {byte}, u8")
+			let at := self.byte_at(unit, i)
+			self.emit("store {at}.*, {low}")
+		}
+	}
+
+	/// A bit-field's unit at `unit` read: whole, or a split one's bytes
+	/// put together in a `u64`.
+	fn unit_read(mut self, b: body.Bits, unit: str) -> str {
+		if not b.split {
+			let word := self.temp("u{b.size * 8}")
+			self.emit("{word} = read {unit}.*")
+			return word
+		}
+		let mut word := "0_u64"
+		for i in 0..b.size {
+			let at := self.byte_at(unit, i)
+			let byte := self.temp("u8")
+			self.emit("{byte} = read {at}.*")
+			let wide := self.temp("u64")
+			self.emit("{wide} = cast {byte}, u64")
+			let up := self.temp("u64")
+			self.emit("{up} = shl {wide}, {i * 8}_u64")
+			let sum := self.temp("u64")
+			self.emit("{sum} = or {word}, {up}")
+			word = sum
+		}
+		word
+	}
+
+	/// The address of byte `i` from `p` (a `*u8`).
+	fn byte_at(mut self, p: str, i: i64) -> str {
+		let at := self.temp("*u8")
+		self.emit("{at} = ptr.offset {p}, {i}_i64")
+		at
+	}
+
+	/// The address of member access `e` (`s.m`, `p->m`): the object's
+	/// address stepped the member's offset in bytes, as a pointer to the
+	/// member's type. An object that is no lvalue (`(c ? s : t).m`) is put
+	/// in a temporary first.
+	fn member(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let base := self.t.types[x.a].clone()
+		let object := if x.op == "->" {
+			self.pointer(x.a)
+		} else if self.lvalue_kind(x.a) {
+			self.address(x.a, "*{base.mete}")
+		} else {
+			let v := self.value(x.a)
+			let held := self.var(base.mete)
+			self.emit("{held} = {v}")
+			let t := self.temp("*{base.mete}")
+			self.emit("{t} = addr {held}")
+			t
+		}
+		let bytes := self.temp("*u8")
+		self.emit("{bytes} = cast {object}, *u8")
+		let k := self.t.members.get(e) else 0
+		let at := self.temp("*u8")
+		self.emit("{at} = ptr.offset {bytes}, {k}_i64")
+		// A bit-field's address is its storage unit's.
+		let ty := if let b := self.t.bits.get(e) {
+			if b.split { "u8" } else { "u{b.size * 8}" }
+		} else {
+			self.t.types[e].mete
+		}
+		let t := self.temp("*{ty}")
+		self.emit("{t} = cast {at}, *{ty}")
+		t
+	}
+
+	/// Whether `e` is an lvalue cc can take the address of (body.check's
+	/// `is_lvalue`).
+	fn lvalue_kind(self, e: i64) -> bool {
+		let x := self.t.u.exprs[e].clone()
+		match x.kind {
+			Ident => true
+			Unary => x.op == "*"
+			Index, String => true
+			Generic => self.lvalue_kind(x.b)
+			Member => x.op == "->" or self.lvalue_kind(x.a)
+			Compound => true
+			_ => false
+		}
+	}
+
+	/// Pointer `p` of type `pt` stepped `n` items (an `i64`): MIR's
+	/// `ptr.offset`, LLVM's `getelementptr` with no `inbounds`. A `void *`
+	/// steps bytes (GNU, as clang).
+	fn offset(mut self, p: str, pt: body.CType, n: str) -> str {
+		// A pointer to a variable-length array steps by its size, known when
+		// the program runs.
+		if pt.vm >= 0 {
+			let size := self.vm_size(pt.vm, self.size_mete())
+			let k := self.temp("i64")
+			self.emit("{k} = cast {size}, i64")
+			let bytes := self.temp("i64")
+			self.emit("{bytes} = mul.wrap {n}, {k}")
+			let b := self.temp("*u8")
+			self.emit("{b} = cast {p}, *u8")
+			let r := self.temp("*u8")
+			self.emit("{r} = ptr.offset {b}, {bytes}")
+			let t := self.temp(pt.mete)
+			self.emit("{t} = cast {r}, {pt.mete}")
+			return t
+		}
+		if pt.mete == "*()" {
+			let b := self.temp("*u8")
+			self.emit("{b} = cast {p}, *u8")
+			let r := self.temp("*u8")
+			self.emit("{r} = ptr.offset {b}, {n}")
+			let t := self.temp(pt.mete)
+			self.emit("{t} = cast {r}, {pt.mete}")
+			return t
+		}
+		let t := self.temp(pt.mete)
+		self.emit("{t} = ptr.offset {p}, {n}")
+		t
+	}
+
+	/// Whether expression `e` names a variable-length array.
+	fn vla_ref(self, e: i64) -> bool {
+		match self.t.refs[e] {
+			Local(i) => self.t.vlas.get(i) != none
+			_ => false
+		}
+	}
+
+	/// The global identifier `e` names, if it names one.
+	fn global_ref(self, e: i64) -> ?i64 {
+		match self.t.refs[e] {
+			Global(g) => g
+			_ => none
+		}
+	}
+
+	/// The function expression `e` names, or none.
+	fn function_ref(self, e: i64) -> ?str {
+		match self.t.refs[e] {
+			Function(n) => n
+			_ => none
+		}
+	}
+
+	/// A pointer of type `ty` to global `g`: its data's address, or another
+	/// unit's symbol's.
+	fn global_ptr(mut self, g: i64, ty: str) -> str {
+		let glob := self.t.globals[g].clone()
+		let mut at := ""
+		if glob.defined {
+			at = self.temp("*{global_type(glob)}")
+			self.emit("{at} = global.addr {glob.khan}")
+		} else {
+			// Another unit's: a thread-local one is the running thread's.
+			at = self.temp("*u8")
+			let word := if glob.thread_local { "symbol.tls" } else { "symbol" }
+			self.emit("{at} = {word} {quoted(glob.symbol)}")
+		}
+		let p := self.temp(ty)
+		self.emit("{p} = cast {at}, {ty}")
+		p
+	}
+
+	fn place(self, e: i64) -> str {
+		match self.t.refs[e] {
+			Param(i) => "p{i}_n"
+			Local(i) => "l{i}_{self.t.u.locals[i].name}"
+			_ => panic("cc: `{ast.expr_text(self.t.u, e)}` is no place (body.check lets only these through)")
+		}
+	}
+
+	/// Expression `e`'s operations written; the operand of its value ("" for
+	/// `void`).
+	fn value(mut self, e: i64) -> str {
+		let ty := self.t.types[e].clone()
+		// A constant body.check computed (a literal, `sizeof`, ...): its
+		// operand is never evaluated (6.5.3.4p2).
+		if let bits := self.t.values.get(e) {
+			return constant(bits, ty)
+		}
+		// The lengths a cast's or `sizeof`'s type name reads.
+		if let vm := self.t.vm_expr.get(e) {
+			self.elaborate(vm)
+		}
+		// `sizeof` of a variable-length array type: its lengths times its
+		// items' size.
+		if let n := self.t.vla_sizes.get(e) {
+			return self.vm_size(n, ty.mete)
+		}
+		if let v := self.t.floats.get(e) {
+			// A wide NaN has no text khan reads: an `f64`'s, widened.
+			if v != v and body.wide_format(ty) != none {
+				let t := self.temp(ty.mete)
+				self.emit("{t} = cast 0x{@bitCast[u64](v):x}_f64, {ty.mete}")
+				return t
+			}
+			return float_constant(v, ty)
+		}
+		if let w := self.t.wides.get(e) {
+			return wide_constant(w, ty)
+		}
+		let x := self.t.u.exprs[e].clone()
+		match x.kind {
+			Ident => {
+				if self.global_ref(e) != none {
+					let at := self.lvalue(e)
+					return self.load(at, ty)
+				}
+				// A function's name is its address: its C entry.
+				if let name := self.function_ref(e) {
+					self.called[name] = true
+					return "cfn {name}"
+				}
+				// A volatile local's read is in the code too, an atomic one's
+				// an atomic load.
+				let at := self.place(e)
+				self.load(at, ty)
+			}
+			Implicit, Cast => {
+				let from := self.t.types[x.a].clone()
+				// An array decays (6.3.2.1p3): the address of its first item,
+				// the array's own as a pointer to the item.
+				if from.kind == body.Kind.Array {
+					if self.t.u.exprs[x.a].kind == EK.String {
+						return self.address(x.a, ty.mete)
+					}
+					// An array of unknown size (`extern int a[];`) is only
+					// reached by its first item's address. An array that
+					// is an item (`m[i]`) is there only within `m`.
+					let whole := if self.t.u.exprs[x.a].kind == EK.Index { self.element(x.a, true) } else { self.address(x.a, if from.mete == "" { ty.mete } else { "*{from.mete}" }) }
+					let t := self.temp(ty.mete)
+					self.emit("{t} = cast {whole}, {ty.mete}")
+					return t
+				}
+				let a := self.value(x.a)
+				if ty.kind == body.Kind.Void {
+					return ""
+				}
+				// An implicit conversion of a scalar gives each lane it; a
+				// cast keeps the bits, as one between vectors.
+				if ty.kind == body.Kind.Vector and x.kind == EK.Implicit and from.is_arith() {
+					return self.splat(a, ty)
+				}
+				self.convert(a, from, ty)
+			}
+			Index => {
+				let at := self.element(e, true)
+				self.load("*{at}", ty)
+			}
+			Member => {
+				let at := self.lvalue(e)
+				self.load(at, ty)
+			}
+			Compound => self.compound(e)
+			Binary => {
+				if x.op == "&&" or x.op == "||" {
+					return self.logical(e)
+				}
+				self.binary(e)
+			}
+			Unary => self.unary(e)
+			Postfix => self.step(e, false)
+			Assign => self.assign(e)
+			Comma => {
+				self.value(x.a)
+				self.value(x.b)
+			}
+			Call => self.call(e)
+			Cond => self.cond(e)
+			Held => self.held.get(x.a) else panic("cc: a value used before it is there")
+			// The controlling expression is not evaluated (6.5.1.1p3).
+			Generic => self.value(x.b)
+			VaArg => self.va_arg(e)
+			StmtExpr => self.stmt_expr(e)
+			_ => panic("cc: no code for `{ast.expr_text(self.t.u, e)}` (body.check reports it)")
+		}
+	}
+
+	/// `-a`, `+a`, `~a`, `!a` (body.check promoted `a`), `++a`, `--a`.
+	fn unary(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		if x.op == "++" or x.op == "--" {
+			return self.step(e, true)
+		}
+		// `&f` and `*p` of a function are the address they start with
+		// (body.check typed both as it).
+		if (x.op == "&" or x.op == "*") and ty.is_fn_pointer() and self.t.types[x.a].mete == ty.mete {
+			return self.value(x.a)
+		}
+		if x.op == "&" {
+			return self.address(x.a, ty.mete)
+		}
+		if x.op == "*" {
+			let p := self.pointer(x.a)
+			return self.load("*{p}", ty)
+		}
+		if x.op == "!" {
+			let flag := self.truth(x.a)
+			let inverse := self.temp("bool")
+			self.emit("{inverse} = not {flag}")
+			return self.convert(inverse, self.bool_type(), ty)
+		}
+		if ty.complex {
+			let z := self.complex(e)
+			return self.packed(z, ty)
+		}
+		let a := self.value(x.a)
+		if ty.kind == body.Kind.Vector {
+			return self.vector_unary(x.op, a, ty)
+		}
+		if x.op == "+" {
+			return a
+		}
+		if x.op == "-" {
+			return self.minus(a, ty, x.pos)
+		}
+		let t := self.temp(ty.mete)
+		self.emit("{t} = not {a}")
+		t
+	}
+
+	/// Whether numbers of type `ty` are computed in `float` and rounded only
+	/// when the whole is done: `_Float16` on x86-64, whose baseline has no such
+	/// arithmetic (`FLT_EVAL_METHOD`'s freedom, and what clang does: its
+	/// `-ffloat16-excess-precision=standard`).
+	fn half_in_float(self, ty: body.CType) -> bool {
+		ty.mete == "f16" and ty.is_float() and self.t.x86
+	}
+
+	/// `_Float16` expression `e` as a `float`, its own operators' results
+	/// not rounded on the way.
+	fn in_float(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let float := self.float_type()
+		if self.t.values.get(e) == none and self.t.floats.get(e) == none {
+			if x.kind == EK.Binary and x.op in ["+", "-", "*", "/"] {
+				let a := self.in_float(x.a)
+				let b := self.in_float(x.b)
+				return self.compute(x.op, float, a, b, -1, x.pos)
+			}
+			if x.kind == EK.Unary and x.op == "+" {
+				return self.in_float(x.a)
+			}
+			if x.kind == EK.Unary and x.op == "-" {
+				let a := self.in_float(x.a)
+				return self.minus(a, float, x.pos)
+			}
+		}
+		let v := self.value(e)
+		self.convert(v, self.t.types[e].clone(), float)
+	}
+
+	/// `float`.
+	fn float_type(self) -> body.CType {
+		body.CType{kind: body.Kind.Float, int: c.consts.IntType{name: "float", size: 4, unsigned: false, rank: 0}, mete: "f32", name: "float", node: -1}
+	}
+
+	/// `_Bool` (what `!` and the comparisons give before C's `int`).
+	fn bool_type(self) -> body.CType {
+		body.CType{kind: body.Kind.Int, int: c.consts.IntType{name: "_Bool", size: 1, unsigned: true, rank: 0}, mete: "bool", name: "_Bool", node: -1}
+	}
+
+	/// `unsigned char *` (a function pointer's address on its way to or
+	/// from an integer).
+	fn byte_pointer(self) -> body.CType {
+		body.CType{kind: body.Kind.Pointer, int: c.consts.IntType{name: "unsigned long", size: 8, unsigned: true, rank: 4}, mete: "*u8", name: "unsigned char *", node: -1}
+	}
+
+	/// An address as an integer (`uintptr_t`).
+	/// `size_t`'s khan type.
+	fn size_mete(self) -> str {
+		self.t.size_t
+	}
+
+	fn u64_type(self) -> body.CType {
+		body.CType{kind: body.Kind.Int, int: c.consts.IntType{name: "unsigned long", size: 8, unsigned: true, rank: 4}, mete: "u64", name: "unsigned long", node: -1}
+	}
+
+	/// `a && b`, `a || b` (6.5.13–14): `b` is evaluated only when `a` does
+	/// not decide; the result is an `int` 0 or 1.
+	fn logical(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		let r := self.var(ty.mete)
+		let right := self.block("")
+		let short := self.block("")
+		let after := self.block("")
+		let a := self.truth(x.a)
+		if x.op == "&&" {
+			self.end("if {a} goto {self.name(right)} else {self.name(short)}")
+		} else {
+			self.end("if {a} goto {self.name(short)} else {self.name(right)}")
+		}
+		self.cur = short
+		self.emit("{r} = {constant(if x.op == "&&" { 0 } else { 1 }, ty)}")
+		self.end("goto {self.name(after)}")
+		self.cur = right
+		let b := self.truth(x.b)
+		let v := self.convert(b, self.bool_type(), ty)
+		self.emit("{r} = {v}")
+		self.open(after)
+		r
+	}
+
+	/// `a ? b : c` (6.5.15): only the operand chosen is evaluated.
+	fn cond(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		let r := if ty.kind == body.Kind.Void { "" } else { self.var(ty.mete) }
+		let yes := self.block("")
+		let no := self.block("")
+		let after := self.block("")
+		// `a ?: c`: `a`'s value is used again, not `a`.
+		let first := self.value(x.a)
+		self.held[x.a] = first
+		let t := self.convert(first, self.t.types[x.a].clone(), self.bool_type())
+		self.end("if {t} goto {self.name(yes)} else {self.name(no)}")
+		self.cur = yes
+		let a := self.value(x.b)
+		if r != "" {
+			self.emit("{r} = {a}")
+		}
+		self.end("goto {self.name(after)}")
+		self.cur = no
+		let b := self.value(x.c)
+		if r != "" {
+			self.emit("{r} = {b}")
+		}
+		self.open(after)
+		r
+	}
+
+	/// Operand `v` of type `from` converted to `to` (6.3.1): to `_Bool` a
+	/// comparison with 0 (6.3.1.2: a NaN is not 0); between integers
+	/// khan's `cast`, which is C's (6.3.1.3: modulo 2^N, as clang does the
+	/// implementation-defined case), `_Bool` widened by zeros; to and from
+	/// a floating type `cast` too (6.3.1.4–5: by the integer's
+	/// signedness, toward zero; a value out of range is undefined).
+	///
+	/// A pointer is its address as an integer (6.3.2.3p5–6: an integer
+	/// to a pointer by the integer's signedness to 64 bits, as clang);
+	/// to `_Bool` that address compared with 0; between pointers the same
+	/// address.
+	fn convert(mut self, v: str, from: body.CType, to: body.CType) -> str {
+		if from.complex or to.complex {
+			if from.complex and to.complex and from.record == to.record {
+				return v
+			}
+			let z := self.parts(v, from)
+			return self.number(z, self.part(from), to)
+		}
+		if from.mete == to.mete {
+			return v
+		}
+		if from.kind == body.Kind.Vector or to.kind == body.Kind.Vector {
+			let t := self.temp(to.mete)
+			self.emit("{t} = bits {v}, {to.mete}")
+			return t
+		}
+		// A function pointer is an address like any: to and from an
+		// integer through `*u8` (khan casts integers to plain pointers).
+		if from.is_fn_pointer() and not to.is_pointer() {
+			let p := self.temp("*u8")
+			self.emit("{p} = cast {v}, *u8")
+			return self.convert(p, self.byte_pointer(), to)
+		}
+		if to.is_fn_pointer() and not from.is_pointer() {
+			let p := self.convert(v, from, self.byte_pointer())
+			let t := self.temp(to.mete)
+			self.emit("{t} = cast {p}, {to.mete}")
+			return t
+		}
+		if from.is_pointer() and to.is_pointer() {
+			let t := self.temp(to.mete)
+			self.emit("{t} = cast {v}, {to.mete}")
+			return t
+		}
+		if from.is_pointer() {
+			let a := self.temp("u64")
+			self.emit("{a} = cast {v}, u64")
+			return self.convert(a, self.u64_type(), to)
+		}
+		if to.is_pointer() {
+			let wide := if from.int.size == 8 { v } else {
+				let w := self.temp(if from.int.unsigned { "u64" } else { "i64" })
+				self.emit("{w} = cast {v}, {if from.int.unsigned { "u64" } else { "i64" }}")
+				w
+			}
+			let t := self.temp(to.mete)
+			self.emit("{t} = cast {wide}, {to.mete}")
+			return t
+		}
+		// A floating value to an integer type narrower than 32 bits goes
+		// through `i32`, as clang's code does (LLVM widens the conversion):
+		// a value out of the type's range (undefined, 6.3.1.4p1) then
+		// wraps as clang's, where khan's `cast` would saturate.
+		if from.is_float() and to.is_int() and not to.is_bool() and to.int.size < 4 {
+			let wide := self.temp("i32")
+			self.emit("{wide} = cast {v}, i32")
+			let t := self.temp(to.mete)
+			self.emit("{t} = cast {wide}, {to.mete}")
+			return t
+		}
+		let t := self.temp(to.mete)
+		if to.is_bool() {
+			self.emit("{t} = ne {v}, {constant(0, from)}")
+		} else {
+			self.emit("{t} = cast {v}, {to.mete}")
+		}
+		t
+	}
+
+	/// `a op b` in the operands' type (body.check converted them); a
+	/// comparison's `bool` made the `int` C gives.
+	fn binary(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ta := self.t.types[x.a].clone()
+		if self.t.types[e].complex {
+			let z := self.complex(e)
+			return self.packed(z, self.t.types[e].clone())
+		}
+		// `==` and `!=` of complex numbers (6.5.9p4), a real one's other
+		// part being 0.
+		if ta.complex or self.t.types[x.b].complex {
+			let a := self.complex(x.a)
+			let b := self.complex(x.b)
+			let zero := constant(0, self.part(ta))
+			let op := if x.op == "==" { "eq" } else { "ne" }
+			let re := self.flag(op, a.re, b.re)
+			let im := self.flag(op, if a.im == "" { zero } else { a.im }, if b.im == "" { zero } else { b.im })
+			let both := self.joined(if op == "eq" { "and" } else { "or" }, re, im)
+			return self.convert(both, self.bool_type(), self.t.types[e])
+		}
+		let half := self.t.types[e].clone()
+		if self.half_in_float(half) {
+			let whole := self.in_float(e)
+			return self.convert(whole, self.float_type(), half)
+		}
+		let mut a := self.value(x.a)
+		let mut b := self.operand_of(x.op, x.b)
+		if ta.is_pointer() {
+			// `p + n`, `p - n`: a pointer stepped.
+			if self.t.types[e].is_pointer() {
+				let n := if x.op == "-" { self.negated(b) } else { b }
+				return self.offset(a, ta, n)
+			}
+			// Two pointers are subtracted and compared as their addresses
+			// (6.5.6p9: the difference in items, 6.5.8p5: by address).
+			a = self.convert(a, ta, self.u64_type())
+			b = self.convert(b, self.t.types[x.b], self.u64_type())
+			if x.op == "-" {
+				let d := self.temp("i64")
+				self.emit("{d} = sub.wrap {a}, {b}")
+				// Items of a variable-length array type.
+				if ta.vm >= 0 {
+					let size := self.vm_size(ta.vm, self.size_mete())
+					let k := self.temp("i64")
+					self.emit("{k} = cast {size}, i64")
+					let q := self.temp("i64")
+					self.emit("{q} = div {d}, {k}")
+					return q
+				}
+				let k := self.t.scale.get(e) else 1
+				if k == 1 {
+					return d
+				}
+				let q := self.temp("i64")
+				self.emit("{q} = div {d}, {k}_i64")
+				return q
+			}
+		}
+		let compare := match x.op {
+			"<" => "lt"
+			">" => "gt"
+			"<=" => "le"
+			">=" => "ge"
+			"==" => "eq"
+			"!=" => "ne"
+			_ => ""
+		}
+		if compare != "" and ta.kind == body.Kind.Vector {
+			let mask := self.temp(self.t.types[e].mete)
+			self.emit("{mask} = simd.cmp_{compare} {a}, {b}")
+			return mask
+		}
+		if compare != "" {
+			let flag := self.temp("bool")
+			self.emit("{flag} = {compare} {a}, {b}")
+			return self.convert(flag, self.bool_type(), self.t.types[e])
+		}
+		self.compute(x.op, self.t.types[e].clone(), a, b, x.b, x.pos)
+	}
+
+	// --- Complex numbers ---------------------------------------------------
+	//
+	// A complex number is stored, passed and returned as a record of its
+	// two parts (body.check `complex_types`); an expression's is held in
+	// two scalars until something needs the record.
+
+	/// The type of number type `t`'s parts: its own when it is real.
+	fn part(self, t: body.CType) -> body.CType {
+		if t.complex { self.t.parts[t.record].clone() } else { t }
+	}
+
+	/// The parts of number `v` of type `ty`.
+	fn parts(mut self, v: str, ty: body.CType) -> Parts {
+		if not ty.complex {
+			return Parts{re: v, im: ""}
+		}
+		let part := self.part(ty)
+		let held := self.var(ty.mete)
+		self.emit("{held} = {v}")
+		let p := self.temp("*{ty.mete}")
+		self.emit("{p} = addr {held}")
+		let re := self.retyped(p, part.mete)
+		let im := self.temp("*{part.mete}")
+		self.emit("{im} = ptr.offset {re}, 1_i64")
+		let a := self.read_as(re, part.mete)
+		Parts{re: a, im: self.read_as(im, part.mete)}
+	}
+
+	/// The record of complex type `ty` with parts `z`.
+	fn packed(mut self, z: Parts, ty: body.CType) -> str {
+		let part := self.part(ty)
+		let held := self.var(ty.mete)
+		self.emit("{held} = zero")
+		let p := self.temp("*{ty.mete}")
+		self.emit("{p} = addr {held}")
+		let re := self.retyped(p, part.mete)
+		let im := self.temp("*{part.mete}")
+		self.emit("{im} = ptr.offset {re}, 1_i64")
+		self.emit("store {re}.*, {z.re}")
+		self.emit("store {im}.*, {if z.im == "" { constant(0, part) } else { z.im }}")
+		// A value of its own: the variable is written again in a loop.
+		let v := self.temp(ty.mete)
+		self.emit("{v} = {held}")
+		v
+	}
+
+	/// Number `z` with parts of type `from` as a value of type `to`
+	/// (6.3.1.6, 6.3.1.7: a real one is the real part; 6.3.1.2: a `_Bool`
+	/// whether either part is not 0).
+	fn number(mut self, z: Parts, from: body.CType, to: body.CType) -> str {
+		if to.complex {
+			let c := self.converted(z, from, self.part(to))
+			return self.packed(c, to)
+		}
+		if to.is_bool() and z.im != "" {
+			let re := self.convert(z.re, from, to)
+			return self.joined("or", re, self.convert(z.im, from, to))
+		}
+		self.convert(z.re, from, to)
+	}
+
+	/// The parts of `z`, of type `from`, converted to type `to`.
+	fn converted(mut self, z: Parts, from: body.CType, to: body.CType) -> Parts {
+		let re := self.convert(z.re, from, to)
+		Parts{re: re, im: if z.im == "" { "" } else { self.convert(z.im, from, to) }}
+	}
+
+	/// The parts of number `e` (a real one has no `im`).
+	fn complex(mut self, e: i64) -> Parts {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		if not ty.complex {
+			return Parts{re: self.value(e), im: ""}
+		}
+		let part := self.part(ty)
+		match x.kind {
+			Binary => {
+				if x.op == "complex" {
+					let re := self.value(x.a)
+					return Parts{re: re, im: self.value(x.b)}
+				}
+				let a := self.complex(x.a)
+				let b := self.complex(x.b)
+				self.complex_compute(x.op, part, a, b, x.pos)
+			}
+			Unary => {
+				if not (x.op in ["+", "-", "~"]) {
+					let v := self.value(e)
+					return self.parts(v, ty)
+				}
+				let z := self.complex(x.a)
+				match x.op {
+					"-" => {
+						let re := self.minus(z.re, part, x.pos)
+						Parts{re: re, im: self.minus(z.im, part, x.pos)}
+					}
+					"~" => Parts{re: z.re, im: self.minus(z.im, part, x.pos)}
+					_ => z
+				}
+			}
+			Implicit, Cast => {
+				let z := self.complex(x.a)
+				let c := self.converted(z, self.part(self.t.types[x.a]), part)
+				Parts{re: c.re, im: if c.im == "" { constant(0, part) } else { c.im }}
+			}
+			_ => {
+				let v := self.value(e)
+				self.parts(v, ty)
+			}
+		}
+	}
+
+	/// `-v` of arithmetic type `ty`, as the operator.
+	fn minus(mut self, v: str, ty: body.CType, pos: Pos) -> str {
+		if not ty.is_float() {
+			return self.compute("-", ty, constant(0, ty), v, -1, pos)
+		}
+		// Not `0 - v`: `-0.0` is `-(+0.0)` (Annex F.3).
+		let t := self.temp(ty.mete)
+		self.emit("{t} = neg {v}")
+		t
+	}
+
+	/// `a op b` of complex numbers with parts of type `ty`, one of them
+	/// maybe real: what a missing part would add is not computed, so it
+	/// makes no NaN of an infinity and no +0 of a -0 (Annex G.5.1, G.5.2).
+	fn complex_compute(mut self, op: str, ty: body.CType, a: Parts, b: Parts, pos: Pos) -> Parts {
+		// Two steps of `_Float16` are too coarse to find an infinity by.
+		if ty.mete == "f16" {
+			let float := self.float_type()
+			let x := self.converted(a, ty, float)
+			let y := self.converted(b, ty, float)
+			let z := self.complex_compute(op, float, x, y, pos)
+			return self.converted(z, float, ty)
+		}
+		if op == "+" or op == "-" {
+			let re := self.compute(op, ty, a.re, b.re, -1, pos)
+			let im := if b.im == "" {
+				a.im
+			} else if a.im != "" {
+				self.compute(op, ty, a.im, b.im, -1, pos)
+			} else if op == "-" {
+				self.minus(b.im, ty, pos)
+			} else {
+				b.im
+			}
+			return Parts{re: re, im: im}
+		}
+		if b.im == "" {
+			let re := self.compute(op, ty, a.re, b.re, -1, pos)
+			return Parts{re: re, im: self.compute(op, ty, a.im, b.re, -1, pos)}
+		}
+		if op == "/" and ty.is_float() {
+			return self.complex_float("div", ty, a, b)
+		}
+		let ac := self.compute("*", ty, a.re, b.re, -1, pos)
+		let ad := self.compute("*", ty, a.re, b.im, -1, pos)
+		if op == "*" and a.im == "" {
+			return Parts{re: ac, im: ad}
+		}
+		let ai := if a.im == "" { constant(0, ty) } else { a.im }
+		let bd := self.compute("*", ty, ai, b.im, -1, pos)
+		let bc := self.compute("*", ty, ai, b.re, -1, pos)
+		if op == "*" {
+			let re := self.compute("-", ty, ac, bd, -1, pos)
+			let im := self.compute("+", ty, ad, bc, -1, pos)
+			if not ty.is_float() {
+				return Parts{re: re, im: im}
+			}
+			return self.checked_product(re, im, ty, a, b)
+		}
+		// GNU's complex integers.
+		let cc := self.compute("*", ty, b.re, b.re, -1, pos)
+		let dd := self.compute("*", ty, b.im, b.im, -1, pos)
+		let below := self.compute("+", ty, cc, dd, -1, pos)
+		let re := self.compute("+", ty, ac, bd, -1, pos)
+		let im := self.compute("-", ty, bc, ad, -1, pos)
+		let first := self.compute("/", ty, re, below, -1, pos)
+		Parts{re: first, im: self.compute("/", ty, im, below, -1, pos)}
+	}
+
+	/// Product `re + im i` of `a` and `b`, made again by Annex G's rules
+	/// when both parts are NaNs (an infinity times a number is one).
+	fn checked_product(mut self, re: str, im: str, ty: body.CType, a: Parts, b: Parts) -> Parts {
+		let r := self.var(ty.mete)
+		let i := self.var(ty.mete)
+		self.emit("{r} = {re}")
+		self.emit("{i} = {im}")
+		let second := self.block("")
+		let again := self.block("")
+		let after := self.block("")
+		let nan := self.flag("ne", re, re)
+		self.end("if {nan} goto {self.name(second)} else {self.name(after)}")
+		self.cur = second
+		let both := self.flag("ne", im, im)
+		self.end("if {both} goto {self.name(again)} else {self.name(after)}")
+		self.cur = again
+		let z := self.complex_float("mul", ty, a, b)
+		self.emit("{r} = {z.re}")
+		self.emit("{i} = {z.im}")
+		self.open(after)
+		Parts{re: r, im: i}
+	}
+
+	/// `a` and `b` given to complex_ops.h's function `what` ("mul",
+	/// "div") for parts of floating type `ty`; what it puts in memory.
+	fn complex_float(mut self, what: str, ty: body.CType, a: Parts, b: Parts) -> Parts {
+		let name := "__mete_{what}_{ty.int.name.replace(" ", "_")}"
+		self.called[name] = true
+		let out := self.var("[2]{ty.mete}")
+		self.emit("{out} = zero")
+		let p := self.temp("*[2]{ty.mete}")
+		self.emit("{p} = addr {out}")
+		let re := self.retyped(p, ty.mete)
+		let next := self.block("")
+		let zero := constant(0, ty)
+		self.end("call {name}({a.re}, {if a.im == "" { zero } else { a.im }}, {b.re}, {if b.im == "" { zero } else { b.im }}, {re}) goto {self.name(next)}")
+		self.cur = next
+		let im := self.temp("*{ty.mete}")
+		self.emit("{im} = ptr.offset {re}, 1_i64")
+		let first := self.read_as(re, ty.mete)
+		Parts{re: first, im: self.read_as(im, ty.mete)}
+	}
+
+	/// `a op b` of type `ty`, checked when asked: `b` is expression `eb`'s
+	/// value (-1: no expression's), the operator is at `pos`.
+	fn compute(mut self, op: str, ty: body.CType, a: str, b: str, eb: i64, pos: Pos) -> str {
+		if self.sanitize and ty.is_int() {
+			self.check_arith(op, ty, a, b, eb, pos)
+		}
+		let t := self.temp(ty.mete)
+		self.emit("{t} = {arith(op, ty)} {a}, {b}")
+		t
+	}
+
+	// --- Checks of undefined behaviour --------------------------------------
+	//
+	// With `--sanitize` only: what C leaves undefined and clang's UBSan
+	// also finds. The code after a check is the one without it, so a
+	// program with no mistake does the same either way.
+
+	/// The program ends here when `bad` is true, with message `what` and
+	/// the place `pos`.
+	fn fail_if(mut self, bad: str, what: str, pos: Pos) {
+		self.checked = true
+		let failed := self.block("")
+		let fine := self.block("")
+		self.end("if {bad} goto {self.name(failed)} else {self.name(fine)}")
+		self.cur = failed
+		// The file by its name, as Mete's panics show theirs.
+		let place := "{path.base(pos.file)}:{pos.line}:{pos.col}"
+		let message := self.temp("*u8")
+		self.emit("{message} = cstr.lit {khan_string(what.bytes())}")
+		let at := self.temp("*u8")
+		self.emit("{at} = cstr.lit {khan_string(place.bytes())}")
+		let after := self.block("")
+		self.end("call {FAILED}({message}, {len(what.bytes())}_i64, {at}, {len(place.bytes())}_i64) goto {self.name(after)}")
+		self.cur = after
+		self.end("unreachable")
+		self.cur = fine
+	}
+
+	/// Pointer `e`, about to be read or stored through: not null.
+	fn pointer(mut self, e: i64) -> str {
+		let p := self.value(e)
+		if self.sanitize and not self.of_object(e) {
+			let at := self.convert(p, self.t.types[e].clone(), self.u64_type())
+			let null := self.flag("eq", at, "0_u64")
+			self.fail_if(null, "null pointer dereference", self.t.u.exprs[e].pos)
+		}
+		p
+	}
+
+	/// Whether pointer `e` is the address of an object by how it is
+	/// written: `&x`, a string, an array that is not behind a pointer.
+	fn of_object(self, e: i64) -> bool {
+		let x := self.t.u.exprs[e].clone()
+		if x.kind == EK.Unary {
+			return x.op == "&" and self.t.u.exprs[x.a].kind == EK.Ident
+		}
+		if x.kind != EK.Implicit or self.t.types[x.a].kind != body.Kind.Array {
+			return false
+		}
+		// A member's object was checked by its own access.
+		match self.t.u.exprs[x.a].kind {
+			Ident, String, Compound, Member => true
+			_ => false
+		}
+	}
+
+	/// The value of integer constant `e`, through the conversion to the
+	/// type an operator works in (one at least as wide: the value stays).
+	fn known(self, e: i64) -> ?i64 {
+		let x := self.t.u.exprs[e].clone()
+		if x.kind == EK.Implicit and self.t.types[x.a].is_int() { self.known(x.a) } else { self.t.values.get(e) }
+	}
+
+	/// Index `i` of `a[i]` (`e`) is inside array `a` when its length is
+	/// known. An array at the end of an object behind a pointer may go on
+	/// past its length (`struct { int n; char text[1]; }` allocated
+	/// longer, the old flexible array member): not checked, as clang.
+	fn check_index(mut self, e: i64, i: str, used: bool) {
+		let x := self.t.u.exprs[e].clone()
+		let base := self.t.u.exprs[x.a].clone()
+		if not self.sanitize or base.kind != EK.Implicit or self.t.types[base.a].kind != body.Kind.Array or self.open_ended(base.a) {
+			return
+		}
+		let n := array_len(self.t.types[base.a])
+		if n <= 0 {
+			return
+		}
+		let most := if used { n - 1 } else { n }
+		if let known := self.known(x.b) {
+			if known >= 0 and known <= most {
+				return
+			}
+		}
+		let at := self.temp("u64")
+		self.emit("{at} = cast {i}, u64")
+		let past := self.flag("gt", at, "{most}_u64")
+		self.fail_if(past, "index out of bounds: the array has {n} item{if n == 1 { "" } else { "s" }}", x.pos)
+	}
+
+	/// Whether array `e` is the last member of an object reached through a
+	/// pointer, whose memory may be longer than its type. A variable's own
+	/// is not.
+	fn open_ended(self, e: i64) -> bool {
+		let x := self.t.u.exprs[e].clone()
+		match x.kind {
+			Generic => self.open_ended(x.b)
+			Member => self.t.tails.get(e) != none and (x.op == "->" or self.open_ended(x.a))
+			Unary, Index => self.t.types[e].kind == body.Kind.Record
+			_ => false
+		}
+	}
+
+	/// `b` of `a op b`. A checked shift's count is looked at as written:
+	/// converted to the left's type, 2^32 is a count of 0.
+	fn operand_of(mut self, op: str, b: i64) -> str {
+		let x := self.t.u.exprs[b].clone()
+		if not self.sanitize or (op != "<<" and op != ">>") or self.t.types[b].kind == body.Kind.Vector {
+			return self.value(b)
+		}
+		let to := self.t.types[b].clone()
+		let raw := if x.kind == EK.Implicit { x.a } else { b }
+		let from := self.t.types[raw].clone()
+		let n := self.value(raw)
+		let bits := to.int.size * 8
+		let known := self.t.values.get(raw) else -1
+		if known < 0 or known >= bits {
+			let wide := self.convert(n, from, self.u64_type())
+			let past := self.flag("ge", wide, "{bits}_u64")
+			self.fail_if(past, "shift of `{to.name}` by a count outside 0..{bits - 1}", self.t.u.exprs[b].pos)
+		}
+		self.convert(n, from, to)
+	}
+
+	/// `a op b` of integer type `ty` has a value: no division by zero, no
+	/// signed result that does not fit (not checked for `__int128`, which
+	/// no wider type holds).
+	fn check_arith(mut self, op: str, ty: body.CType, a: str, b: str, eb: i64, pos: Pos) {
+		let what := "signed integer overflow: `{op}` of `{ty.name}`"
+		if op == "/" or op == "%" {
+			let known := if eb < 0 { none } else { self.known(eb) }
+			if known == none or known == 0 {
+				let zero := self.flag("eq", b, constant(0, ty))
+				self.fail_if(zero, "division by zero", pos)
+			}
+			if ty.int.unsigned or ty.int.size > 8 or (known != none and known != -1) {
+				return
+			}
+			// The least value over -1 is one past the greatest.
+			let minus := self.flag("eq", b, constant(-1, ty))
+			let least := self.block("")
+			let after := self.block("")
+			self.end("if {minus} goto {self.name(least)} else {self.name(after)}")
+			self.cur = least
+			let low := if ty.int.size == 8 { i64.MIN } else { -(1 << (ty.int.size * 8 - 1)) }
+			let past := self.flag("eq", a, constant(low, ty))
+			self.fail_if(past, what, pos)
+			self.end("goto {self.name(after)}")
+			self.cur = after
+			return
+		}
+		if ty.int.unsigned or ty.int.size > 8 or (op != "+" and op != "-" and op != "*") {
+			return
+		}
+		let wide := if ty.int.size == 8 { "i128" } else { "i64" }
+		let wa := self.temp(wide)
+		self.emit("{wa} = cast {a}, {wide}")
+		let wb := self.temp(wide)
+		self.emit("{wb} = cast {b}, {wide}")
+		let exact := self.temp(wide)
+		self.emit("{exact} = {arith(op, ty)} {wa}, {wb}")
+		let cut := self.temp(ty.mete)
+		self.emit("{cut} = cast {exact}, {ty.mete}")
+		let back := self.temp(wide)
+		self.emit("{back} = cast {cut}, {wide}")
+		let past := self.flag("ne", back, exact)
+		self.fail_if(past, what, pos)
+	}
+
+	/// `0 - n` of an `i64`.
+	fn negated(mut self, n: str) -> str {
+		let t := self.temp("i64")
+		self.emit("{t} = sub.wrap 0_i64, {n}")
+		t
+	}
+
+	/// `a = b`, and `a op= b` computed in the common type and converted
+	/// back (6.5.16.2), or a pointer stepped: the value is `a`'s new one.
+	fn assign(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let at := self.lvalue(x.a)
+		let op := x.op[0..len(x.op) - 1]
+		// In the parts' common type, the real operand staying real.
+		if x.op != "=" and self.t.calc[e].complex {
+			let b := self.complex(x.b)
+			let ty := self.t.types[x.a].clone()
+			let part := self.part(self.t.calc[e])
+			let old := self.load(at, ty)
+			let a := self.parts(old, ty)
+			let wide := self.converted(a, self.part(ty), part)
+			let z := self.complex_compute(op, part, wide, b, x.pos)
+			return self.stored(at, self.number(z, part, ty), ty)
+		}
+		if x.op != "=" and self.half_in_float(self.t.calc[e]) and not self.t.types[x.a].atomic {
+			let ty := self.t.types[x.a].clone()
+			let float := self.float_type()
+			let b := self.in_float(x.b)
+			let old := self.load(at, ty)
+			let wide := self.convert(old, ty, float)
+			let r := self.compute(op, float, wide, b, -1, x.pos)
+			return self.stored(at, self.convert(self.convert(r, float, self.t.calc[e]), self.t.calc[e], ty), ty)
+		}
+		let b := self.operand_of(op, x.b)
+		if x.op == "=" {
+			return self.stored(at, b, self.t.types[x.a].clone())
+		}
+		let calc := self.t.calc.get(e) else panic("cc: `{x.op}` with no type to compute in")
+		let ty := self.t.types[x.a].clone()
+		if ty.atomic {
+			let _, new := self.atomic_modify(at, ty, op, b, calc)
+			return new
+		}
+		let old := self.load(at, ty)
+		if ty.is_pointer() {
+			let n := if x.op == "-=" { self.negated(b) } else { b }
+			let r := self.offset(old, ty, n)
+			self.store(at, r, ty)
+			return r
+		}
+		let wide := self.convert(old, ty, calc)
+		let r := self.compute(op, calc, wide, b, x.b, x.pos)
+		let back := self.convert(r, calc, ty)
+		self.stored(at, back, ty)
+	}
+
+	/// `v` stored at lvalue `at` of type `ty`, and the value the
+	/// assignment has (6.5.16p3: the left operand's after it): `v`, or a
+	/// bit-field's, cut to its width.
+	fn stored(mut self, at: str, v: str, ty: body.CType) -> str {
+		self.store(at, v, ty)
+		if at.starts_with("#") { self.load(at, ty) } else { v }
+	}
+
+	/// `++a` / `--a` (`prefix`: the new value) and `a++` / `a--` (the old
+	/// one): `a + 1` in the promoted type, converted back; a pointer
+	/// steps one item.
+	fn step(mut self, e: i64, prefix: bool) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let at := self.lvalue(x.a)
+		let ty := self.t.types[x.a].clone()
+		let calc := self.t.calc.get(e) else panic("cc: `{x.op}` with no type to compute in")
+		if ty.atomic {
+			let n := if ty.is_pointer() { "1_i64" } else { constant(1, calc) }
+			let old, new := self.atomic_modify(at, ty, if x.op == "++" { "+" } else { "-" }, n, calc)
+			return if prefix { new } else { old }
+		}
+		let mut old := self.load(at, ty)
+		if not at.starts_with("*") and not at.starts_with("#") {
+			// A local changes below: its old value is kept first.
+			let o := self.temp(ty.mete)
+			self.emit("{o} = {old}")
+			old = o
+		}
+		let mut back := ""
+		if ty.complex {
+			let z := self.parts(old, ty)
+			let one := Parts{re: constant(1, self.part(ty)), im: ""}
+			back = self.packed(self.complex_compute(if x.op == "++" { "+" } else { "-" }, self.part(ty), z, one, x.pos), ty)
+		} else if ty.is_pointer() {
+			back = self.offset(old, ty, if x.op == "++" { "1_i64" } else { "-1_i64" })
+		} else {
+			let wide := self.convert(old, ty, calc)
+			let r := self.compute(if x.op == "++" { "+" } else { "-" }, calc, wide, constant(1, calc), -1, x.pos)
+			back = self.convert(r, calc, ty)
+		}
+		let new := self.stored(at, back, ty)
+		if prefix { new } else { old }
+	}
+
+	/// `f(args)`: a call ends its block.
+	fn call(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		if let b := self.t.builtin_calls.get(e) {
+			return self.builtin(e, b)
+		}
+		// A function by its name, or `indirect` through a pointer.
+		let mut name := ""
+		let mut protoless := false
+		if let n := self.function_ref(x.a) {
+			name = n
+			let f := self.t.fns.get(n) else panic("cc: a call of `{n}`, which body.check did not see")
+			protoless = not f.prototype
+			if not protoless {
+				self.called[name] = true
+			}
+		} else {
+			let mut f := self.value(x.a)
+			// Through a pointer to a function with no prototype: called as one
+			// of the promoted arguments' types.
+			if self.t.protoless_calls.get(e) != none {
+				let mut ps: [..]str = []
+				for a in x.args {
+					ps.append(abi(self.t.types[a]))
+				}
+				let sig := "extern fn({ps[..].join(", ")}){result(self.t.types[e])}"
+				let typed := self.temp(sig)
+				self.emit("{typed} = cast {f}, {sig}")
+				f = typed
+			}
+			name = "indirect {f}"
+		}
+		let mut args: [..]str = []
+		// Past `...` an empty record is no argument at all, as clang passes it.
+		let dots := self.t.named_args.get(e) else len(x.args)
+		let mut fixed := dots
+		if let n := self.function_ref(x.a) {
+			if let f := self.t.fns.get(n) {
+				fixed = len(f.params)
+			}
+		}
+		for a in x.args {
+			let v := self.value(a)
+			let at := self.t.types[a].clone()
+			if at.kind == body.Kind.Record and at.mete == "[0]u8" and len(args) >= fixed {
+				continue
+			}
+			// A record goes as its ABI struct.
+			if at.kind == body.Kind.Record {
+				let t := self.temp(abi(at))
+				self.emit("{t} = bits {v}, {abi(at)}")
+				args.append(t)
+				continue
+			}
+			// `_Float16` past `...` stays one (no promotion), where khan's
+			// `f16` would go as a `double`: the register's or the slot's low
+			// bits.
+			if at.mete == "f16" and len(args) >= dots {
+				let half := self.temp("u16")
+				self.emit("{half} = bits {v}, u16")
+				let low := self.temp("u64")
+				self.emit("{low} = cast {half}, u64")
+				let t := self.temp("f64")
+				self.emit("{t} = bits {low}, f64")
+				args.append(t)
+				continue
+			}
+			args.append(v)
+		}
+		let ty := self.t.types[e]
+		if protoless {
+			// A definition without a prototype takes its parameters
+			// (`int f() { }` none): more arguments are evaluated above and
+			// not passed, a missing one is 0 (undefined, 6.5.2.2p6).
+			let f := self.t.fns.get(name) else panic("cc: no function `{name}`")
+			if f.defined >= 0 {
+				args = args[0..if len(args) < len(f.params) { len(args) } else { len(f.params) }].clone()
+				for i in len(args)..len(f.params) {
+					args.append(self.nothing(f.params[i].clone()))
+				}
+			}
+			name = self.protoless(name, x.args, ty)
+		}
+		let next := self.block("")
+		let mut v := ""
+		if ty.is_value() {
+			v = self.temp(ty.mete)
+			self.end("{v} = call {name}({args[..].join(", ")}) goto {self.name(next)}")
+			// `mempcpy` is `memcpy` and the bytes copied past it.
+			if name == "__builtin_mempcpy" {
+				self.cur = next
+				let n := self.temp("i64")
+				self.emit("{n} = cast {args[2]}, i64")
+				let start := self.temp("*u8")
+				self.emit("{start} = cast {v}, *u8")
+				let past := self.temp("*u8")
+				self.emit("{past} = ptr.offset {start}, {n}")
+				v = self.temp(ty.mete)
+				self.emit("{v} = cast {past}, {ty.mete}")
+				return v
+			}
+		} else if ty.kind == body.Kind.Record {
+			// Back from its ABI struct to the record's block.
+			let r := self.temp(abi(ty))
+			self.end("{r} = call {name}({args[..].join(", ")}) goto {self.name(next)}")
+			self.cur = next
+			v = self.temp(ty.mete)
+			self.emit("{v} = bits {r}, {ty.mete}")
+			return v
+		} else {
+			self.end("call {name}({args[..].join(", ")}) goto {self.name(next)}")
+		}
+		self.cur = next
+		v
+	}
+
+	/// The khan name to call function `f` with no prototype by (6.5.2.2p6):
+	/// itself when the unit defines it; otherwise an extern of the
+	/// promoted arguments' types, one a signature (`f`, then `f_2 ... as
+	/// "f"`), kept in `protoless_externs`.
+	fn protoless(mut self, f: str, args: [..]i64, ret: body.CType) -> str {
+		let def := self.t.fns.get(f) else return f
+		if def.defined >= 0 {
+			self.called[f] = true
+			return f
+		}
+		let mut params: [..]str = []
+		for a in args {
+			params.append(abi(self.t.types[a]))
+		}
+		let sig := "({params[..].join(", ")}){result(ret)}"
+		let key := "{f}{sig}"
+		if let n := self.protoless_externs.get(key) {
+			return n
+		}
+		let mut n := 1
+		for k, _ in self.protoless_externs {
+			if k.starts_with("{f}(") {
+				n += 1
+			}
+		}
+		let name := if n == 1 { f } else { "{f}_{n}" }
+		self.protoless_externs[key] = name
+		name
+	}
+
+	/// A call of clang's builtin `name` (body.check typed its arguments):
+	/// khan's integer intrinsics; `__builtin_expect` is its first operand,
+	/// `__builtin_unreachable` ends the block.
+	fn builtin(mut self, e: i64, name: str) -> str {
+		let x := self.t.u.exprs[e].clone()
+		if name in ["__builtin_va_start", "__builtin_va_end", "__builtin_va_copy"] {
+			self.va_builtin(name, x.args)
+			return ""
+		}
+		if body.atomic_form(name) != "" {
+			return self.atomic(e, name)
+		}
+		let mut args: [..]str = []
+		for a in x.args {
+			args.append(self.value(a))
+		}
+		if name == "__builtin_expect" {
+			return args[0]
+		}
+		if name == "__builtin_unreachable" {
+			self.end("unreachable")
+			return ""
+		}
+		let ty := self.t.types[e].clone()
+		if builtins.generic_kind(name) == "vector" {
+			return self.vector_builtin(e, name, args)
+		}
+		// `alloca(n)`: the frame's memory until the function returns.
+		if name == "__builtin_alloca" {
+			let n := self.temp("i64")
+			self.emit("{n} = cast {args[0]}, i64")
+			let p := self.temp("*u8")
+			self.emit("{p} = stack.alloc {n}")
+			let t := self.temp(ty.mete)
+			self.emit("{t} = cast {p}, {ty.mete}")
+			return t
+		}
+		if name == "__builtin_frame_address" or name == "__builtin_return_address" {
+			let p := self.temp("*u8")
+			let level := self.t.values[x.args[0]]
+			let word := if name == "__builtin_return_address" { "stack.return_{level}" } else if level == 0 { "stack.frame" } else { "stack.frame_{level}" }
+			self.emit("{p} = {word}")
+			let t := self.temp(ty.mete)
+			self.emit("{t} = cast {p}, {ty.mete}")
+			return t
+		}
+		// `fabs`: the sign bit cleared, in the value's bits (`f32`, `f64`) or
+		// its sign byte in memory (`long double`).
+		if name.starts_with("__builtin_fabs") {
+			return self.fabs(args[0], ty)
+		}
+		if name.starts_with("__builtin_bswap") {
+			let t := self.temp(ty.mete)
+			self.emit("{t} = bits.bswap {args[0]}")
+			return t
+		}
+		match builtins.generic_kind(name) {
+			"compare" => return self.float_compare(name, args[0], args[1], ty)
+			"classify", "fpclassify" => return self.classify(name, args[..], self.t.types[x.args[len(args) - 1]].clone(), ty)
+			"overflow" => return self.overflow(e, name, args[..])
+			// A hint with no effect: its arguments are evaluated.
+			"prefetch" => return ""
+			_ => {}
+		}
+		if let instruction := name.strip_prefix("__builtin_ia32_") {
+			self.emit("asm.gnu volatile \"{instruction}\" clobbers(\"memory\")")
+			return ""
+		}
+		if name == "__builtin_trap" {
+			self.emit("asm.gnu volatile \"{if self.t.x86 { "ud2" } else { "brk #1" }}\"")
+			self.end("unreachable")
+			return ""
+		}
+		if name.starts_with("__builtin_signbit") {
+			return self.classify("__builtin_signbit", args[..], self.t.types[x.args[0]].clone(), ty)
+		}
+		let unsigned := if self.t.types[x.args[0]].int.size == 4 { "u32" } else { "u64" }
+		// `ffs(x)`: the lowest one bit's place from 1, 0 for none.
+		if name.starts_with("__builtin_ffs") {
+			let low := self.temp("i64")
+			self.emit("{low} = bits.ctz {args[0]}")
+			let place := self.temp("i64")
+			self.emit("{place} = add.wrap {low}, 1_i64")
+			let one := self.temp("bool")
+			self.emit("{one} = ne {args[0]}, {constant(0, self.t.types[x.args[0]])}")
+			let keep := self.temp("i64")
+			self.emit("{keep} = cast {one}, i64")
+			// Kept, or multiplied away.
+			let n := self.temp("i64")
+			self.emit("{n} = mul.wrap {place}, {keep}")
+			let t := self.temp(ty.mete)
+			self.emit("{t} = cast {n}, {ty.mete}")
+			return t
+		}
+		// `clrsb(x)`: the bits after the sign bit that equal it: the
+		// leading zeros of `x ^ (x >> all)`, less the sign's own.
+		if name.starts_with("__builtin_clrsb") {
+			let at := self.t.types[x.args[0]].clone()
+			let sign := self.temp(at.mete)
+			self.emit("{sign} = shr {args[0]}, {constant(at.int.size * 8 - 1, at)}")
+			let flipped := self.temp(at.mete)
+			self.emit("{flipped} = xor {args[0]}, {sign}")
+			let bits := self.temp(unsigned)
+			self.emit("{bits} = cast {flipped}, {unsigned}")
+			let zeros := self.temp("i64")
+			self.emit("{zeros} = bits.clz {bits}")
+			let n := self.temp("i64")
+			self.emit("{n} = sub.wrap {zeros}, 1_i64")
+			let t := self.temp(ty.mete)
+			self.emit("{t} = cast {n}, {ty.mete}")
+			return t
+		}
+		if name.starts_with("__builtin_parity") {
+			let count := self.temp("i64")
+			self.emit("{count} = bits.popcount {args[0]}")
+			let odd := self.temp("i64")
+			self.emit("{odd} = and {count}, 1_i64")
+			let t := self.temp(ty.mete)
+			self.emit("{t} = cast {odd}, {ty.mete}")
+			return t
+		}
+		// `clz`, `ctz`, `popcount`: khan counts in an `i64`; C's is an int.
+		let op := if name.starts_with("__builtin_clz") { "clz" } else if name.starts_with("__builtin_ctz") { "ctz" } else { "popcount" }
+		let n := self.temp("i64")
+		self.emit("{n} = bits.{op} {args[0]}")
+		let t := self.temp(ty.mete)
+		self.emit("{t} = cast {n}, {ty.mete}")
+		t
+	}
+
+	/// `a OP b` (khan's compare `op`), a `bool`.
+	fn flag(mut self, op: str, a: str, b: str) -> str {
+		let t := self.temp("bool")
+		self.emit("{t} = {op} {a}, {b}")
+		t
+	}
+
+	/// Two `bool`s joined by khan's `op` (`and`, `or`).
+	fn joined(mut self, op: str, a: str, b: str) -> str {
+		let x := self.temp("u8")
+		self.emit("{x} = cast {a}, u8")
+		let y := self.temp("u8")
+		self.emit("{y} = cast {b}, u8")
+		let t := self.temp("u8")
+		self.emit("{t} = {op} {x}, {y}")
+		self.flag("ne", t, "0_u8")
+	}
+
+	/// `isless(a, b)` and its kind (7.12.14): false for a NaN, but
+	/// `isunordered`, which asks for one.
+	fn float_compare(mut self, name: str, a: str, b: str, ty: body.CType) -> str {
+		let flag := match name {
+			"__builtin_isgreater" => self.flag("gt", a, b)
+			"__builtin_isgreaterequal" => self.flag("ge", a, b)
+			"__builtin_isless" => self.flag("lt", a, b)
+			"__builtin_islessequal" => self.flag("le", a, b)
+			"__builtin_islessgreater" => {
+				let less := self.flag("lt", a, b)
+				self.joined("or", less, self.flag("gt", a, b))
+			}
+			_ => {
+				// Only a NaN is not equal to itself.
+				let first := self.flag("ne", a, a)
+				self.joined("or", first, self.flag("ne", b, b))
+			}
+		}
+		self.convert(flag, self.bool_type(), ty)
+	}
+
+	/// `isnan(v)` and its kind (7.12.3) of `v` of floating type `of`, the
+	/// last of `args`; `ty` is the `int` the answer has.
+	fn classify(mut self, name: str, args: []str, of: body.CType, ty: body.CType) -> str {
+		let v := args[len(args) - 1]
+		if name == "__builtin_isnan" {
+			return self.convert(self.flag("ne", v, v), self.bool_type(), ty)
+		}
+		if name == "__builtin_signbit" {
+			return self.convert(self.sign_bit(v, of), self.bool_type(), ty)
+		}
+		let size := self.fabs(v, of)
+		let infinite := self.flag("eq", size, infinity(of))
+		// The least normal number: `FLT_MIN`, `DBL_MIN`, `LDBL_MIN`.
+		let least := least_normal(of)
+		match name {
+			"__builtin_isinf" => self.convert(infinite, self.bool_type(), ty)
+			"__builtin_isinf_sign" => {
+				// -1, 0 or 1: the infinity's sign.
+				let yes := self.convert(infinite, self.bool_type(), ty)
+				let minus := self.joined("and", infinite, self.sign_bit(v, of))
+				let m := self.convert(minus, self.bool_type(), ty)
+				let twice := self.temp(ty.mete)
+				self.emit("{twice} = add.wrap {m}, {m}")
+				let t := self.temp(ty.mete)
+				self.emit("{t} = sub.wrap {yes}, {twice}")
+				t
+			}
+			"__builtin_isfinite" => self.convert(self.flag("lt", size, infinity(of)), self.bool_type(), ty)
+			"__builtin_isnormal" => {
+				let big := self.flag("ge", size, least)
+				let t := self.joined("and", big, self.flag("lt", size, infinity(of)))
+				self.convert(t, self.bool_type(), ty)
+			}
+			_ => {
+				// `fpclassify(nan, infinite, normal, subnormal, zero, v)`:
+				// the answers tried in turn, the last a NaN's.
+				let r := self.var(ty.mete)
+				self.emit("{r} = {args[0]}")
+				let normal := self.flag("ge", size, least)
+				let zero := self.flag("eq", size, float_constant(0.0, of))
+				let low := self.flag("lt", size, least)
+				for case in [(low, args[3]), (normal, args[2]), (infinite, args[1]), (zero, args[4])] {
+					let yes := self.block("")
+					let next := self.block("")
+					self.end("if {case.0} goto {self.name(yes)} else {self.name(next)}")
+					self.cur = yes
+					self.emit("{r} = {case.1}")
+					self.end("goto {self.name(next)}")
+					self.cur = next
+				}
+				r
+			}
+		}
+	}
+
+	/// Whether floating `v` of type `of` has its sign bit set (-0 and a
+	/// NaN too): a `bool`.
+	fn sign_bit(mut self, v: str, of: body.CType) -> str {
+		if body.wide_format(of) == none {
+			let n := of.int.size * 8
+			let b := self.temp("i{n}")
+			self.emit("{b} = bits {v}, i{n}")
+			return self.flag("lt", b, "0_i{n}")
+		}
+		let byte := self.read_as(self.sign_byte(v, of), "i8")
+		self.flag("lt", byte, "0_i8")
+	}
+
+	/// The address of wide floating `v`'s byte with its sign, kept in
+	/// memory: x87's 9, binary128's 15 (little endian).
+	fn sign_byte(mut self, v: str, of: body.CType) -> str {
+		let held := self.var(of.mete)
+		self.emit("{held} = {v}")
+		let p := self.temp("*{of.mete}")
+		self.emit("{p} = addr {held}")
+		let bytes := self.temp("*i8")
+		self.emit("{bytes} = cast {p}, *i8")
+		let sign := self.temp("*i8")
+		self.emit("{sign} = ptr.offset {bytes}, {if of.mete == "f80" { 9 } else { 15 }}_i64")
+		sign
+	}
+
+	/// `__builtin_add_overflow(a, b, r)` and its kind: the exact result, in 128
+	/// bits, cut to `*r`'s type and stored; true when that changed it. Two
+	/// unsigned 64-bit factors' product needs all of a `u128`; any other result
+	/// of 64-bit operands fits an `i128`.
+	fn overflow(mut self, e: i64, name: str, args: []str) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let of := self.t.calc[e].clone()
+		let ta := self.t.types[x.args[0]].clone()
+		let tb := self.t.types[x.args[1]].clone()
+		let op := if name.contains("add") { "+" } else if name.contains("sub") { "-" } else { "*" }
+		let wide := if op == "*" and ta.int.unsigned and tb.int.unsigned { "u128" } else { "i128" }
+		let a := self.temp(wide)
+		self.emit("{a} = cast {args[0]}, {wide}")
+		let b := self.temp(wide)
+		self.emit("{b} = cast {args[1]}, {wide}")
+		let exact := self.temp(wide)
+		self.emit("{exact} = {arith(op, self.t.types[x.args[0]])} {a}, {b}")
+		let cut := self.temp(of.mete)
+		self.emit("{cut} = cast {exact}, {of.mete}")
+		self.store("*{args[2]}", cut, of)
+		let back := self.temp(wide)
+		self.emit("{back} = cast {cut}, {wide}")
+		self.flag("ne", back, exact)
+	}
+
+	/// `fabs(v)` of floating type `ty`: `v` with its sign bit cleared.
+	fn fabs(mut self, v: str, ty: body.CType) -> str {
+		let t := self.temp(ty.mete)
+		if body.wide_format(ty) == none {
+			let n := ty.int.size * 8
+			let b := self.temp("u{n}")
+			self.emit("{b} = bits {v}, u{n}")
+			let c := self.temp("u{n}")
+			self.emit("{c} = and {b}, {mask(1, n - 1, n, true)}_u{n}")
+			self.emit("{t} = bits {c}, {ty.mete}")
+			return t
+		}
+		// x87's sign is bit 7 of byte 9, binary128's of byte 15 (little
+		// endian, as every target here).
+		let held := self.var(ty.mete)
+		self.emit("{held} = {v}")
+		let p := self.temp("*{ty.mete}")
+		self.emit("{p} = addr {held}")
+		let bytes := self.temp("*u8")
+		self.emit("{bytes} = cast {p}, *u8")
+		let sign := self.temp("*u8")
+		self.emit("{sign} = ptr.offset {bytes}, {if ty.mete == "f80" { 9 } else { 15 }}_i64")
+		let byte := self.read_as(sign, "u8")
+		let cleared := self.temp("u8")
+		self.emit("{cleared} = and {byte}, 127_u8")
+		self.emit("store {sign}.*, {cleared}")
+		self.emit("{t} = {held}")
+		t
+	}
+
+	/// GNU's `({ ... })`: its statements, then the last one's value when it is
+	/// an expression of a type.
+	fn stmt_expr(mut self, e: i64) -> str {
+		let s := self.t.u.exprs[e].a
+		let items := self.t.u.stmts[s].items.clone()
+		// Its variable-length arrays are freed after its value is read.
+		let mark := len(self.scoped)
+		for k in 0..len(items) {
+			let last := self.t.u.stmts[items[k]].clone()
+			if k == len(items) - 1 and last.kind == ast.SK.Expr and self.t.types[e].kind != body.Kind.Void {
+				let mut v := self.value(last.a)
+				// Read before a `cleanup` changes what it was read from.
+				if self.cleans_after(mark) {
+					let kept := self.var(self.t.types[last.a].mete)
+					self.emit("{kept} = {v}")
+					v = kept
+				}
+				self.out_of(mark)
+				return v
+			}
+			self.stmt(items[k])
+		}
+		self.out_of(mark)
+		""
+	}
+
+	// --- Atomics ---------------------------------------------------------
+
+	/// GNU's atomic builtin `name` (body's `atomic_form`) on MIR's
+	/// atomics: a pointer object as its address (`u64`), C's memory
+	/// orders as Mete's (`order`).
+	fn atomic(mut self, e: i64, called: str) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let mut t := self.t.calc[e].clone()
+		t.atomic = false
+		let form := body.atomic_form(called)
+		let shape, _ := form.cut(">") else ("", "")
+		let name := gnu_atomic(called)
+		// The value's type in MIR: a pointer is its address, a float its
+		// bits.
+		let u := self.atomic_u(t)
+		let ty := self.t.types[e].clone()
+		if shape.starts_with("n") {
+			if let v := self.t.values.get(e) {
+				return if v == 1 { "true" } else { "false" }
+			}
+			// Asked at run time: a size of 1, 2, 4 or 8.
+			let size := self.convert(self.value(x.args[0]), self.t.types[x.args[0]].clone(), self.i64_type())
+			let r := self.var("bool")
+			self.emit("{r} = false")
+			let after := self.block("")
+			for n in [1, 2, 4, 8] {
+				let hit := self.temp("bool")
+				self.emit("{hit} = eq {size}, {n}_i64")
+				let yes := self.block("")
+				let no := self.block("")
+				self.end("if {hit} goto {self.name(yes)} else {self.name(no)}")
+				self.cur = yes
+				self.emit("{r} = true")
+				self.end("goto {self.name(after)}")
+				self.cur = no
+			}
+			self.open(after)
+			return r
+		}
+		if name == "__sync_synchronize" {
+			self.atomic_stmt("atomic.fence 4_i64")
+			return ""
+		}
+		if name == "__atomic_thread_fence" or name == "__atomic_signal_fence" {
+			let o := self.order(x.args[0])
+			self.atomic_stmt("atomic.fence {o}")
+			return ""
+		}
+		let sync := name.starts_with("__sync_")
+		// `__sync_*` are full barriers, but for the lock pair's acquire
+		// and release.
+		let mut order_at := -1
+		for i in 0..len(shape) {
+			if shape[i] == 'o' and order_at < 0 {
+				order_at = i
+			}
+		}
+		// C11's `atomic_init` is no atomic access: relaxed is enough.
+		let o := if order_at >= 0 { self.order(x.args[order_at]) } else if not sync { "0_i64" } else if name == "__sync_lock_test_and_set" { "1_i64" } else if name == "__sync_lock_release" { "2_i64" } else { "4_i64" }
+		if shape.starts_with("q") {
+			let flag := self.cast_pointer(self.value(x.args[0]), "*u8")
+			if name == "__atomic_clear" {
+				self.atomic_stmt("atomic.store {flag}, 0_u8, {o}")
+				return ""
+			}
+			let old := self.temp("u8")
+			self.emit("{old} = atomic.swap {flag}, 1_u8, {o}")
+			let r := self.temp("bool")
+			self.emit("{r} = ne {old}, 0_u8")
+			return r
+		}
+		let p := self.cast_pointer(self.value(x.args[0]), "*{u.mete}")
+		let mut args: [..]str = []
+		for i in 1..len(x.args) {
+			args.append(if shape[i] == 'v' { self.to_u(self.value(x.args[i]), t, u) } else { "" })
+		}
+		match name {
+			"__atomic_load_n" => return self.atomic_back(self.atomic_value("atomic.load {p}, {o}", u), u, t)
+			"__atomic_store_n" => {
+				self.atomic_stmt("atomic.store {p}, {args[0]}, {o}")
+				return ""
+			}
+			"__atomic_exchange_n", "__sync_lock_test_and_set" => return self.atomic_back(self.atomic_value("atomic.swap {p}, {args[0]}, {o}", u), u, t)
+			"__sync_lock_release" => {
+				self.atomic_stmt("atomic.store {p}, {constant(0, u)}, {o}")
+				return ""
+			}
+			"__atomic_load" => {
+				let v := self.atomic_value("atomic.load {p}, {o}", u)
+				self.emit("store {self.cast_pointer(self.value(x.args[1]), "*{u.mete}")}.*, {v}")
+				return ""
+			}
+			"__atomic_store" => {
+				let v := self.read_as(self.cast_pointer(self.value(x.args[1]), "*{u.mete}"), u.mete)
+				self.atomic_stmt("atomic.store {p}, {v}, {o}")
+				return ""
+			}
+			"__atomic_exchange" => {
+				let v := self.read_as(self.cast_pointer(self.value(x.args[1]), "*{u.mete}"), u.mete)
+				let old := self.atomic_value("atomic.swap {p}, {v}, {o}", u)
+				self.emit("store {self.cast_pointer(self.value(x.args[2]), "*{u.mete}")}.*, {old}")
+				return ""
+			}
+			"__atomic_compare_exchange_n", "__atomic_compare_exchange" => {
+				let expected := self.cast_pointer(self.value(x.args[1]), "*{u.mete}")
+				let desired := if name.ends_with("_n") { args[1] } else { self.read_as(self.cast_pointer(self.value(x.args[2]), "*{u.mete}"), u.mete) }
+				let want := self.read_as(expected, u.mete)
+				let old := self.atomic_value("atomic.cmpxchg {p}, {want}, {desired}, {o}", u)
+				let ok := self.temp("bool")
+				self.emit("{ok} = eq {old}, {want}")
+				// On failure `*expected` learns the value held (7.17.7.4p3);
+				// on success it is that value already.
+				self.emit("store {expected}.*, {old}")
+				return self.convert(ok, self.bool_type(), ty)
+			}
+			"__sync_bool_compare_and_swap", "__sync_val_compare_and_swap" => {
+				let want := args[0]
+				let desired := args[1]
+				let old := self.atomic_value("atomic.cmpxchg {p}, {want}, {desired}, {o}", u)
+				if name == "__sync_val_compare_and_swap" {
+					return self.atomic_back(old, u, t)
+				}
+				let ok := self.temp("bool")
+				self.emit("{ok} = eq {old}, {want}")
+				return self.convert(ok, self.bool_type(), ty)
+			}
+			_ => {}
+		}
+		// The read-modify-writes: the old value, or the new one
+		// (`__atomic_OP_fetch`, `__sync_OP_and_fetch`).
+		let op := atomic_op(name)
+		let word := if op == "add" { "add" } else { op }
+		let old := self.atomic_value("atomic.{word} {p}, {args[0]}, {o}", u)
+		if not (name.ends_with("_fetch") and not name.contains("fetch_and")) {
+			return old
+		}
+		let r := self.temp(u.mete)
+		if op == "nand" {
+			let both := self.temp(u.mete)
+			self.emit("{both} = and {old}, {args[0]}")
+			self.emit("{r} = not {both}")
+		} else {
+			let symbol := match op {
+				"add" => "+"
+				"sub" => "-"
+				"and" => "&"
+				"or" => "|"
+				_ => "^"
+			}
+			self.emit("{r} = {arith(symbol, u)} {old}, {args[0]}")
+		}
+		r
+	}
+
+	/// The integer MIR's atomics work on for atomic type `t`: `t` for an
+	/// integer, its bits' for a float or a pointer.
+	fn atomic_u(self, t: body.CType) -> body.CType {
+		if t.is_pointer() or t.mete == "f64" {
+			return self.u64_type()
+		}
+		if t.mete == "f16" {
+			return body.CType{kind: body.Kind.Int, int: c.consts.IntType{name: "unsigned short", size: 2, unsigned: true, rank: 2}, mete: "u16", name: "unsigned short", node: -1}
+		}
+		if t.mete == "f32" {
+			return body.CType{kind: body.Kind.Int, int: c.consts.IntType{name: "unsigned int", size: 4, unsigned: true, rank: 3}, mete: "u32", name: "unsigned int", node: -1}
+		}
+		let mut plain := t
+		plain.atomic = false
+		plain
+	}
+
+	/// `v` of type `t` as `u`'s bits, and back (`from_u`).
+	fn to_u(mut self, v: str, t: body.CType, u: body.CType) -> str {
+		if t.is_float() {
+			let b := self.temp(u.mete)
+			self.emit("{b} = bits {v}, {u.mete}")
+			return b
+		}
+		self.convert(v, t, u)
+	}
+
+	fn from_u(mut self, v: str, u: body.CType, t: body.CType) -> str {
+		if t.is_float() {
+			let f := self.temp(t.mete)
+			self.emit("{f} = bits {v}, {t.mete}")
+			return f
+		}
+		self.convert(v, u, t)
+	}
+
+	/// `a op= b` (`b` in `calc`, or an `i64` count for a pointer) on
+	/// atomic lvalue `at` (6.5.16.2p3): one read-modify-write for an
+	/// integer's `+ - & | ^`, else a compare-exchange loop; the old value
+	/// and the new.
+	fn atomic_modify(mut self, at: str, ty: body.CType, op: str, b: str, calc: body.CType) -> (str, str) {
+		let u := self.atomic_u(ty)
+		let p := self.cast_pointer(self.pointer_to(at, ty), "*{u.mete}")
+		if ty.is_int() and not ty.is_bool() and op in ["+", "-", "&", "|", "^"] {
+			let n := self.convert(b, calc, u)
+			let word := match op {
+				"+" => "add"
+				"-" => "sub"
+				"&" => "and"
+				"|" => "or"
+				_ => "xor"
+			}
+			let old := self.atomic_value("atomic.{word} {p}, {n}, 4_i64", u)
+			let new := self.temp(u.mete)
+			self.emit("{new} = {arith(op, u)} {old}, {n}")
+			return (self.convert(old, u, ty), self.convert(new, u, ty))
+		}
+		let cur := self.var(u.mete)
+		self.emit("{cur} = atomic.load {p}, 4_i64")
+		let head := self.block("")
+		self.open(head)
+		let mut plain := ty
+		plain.atomic = false
+		let old := self.from_u(cur, u, plain)
+		let mut new := ""
+		if ty.is_pointer() {
+			new = self.offset(old, plain, if op == "-" { self.negated(b) } else { b })
+		} else {
+			let wide := self.convert(old, plain, calc)
+			let r := self.temp(calc.mete)
+			self.emit("{r} = {arith(op, calc)} {wide}, {b}")
+			new = self.convert(r, calc, plain)
+		}
+		let want := self.to_u(new, plain, u)
+		let got := self.atomic_value("atomic.cmpxchg {p}, {cur}, {want}, 4_i64", u)
+		let ok := self.temp("bool")
+		self.emit("{ok} = eq {got}, {cur}")
+		let retry := self.block("")
+		let done := self.block("")
+		self.end("if {ok} goto {self.name(done)} else {self.name(retry)}")
+		self.cur = retry
+		self.emit("{cur} = {got}")
+		self.end("goto {self.name(head)}")
+		self.cur = done
+		(old, new)
+	}
+
+	/// An atomic statement: MIR's call of an intrinsic, which a `goto`
+	/// ends the block of.
+	fn atomic_stmt(mut self, line: str) {
+		let next := self.block("")
+		self.emit(line)
+		self.end("goto {self.name(next)}")
+		self.cur = next
+	}
+
+	fn atomic_value(mut self, rhs: str, u: body.CType) -> str {
+		let t := self.temp(u.mete)
+		self.emit("{t} = {rhs}")
+		t
+	}
+
+	/// `v` of MIR's type `u` back to C's `t` (a pointer from its address,
+	/// a float from its bits).
+	fn atomic_back(mut self, v: str, u: body.CType, t: body.CType) -> str {
+		self.from_u(v, u, t)
+	}
+
+	/// Pointer `p` as a `ty`.
+	fn cast_pointer(mut self, p: str, ty: str) -> str {
+		let t := self.temp(ty)
+		self.emit("{t} = cast {p}, {ty}")
+		t
+	}
+
+	/// C's memory order `e` (`__ATOMIC_RELAXED` 0 … `__ATOMIC_SEQ_CST` 5)
+	/// as Mete's `atomic.Order` (Relaxed, Acquire, Release, AcqRel,
+	/// SeqCst: 0 … 4): consume is acquire, so the others above it step
+	/// down one. A constant one is folded; another is computed.
+	fn order(mut self, e: i64) -> str {
+		if let v := self.t.values.get(e) {
+			return "{if v >= 2 { v - 1 } else { v }}_i64"
+		}
+		let c := self.value(e)
+		let wide := self.convert(c, self.t.types[e].clone(), self.i64_type())
+		let above := self.temp("bool")
+		self.emit("{above} = ge {wide}, 2_i64")
+		let step := self.temp("i64")
+		self.emit("{step} = cast {above}, i64")
+		let m := self.temp("i64")
+		self.emit("{m} = sub {wide}, {step}")
+		m
+	}
+
+	fn i64_type(self) -> body.CType {
+		body.CType{kind: body.Kind.Int, int: c.consts.IntType{name: "long", size: 8, unsigned: false, rank: 4}, mete: "i64", name: "long", node: -1}
+	}
+
+	// --- stdarg.h --------------------------------------------------------
+
+	/// `va_start(ap, last)`: `ap` a copy of the `va_list` the C entry
+	/// started (the last parameter); `va_copy(to, from)`: a copy of
+	/// `from`; `va_end(ap)`: nothing on these targets.
+	fn va_builtin(mut self, name: str, args: [..]i64) {
+		let block := va_block(self.t.va_list)
+		if name == "__builtin_va_end" {
+			// Nothing to end; its operand's side effects are kept.
+			self.va_place(args[0], block)
+			return
+		}
+		let to := self.va_place(args[0], block)
+		let mut v := ""
+		if name == "__builtin_va_start" {
+			v = self.temp(block)
+			self.emit("{v} = read p{len(self.f.params)}.*")
+		} else {
+			let from := self.va_place(args[1], block)
+			v = self.temp(block)
+			self.emit("{v} = read {from}.*")
+		}
+		self.emit("store {to}.*, {v}")
+	}
+
+	/// The `va_list` `a` names, as a pointer to its block: an x86-64 one
+	/// as a parameter is the pointer it decayed to, any other the
+	/// object's address.
+	fn va_place(mut self, a: i64, block: str) -> str {
+		let ta := self.t.types[a].clone()
+		let at := if self.t.va_list == "x86_64" and ta.kind == body.Kind.Pointer { self.value(a) } else { self.address(a, "*{ta.mete}") }
+		let p := self.temp("*{block}")
+		self.emit("{p} = cast {at}, *{block}")
+		p
+	}
+
+	/// `p + offset` as a `*ty`.
+	fn field_at(mut self, p: str, offset: i64, ty: str) -> str {
+		let bytes := self.temp("*u8")
+		self.emit("{bytes} = cast {p}, *u8")
+		let at := self.temp("*u8")
+		self.emit("{at} = ptr.offset {bytes}, {offset}_i64")
+		let t := self.temp("*{ty}")
+		self.emit("{t} = cast {at}, *{ty}")
+		t
+	}
+
+	fn read_as(mut self, p: str, ty: str) -> str {
+		let t := self.temp(ty)
+		self.emit("{t} = read {p}.*")
+		t
+	}
+
+	/// `va_arg(ap, T)` (7.16.1.1) as clang computes it on the target: the
+	/// argument's address, then its value read as its promoted type and
+	/// converted to `T`.
+	fn va_arg(mut self, e: i64) -> str {
+		let x := self.t.u.exprs[e].clone()
+		let ty := self.t.types[e].clone()
+		let passed := self.t.calc[e].clone()
+		let ap := self.va_place(x.a, va_block(self.t.va_list))
+		// A struct or union: its bytes' address, read whole.
+		if let r := self.t.va_records.get(e) {
+			if r.size == 0 {
+				let t := self.var(ty.mete)
+				self.emit("{t} = zero")
+				return t
+			}
+			let at := self.va_record(ap, r)
+			let typed := self.temp("*{ty.mete}")
+			self.emit("{typed} = cast {at}, *{ty.mete}")
+			return self.load("*{typed}", ty)
+		}
+		let float := passed.kind == body.Kind.Float
+		// A wide `long double` takes 16 bytes, 16-aligned: x87's is always on
+		// the stack (the psABI's class X87, after `gp_offset`, `fp_offset`),
+		// binary128's in a vector register's slot or on the stack. Win64's slot
+		// holds its address.
+		let size := if body.wide_format(passed) != none { 16 } else { 8 }
+		let at := match self.t.va_list {
+			"x86_64" => if size == 16 { self.va_stack(self.field_at(ap, 8, "*u8"), 16, 16) } else { self.va_sysv(ap, float) }
+			"aapcs64" => self.va_aapcs64(ap, float, size)
+			_ => {
+				let slot := self.va_stack(self.field_at(ap, 0, "*u8"), 8, 8)
+				if size == 16 { self.va_pointer(slot) } else { slot }
+			}
+		}
+		let typed := self.temp("*{passed.mete}")
+		self.emit("{typed} = cast {at}, *{passed.mete}")
+		let v := self.read_as(typed, passed.mete)
+		self.convert(v, passed, ty)
+	}
+
+	/// The next slot of `size` bytes (a multiple of 8) aligned to `align`
+	/// (8, or 16: a wide `long double`, a record aligned so) of the
+	/// argument area `*next` points to (Apple arm64's whole `va_list`; the
+	/// stack part of the others): its address, `*next` moved past it.
+	fn va_stack(mut self, next: str, size: i64, align: i64) -> str {
+		let mut at := self.read_as(next, "*u8")
+		if align == 16 {
+			let addr := self.temp("u64")
+			self.emit("{addr} = cast {at}, u64")
+			let minus := self.temp("u64")
+			self.emit("{minus} = sub.wrap 0_u64, {addr}")
+			let pad := self.temp("u64")
+			self.emit("{pad} = and {minus}, 15_u64")
+			let step := self.temp("i64")
+			self.emit("{step} = cast {pad}, i64")
+			let aligned := self.temp("*u8")
+			self.emit("{aligned} = ptr.offset {at}, {step}")
+			at = aligned
+		}
+		let after := self.temp("*u8")
+		self.emit("{after} = ptr.offset {at}, {size}_i64")
+		self.emit("store {next}.*, {after}")
+		at
+	}
+
+	/// SysV x86-64 (the psABI's `va_arg`, 3.5.7): a general register's
+	/// slot while `gp_offset` is below 48, a vector register's (16 bytes
+	/// each from 48) while `fp_offset` is below 176, else the stack.
+	fn va_sysv(mut self, ap: str, float: bool) -> str {
+		let offset_at := self.field_at(ap, if float { 4 } else { 0 }, "u32")
+		let limit := if float { 160 } else { 40 }
+		let step := if float { 16 } else { 8 }
+		let offset := self.read_as(offset_at, "u32")
+		let fits := self.temp("bool")
+		self.emit("{fits} = le {offset}, {limit}_u32")
+		self.va_choice(fits, ap, 16, offset, offset_at, step, "u32", 8)
+	}
+
+	/// AAPCS64 (the procedure call standard's `va_arg`, B.4): while the
+	/// negative `gr_offs` / `vr_offs` stays at most 0 after its step, the
+	/// slot below `gr_top` / `vr_top`; else the stack.
+	fn va_aapcs64(mut self, ap: str, float: bool, size: i64) -> str {
+		let offset_at := self.field_at(ap, if float { 28 } else { 24 }, "i32")
+		let step := if float { 16 } else { 8 }
+		let offset := self.read_as(offset_at, "i32")
+		let negative := self.temp("bool")
+		self.emit("{negative} = lt {offset}, 0_i32")
+		let try_regs := self.block("")
+		let stack := self.block("")
+		self.end("if {negative} goto {self.name(try_regs)} else {self.name(stack)}")
+		self.cur = try_regs
+		let after := self.temp("i32")
+		self.emit("{after} = add {offset}, {step}_i32")
+		self.emit("store {offset_at}.*, {after}")
+		let fits := self.temp("bool")
+		self.emit("{fits} = le {after}, 0_i32")
+		self.va_join(fits, ap, if float { 16 } else { 8 }, offset, stack, size, size)
+	}
+
+	/// SysV's two ways: in registers (the save area at `ap + top`, the
+	/// offset stepped) when `fits`, else on the stack (`ap + stack_at`).
+	fn va_choice(mut self, fits: str, ap: str, top: i64, offset: str, offset_at: str, step: i64, ty: str, stack_at: i64) -> str {
+		let regs := self.block("")
+		let stack := self.block("")
+		let join := self.block("")
+		let at := self.var("*u8")
+		self.end("if {fits} goto {self.name(regs)} else {self.name(stack)}")
+		self.cur = regs
+		let area := self.read_as(self.field_at(ap, top, "*u8"), "*u8")
+		let wide := self.temp("i64")
+		self.emit("{wide} = cast {offset}, i64")
+		self.emit("{at} = ptr.offset {area}, {wide}")
+		let after := self.temp(ty)
+		self.emit("{after} = add {offset}, {step}_{ty}")
+		self.emit("store {offset_at}.*, {after}")
+		self.end("goto {self.name(join)}")
+		self.cur = stack
+		let slot := self.va_stack(self.field_at(ap, stack_at, "*u8"), 8, 8)
+		self.emit("{at} = {slot}")
+		self.open(join)
+		at
+	}
+
+	/// AAPCS64's two ways after the step: the slot at `top + offset` (the
+	/// offset before the step) when `fits`, else the stack, which
+	/// `stack` (a block made, not opened) reads.
+	fn va_join(mut self, fits: str, ap: str, top: i64, offset: str, stack: i64, size: i64, align: i64) -> str {
+		let regs := self.block("")
+		let join := self.block("")
+		let at := self.var("*u8")
+		self.end("if {fits} goto {self.name(regs)} else {self.name(stack)}")
+		self.cur = regs
+		let area := self.read_as(self.field_at(ap, top, "*u8"), "*u8")
+		let wide := self.temp("i64")
+		self.emit("{wide} = cast {offset}, i64")
+		self.emit("{at} = ptr.offset {area}, {wide}")
+		self.end("goto {self.name(join)}")
+		self.cur = stack
+		let slot := self.va_stack(self.field_at(ap, 0, "*u8"), size, align)
+		self.emit("{at} = {slot}")
+		self.open(join)
+		at
+	}
+
+	/// The address of the struct or union `va_arg` takes, by the way body.check
+	/// found (`VaRecord`), as clang's `va_arg` finds it on the target.
+	fn va_record(mut self, ap: str, r: body.VaRecord) -> str {
+		let slots := (r.size + 7) / 8 * 8
+		let align := if r.align > 8 { 16 } else { 8 }
+		match self.t.va_list {
+			"x86_64" => {
+				if r.way == "memory" {
+					return self.va_stack(self.field_at(ap, 8, "*u8"), slots, align)
+				}
+				self.va_record_sysv(ap, r)
+			}
+			"aapcs64" => self.va_record_aapcs64(ap, r)
+			_ => {
+				// Apple's arm64 and Win64: slots only; a record over 16 bytes
+				// (Win64: not of 1, 2, 4 or 8) is a pointer to a copy.
+				let next := self.field_at(ap, 0, "*u8")
+				if r.way == "pointer" {
+					return self.va_pointer(self.va_stack(next, 8, 8))
+				}
+				self.va_stack(next, slots, align)
+			}
+		}
+	}
+
+	/// The copy's address a slot at `slot` holds.
+	fn va_pointer(mut self, slot: str) -> str {
+		let p := self.temp("**u8")
+		self.emit("{p} = cast {slot}, **u8")
+		self.read_as(p, "*u8")
+	}
+
+	/// SysV x86-64 (the psABI's `va_arg`, 3.5.7): when the general and
+	/// vector registers its eightbytes need are left, each eightbyte from
+	/// its register's slot of the save area into a temporary; else the
+	/// whole record from the stack area.
+	fn va_record_sysv(mut self, ap: str, r: body.VaRecord) -> str {
+		let mut gp := 0
+		let mut fp := 0
+		for c in r.classes.bytes() {
+			if c == 'I' { gp += 1 } else { fp += 1 }
+		}
+		let gp_at := self.field_at(ap, 0, "u32")
+		let fp_at := self.field_at(ap, 4, "u32")
+		let gpo := self.read_as(gp_at, "u32")
+		let fpo := self.read_as(fp_at, "u32")
+		let gp_fits := self.temp("bool")
+		self.emit("{gp_fits} = le {gpo}, {48 - 8 * gp}_u32")
+		let fp_fits := self.temp("bool")
+		self.emit("{fp_fits} = le {fpo}, {176 - 16 * fp}_u32")
+		let fits := self.temp("bool")
+		self.emit("{fits} = and {gp_fits}, {fp_fits}")
+		let regs := self.block("")
+		let stack := self.block("")
+		let join := self.block("")
+		let at := self.var("*u8")
+		self.end("if {fits} goto {self.name(regs)} else {self.name(stack)}")
+		self.cur = regs
+		let area := self.read_as(self.field_at(ap, 16, "*u8"), "*u8")
+		let copy := self.var("[2]u64")
+		let held := self.temp("*[2]u64")
+		self.emit("{held} = addr {copy}")
+		let to := self.temp("*u8")
+		self.emit("{to} = cast {held}, *u8")
+		let gpw := self.temp("i64")
+		self.emit("{gpw} = cast {gpo}, i64")
+		let fpw := self.temp("i64")
+		self.emit("{fpw} = cast {fpo}, i64")
+		let mut gi := 0
+		let mut si := 0
+		let classes := r.classes.bytes()
+		for k in 0..len(classes) {
+			let general := classes[k] == 'I'
+			let base := if general { gpw } else { fpw }
+			let step := if general { 8 * gi } else { 16 * si }
+			if general { gi += 1 } else { si += 1 }
+			let off := self.temp("i64")
+			self.emit("{off} = add.wrap {base}, {step}_i64")
+			let from := self.temp("*u8")
+			self.emit("{from} = ptr.offset {area}, {off}")
+			self.copy_word(from, self.byte_at(to, 8 * k), "u64")
+			// The other half of a 16-byte vector, in the same slot.
+			if classes[k] == 'V' {
+				self.copy_word(self.byte_at(from, 8), self.byte_at(to, 8), "u64")
+			}
+		}
+		let gp_after := self.temp("u32")
+		self.emit("{gp_after} = add {gpo}, {8 * gp}_u32")
+		self.emit("store {gp_at}.*, {gp_after}")
+		let fp_after := self.temp("u32")
+		self.emit("{fp_after} = add {fpo}, {16 * fp}_u32")
+		self.emit("store {fp_at}.*, {fp_after}")
+		self.emit("{at} = {to}")
+		self.end("goto {self.name(join)}")
+		self.cur = stack
+		// The stack area aligned up to the record's 16 when it is so
+		// aligned (the psABI's step 7).
+		let slot := self.va_stack(self.field_at(ap, 8, "*u8"), (r.size + 7) / 8 * 8, if r.align > 8 { 16 } else { 8 })
+		self.emit("{at} = {slot}")
+		self.open(join)
+		at
+	}
+
+	/// AAPCS64 (the procedure call standard's `va_arg`, B.4): a
+	/// homogeneous float aggregate from its members' vector registers
+	/// into a temporary, a record up to 16 bytes from consecutive general
+	/// registers (an even one first when it is 16-aligned), a bigger one
+	/// through the pointer in one; each from the stack when the registers
+	/// are used up.
+	fn va_record_aapcs64(mut self, ap: str, r: body.VaRecord) -> str {
+		let hfa := r.way == "hfa"
+		let regs := if hfa { r.members } else if r.way == "pointer" { 1 } else { (r.size + 7) / 8 }
+		let offset_at := self.field_at(ap, if hfa { 28 } else { 24 }, "i32")
+		let mut offset := self.read_as(offset_at, "i32")
+		let negative := self.temp("bool")
+		self.emit("{negative} = lt {offset}, 0_i32")
+		let try_regs := self.block("")
+		let stack := self.block("")
+		let join := self.block("")
+		let at := self.var("*u8")
+		self.end("if {negative} goto {self.name(try_regs)} else {self.name(stack)}")
+		self.cur = try_regs
+		// A pointer takes the next register, whatever it points to.
+		if r.way == "general" and r.align > 8 {
+			let up := self.temp("i32")
+			self.emit("{up} = add {offset}, 15_i32")
+			let even := self.temp("i32")
+			self.emit("{even} = and {up}, -16_i32")
+			offset = even
+		}
+		let after := self.temp("i32")
+		self.emit("{after} = add {offset}, {if hfa { 16 } else { 8 } * regs}_i32")
+		self.emit("store {offset_at}.*, {after}")
+		let fits := self.temp("bool")
+		self.emit("{fits} = le {after}, 0_i32")
+		let in_regs := self.block("")
+		self.end("if {fits} goto {self.name(in_regs)} else {self.name(stack)}")
+		self.cur = in_regs
+		let top := self.read_as(self.field_at(ap, if hfa { 16 } else { 8 }, "*u8"), "*u8")
+		let wide := self.temp("i64")
+		self.emit("{wide} = cast {offset}, i64")
+		let first := self.temp("*u8")
+		self.emit("{first} = ptr.offset {top}, {wide}")
+		if hfa {
+			// Each member at the start of its own 16-byte register slot.
+			let copy := self.var("[8]u64")
+			let held := self.temp("*[8]u64")
+			self.emit("{held} = addr {copy}")
+			let to := self.temp("*u8")
+			self.emit("{to} = cast {held}, *u8")
+			let word := "u{r.member_size * 8}"
+			for i in 0..r.members {
+				self.copy_word(self.byte_at(first, 16 * i), self.byte_at(to, r.member_size * i), word)
+			}
+			self.emit("{at} = {to}")
+		} else if r.way == "pointer" {
+			self.emit("{at} = {self.va_pointer(first)}")
+		} else {
+			self.emit("{at} = {first}")
+		}
+		self.end("goto {self.name(join)}")
+		self.cur = stack
+		let next := self.field_at(ap, 0, "*u8")
+		if r.way == "pointer" {
+			self.emit("{at} = {self.va_pointer(self.va_stack(next, 8, 8))}")
+		} else {
+			self.emit("{at} = {self.va_stack(next, (r.size + 7) / 8 * 8, if r.align > 8 { 16 } else { 8 })}")
+		}
+		self.open(join)
+		at
+	}
+
+	/// One `word` (`u32`, `u64`, `u128`) copied from address `from` to
+	/// address `to` (both `*u8`).
+	fn copy_word(mut self, from: str, to: str, word: str) {
+		let src := self.temp("*{word}")
+		self.emit("{src} = cast {from}, *{word}")
+		let v := self.read_as(src, word)
+		let dst := self.temp("*{word}")
+		self.emit("{dst} = cast {to}, *{word}")
+		self.emit("store {dst}.*, {v}")
+	}
+}
+
+/// clang's C11 atomic builtin `name` as the GNU one cc lowers alike
+/// (their arguments line up); any other name as itself.
+fn gnu_atomic(name: str) -> str {
+	match name {
+		"__c11_atomic_init", "__c11_atomic_store" => "__atomic_store_n"
+		"__c11_atomic_load" => "__atomic_load_n"
+		"__c11_atomic_exchange" => "__atomic_exchange_n"
+		"__c11_atomic_compare_exchange_strong", "__c11_atomic_compare_exchange_weak" => "__atomic_compare_exchange_n"
+		"__c11_atomic_thread_fence" => "__atomic_thread_fence"
+		"__c11_atomic_signal_fence" => "__atomic_signal_fence"
+		"__c11_atomic_is_lock_free" => "__atomic_is_lock_free"
+		_ => if name.starts_with("__c11_atomic_fetch_") { "__atomic_fetch_{name[len("__c11_atomic_fetch_")..len(name)]}" } else { name }
+	}
+}
+
+/// The read-modify-write of GNU's atomic builtin `name`: `add`, `sub`,
+/// `and`, `or`, `xor`, `nand`.
+fn atomic_op(name: str) -> str {
+	for op in ["nand", "add", "sub", "and", "xor", "or"] {
+		for form in ["__atomic_fetch_{op}", "__atomic_{op}_fetch", "__sync_fetch_and_{op}", "__sync_{op}_and_fetch"] {
+			if name == form {
+				return op
+			}
+		}
+	}
+	""
+}
+
+/// The khan type of the target's `va_list` (`kind`, body's
+/// `Typed.va_list`): a pointer on Apple arm64; SysV x86-64's
+/// `{gp_offset, fp_offset: u32; overflow_arg_area, reg_save_area: *}`,
+/// 24 bytes; AAPCS64's `{stack, gr_top, vr_top: *; gr_offs, vr_offs:
+/// i32}`, 32 bytes. Windows': a pointer.
+fn va_block(kind: str) -> str {
+	match kind {
+		"x86_64" => "[3]u64"
+		"aapcs64" => "[4]u64"
+		_ => "*u8"
+	}
+}
+
+/// `s` as khan's text writes a string (`khan_string`).
+fn quoted(s: str) -> str {
+	khan_string(s.bytes())
+}
+
+/// String bytes as khan's text writes a string: quoted, a byte that is
+/// not printable ASCII escaped, a UTF-8 sequence as its character (khan
+/// keeps strings as UTF-8, so the bytes come out the same).
+fn khan_string(bytes: []u8) -> str {
+	let mut out: [..]str = ["\""]
+	let mut i := 0
+	while i < len(bytes) {
+		let b := bytes[i] as i64
+		if b < 128 {
+			if b == 34 {
+				out.append("\\\"")
+			} else if b == 92 {
+				out.append("\\\\")
+			} else if b < 32 or b == 127 {
+				out.append("\\u\{{b:x}\}")
+			} else {
+				out.append("{b as u32 as char}")
+			}
+			i += 1
+			continue
+		}
+		// A sequence body.check found whole (`valid_utf8`).
+		let n := if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+		let mut cp := if n == 2 { b & 0x1F } else if n == 3 { b & 0x0F } else { b & 0x07 }
+		for k in 1..n {
+			cp = cp * 64 + (bytes[i + k] as i64 & 0x3F)
+		}
+		out.append("\\u\{{cp:x}\}")
+		i += n
+	}
+	out.append("\"")
+	out[..].join("")
+}
+
+/// Floating constant `v` of type `t` as khan reads it exactly: its bits.
+fn float_constant(v: f64, t: body.CType) -> str {
+	if let f := body.wide_format(t) {
+		return wide_constant(wide.from_f64(v, f), t)
+	}
+	if t.mete == "f16" {
+		return "0x{@bitCast[u16](v as f16):x}_f16"
+	}
+	if t.mete == "f32" {
+		return "0x{@bitCast[u32](v as f32):x}_f32"
+	}
+	"0x{@bitCast[u64](v):x}_f64"
+}
+
+/// Infinity of floating type `t`.
+fn infinity(t: body.CType) -> str {
+	if body.wide_format(t) != none {
+		return wide_constant(wide.inf(false), t)
+	}
+	float_constant(1.0 / 0.0, t)
+}
+
+/// The least positive normal number of floating type `t`: 2^-126,
+/// 2^-1022, 2^-16382 of the wide ones.
+fn least_normal(t: body.CType) -> str {
+	if let f := body.wide_format(t) {
+		let w := wide.parse("0x1p-16382", f) else panic("cc: 2^-16382 is a long double")
+		return wide_constant(w, t)
+	}
+	let least := match t.mete {
+		"f16" => 6.103515625e-5
+		"f32" => 1.1754943508222875e-38
+		_ => 2.2250738585072014e-308
+	}
+	float_constant(least, t)
+}
+
+/// Wide `long double` `w` of type `t` (x87's `f80`, binary128's `f128`) as khan
+/// reads it exactly: its hexadecimal text, which LLVM reads at the type's
+/// precision.
+fn wide_constant(w: wide.Wide, t: body.CType) -> str {
+	// Only literals are kept as constants, and no literal is a NaN.
+	let text := wide.text(w) else panic("cc: a NaN long double constant")
+	"{text}_{t.mete}"
+}
+
+/// An `n`-bit mask as khan writes a constant (decimal, without its type):
+/// `width` one bits from bit `from`, the rest zero; or the other way
+/// round when `holes` (the bits a bit-field's store keeps).
+fn mask(width: i64, from: i64, n: i64, holes: bool) -> str {
+	let mut m: u64 = 0
+	for i in 0..n {
+		let inside := i >= from and i < from + width
+		if inside != holes {
+			m = m | (1 as u64 << i as u64)
+		}
+	}
+	"{m}"
+}
+
+/// The length of array type `t`, 0 when it is not known: khan's `[n]T`.
+fn array_len(t: body.CType) -> i64 {
+	if t.vm >= 0 or not t.mete.starts_with("[") {
+		return 0
+	}
+	let n, _ := t.mete[1..len(t.mete)].cut("]") else return 0
+	n.parse_int() else 0
+}
+
+/// The khan type of vector type `t`'s lanes (`vector[4]i32`: `i32`).
+fn lane_mete(t: body.CType) -> str {
+	let _, lane := t.mete.cut("]") else return t.mete
+	lane
+}
+
+/// khan's operation for C's arithmetic or bitwise operator `op`. `>>` of
+/// a signed value is arithmetic (6.5.7p5: implementation-defined; clang's
+/// choice), MIR's `shr` of a signed type.
+fn arith(op: str, t: body.CType) -> str {
+	if t.kind == body.Kind.Vector {
+		return match op {
+			"+" => "simd.add"
+			"-" => "simd.sub"
+			"*" => "simd.mul"
+			"/" => "simd.div"
+			"%" => "simd.rem"
+			"&" => "simd.and"
+			"|" => "simd.or"
+			"^" => "simd.xor"
+			"<<" => "simd.shl"
+			_ => "simd.shr"
+		}
+	}
+	// A floating value's are IEEE 754's (Annex F): nothing wraps.
+	if t.is_float() {
+		return match op {
+			"+" => "add"
+			"-" => "sub"
+			"*" => "mul"
+			_ => "div"
+		}
+	}
+	match op {
+		"+" => "add.wrap"
+		"-" => "sub.wrap"
+		"*" => "mul.wrap"
+		"/" => "div"
+		"%" => "rem"
+		"&" => "and"
+		"|" => "or"
+		"^" => "xor"
+		"<<" => "shl"
+		_ => "shr"
+	}
+}

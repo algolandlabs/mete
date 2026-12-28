@@ -1,4 +1,4 @@
-# How lldb shows the values of a Mete program (N-T41). tools/ld writes this
+# How lldb shows the values of a Mete program. The linker writes this
 # file into each APP.dSYM, where lldb looks for it; lldb runs it only when
 # it is allowed to:
 #
@@ -7,7 +7,7 @@
 # (a line of ~/.lldbinit), or for one program by the command lldb prints.
 #
 # The layouts are the ones khan writes into the debug information
-# (tools/khan/mach/debug.mete): this file only reads them. A value not yet
+# (`compiler/khan/mach/debug.mete`): this file only reads them. A value not yet
 # set holds any bytes, so nothing here trusts a length or an address: what
 # cannot be read is shown as `?`, never as an error.
 

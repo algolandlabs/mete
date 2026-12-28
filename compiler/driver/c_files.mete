@@ -1,0 +1,383 @@
+// The C of a program: the files of its packages, compiled with it.
+//
+// In a `--dev` build a file is an object of its own, kept for the next build. In
+// `--release` its code joins the program, where C and Mete are inlined into each
+// other; a file that asks something of the linker (`weak`, `constructor`) stays
+// an object, and so does one with assembly. What is no plain C (Objective-C, a
+// file with flags of its own that only it knows) the system's `clang` compiles.
+
+const std := @import("std")
+const starts_with := std.collections.array.starts_with
+const fs := std.fs
+const mem := std.mem
+const os := std.os
+const path := std.path
+const cc := @import("../cc/compile.mete")
+const codes := @import("../diag/codes.mete")
+const Diagnostic := @import("../diag/diagnostic.mete").Diagnostic
+const khan := @import("../khan/build.mete")
+const cores := @import("../khan/cores.mete")
+const high := @import("../khan/ir/high.mete")
+const reader := @import("../khan/text/read.mete")
+const linker := @import("../ld/link.mete")
+const Graph := @import("../load/graph.mete").Graph
+const Project := @import("../project/locate.mete").Project
+const locate := @import("../project/locate.mete")
+const CTable := @import("../project/manifest.mete").CTable
+const places := @import("../project/places.mete")
+const Platform := @import("../project/platform.mete").Platform
+const session := @import("../session.mete")
+const Session := session.Session
+const Span := @import("../source.mete").Span
+const cache := @import("cache.mete")
+
+/// A C file: the flags of its package, then those of its own.
+pub struct CFile {
+	pub path: str
+	pub flags: [..]str
+	pub own_flags: [..]str
+}
+
+/// All the C of a program.
+pub struct CBuild {
+	pub files: [..]CFile = []
+	pub include: [..]str = []
+	pub link: [..]str = []
+	pub lib_dirs: [..]str = []
+	pub frameworks: [..]str = []
+
+	/// Whether the program links any C.
+	pub fn is_empty(self) -> bool {
+		len(self.files) == 0 and len(self.link) == 0 and len(self.frameworks) == 0
+	}
+}
+
+/// The C of the project and of the packages it imports, the project's first.
+/// None when a file is not there, which is reported.
+pub fn gather(s: mut Session, project: Project, graph: Graph) -> ?CBuild {
+	let mut out := CBuild{}
+	add(out, project.root, project.c)
+	let mut is_whole := true
+	for p in graph.packages {
+		let table := p.table.for_os(s.profile.platform().os)
+		is_whole = locate.check_c_sources(s, table, p.root) and is_whole
+		add(out, p.root, table)
+	}
+	if is_whole { out } else { none }
+}
+
+fn add(out: mut CBuild, root: str, t: CTable) {
+	for f in t.sources {
+		let file := places.below(root, f.path)
+		let mut known := false
+		for x in out.files {
+			known = known or x.path == file
+		}
+		if not known {
+			let mut flags := t.flags.clone()
+			flags.append_all(f.flags[..])
+			out.files.append(CFile{path: file, flags: flags, own_flags: f.flags.clone()})
+		}
+	}
+	for d in t.include {
+		add_new(out.include, places.below(root, d))
+	}
+	for d in t.lib_dirs {
+		add_new(out.lib_dirs, places.below(root, d))
+	}
+	for x in t.link {
+		add_new(out.link, x)
+	}
+	for x in t.frameworks {
+		add_new(out.frameworks, x)
+	}
+}
+
+fn add_new(list: mut [..]str, x: str) {
+	if not list.contains(x) {
+		list.append(x)
+	}
+}
+
+// How the C compiler says that a header is not there.
+const NO_HEADER := "cannot find the header"
+// Mistakes of one C file that are worth showing.
+const MOST_SHOWN := 20
+
+// One file on its way.
+struct Job {
+	request: cc.Request
+	source: str
+	/// Its object, not khan's text.
+	wants_object: bool
+	target: khan.Target
+	entry: ?cache.Entry = none
+	// What came of it.
+	text: str = ""
+	object: [..]u8 = []
+	made: cc.Made = cc.Made{}
+	refused: [..]str = []
+}
+
+/// The C library's functions that no DLL of Windows has: C of ours, linked with
+/// every program there that links C.
+pub fn for_windows(s: mut Session, target: khan.Target) -> ?[..]linker.File {
+	let mut c := CBuild{}
+	for name in ["stdio.c", "math.c", "posix.c"] {
+		// Optimized in every build: one object for all programs.
+		c.files.append(CFile{path: path.join([path.dir(places.std_dir()), "sys", "windows", "c", name]), flags: ["-O2"], own_flags: []})
+	}
+	let mut nothing := high.Program.new(high.Mode.Release)
+	let is_release := s.options.release
+	s.options.release = false
+	let out := compile(s, c, nothing, target)
+	s.options.release = is_release
+	out
+}
+
+/// Compiles the C of a program. The code of what can join it is read into
+/// `program`; the objects of the rest. None after a mistake, which is reported.
+pub fn compile(s: mut Session, c: CBuild, program: mut high.Program, target: khan.Target) -> ?[..]linker.File {
+	let platform := s.profile.platform()
+	let mut jobs: [..]Job = []
+	let mut objects: [..]linker.File = []
+	let mut is_whole := true
+	for f in c.files {
+		if not is_plain(f) {
+			if let x := by_clang(s, c, f, platform) {
+				objects.append(x)
+			} else {
+				is_whole = false
+			}
+			continue
+		}
+		jobs.append(job_of(s, c, f, platform, target) else {
+			is_whole = false
+			continue
+		})
+	}
+	cores.each(jobs, fn(j: mut Job) { work(j) })
+	for k in 0..len(jobs) {
+		if len(jobs[k].made.mistakes) > 0 {
+			report(s, jobs[k].made)
+			is_whole = false
+		} else if len(jobs[k].refused) > 0 {
+			let mut d := Diagnostic.new_error(codes.TOOL_FAILED, "`{jobs[k].request.file}` has something that this compiler does not build")
+			d.notes = jobs[k].refused.clone()
+			s.sink.emit(d)
+			is_whole = false
+		} else if len(jobs[k].object) > 0 {
+			let made := mem.take(jobs[k].object)
+			objects.append(linker.File{path: jobs[k].request.file, data: made})
+		} else {
+			for x in reader.read_into(program, jobs[k].text, "c{k}.", true) {
+				let mut d := Diagnostic.new_error(codes.KHAN, "the C compiler wrote what the back end does not read: this is a bug of the compiler")
+				d.notes.append("{jobs[k].request.file}: line {x.line} of its text: {x.msg}")
+				s.sink.emit(d)
+				is_whole = false
+				break
+			}
+		}
+	}
+	if is_whole { objects } else { none }
+}
+
+/// Whether the C compiler takes a file: C whose own flags are ones it knows. The
+/// flags a package gives all its files do not count.
+fn is_plain(f: CFile) -> bool {
+	for x in f.own_flags {
+		if not (x.starts_with("-D") or x.starts_with("-U") or x.starts_with("-I") or x.starts_with("-O") or x.starts_with("-w") or x.starts_with("-W")) {
+			return false
+		}
+	}
+	path.ext(f.path) == ".c"
+}
+
+fn job_of(s: mut Session, c: CBuild, f: CFile, platform: Platform, target: khan.Target) -> ?Job {
+	let text := cc.read(f.path) else {
+		s.sink.emit(Diagnostic.new_error(codes.CANNOT_READ_FILE, "cannot read `{f.path}`"))
+		return none
+	}
+	let mut r := cc.Request{file: f.path, target: target_name(platform), include: c.include.clone()}
+	if platform.os == "windows" {
+		r.system.append(path.join([path.dir(places.std_dir()), "sys", "windows", "include"]))
+		// Its C library is ucrtbase.dll, not the older one.
+		r.defines.append("_UCRT")
+	}
+	let mut is_optimized := s.options.release
+	for x in f.flags {
+		if x.starts_with("-D") {
+			r.defines.append(x[2..])
+		} else if x.starts_with("-U") {
+			r.undefines.append(x[2..])
+		} else if x.starts_with("-I") {
+			r.include.append(x[2..])
+		} else if x.starts_with("-O") {
+			is_optimized = s.options.release or x != "-O0"
+		}
+	}
+	// A debugger follows only code as it was written.
+	r.is_dev = not is_optimized
+	let e := cache.entry(["{r.target} {s.options.release} {is_optimized}", f.path, text, r.include.join("\n"), r.system.join("\n"), r.defines.join("\n"), r.undefines.join("\n")])
+	Job{wants_object: not s.options.release, request: r, source: text, target: target, entry: e}
+}
+
+/// What std.c calls the target.
+fn target_name(p: Platform) -> str {
+	match p.os {
+		"macos" => "{p.arch}-macos"
+		"windows" => "{p.arch}-windows-gnu"
+		_ => "{p.arch}-linux-gnu"
+	}
+}
+
+fn work(j: mut Job) {
+	if let e := j.entry {
+		if let kept := cache.get(e) {
+			// Text says so in its first word.
+			if starts_with(kept[..], "khan ".bytes()) {
+				j.text = str.from_utf8(kept[..]) else ""
+			} else {
+				j.object = kept
+			}
+			return
+		}
+	}
+	j.made = cc.compile(j.request, j.source)
+	if len(j.made.mistakes) > 0 {
+		return
+	}
+	if not j.wants_object and not stays_alone(j.made.text) {
+		j.text = mem.take(j.made.text)
+		keep(j, j.text.bytes())
+		return
+	}
+	let mut p := high.Program.new(if j.request.is_dev { high.Mode.Dev } else { high.Mode.Release })
+	p.alone = true
+	let wrong := reader.read_into(p, j.made.text, "c.", not j.wants_object)
+	if len(wrong) > 0 {
+		j.refused.append("line {wrong[0].line} of its text: {wrong[0].msg}")
+		return
+	}
+	// Whoever calls it from another file does it the system's way.
+	for i in 0..len(p.fns) {
+		p.fns[i].root = p.fns[i].symbol != ""
+	}
+	j.object = khan.object(p, j.target, os.env("METE_VERIFY") == "1") else |e| {
+		match e {
+			Stage(problems) => j.refused = problems
+		}
+		return
+	}
+	keep(j, j.object[..])
+}
+
+fn keep(j: Job, made: []u8) {
+	if let e := j.entry {
+		cache.put(e, made, j.made.files[..])
+	}
+}
+
+// Whether a file is an object of its own in every build: it asks something of
+// the linker, which its text says in its second line, or it has assembly.
+fn stays_alone(text: str) -> bool {
+	let at := text.find("\n") else return false
+	let rest := text[at + 1..]
+	let end := rest.find("\n") else len(rest)
+	rest[..end].ends_with(" alone") or text.contains("\tasm.gnu ")
+}
+
+// The mistakes in a C file, where they are in it.
+fn report(s: mut Session, made: cc.Made) {
+	let of := s.profile.platform()
+	let is_far := not of.is_host() and of.os != "windows"
+	// Without a header most of what follows is no mistake of the file.
+	let mut no_header := false
+	for m in made.mistakes {
+		no_header = no_header or m.message.starts_with(NO_HEADER)
+	}
+	let mut shown := 0
+	for m in made.mistakes {
+		if (no_header and not m.message.starts_with(NO_HEADER)) or shown == MOST_SHOWN {
+			continue
+		}
+		shown += if m.level == std.c.diag.Level.Error { 1 } else { 0 }
+		let text := "{m.message}"
+		let mut d := match m.level {
+			Error => Diagnostic.new_error(codes.TOOL_FAILED, text)
+			_ => continue
+		}
+		if let span := place(s, m.pos.file, m.pos.line, m.pos.col) {
+			d.label(span, "here")
+		} else {
+			d.notes.append("at {m.pos.text()}")
+		}
+		if m.message.starts_with(NO_HEADER) and is_far {
+			d.help = "the headers of that system's C library are on that system: build this program there"
+		}
+		s.sink.emit(d)
+	}
+}
+
+fn place(s: mut Session, file: str, line: i64, col: i64) -> ?Span {
+	let mut id: ?u32 = none
+	for i, f in s.sources.files {
+		if f.path == file {
+			id = i as u32
+		}
+	}
+	if id == none {
+		id = s.sources.add(file, cc.read(file) else return none)
+	}
+	let of := id else return none
+	let at := s.sources.files[of as i64].offset_of(line, col) else return none
+	Span{file: of, start: at, end: at + 1}
+}
+
+// --- clang ---
+
+// The object of a file that is no plain C.
+fn by_clang(s: mut Session, c: CBuild, f: CFile, of: Platform) -> ?linker.File {
+	if not of.is_host() {
+		let mut d := Diagnostic.new_error(codes.TOOL_FAILED, "`{f.path}` cannot be compiled for {of.arch} {of.os}")
+		d.notes.append("it is not C, or its flags (`{f.own_flags.join(" ")}`) are clang's, which compiles for this machine only")
+		s.sink.emit(d)
+		return none
+	}
+	let clang := os.env("METE_CC") else "clang"
+	let dir := fs.create_temp_dir("mete") else |e| {
+		s.sink.emit(Diagnostic.new_error(codes.CANNOT_WRITE_OUTPUT, "no folder for the object of `{f.path}`: {session.reason(e)}"))
+		return none
+	}
+	defer fs.remove_all(dir) else {}
+	let object := path.join([dir, "c.o"])
+	let mut args: [..]str = []
+	for d in c.include {
+		args.append_all(["-I", d])
+	}
+	args.append_all(f.flags[..])
+	if of.os == "macos" {
+		// Calls of methods as they always were: the short ones need help from
+		// the linker.
+		args.append("-fno-objc-msgsend-selector-stubs")
+	}
+	args.append_all(["-c", "-o", object, f.path])
+	let mut command := os.Command.new(clang)
+	for a in args {
+		command = command.arg(a)
+	}
+	let ran := command.output() else |e| {
+		let mut d := Diagnostic.new_error(codes.TOOL_NOT_FOUND, "cannot run `{clang}`, which compiles `{f.path}`")
+		d.notes.append(session.reason(e))
+		d.help = "install Apple's command line tools (`xcode-select --install`), or name another compiler in `METE_CC`"
+		s.sink.emit(d)
+		return none
+	}
+	if not ran.status.success() {
+		let mut d := Diagnostic.new_error(codes.TOOL_FAILED, "cannot compile the C file `{f.path}`")
+		d.notes.append(str.from_utf8(ran.stderr[..]) else "")
+		s.sink.emit(d)
+		return none
+	}
+	linker.File{path: f.path, data: fs.read_file(object) else return none}
+}
