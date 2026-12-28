@@ -440,7 +440,9 @@ fn main() {
 ```
 
 `--dev` reports at exit: the allocation count, the peak memory, and any
-memory still reachable only through raw pointers (leaks).
+memory still reachable only through raw pointers (leaks). With threads the
+peak is near, not exact: each counts by itself, and tells the others every
+32 KB. The count and the leaks are exact.
 
 Giving the same block back twice (`mem.free(buf)` again) is a panic in
 `--dev`: `a block of the heap was freed twice`. `--release` does not

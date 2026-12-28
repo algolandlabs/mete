@@ -26,16 +26,125 @@
 
 const m := @import("machine.mete")
 const regs := @import("regs.mete")
+const bits := @import("std").bits
 
 const MOp := m.MOp
 
-// A value known to be at a place of a slot: the register holding it
-// (`m.ZR`: zero) and the access's size.
-struct Known {
+// What may be known: a register that is at a place of a slot (`m.ZR`: zero),
+// said by the store of it or by a load of the place into it.
+struct Fact {
 	slot: u32
 	at: i64
 	size: u32
 	reg: u32
+}
+
+// The facts of a function, one for each instruction that says one. What is
+// known at a place of the code is a set of them, as bits: what blocks agree
+// on is an `and`, and thousands of variables in one function cost little.
+struct Facts {
+	all: [..]Fact = []
+	// By instruction, the fact that it says, or -1.
+	said: [..]i32 = []
+	// The facts of slot `s` are `first[s]..end[s]`: a slot that every block
+	// writes has thousands, of which few are known at a time.
+	first: [..]i64 = []
+	end: [..]i64 = []
+	// By register, the facts of it.
+	of_reg: map[u32][..]u32 = {}
+	// Those of a zero, which a call leaves as they are.
+	zeros: [..]u64 = []
+}
+
+// So many bytes of bits at most; past them nothing is known at a block's start.
+const MOST := 1 << 27
+
+fn facts_of(f: m.MFunction, private: []bool, unwinding: []bool) -> Facts {
+	let mut read: [..]bool
+	read.resize(len(f.slots), false)
+	for b in 0..len(f.blocks) {
+		if unwinding[b] {
+			continue
+		}
+		for i in f.block_insts(b as u32) {
+			let s := slot_of(i)
+			if s != m.NONE and i.op == MOp.LdrI and plain(f, i) {
+				read[s as i64] = true
+			}
+		}
+	}
+	let mut out := Facts{}
+	// The accesses that say one, by their place and slot; how many of each slot.
+	let mut found: [..](i64, u32)
+	let mut ends: [..]i64
+	ends.resize(len(f.slots), 0)
+	out.said.resize(len(f.insts), -1)
+	for b in 0..len(f.blocks) {
+		if unwinding[b] {
+			continue
+		}
+		let first := f.blocks[b].first as i64
+		for k in first..first + f.blocks[b].n as i64 {
+			let i := f.insts[k]
+			let s := slot_of(i)
+			if s == m.NONE or not private[s as i64] or not read[s as i64] or not plain(f, i) {
+				continue
+			}
+			if not m.is_vreg(i.d) and not (i.d == m.ZR and i.op == MOp.StrI) {
+				continue
+			}
+			found.append((k, s))
+			ends[s as i64] += 1
+		}
+	}
+	for s in 0..len(ends) {
+		let n := ends[s]
+		out.first.append(if s == 0 { 0 } else { ends[s - 1] })
+		ends[s] = out.first[s] + n
+	}
+	out.all.resize(len(found), Fact{slot: 0, at: 0, size: 0, reg: 0})
+	out.zeros.resize((len(found) + 63) / 64, 0)
+	let mut next := out.first.clone()
+	for x in found {
+		let k, s := x
+		let i := f.insts[k]
+		let id := next[s as i64]
+		next[s as i64] += 1
+		out.said[k] = id as i32
+		out.all[id] = Fact{slot: s, at: i.imm, size: i.aux, reg: i.d}
+		if i.d == m.ZR {
+			put(out.zeros, id)
+			continue
+		}
+		if not i.d in out.of_reg {
+			out.of_reg[i.d] = []
+		}
+		out.of_reg[i.d].append(id as u32)
+	}
+	out.end = ends
+	out
+}
+
+// The first fact from `i` on, before `end`, that `known` has; `end` when none.
+fn known_from(known: []u64, i: i64, end: i64) -> i64 {
+	let mut x := i
+	while x < end {
+		let rest := known[x / 64] >> (x % 64)
+		if rest != 0 {
+			let at := x + bits.trailing_zeros(rest)
+			return if at < end { at } else { end }
+		}
+		x = (x / 64 + 1) * 64
+	}
+	end
+}
+
+fn put(known: mut [..]u64, i: i64) {
+	known[i / 64] |= 1 << (i % 64)
+}
+
+fn drop(known: mut [..]u64, i: i64) {
+	known[i / 64] &= ~(1 << (i % 64))
 }
 
 /// Loads of slots whose value a register already holds made moves from
@@ -56,42 +165,55 @@ pub fn forward(f: mut m.MFunction) {
 	}
 	let preds := regs.predecessors(succ[..])
 	let n := len(f.blocks)
-	let mut outs: [..][..]Known
+	let facts := facts_of(f, private[..], unwinding[..])
+	if len(facts.all) == 0 {
+		drop_unread(f, private[..], lent[..])
+		return
+	}
+	let is_long := len(facts.zeros) * 8 * n > MOST
+	let mut outs: [..][..]u64
 	let mut walked: [..]bool
-	// What each block was last walked from: the same again, its end is too.
-	let mut starts: [..][..]Known
+	// Whether a way into it knows less than when it was walked last.
+	let mut waits: [..]bool
 	for _ in 0..n {
 		outs.append([])
-		starts.append([])
 		walked.append(false)
+		waits.append(true)
 	}
 	let mut ws: [..]u32
 	// What a block knows at its end only shrinks from walk to walk (its
-	// ways in agree on less): a change is a shorter list.
-	let mut changed := true
+	// ways in agree on less).
+	let mut changed := not is_long
 	while changed {
 		changed = false
 		for b in 0..n {
-			if unwinding[b] {
+			if unwinding[b] or not waits[b] {
 				continue
 			}
-			let mut known := start_of(b, preds[b][..], outs[..], walked[..])
-			if walked[b] and known == starts[b] {
-				continue
+			waits[b] = false
+			let mut known := start_of(b, preds[b][..], outs[..], walked[..], facts)
+			walk(f, b, known, ws, facts, false)
+			// (A block walked before any way into it began with nothing: it
+			// may know more now, which is left, or this need not end.)
+			if walked[b] {
+				for w in 0..len(known) {
+					known[w] &= outs[b][w]
+				}
 			}
-			starts[b] = known.clone()
-			walk(f, b, private[..], known, ws, false)
-			if not walked[b] or len(known) < len(outs[b]) {
+			if not walked[b] or known != outs[b] {
 				outs[b] = known
 				walked[b] = true
 				changed = true
+				for t in succ[b] {
+					waits[t as i64] = true
+				}
 			}
 		}
 	}
 	for b in 0..n {
 		if not unwinding[b] {
-			let mut known := start_of(b, preds[b][..], outs[..], walked[..])
-			walk(f, b, private[..], known, ws, true)
+			let mut known := start_of(b, preds[b][..], outs[..], walked[..], facts)
+			walk(f, b, known, ws, facts, true)
 		}
 	}
 	drop_unread(f, private[..], lent[..])
@@ -100,10 +222,10 @@ pub fn forward(f: mut m.MFunction) {
 // Block `b` walked from what is known at its start to what is known at
 // its end; `change`: its loads of known values made moves. `ws` is
 // `step`'s.
-fn walk(f: mut m.MFunction, b: i64, private: []bool, known: mut [..]Known, ws: mut [..]u32, change: bool) {
+fn walk(f: mut m.MFunction, b: i64, known: mut [..]u64, ws: mut [..]u32, facts: Facts, change: bool) {
 	let first := f.blocks[b].first as i64
 	for k in first..first + f.blocks[b].n as i64 {
-		step(f, k, private, known, ws, change)
+		step(f, k, known, ws, facts, change)
 	}
 }
 
@@ -245,31 +367,26 @@ fn drop_unread(f: mut m.MFunction, private: []bool, lent: []bool) {
 
 // What the walked blocks that go to `b` agree on (nothing for the
 // first block, entered from the caller).
-fn start_of(b: i64, preds: []u32, outs: [][..]Known, walked: []bool) -> [..]Known {
-	if b == 0 {
-		return []
-	}
+fn start_of(b: i64, preds: []u32, outs: [][..]u64, walked: []bool, facts: Facts) -> [..]u64 {
+	let mut known: [..]u64
 	let mut first := true
-	let mut known: [..]Known
-	for p in preds {
-		if not walked[p as i64] {
-			continue
-		}
-		if first {
-			known = outs[p as i64].clone()
-			first = false
-			continue
-		}
-		let mut kept: [..]Known
-		for x in known {
-			for y in outs[p as i64] {
-				if x == y {
-					kept.append(x)
-					break
-				}
+	if b > 0 {
+		for p in preds {
+			if not walked[p as i64] {
+				continue
+			}
+			if first {
+				known = outs[p as i64].clone()
+				first = false
+				continue
+			}
+			for w in 0..len(known) {
+				known[w] &= outs[p as i64][w]
 			}
 		}
-		known = kept
+	}
+	if first {
+		known.resize(len(facts.zeros), 0)
 	}
 	known
 }
@@ -278,33 +395,35 @@ fn start_of(b: i64, preds: []u32, outs: [][..]Known, walked: []bool) -> [..]Know
 // `change`, a load of a known value made a move first (what is known
 // after it the same: its register holds the slot's value either way).
 // `ws` is a list to write in.
-fn step(f: mut m.MFunction, k: i64, private: []bool, known: mut [..]Known, ws: mut [..]u32, change: bool) {
+fn step(f: mut m.MFunction, k: i64, known: mut [..]u64, ws: mut [..]u32, facts: Facts, change: bool) {
 	let now := f.insts[k]
 	let slot := slot_of(now)
-	let ours := slot != m.NONE and private[slot as i64]
+	let ours := slot != m.NONE and facts.end[slot as i64] > facts.first[slot as i64]
 	if change and ours and now.op == MOp.LdrI and plain(f, now) {
-		for x in known {
-			if x.slot == slot and x.at == now.imm and x.size == now.aux {
-				f.insts[k] = m.MInst{op: MOp.Mov, wide: now.aux == 8, d: now.d, n: x.reg}
+		let end := facts.end[slot as i64]
+		let mut x := known_from(known[..], facts.first[slot as i64], end)
+		while x < end {
+			let of := facts.all[x]
+			if of.at == now.imm and of.size == now.aux {
+				f.insts[k] = m.MInst{op: MOp.Mov, wide: now.aux == 8, d: now.d, n: of.reg}
 				break
 			}
+			x = known_from(known[..], x + 1, end)
 		}
 	}
 	// A call: only zeros are known on (see above).
 	if now.op == MOp.Bl or now.op == MOp.Blr {
-		let mut zeros: [..]Known
-		for x in known {
-			if x.reg == m.ZR {
-				zeros.append(x)
-			}
+		for w in 0..len(known) {
+			known[w] &= facts.zeros[w]
 		}
-		known = zeros
 	}
 	// A register written: what it held is gone.
-	if len(known) > 0 {
-		regs.writes_into(f, now, ws)
-		for r in ws {
-			forget_reg(known, r)
+	regs.writes_into(f, now, ws)
+	for r in ws {
+		if m.is_vreg(r) {
+			for x in facts.of_reg.get(r) else [] {
+				drop(known, x as i64)
+			}
 		}
 	}
 	if not ours {
@@ -313,20 +432,19 @@ fn step(f: mut m.MFunction, k: i64, private: []bool, known: mut [..]Known, ws: m
 	if now.op == MOp.StrI {
 		// The bytes stored over: what was known of them is gone; the
 		// store's register holds them now.
-		let mut n: i64 = 0
-		for j in 0..len(known) {
-			let x := known[j]
-			if x.slot != slot or x.at + x.size as i64 <= now.imm or now.imm + now.aux as i64 <= x.at {
-				known[n] = x
-				n += 1
+		let end := facts.end[slot as i64]
+		let mut x := known_from(known[..], facts.first[slot as i64], end)
+		while x < end {
+			let of := facts.all[x]
+			if of.at + of.size as i64 > now.imm and now.imm + now.aux as i64 > of.at {
+				drop(known, x)
 			}
+			x = known_from(known[..], x + 1, end)
 		}
-		known.truncate(n)
-		if plain(f, now) and (m.is_vreg(now.d) or now.d == m.ZR) {
-			known.append(Known{slot: slot, at: now.imm, size: now.aux, reg: now.d})
-		}
-	} else if now.op == MOp.LdrI and plain(f, now) and m.is_vreg(now.d) {
-		known.append(Known{slot: slot, at: now.imm, size: now.aux, reg: now.d})
+	}
+	let said := facts.said[k]
+	if said >= 0 {
+		put(known, said as i64)
 	}
 }
 
@@ -334,18 +452,6 @@ fn step(f: mut m.MFunction, k: i64, private: []bool, known: mut [..]Known, ws: m
 // of fewer extends, which a move would not).
 fn plain(f: m.MFunction, i: m.MInst) -> bool {
 	(i.aux == 4 or i.aux == 8) and not f.is_float(i.d)
-}
-
-// What is known that register `r` held, forgotten.
-fn forget_reg(known: mut [..]Known, r: u32) {
-	let mut n: i64 = 0
-	for k in 0..len(known) {
-		if known[k].reg != r {
-			known[n] = known[k]
-			n += 1
-		}
-	}
-	known.truncate(n)
 }
 
 // The slot instruction `i` loads from or stores to (`m.NONE`: none).

@@ -21,6 +21,102 @@ let peak_bytes := atomic.Atomic[i64].new(0)
 let raw_blocks := atomic.Atomic[i64].new(0)
 let raw_bytes := atomic.Atomic[i64].new(0)
 
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+
+// Once there are threads, each counts in a line of memory that few others use:
+// all of them adding to the same words ran a program slower on eight cores than
+// on one. The lines are added up when a statistic is read. Which line is told
+// by where the stack is; two threads that share one only wait for each other
+// now and then.
+//
+// The bytes alive go from a line to `live_bytes` once they are many, so that
+// the peak of a program with threads is near, not exact.
+let lines_at := atomic.Atomic[usize].new(0)
+const LINES: usize = 64
+// The words of a line: two of the smaller cache lines.
+const WORDS: usize = 16
+const MANY: i64 = 32768
+
+const IN_BUFFERS: usize = 0
+const IN_ALLOCS: usize = 1
+const IN_BYTES: usize = 2
+const IN_LIVE: usize = 3
+
+// The word `at` of line `k` of the lines at `base`.
+fn word(base: usize, k: usize, at: usize) -> *i64 {
+	@inline(true)
+	@checks(false)
+	@ptr(base + (k * WORDS + at) * 8)
+}
+
+// The lines, made by the first that asks; 0 when there is no memory.
+fn lines() -> usize {
+	let at := counts.load_usize(&lines_at, atomic.Order.Acquire)
+	if at != 0 { at } else { make_lines() }
+}
+
+fn make_lines() -> usize {
+	@inline(false)
+	let p := mete_heap_zero(LINES * WORDS * 8)
+	let made := @intFromPtr(p)
+	if made == 0 {
+		return 0
+	}
+	if counts.cas_usize(&lines_at, 0, made, atomic.Order.AcqRel) {
+		return made
+	}
+	mete_heap_put(p)
+	counts.load_usize(&lines_at, atomic.Order.Acquire)
+}
+
+// The line of the thread that asks.
+fn mine() -> usize {
+	@inline(true)
+	@checks(false)
+	let mut here: i64 = 0
+	let at := @intFromPtr(&here) as u64 / 65536
+	(at ^ at / 64 ^ at / 4096) as usize % LINES
+}
+
+fn add_at(p: *i64, delta: i64) -> i64 {
+	@inline(true)
+	@intrinsic("atomic_add_at", p, delta, atomic.Order.Relaxed)
+}
+
+// What the lines have of word `at` together.
+fn sum(at: usize) -> i64 {
+	let base := counts.load_usize(&lines_at, atomic.Order.Acquire)
+	let mut out: i64 = 0
+	if base != 0 {
+		for k in 0..LINES {
+			out += @intrinsic("atomic_load_at", word(base, k, at), atomic.Order.Relaxed)
+		}
+	}
+	out
+}
+
+// `delta` bytes more alive, told to the others once a line has many.
+fn add_live(base: usize, k: usize, delta: i64) {
+	let p := word(base, k, IN_LIVE)
+	let now := add_at(p, delta) + delta
+	if now < MANY and now > -MANY {
+		return
+	}
+	if @intrinsic("atomic_cas_at", p, now, 0 as i64, atomic.Order.Relaxed) {
+		raise(counts.add_i64(&live_bytes, now, atomic.Order.Relaxed) + now)
+	}
+}
+
+// Raises the peak if `live` is a new one (another thread may race to it: again
+// until ours is stored or a higher one is).
+fn raise(live: i64) {
+	let mut peak := counts.load_i64(&peak_bytes, atomic.Order.Relaxed)
+	while live > peak and not counts.cas_i64(&peak_bytes, peak, live, atomic.Order.Relaxed) {
+		peak = counts.load_i64(&peak_bytes, atomic.Order.Relaxed)
+	}
+}
+
 /// Which statistic `mete_stat` reads (the C half's `STAT_*`).
 const STAT_LIVE_BUFFERS: i32 = 0
 const STAT_TOTAL_ALLOCS: i32 = 1
@@ -55,7 +151,7 @@ extern fn mete_counting_memory() -> i32 {
 extern fn mete_count_buffer(delta: i64) {
 	@inline(true)
 	if mete_counting_memory() != 0 {
-		add(&live_buffers, delta)
+		count_buffer(delta)
 	}
 }
 
@@ -69,8 +165,42 @@ extern fn mete_count_alloc(size: i64) {
 	}
 }
 
+fn count_buffer(delta: i64) {
+	@inline(false)
+	if counts.mete_multi_threaded() != 0 {
+		let base := lines()
+		if base != 0 {
+			add_at(word(base, mine(), IN_BUFFERS), delta)
+			return
+		}
+	}
+	add(&live_buffers, delta)
+}
+
+fn count_free(size: i64) {
+	@inline(false)
+	if counts.mete_multi_threaded() != 0 {
+		let base := lines()
+		if base != 0 {
+			add_live(base, mine(), -size)
+			return
+		}
+	}
+	add(&live_bytes, -size)
+}
+
 fn count_alloc(size: i64) {
 	@inline(false)
+	if counts.mete_multi_threaded() != 0 {
+		let base := lines()
+		if base != 0 {
+			let k := mine()
+			add_at(word(base, k, IN_ALLOCS), 1)
+			add_at(word(base, k, IN_BYTES), size)
+			add_live(base, k, size)
+			return
+		}
+	}
 	add(&total_allocs, 1)
 	add(&total_bytes, size)
 	if counts.mete_multi_threaded() == 0 {
@@ -81,20 +211,14 @@ fn count_alloc(size: i64) {
 		}
 		return
 	}
-	let live := counts.add_i64(&live_bytes, size, atomic.Order.Relaxed) + size
-	// Raise the peak if this allocation set a new one (another thread may
-	// race to it: again until ours is stored or a higher one is).
-	let mut peak := counts.load_i64(&peak_bytes, atomic.Order.Relaxed)
-	while live > peak and not counts.cas_i64(&peak_bytes, peak, live, atomic.Order.Relaxed) {
-		peak = counts.load_i64(&peak_bytes, atomic.Order.Relaxed)
-	}
+	raise(counts.add_i64(&live_bytes, size, atomic.Order.Relaxed) + size)
 }
 
 /// `size` bytes freed.
 extern fn mete_count_free(size: i64) {
 	@inline(true)
 	if mete_counting_memory() != 0 {
-		add(&live_bytes, -size)
+		count_free(size)
 	}
 }
 
@@ -106,6 +230,10 @@ extern fn mete_count_raw(blocks: i64, bytes: i64) {
 
 /// The statistic `which` (`STAT_*`) now.
 extern fn mete_stat(which: i32) -> i64 {
+	if which == STAT_PEAK_BYTES {
+		// (What the lines still have counts too.)
+		raise(counts.load_i64(&live_bytes, atomic.Order.Relaxed) + sum(IN_LIVE))
+	}
 	let c := if which == STAT_LIVE_BUFFERS {
 		&live_buffers
 	} else if which == STAT_TOTAL_ALLOCS {
@@ -119,7 +247,16 @@ extern fn mete_stat(which: i32) -> i64 {
 	} else {
 		&raw_bytes
 	}
-	counts.load_i64(c, atomic.Order.Relaxed)
+	let in_lines := if which == STAT_LIVE_BUFFERS {
+		sum(IN_BUFFERS)
+	} else if which == STAT_TOTAL_ALLOCS {
+		sum(IN_ALLOCS)
+	} else if which == STAT_TOTAL_BYTES {
+		sum(IN_BYTES)
+	} else {
+		0
+	}
+	counts.load_i64(c, atomic.Order.Relaxed) + in_lines
 }
 
 /// Heap buffers alive (the runtime's C tests read it).
