@@ -1,0 +1,449 @@
+// The values of a function that share a wasm local.
+//
+// Input: an expanded function of the low IR, its flow, and which values
+// stay on the stack (`stack.Plan`). Output: each value's local, the
+// types of the locals after the parameters (`Colors`).
+//
+// A local a value costs more than its bytes: V8's first compiler (Liftoff)
+// clears every local at each call and keeps few in registers, and a loop in a
+// function called once runs its code to the end. One local a value made a tree
+// rewriting program 5.7 times as slow as LLVM's there, the optimizing
+// compiler's code the same.
+//
+// The values are in SSA form, so the locals are given in one walk of the
+// blocks, dominators first: where a value is made, every value live
+// there has its local already, and it takes the lowest one of its type
+// that none of them has. The steps:
+//
+//   1. what each block reads before it makes it, and what it makes;
+//   2. the values live into each block, to a fixed point (a pad's are
+//      live through the whole of a block that may land in it);
+//   3. the walk. An instruction reads its operands before it sets its
+//      value, so a value read there for the last time gives up its local
+//      to it (a `pair` sets its low word first: not there).
+//
+// A block's parameter and the arguments passed for it ask for one local
+// (`Web`): when they have it, the edge copies nothing (`code.mete`'s
+// `pass_args`). A value of no such wish leaves alone the local a later
+// one of the block will ask for while it is still live (`soon`).
+
+const wasm := @import("../../objfile/wasm.mete")
+const low := @import("../ir/low.mete")
+const flow := @import("flow.mete")
+const ops := @import("ops.mete")
+const stack := @import("stack.mete")
+const LType := low.LType
+const Op := low.Op
+
+// How many instructions on `walk_block` looks for values that want a
+// local.
+const SOON: i64 = 32
+
+/// No local.
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// The locals of a function's values.
+pub struct Colors {
+	/// Each value's local (NONE: none), an `i128`'s low word's.
+	pub local: [..]u32 = []
+	/// An `i128`'s high word's.
+	pub high: map[u32]u32 = {}
+	pub n_params: u32 = 0
+	/// The types of the locals after the parameters.
+	pub types: [..]u8 = []
+	/// A value of no wasm type ("": none).
+	pub failed: str = ""
+}
+
+// Values that ask for one local: parameters joined with their arguments.
+struct Web {
+	up: [..]u32
+	// The local a web's first value took (NONE: none yet).
+	hint: [..]u32
+
+	fn root(mut self, v: u32) -> u32 {
+		let mut x := v
+		while self.up[x as i64] != x {
+			self.up[x as i64] = self.up[self.up[x as i64] as i64]
+			x = self.up[x as i64]
+		}
+		x
+	}
+}
+
+struct Walk {
+	c: Colors
+	web: Web
+	// Each local: its type, whether a live value has it.
+	kinds: [..]u8 = []
+	taken: [..]bool = []
+	// Locals not to take, if another is free, for the value given one now:
+	// a later value's web has them (`walk_block`).
+	soon: [..]u32 = []
+
+	// A local of type `t` no live value has, `v`'s web's when it is free.
+	fn take(mut self, v: u32, t: u8) -> u32 {
+		let r := self.web.root(v)
+		let h := self.web.hint[r as i64]
+		if h != NONE and not self.taken[h as i64] and self.kinds[h as i64] == t {
+			self.taken[h as i64] = true
+			return h
+		}
+		let mut l: i64 = 0
+		while l < len(self.kinds) and (self.taken[l] or self.kinds[l] != t or l as u32 in self.soon) {
+			l += 1
+		}
+		if l == len(self.kinds) {
+			self.kinds.append(t)
+			self.taken.append(true)
+			self.c.types.append(t)
+		}
+		self.taken[l] = true
+		if h == NONE {
+			self.web.hint[r as i64] = l as u32
+		}
+		l as u32
+	}
+
+	// Value `v`'s local(s).
+	fn give(mut self, f: low.LFunction, v: u32) {
+		let t := f.insts[v as i64].ty
+		if t == LType.I128 {
+			self.c.local[v as i64] = self.take(v, wasm.I64)
+			self.c.high[v] = self.take(v, wasm.I64)
+			return
+		}
+		let vt := ops.value_type(t) else {
+			self.c.failed = "values of type `{low.type_name(t)}`"
+			return
+		}
+		self.c.local[v as i64] = self.take(v, vt)
+	}
+
+	// `v` is live here (`on`), or its local free again.
+	fn hold(mut self, v: u32, on: bool) {
+		if self.c.local[v as i64] != NONE {
+			self.taken[self.c.local[v as i64] as i64] = on
+		}
+		if let h := self.c.high.get(v) {
+			self.taken[h as i64] = on
+		}
+	}
+}
+
+// Sets of the values that live in locals, 64 of them a word.
+fn has(s: []u64, k: u32) -> bool {
+	s[(k / 64) as i64] >> (k % 64) as u64 & 1 == 1
+}
+
+fn put(s: mut [..]u64, k: u32) {
+	s[(k / 64) as i64] = s[(k / 64) as i64] | (1 as u64 << (k % 64) as u64)
+}
+
+fn cut(s: mut [..]u64, k: u32) {
+	s[(k / 64) as i64] = s[(k / 64) as i64] & ~(1 as u64 << (k % 64) as u64)
+}
+
+// The values in locals that making `v` reads, those of the trees made in
+// it too (`stack.mete`), into `out`.
+fn leaves(f: low.LFunction, p: stack.Plan, v: u32, out: mut [..]u32) {
+	for x in stack.reads(f, v) {
+		leaf(f, p, x, out)
+	}
+	// `flag x` does `x` again from its operands.
+	let i := f.insts[v as i64]
+	if i.op == Op.Flag {
+		let x := f.insts[i.a as i64]
+		leaf(f, p, x.a, out)
+		leaf(f, p, x.b, out)
+	}
+}
+
+fn leaf(f: low.LFunction, p: stack.Plan, x: u32, out: mut [..]u32) {
+	if p.inline[x as i64] {
+		leaves(f, p, x, out)
+	} else if not low.is_free(f.insts[x as i64].op) {
+		out.append(x)
+	}
+}
+
+// What block `b`'s end reads: its values, its edges' arguments.
+fn end_leaves(f: low.LFunction, p: stack.Plan, b: u32) -> [..]u32 {
+	let mut out: [..]u32
+	let t := f.blocks[b as i64].term
+	for x in low.term_values(t) {
+		leaf(f, p, x, out)
+	}
+	for k in 0..f.edge_n(t) {
+		for a in f.edge_args(f.edge_at(t, k)) {
+			leaf(f, p, a, out)
+		}
+	}
+	out
+}
+
+// Whether instruction `v` is written where it stands.
+fn stands(f: low.LFunction, p: stack.Plan, v: u32) -> bool {
+	let i := f.insts[v as i64]
+	not p.inline[v as i64] and not p.dead[v as i64] and not low.is_free(i.op) and i.op != Op.Param
+}
+
+/// The locals of the values of `f` that `p` leaves in locals.
+pub fn color(f: low.LFunction, fl: flow.Flow, p: stack.Plan) -> Colors {
+	let n := len(f.insts)
+	let mut w := Walk{c: Colors{}, web: Web{up: [], hint: []}}
+	// Each value in a local has a place in the sets.
+	let mut place: [..]u32
+	let mut values: [..]u32
+	for v in 0..n {
+		w.c.local.append(NONE)
+		w.web.up.append(v as u32)
+		w.web.hint.append(NONE)
+		place.append(NONE)
+	}
+	for b in fl.order {
+		for v in f.block_params(b) {
+			place[v as i64] = len(values) as u32
+			values.append(v)
+		}
+		for v in f.block_code(b) {
+			if f.insts[v as i64].ty != LType.None and stands(f, p, v) {
+				place[v as i64] = len(values) as u32
+				values.append(v)
+			}
+		}
+		// A parameter and what is passed for it: one web.
+		let t := f.blocks[b as i64].term
+		for k in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k)
+			let params := f.block_params(f.edges[e as i64].target)
+			for j, a in f.edge_args(e) {
+				if not low.is_free(f.insts[a as i64].op) and f.insts[a as i64].ty != LType.I128 {
+					let x := w.web.root(a)
+					let y := w.web.root(params[j])
+					w.web.up[x as i64] = y
+				}
+			}
+		}
+	}
+	let live := live_in(f, fl, p, place[..], len(values))
+
+	// The function's parameters are the first locals.
+	for v in f.block_params(0) {
+		let t := f.insts[v as i64].ty
+		let vt := if t == LType.I128 { wasm.I64 } else { ops.value_type(t) else wasm.I32 }
+		w.c.local[v as i64] = len(w.kinds) as u32
+		let r := w.web.root(v)
+		if w.web.hint[r as i64] == NONE {
+			w.web.hint[r as i64] = len(w.kinds) as u32
+		}
+		w.kinds.append(vt)
+		w.taken.append(true)
+		if t == LType.I128 {
+			w.c.high[v] = len(w.kinds) as u32
+			w.kinds.append(vt)
+			w.taken.append(true)
+		}
+	}
+	w.c.n_params = len(w.kinds) as u32
+
+	for b in fl.order {
+		walk_block(f, fl, p, b, live, place[..], values[..], w)
+	}
+	w.c
+}
+
+// The values live into each block.
+fn live_in(f: low.LFunction, fl: flow.Flow, p: stack.Plan, place: []u32, count: i64) -> [..][..]u64 {
+	let words := (count + 63) / 64
+	let mut empty: [..]u64
+	for _ in 0..words {
+		empty.append(0)
+	}
+	// What a block reads that it did not make before, and what it makes.
+	let mut reads: [..][..]u64
+	let mut makes: [..][..]u64
+	let mut live: [..][..]u64
+	for _ in f.blocks {
+		reads.append(empty.clone())
+		makes.append(empty.clone())
+		live.append(empty.clone())
+	}
+	for b in fl.order {
+		let k := b as i64
+		for v in f.block_params(b) {
+			put(makes[k], place[v as i64])
+		}
+		let mut xs: [..]u32
+		for v in f.block_code(b) {
+			if not stands(f, p, v) {
+				continue
+			}
+			xs.clear()
+			leaves(f, p, v, xs)
+			for x in xs {
+				if not has(makes[k][..], place[x as i64]) {
+					put(reads[k], place[x as i64])
+				}
+			}
+			if place[v as i64] != NONE {
+				put(makes[k], place[v as i64])
+			}
+		}
+		for x in end_leaves(f, p, b) {
+			if not has(makes[k][..], place[x as i64]) {
+				put(reads[k], place[x as i64])
+			}
+		}
+	}
+	let mut changed := true
+	while changed {
+		changed = false
+		let mut o := len(fl.order) - 1
+		while o >= 0 {
+			let b := fl.order[o]
+			let after := live_out(f, fl, b, live, words)
+			for j in 0..words {
+				let now := reads[b as i64][j] | (after[j] & ~makes[b as i64][j])
+				if now != live[b as i64][j] {
+					live[b as i64][j] = now
+					changed = true
+				}
+			}
+			o -= 1
+		}
+	}
+	live
+}
+
+// The values live out of block `b`: into what follows it, its pad when a
+// call of it may land there.
+fn live_out(f: low.LFunction, fl: flow.Flow, b: u32, live: [..][..]u64, words: i64) -> [..]u64 {
+	let mut out: [..]u64
+	for _ in 0..words {
+		out.append(0)
+	}
+	let t := f.blocks[b as i64].term
+	for k in 0..f.edge_n(t) {
+		let to := f.edges[f.edge_at(t, k) as i64].target as i64
+		for j in 0..words {
+			out[j] = out[j] | live[to][j]
+		}
+	}
+	if fl.throws[b as i64] {
+		let pad := f.blocks[b as i64].pad as i64
+		for j in 0..words {
+			out[j] = out[j] | live[pad][j]
+		}
+	}
+	out
+}
+
+// Block `b`'s values given their locals.
+fn walk_block(f: low.LFunction, fl: flow.Flow, p: stack.Plan, b: u32, live: [..][..]u64, place: []u32, values: []u32, w: mut Walk) {
+	let code := f.block_code(b)
+	// Backward: what each instruction reads last, and whether its own
+	// value is read at all.
+	let mut after := live_out(f, fl, b, live, len(live[b as i64]))
+	for x in end_leaves(f, p, b) {
+		put(after, place[x as i64])
+	}
+	let mut last: [..][..]u32
+	let mut kept: [..]bool
+	for _ in code {
+		last.append([])
+		kept.append(false)
+	}
+	let mut k := len(code) - 1
+	while k >= 0 {
+		let v := code[k]
+		if stands(f, p, v) {
+			if place[v as i64] != NONE {
+				kept[k] = has(after[..], place[v as i64])
+				cut(after, place[v as i64])
+			}
+			let mut xs: [..]u32
+			leaves(f, p, v, xs)
+			for x in xs {
+				if not has(after[..], place[x as i64]) {
+					put(after, place[x as i64])
+					last[k].append(x)
+				}
+			}
+		}
+		k -= 1
+	}
+
+	// Forward. At the start: the values live into the block hold theirs.
+	for l in 0..len(w.taken) {
+		w.taken[l] = false
+	}
+	for j, word in live[b as i64] {
+		if word != 0 {
+			for bit in 0..64 {
+				if word >> bit as u64 & 1 == 1 {
+					w.hold(values[j * 64 + bit], true)
+				}
+			}
+		}
+	}
+	// The parameters are set together: one no one reads takes a local
+	// for that moment. (Block 0's have theirs.)
+	let params := f.block_params(b)
+	for v in params {
+		if b == 0 {
+			w.hold(v, true)
+		} else {
+			w.give(f, v)
+		}
+	}
+	for v in params {
+		if not has(after[..], place[v as i64]) {
+			w.hold(v, false)
+		}
+	}
+	// Where in the block each value is read last (none: later).
+	let mut dies: map[u32]i64 = {}
+	for j in 0..len(code) {
+		for x in last[j] {
+			dies[x] = j
+		}
+	}
+	for j, v in code {
+		if not stands(f, p, v) {
+			continue
+		}
+		// The locals the next values' webs have, of those made while `v`
+		// is live: `v` there would keep them from it, and the edge to the
+		// web's parameter would copy.
+		w.soon.clear()
+		if place[v as i64] != NONE and kept[j] {
+			let end := dies.get(v) else len(code)
+			for k in j + 1..(if end < j + SOON { end } else { j + SOON }) {
+				if place[code[k] as i64] != NONE {
+					let r := w.web.root(code[k])
+					if w.web.hint[r as i64] != NONE {
+						w.soon.append(w.web.hint[r as i64])
+					}
+				}
+			}
+		}
+		let early := f.insts[v as i64].op != Op.Pair
+		if early {
+			for x in last[j] {
+				w.hold(x, false)
+			}
+		}
+		if place[v as i64] != NONE {
+			w.give(f, v)
+			if not kept[j] {
+				w.hold(v, false)
+			}
+		}
+		if not early {
+			for x in last[j] {
+				w.hold(x, false)
+			}
+		}
+	}
+}

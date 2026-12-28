@@ -1,0 +1,1344 @@
+// A loop over arrays of bytes or of other narrow items run on lanes (NEON's,
+// SSE2's), 16 bytes, 8 numbers of 16 bits or 4 of 32 at once. What
+// `vectorize.mete` leaves: it has one size of lane for all of a loop.
+//
+// C computes on bytes in `int`, so a turn of
+//
+//     line[i] = z[i] - ((z[i - n] + up[i]) >> 1);
+//
+// loads bytes, extends them, computes in 32 bits and stores the low 8. Done
+// so, a register would hold four of the turn's numbers. Each value here
+// gets the narrowest lanes that still give the same result, for one of two
+// reasons:
+//
+//   * only its low bits are read (`need`): the low bits of a sum, a
+//     difference, a product or an `and` come from the operands' low bits;
+//   * it is known to fit (`span`): a byte is 0 to 255, two of them 0 to 510.
+//
+// So a value's lanes always hold its low bits, and all of it when it fits.
+// Fewer bits are always taken out of more (`uzp1`); more are made of fewer
+// (`ushll`, `sshll`) only of a value that fits. Shifts right, compares and
+// sums read a value whole. LLVM comes to the same by its demanded bits and
+// its truncated types.
+//
+// The loop: a header with the test `lt.s j, n`, one way back that passes `add
+// j, 1`, and blocks between them with no loop, call or way out. A branch
+// inside becomes a choice of each lane (`bsl`), so the blocks it chooses
+// between may compute, not load or store. In front of the loop as it was,
+// which takes the turns left:
+//
+//     vpre    c = lt.s a, n                  if c goto vpre1 else head(a ...)
+//     vpre1   total = n - a; c = ge.u total, VF
+//                                            if c goto vpre2 else head(a ...)
+//     vpre2   vend = a + (total & -VF); the tests below, else head(a ...)
+//     vhead(j ...)  lt.s j, vend             vbody / head(j ...)
+//     vbody   the body on lanes              goto vhead(j + VF ...)
+//
+// The tests: each array written is apart from every other access over [a,
+// vend), as `vectorize.mete`'s; and an index of 32 bits (`z[i - n]` with `int`s)
+// does not wrap there: its last value is its first plus the turns between.
+//
+// An integer sum (`s += x`) adds each vector's lanes at once (`uaddlv`,
+// `addv`); integers may be added in any order.
+//
+// Input and output: as `vectorize.mete`, after it.
+
+const std := @import("std")
+const mem := std.mem
+const lanes := @import("../ir/lanes.mete")
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const induction := @import("induction.mete")
+const vectorize := @import("vectorize.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+// The most operations a body may have.
+const MAX_BODY: i64 = 120
+
+/// Each loop of `f` of the shape above run on lanes; whether any was.
+pub fn vectorize_items(f: mut low.LFunction, loops: []induction.Loop) -> bool {
+	let mut changed := false
+	for l in loops {
+		// (A loop a pass already took apart.)
+		if f.blocks[l.header as i64].no_unroll {
+			continue
+		}
+		let mut x := Items{v: vectorize.Vec.new(mem.take(f), l)}
+		if x.shape() and x.flatten() and x.kinds() and x.spans() and x.widths() {
+			x.rewrite()
+			x.v.f.blocks[l.header as i64].no_unroll = true
+			changed = true
+		}
+		f = mem.take(x.v.f)
+	}
+	changed
+}
+
+// What an instruction of the flat body is.
+enum What {
+	// The same in every turn.
+	Same
+	// Affine in `j`: an address, an index.
+	Affine
+	// A number in each lane.
+	Number
+	// A `bool` in each lane, all its bits set or none.
+	Mask
+	// `s' = s + x`, by its place in `sums`.
+	Sum
+	// A part of another one (an `abs`'s or an average's), made by it.
+	Part
+}
+
+// The least and the most a value may be: an `i32` as signed, a narrower one
+// as its bits, 0 up.
+struct Span {
+	lo: i128
+	hi: i128
+
+	// Whether every value is one of `bytes` bytes, signed or not.
+	fn signed(self, bytes: u32) -> bool {
+		let half := (1 as i128) << (bytes * 8 - 1)
+		self.lo >= -half and self.hi < half
+	}
+
+	fn unsigned(self, bytes: u32) -> bool {
+		self.lo >= 0 and self.hi < (1 as i128) << (bytes * 8)
+	}
+
+	fn fits(self, bytes: u32) -> bool {
+		self.signed(bytes) or self.unsigned(bytes)
+	}
+}
+
+// An operation of lanes made of more than one instruction: `abs x`, the mean
+// of `x` and `y` rounded down or up (`(x + y) >> 1`, `(x + y + 1) >> 1`).
+struct Whole {
+	word: str
+	x: u32
+	y: u32
+	bytes: u32
+}
+
+struct Sum {
+	k: i64
+	op: u32
+	x: u32
+}
+
+struct Items {
+	v: vectorize.Vec
+	latch: u32 = 0
+	// The body as one block: its instructions with the parameters of its
+	// blocks replaced.
+	code: [..]u32 = []
+	what: map[u32]What = {}
+	sums: [..]Sum = []
+	wholes: map[u32]Whole = {}
+	// Indexes extended from 32 bits.
+	guards: [..]u32 = []
+	span: map[u32]Span = {}
+	// The low bits of a value read, and the bytes of its lanes.
+	need: map[u32]u32 = {}
+	bytes: map[u32]u32 = {}
+	// Turns at once, and the fewest bytes of a lane then: a register holds
+	// no more than `vf` of them.
+	vf: u32 = 0
+	least: u32 = 1
+	vbody: u32 = 0
+	// The lanes made: a value's registers by the bytes of a lane.
+	made: map[str][..]u32 = {}
+
+	// --- The shape -------------------------------------------------------
+
+	fn shape(mut self) -> bool {
+		let h := self.v.l.header
+		self.v.head = h
+		let hb := self.v.f.blocks[h as i64]
+		if hb.n != 1 or hb.pad != low.NO_PAD {
+			return false
+		}
+		let c, then_e, exit_e := match hb.term {
+			If(c, t, e) => (c, t, e)
+			_ => return false
+		}
+		let ci := self.v.f.insts[c as i64]
+		if c != self.v.f.block_code(h)[0] or ci.op != Op.LtS {
+			return false
+		}
+		let body := self.v.f.edges[then_e as i64].target
+		if body == h or not self.inside(body) or self.v.f.edges[then_e as i64].args_n != 0 or self.inside(self.v.f.edges[exit_e as i64].target) {
+			return false
+		}
+		self.v.body = body
+		let pre := match self.v.f.blocks[self.v.l.preheader as i64].term {
+			Goto(e) => e
+			_ => return false
+		}
+		if self.v.f.edges[pre as i64].target != h {
+			return false
+		}
+		self.v.pre_edge = pre
+		// One way back.
+		let mut back := NONE
+		for b in 0..len(self.v.l.body) {
+			if not self.v.l.body[b] {
+				continue
+			}
+			for e in self.v.f.term_edges(self.v.f.blocks[b].term) {
+				if self.v.f.edges[e as i64].target == h {
+					if back != NONE {
+						return false
+					}
+					back = e
+					self.latch = b as u32
+				}
+			}
+		}
+		if back == NONE {
+			return false
+		}
+		self.v.back_edge = back
+		let mut found := false
+		for k, p in self.v.f.block_params(h).clone() {
+			if ci.a == p and self.v.f.insts[p as i64].ty == LType.I64 {
+				let ni := self.v.f.insts[self.v.f.edge_args(back)[k] as i64]
+				if ni.op == Op.Add and ni.a == p and self.v.is_const(ni.b, 1) {
+					self.v.j_k = k
+					found = true
+				}
+			}
+		}
+		self.v.bound = ci.b
+		found and self.v.outside(ci.b)
+	}
+
+	fn inside(self, b: u32) -> bool {
+		(b as i64) < len(self.v.l.body) and self.v.l.body[b as i64]
+	}
+
+	// --- One block ---------------------------------------------------------
+
+	// The body's blocks one after another into `code`: a parameter of a
+	// block entered once is what its way in gives, of one entered by more
+	// the choice by the ways' conditions.
+	fn flatten(mut self) -> bool {
+		let mut order: [..]u32
+		let mut back: [..]u32
+		if not self.visit(self.v.body, [], back) {
+			return false
+		}
+		for k in 0..len(back) {
+			order.append(back[len(back) - 1 - k])
+		}
+		let mut now: map[u32]u32 = {}
+		// Each block's ways in: the edge, and when it is taken (a `bool`,
+		// `NONE` always).
+		let mut ways: map[u32][..](u32, u32) = {}
+		for b in order {
+			if self.v.f.blocks[b as i64].pad != low.NO_PAD {
+				return false
+			}
+			let ins := ways.get(b) else []
+			let mut always := b == self.v.body
+			if b == self.latch {
+				// (Every way through the body ends here.)
+				always = true
+			}
+			if len(ins) == 1 and ins[0].1 == NONE {
+				always = true
+			}
+			for k, p in self.v.f.block_params(b).clone() {
+				let last := len(ins) - 1
+				let mut x := self.given(ins[last].0, k, now)
+				for q in 0..last {
+					// (The later ways first, so the first way's condition is
+					// asked last.)
+					let w := ins[last - 1 - q]
+					let y := self.given(w.0, k, now)
+					if y == x {
+						continue
+					}
+					if w.1 == NONE {
+						return false
+					}
+					x = self.choose(w.1, y, x)
+				}
+				now[p] = x
+			}
+			let mut cond := NONE
+			if not always {
+				for w in ins {
+					if w.1 == NONE {
+						return false
+					}
+					cond = if cond == NONE { w.1 } else { self.add(low.Inst{op: Op.Or, ty: LType.Bool, a: cond, b: w.1}) }
+				}
+			}
+			for v in self.v.f.block_code(b).clone() {
+				let i := self.v.f.insts[v as i64]
+				if not always and not (low.is_free(i.op) or vectorize.pure_op(i.op) or i.op == Op.Select or low.is_compare(i.op)) {
+					return false
+				}
+				self.put(v, now)
+				if len(self.code) > MAX_BODY {
+					return false
+				}
+			}
+			match self.v.f.blocks[b as i64].term {
+				Goto(e) => self.enter(e, cond, ways)
+				If(c, t, e) => {
+					let cc := now.get(c) else c
+					let no := self.add(low.Inst{op: Op.Not, ty: LType.Bool, a: cc})
+					let on_t := self.both(cond, cc)
+					self.enter(t, on_t, ways)
+					let on_e := self.both(cond, no)
+					self.enter(e, on_e, ways)
+				}
+				_ => return false
+			}
+		}
+		// What the way back gives.
+		let h := self.v.head
+		let given := self.v.f.edge_args(self.v.back_edge).clone()
+		for k, p in self.v.f.block_params(h).clone() {
+			let x := now.get(given[k]) else given[k]
+			if k == self.v.j_k or x == p {
+				continue
+			}
+			let xi := self.v.f.insts[x as i64]
+			if xi.op != Op.Add or (xi.a != p and xi.b != p) or not (x in self.code) {
+				return false
+			}
+			self.sums.append(Sum{k: k, op: x, x: if xi.a == p { xi.b } else { xi.a }})
+		}
+		true
+	}
+
+	// The blocks reached from `b` before the header, each after those it
+	// goes to; false when they have a loop.
+	fn visit(self, b: u32, path: []u32, order: mut [..]u32) -> bool {
+		if b in path {
+			return false
+		}
+		if b in order {
+			return true
+		}
+		let mut on: [..]u32
+		on.append_all(path)
+		on.append(b)
+		for e in self.v.f.term_edges(self.v.f.blocks[b as i64].term) {
+			let t := self.v.f.edges[e as i64].target
+			if t == self.v.head {
+				continue
+			}
+			if not self.inside(t) or not self.visit(t, on[..], order) {
+				return false
+			}
+		}
+		order.append(b)
+		true
+	}
+
+	fn enter(self, e: u32, cond: u32, ways: mut map[u32][..](u32, u32)) {
+		let t := self.v.f.edges[e as i64].target
+		let mut ins := ways.get(t) else []
+		ins.append((e, cond))
+		ways[t] = ins
+	}
+
+	fn both(mut self, a: u32, b: u32) -> u32 {
+		if a == NONE { b } else { self.add(low.Inst{op: Op.And, ty: LType.Bool, a: a, b: b}) }
+	}
+
+	fn given(self, e: u32, k: i64, now: map[u32]u32) -> u32 {
+		let x := self.v.f.edge_args(e)[k]
+		now.get(x) else x
+	}
+
+	fn choose(mut self, c: u32, a: u32, b: u32) -> u32 {
+		let refs := len(self.v.f.refs) as u32
+		self.v.f.refs.append_all([c, a, b])
+		self.add(low.Inst{op: Op.Select, ty: self.v.f.insts[a as i64].ty, a: refs})
+	}
+
+	// Instruction `v` into `code`, a new one when an operand is another
+	// value now.
+	fn put(mut self, v: u32, now: mut map[u32]u32) {
+		let mut i := self.v.f.insts[v as i64]
+		let mut same := true
+		if i.op == Op.Select {
+			let mut xs: [..]u32
+			for k in 0..3 {
+				let a := low.operand_at(self.v.f, v, k)
+				let x := now.get(a) else a
+				if x != a {
+					same = false
+				}
+				xs.append(x)
+			}
+			if not same {
+				i.a = len(self.v.f.refs) as u32
+				self.v.f.refs.append_all(xs[..])
+			}
+		} else {
+			for k in 0..low.operand_n(self.v.f, v) {
+				let a := low.operand_at(self.v.f, v, k)
+				let x := now.get(a) else a
+				if x != a {
+					same = false
+					if k == 0 { i.a = x } else { i.b = x }
+				}
+			}
+		}
+		if same {
+			self.code.append(v)
+		} else {
+			now[v] = self.add(i)
+		}
+	}
+
+	fn add(mut self, i: low.Inst) -> u32 {
+		let x := self.v.new_value(i)
+		self.v.inner[x] = true
+		self.code.append(x)
+		x
+	}
+
+	// --- What each value is ------------------------------------------------
+
+	fn kinds(mut self) -> bool {
+		let h := self.v.head
+		let j := self.v.f.block_params(h)[self.v.j_k]
+		self.v.kind[j] = vectorize.Kind.Affine
+		self.v.stride[j] = 1
+		self.what[j] = What.Affine
+		for v in self.code.clone() {
+			let i := self.v.f.insts[v as i64]
+			let mut sum := false
+			for s in self.sums {
+				if s.op == v {
+					sum = true
+				}
+			}
+			if sum {
+				self.what[v] = What.Sum
+				continue
+			}
+			let w := self.kind(v, i) else return false
+			self.what[v] = w
+			if w == What.Same {
+				self.v.kind[v] = vectorize.Kind.Same
+			} else if w == What.Affine {
+				self.v.kind[v] = vectorize.Kind.Affine
+			} else {
+				self.v.kind[v] = vectorize.Kind.Lanes
+			}
+		}
+		// A sum is read by nothing but its own add, its result by nothing
+		// but the way back.
+		for s in self.sums {
+			let p := self.v.f.block_params(h)[s.k]
+			let ty := self.v.f.insts[p as i64].ty
+			if self.what_of(s.x) != What.Number or (ty != LType.I32 and ty != LType.I64) {
+				return false
+			}
+			for v in self.code {
+				for k in 0..low.operand_n(self.v.f, v) {
+					let a := low.operand_at(self.v.f, v, k)
+					if a == s.op or (a == p and v != s.op) {
+						return false
+					}
+				}
+			}
+		}
+		// The lanes: as many as the narrowest item has in a register.
+		let mut narrowest: u32 = 8
+		let mut any := false
+		for v in self.code {
+			if self.what_of(v) != What.Number {
+				continue
+			}
+			let i := self.v.f.insts[v as i64]
+			let ty := if i.op == Op.Store { self.v.f.insts[i.b as i64].ty } else { i.ty }
+			if i.op == Op.Load or i.op == Op.Store {
+				narrowest = min(narrowest, low.bits_of(ty) / 8)
+				any = true
+			}
+		}
+		if not any or narrowest > 4 {
+			return false
+		}
+		self.vf = 16 / narrowest
+		self.least = narrowest
+		true
+	}
+
+	fn what_of(self, v: u32) -> What {
+		self.what.get(v) else What.Same
+	}
+
+	// What `v` is (none: nothing for lanes).
+	fn kind(mut self, v: u32, i: low.Inst) -> ?What {
+		if low.is_free(i.op) {
+			return What.Same
+		}
+		match i.op {
+			Load, Store => {
+				let ty := if i.op == Op.Store { self.v.f.insts[i.b as i64].ty } else { i.ty }
+				if i.c != 0 or not (ty in [LType.I8, LType.I16, LType.I32]) or self.v.stride_of(i.a) != low.bits_of(ty) as i128 / 8 {
+					return none
+				}
+				if i.op == Op.Store and self.what_of(i.b) != What.Number {
+					return none
+				}
+				return What.Number
+			}
+			// An index of 32 bits: affine if nothing wraps, which is tested.
+			Trunc => if i.ty == LType.I32 {
+				if let s := self.v.stride_of(i.a) {
+					if s != 0 {
+						self.v.stride[v] = s
+						return What.Affine
+					}
+				}
+			}
+			ExtS, ExtU => if i.ty == LType.I64 and self.v.f.insts[i.a as i64].ty == LType.I32 {
+				if let s := self.v.stride_of(i.a) {
+					if s != 0 {
+						self.v.stride[v] = s
+						self.guards.append(v)
+						return What.Affine
+					}
+				}
+			}
+			_ => {}
+		}
+		if let s := self.v.stride_of(v) {
+			if s != 0 {
+				self.v.stride[v] = s
+				return What.Affine
+			}
+		}
+		if not (vectorize.pure_op(i.op) or low.is_compare(i.op) or i.op == Op.Select) {
+			return none
+		}
+		let mut number := false
+		let mut mask := false
+		let mut same := true
+		for k in 0..low.operand_n(self.v.f, v) {
+			let a := low.operand_at(self.v.f, v, k)
+			match self.what_of(a) {
+				Number => number = true
+				Mask => mask = true
+				Same => {}
+				_ => return none
+			}
+		}
+		if number or mask {
+			same = false
+		}
+		if same {
+			return if vectorize.pure_op(i.op) { What.Same } else { none }
+		}
+		let from := self.v.f.insts[(if i.op == Op.Select { low.operand_at(self.v.f, v, 1) } else { i.a }) as i64].ty
+		if low.is_compare(i.op) {
+			return if from in [LType.I8, LType.I16, LType.I32] { What.Mask } else { none }
+		}
+		if i.ty == LType.Bool {
+			// (Of masks only: one the same in every turn is no mask.)
+			for k in 0..low.operand_n(self.v.f, v) {
+				if self.what_of(low.operand_at(self.v.f, v, k)) != What.Mask {
+					return none
+				}
+			}
+			return if i.op in [Op.And, Op.Or, Op.Xor, Op.Not] { What.Mask } else { none }
+		}
+		if i.op == Op.Select {
+			let c := low.operand_at(self.v.f, v, 0)
+			return if self.what_of(c) == What.Mask and i.ty in [LType.I8, LType.I16, LType.I32] { What.Number } else { none }
+		}
+		// (A sum of 64 bits extends what it adds.)
+		if i.ty == LType.I64 and (i.op == Op.ExtS or i.op == Op.ExtU) {
+			let mut only := number and from != LType.Bool
+			for r in self.readers(v) {
+				let mut sum := false
+				for s in self.sums {
+					if s.op == r {
+						sum = true
+					}
+				}
+				if not sum {
+					only = false
+				}
+			}
+			return if only { What.Number } else { none }
+		}
+		if not (i.ty in [LType.I8, LType.I16, LType.I32]) {
+			return none
+		}
+		match i.op {
+			Add, Sub, Mul, And, Or, Xor, Neg, Not, Trunc => if number and not mask { What.Number } else { none }
+			ExtS, ExtU => if mask and i.op == Op.ExtS { none } else { What.Number }
+			Shl, ShrS, ShrU => if self.shift(v) != none { What.Number } else { none }
+			_ => none
+		}
+	}
+
+	fn readers(self, v: u32) -> [..]u32 {
+		let mut out: [..]u32
+		for r in self.code {
+			for k in 0..low.operand_n(self.v.f, r) {
+				if low.operand_at(self.v.f, r, k) == v and not (r in out) {
+					out.append(r)
+				}
+			}
+		}
+		out
+	}
+
+	// The constant a shift is by, within its type.
+	fn shift(self, v: u32) -> ?u32 {
+		let i := self.v.f.insts[v as i64]
+		let b := self.v.f.insts[i.b as i64]
+		if b.op != Op.Const {
+			return none
+		}
+		let k := self.v.f.consts[b.a as i64]
+		if k < low.bits_of(i.ty) as u128 { k as u32 } else { none }
+	}
+
+	// --- What each value may be --------------------------------------------
+
+	fn spans(mut self) -> bool {
+		for v in self.code.clone() {
+			if self.what_of(v) == What.Number and self.v.f.insts[v as i64].op != Op.Store {
+				self.span[v] = self.span_of(v)
+				self.find_whole(v)
+			}
+		}
+		true
+	}
+
+	// The span of an operand: a body's number, a constant, or anything of
+	// its type.
+	fn within(self, v: u32) -> Span {
+		if let s := self.span.get(v) {
+			return s
+		}
+		let i := self.v.f.insts[v as i64]
+		let w := low.bits_of(i.ty)
+		if i.op == Op.Const {
+			let c := self.v.f.consts[i.a as i64]
+			let x := if w == 32 { egraph.signed(c & 0xFFFF_FFFF, 32) } else { (c & (((1 as u128) << w) - 1)) as i128 }
+			return Span{lo: x, hi: x}
+		}
+		all_of(i.ty)
+	}
+
+	fn span_of(self, v: u32) -> Span {
+		let i := self.v.f.insts[v as i64]
+		let all := all_of(i.ty)
+		if i.op == Op.Select {
+			let a := self.within(low.operand_at(self.v.f, v, 1))
+			let b := self.within(low.operand_at(self.v.f, v, 2))
+			return Span{lo: min_of(a.lo, b.lo), hi: max_of(a.hi, b.hi)}
+		}
+		if i.op == Op.Load {
+			return all
+		}
+		if self.what_of(i.a) == What.Mask {
+			return Span{lo: 0, hi: 1}
+		}
+		let a := self.within(i.a)
+		let narrow := low.bits_of(self.v.f.insts[i.a as i64].ty)
+		let r := match i.op {
+			ExtU => if narrow == 32 and a.lo < 0 { return all } else { a }
+			ExtS => {
+				let half := if narrow == 32 { return a } else { (1 as i128) << (narrow - 1) }
+				if a.hi < half { a } else { Span{lo: -half, hi: half - 1} }
+			}
+			Trunc => if a.lo >= 0 { a } else { return all }
+			_ => {
+				// (Of a narrower type only a shift right keeps to a span worth
+				// knowing: the rest wraps.)
+				if i.ty != LType.I32 and i.op != Op.ShrU and i.op != Op.And {
+					return all
+				}
+				let b := if low.takes_b(i.op) { self.within(i.b) } else { a }
+				match i.op {
+					Add => Span{lo: a.lo + b.lo, hi: a.hi + b.hi}
+					Sub => Span{lo: a.lo - b.hi, hi: a.hi - b.lo}
+					Neg => Span{lo: -a.hi, hi: -a.lo}
+					Not => Span{lo: -1 - a.hi, hi: -1 - a.lo}
+					Mul => {
+						let mut lo := a.lo * b.lo
+						let mut hi := lo
+						for x in [a.lo * b.hi, a.hi * b.lo, a.hi * b.hi] {
+							lo = min_of(lo, x)
+							hi = max_of(hi, x)
+						}
+						Span{lo: lo, hi: hi}
+					}
+					And => if a.lo >= 0 and b.lo >= 0 {
+						Span{lo: 0, hi: min_of(a.hi, b.hi)}
+					} else if a.lo >= 0 {
+						Span{lo: 0, hi: a.hi}
+					} else if b.lo >= 0 {
+						Span{lo: 0, hi: b.hi}
+					} else {
+						return all
+					}
+					Or, Xor => {
+						// Of numbers of so many bits, one of so many.
+						for w in [1 as u32, 2] {
+							if a.unsigned(w) and b.unsigned(w) {
+								return Span{lo: 0, hi: ((1 as i128) << (w * 8)) - 1}
+							}
+							if a.signed(w) and b.signed(w) {
+								return Span{lo: -((1 as i128) << (w * 8 - 1)), hi: ((1 as i128) << (w * 8 - 1)) - 1}
+							}
+						}
+						return all
+					}
+					Shl => {
+						let k := self.shift(v) else return all
+						Span{lo: a.lo << k as i128, hi: a.hi << k as i128}
+					}
+					ShrS => {
+						let k := self.shift(v) else return all
+						Span{lo: a.lo >> k as i128, hi: a.hi >> k as i128}
+					}
+					ShrU => {
+						let k := self.shift(v) else return all
+						if a.lo < 0 { Span{lo: 0, hi: ((1 as i128) << 32 >> k as i128) - 1} } else { Span{lo: a.lo >> k as i128, hi: a.hi >> k as i128} }
+					}
+					_ => return all
+				}
+			}
+		}
+		// What leaves the type has wrapped.
+		if r.lo < all.lo or r.hi > all.hi { all } else { r }
+	}
+
+	// Whether `v` is one operation of lanes with those it reads (`Whole`).
+	fn find_whole(mut self, v: u32) {
+		let i := self.v.f.insts[v as i64]
+		if i.ty != LType.I32 {
+			return
+		}
+		if i.op == Op.Select {
+			// `x < 0 ? -x : x`, or its ways the other way round.
+			let c := self.v.f.insts[low.operand_at(self.v.f, v, 0) as i64]
+			let a := low.operand_at(self.v.f, v, 1)
+			let b := low.operand_at(self.v.f, v, 2)
+			let x, minus := if c.op == Op.LtS or c.op == Op.LeS { (b, a) } else if c.op == Op.GeS or c.op == Op.GtS { (a, b) } else { return }
+			let mi := self.v.f.insts[minus as i64]
+			let negated := (mi.op == Op.Neg and mi.a == x) or (mi.op == Op.Sub and mi.b == x and self.zero(mi.a))
+			if c.a != x or not self.zero(c.b) or not negated or self.what_of(x) != What.Number {
+				return
+			}
+			let s := self.within(x)
+			if s.lo <= -0x8000_0000 {
+				return
+			}
+			let top := max_of(-s.lo, s.hi)
+			self.span[v] = Span{lo: 0, hi: top}
+			for w in [1 as u32, 2, 4] {
+				if s.signed(w) {
+					self.wholes[v] = Whole{word: "abs", x: x, y: x, bytes: w}
+					return
+				}
+			}
+			return
+		}
+		if (i.op != Op.ShrS and i.op != Op.ShrU) or self.shift(v) != 1 {
+			return
+		}
+		// `x + y`, or `x + y + 1`.
+		let mut ai := self.v.f.insts[i.a as i64]
+		if ai.op != Op.Add {
+			return
+		}
+		let mut word := "uhadd"
+		let one := self.within(ai.b)
+		if one.lo == 1 and one.hi == 1 and self.v.f.insts[ai.a as i64].op == Op.Add {
+			word = "urhadd"
+			ai = self.v.f.insts[ai.a as i64]
+		}
+		for w in [1 as u32, 2] {
+			if self.within(ai.a).unsigned(w) and self.within(ai.b).unsigned(w) {
+				self.wholes[v] = Whole{word: word, x: ai.a, y: ai.b, bytes: w}
+				return
+			}
+		}
+	}
+
+	fn zero(self, v: u32) -> bool {
+		let i := self.v.f.insts[v as i64]
+		i.op == Op.Const and self.v.f.consts[i.a as i64] == 0
+	}
+
+	// --- How wide its lanes are --------------------------------------------
+
+	// From the last instruction to the first: what reads a value comes
+	// after it.
+	fn widths(mut self) -> bool {
+		let mut k := len(self.code)
+		while k > 0 {
+			k -= 1
+			let v := self.code[k]
+			let i := self.v.f.insts[v as i64]
+			let w := self.what_of(v)
+			if w == What.Sum {
+				for s in self.sums.clone() {
+					if s.op == v {
+						self.wants(s.x, 32)
+					}
+				}
+				continue
+			}
+			if w != What.Number and w != What.Mask {
+				continue
+			}
+			if i.op == Op.Store {
+				self.wants(i.b, low.bits_of(self.v.f.insts[i.b as i64].ty))
+				continue
+			}
+			let n := self.need.get(v) else 0
+			if n == 0 {
+				// Nothing on lanes reads it.
+				self.what[v] = What.Part
+				continue
+			}
+			let type_bytes := low.bits_of(i.ty) / 8
+			if w == What.Number and type_bytes < self.least {
+				return false
+			}
+			if let x := self.wholes.get(v) {
+				let bytes := max(x.bytes, self.least)
+				self.bytes[v] = bytes
+				self.wants(x.x, 32)
+				self.wants(x.y, 32)
+				continue
+			}
+			if i.op == Op.Load {
+				self.bytes[v] = type_bytes
+				continue
+			}
+			if low.is_compare(i.op) {
+				let bytes := self.compared(i).0
+				self.bytes[v] = bytes
+				self.wants(i.a, 32)
+				self.wants(i.b, 32)
+				continue
+			}
+			if w == What.Mask {
+				// As wide as its first.
+				self.wants(i.a, 32)
+				if low.takes_b(i.op) {
+					self.wants(i.b, 32)
+				}
+				continue
+			}
+			let from := self.v.f.insts[i.a as i64].ty
+			match i.op {
+				ExtS, ExtU => {
+					if from == LType.I32 and i.op == Op.ExtU and self.within(i.a).lo < 0 {
+						return false
+					}
+					self.bytes[v] = if from == LType.Bool { self.least } else if from == LType.I32 { self.fit(i.a) } else { low.bits_of(from) / 8 }
+					self.wants(i.a, 32)
+				}
+				ShrS, ShrU => {
+					self.bytes[v] = self.shifted(i).0
+					self.wants(i.a, 32)
+				}
+				_ => {
+					let mut bytes := self.least
+					while bytes < type_bytes and n > bytes * 8 and not self.within(v).fits(bytes) {
+						bytes *= 2
+					}
+					self.bytes[v] = bytes
+					if i.op == Op.Select {
+						self.wants(low.operand_at(self.v.f, v, 0), 32)
+						self.wants(low.operand_at(self.v.f, v, 1), bytes * 8)
+						self.wants(low.operand_at(self.v.f, v, 2), bytes * 8)
+					} else {
+						self.wants(i.a, bytes * 8)
+						if low.takes_b(i.op) and i.op != Op.Shl {
+							self.wants(i.b, bytes * 8)
+						}
+					}
+				}
+			}
+		}
+		// A mask of masks is made after them.
+		for v in self.code.clone() {
+			let i := self.v.f.insts[v as i64]
+			if self.what_of(v) == What.Mask and not low.is_compare(i.op) {
+				self.bytes[v] = self.bytes.get(i.a) else return false
+			}
+		}
+		// A sum's register of lanes of 32 bits may not hold their sum of 64.
+		for s in self.sums {
+			if self.v.f.insts[s.op as i64].ty == LType.I64 and (self.bytes.get(s.x) else 4) > 2 {
+				return false
+			}
+		}
+		true
+	}
+
+	fn wants(mut self, v: u32, bits: u32) {
+		let w := self.what_of(v)
+		if w == What.Number or w == What.Mask {
+			let whole := min(bits, max(low.bits_of(self.v.f.insts[v as i64].ty), 8))
+			self.need[v] = max(self.need.get(v) else 0, whole)
+		}
+	}
+
+	// The narrowest lanes that hold all of `v`.
+	fn fit(self, v: u32) -> u32 {
+		let s := self.within(v)
+		let top := low.bits_of(self.v.f.insts[v as i64].ty) / 8
+		let mut bytes := self.least
+		while bytes < top and not s.fits(bytes) {
+			bytes *= 2
+		}
+		bytes
+	}
+
+	// The lanes compare `i` is made on, and whether by sign.
+	fn compared(self, i: low.Inst) -> (u32, bool) {
+		let ty := self.v.f.insts[i.a as i64].ty
+		let by_sign := i.op in [Op.LtS, Op.LeS, Op.GtS, Op.GeS]
+		if ty != LType.I32 {
+			return (low.bits_of(ty) / 8, by_sign)
+		}
+		let a := self.within(i.a)
+		let b := self.within(i.b)
+		let mut bytes := self.least
+		while bytes < 4 {
+			if a.unsigned(bytes) and b.unsigned(bytes) {
+				return (bytes, false)
+			}
+			if a.signed(bytes) and b.signed(bytes) and (by_sign or i.op == Op.Eq or i.op == Op.Ne) {
+				return (bytes, true)
+			}
+			bytes *= 2
+		}
+		(4, by_sign)
+	}
+
+	// The lanes shift right `i` is made on, and whether the sign comes in.
+	fn shifted(self, i: low.Inst) -> (u32, bool) {
+		if i.ty != LType.I32 {
+			return (low.bits_of(i.ty) / 8, i.op == Op.ShrS)
+		}
+		let a := self.within(i.a)
+		if i.op == Op.ShrU and a.lo < 0 {
+			return (4, false)
+		}
+		let bytes := self.fit(i.a)
+		(bytes, not a.unsigned(bytes))
+	}
+
+	// --- The vector loop -----------------------------------------------------
+
+	fn rewrite(mut self) {
+		for b in 0..len(self.v.f.blocks) {
+			self.v.codes.append(self.v.f.block_code(b as u32).clone())
+		}
+		let h := self.v.head
+		let name := self.v.f.blocks[h as i64].name.clone()
+		let params := self.v.f.block_params(h).clone()
+		let inits := self.v.f.edge_args(self.v.pre_edge).clone()
+		let n := self.v.bound
+		let a := inits[self.v.j_k]
+		let j := params[self.v.j_k]
+		let vf := self.vf as i128
+		let vpre := self.v.new_block("{name}.vpre", 0)
+		let vpre1 := self.v.new_block("{name}.vpre1", 0)
+		let vpre2 := self.v.new_block("{name}.vpre2", 0)
+		self.v.vpre2 = vpre2
+		let vhead := self.v.new_block("{name}.vhead", len(params) as u32)
+		self.v.f.blocks[vhead as i64].no_unroll = true
+		let vbody := self.v.new_block("{name}.vbody", 0)
+		self.vbody = vbody
+		self.v.f.edges[self.v.pre_edge as i64] = low.Edge{target: vpre}
+		// vpre: the loop runs at all.
+		let c0 := self.v.make(vpre, Op.LtS, LType.Bool, a, n)
+		self.branch(vpre, c0, vpre1, inits[..])
+		// vpre1: a register of turns.
+		let total := self.v.make(vpre1, Op.Sub, LType.I64, n, a)
+		let c1 := self.v.make(vpre1, Op.GeU, LType.Bool, total, self.v.konst(vf))
+		self.branch(vpre1, c1, vpre2, inits[..])
+		// vpre2: where the vector loop stops, the last turn it runs, and
+		// the tests.
+		let mask := self.v.make(vpre2, Op.And, LType.I64, total, self.v.konst(-vf))
+		let vend := self.v.make(vpre2, Op.Add, LType.I64, a, mask)
+		let last := self.v.make(vpre2, Op.Sub, LType.I64, vend, self.v.konst(1))
+		let mut first_at: map[u32]u32 = {}
+		first_at[j] = a
+		let mut last_at: map[u32]u32 = {}
+		last_at[j] = last
+		let ok := self.tests(a, last, first_at, last_at)
+		let into := self.v.edge(vhead, inits[..])
+		let not_ok := self.v.edge(h, inits[..])
+		self.v.f.blocks[vpre2 as i64].term = if ok == NONE { low.LTerm.Goto(into) } else { low.LTerm.If(ok, into, not_ok) }
+		// vhead.
+		let vparams := self.v.f.block_params(vhead).clone()
+		let c2 := self.v.make(vhead, Op.LtS, LType.Bool, vparams[self.v.j_k], vend)
+		self.branch(vhead, c2, vbody, vparams[..])
+		// vbody.
+		for k, p in params {
+			self.v.map[p] = vparams[k]
+		}
+		for v in self.code.clone() {
+			self.lower(v)
+		}
+		let mut next: [..]u32
+		for k, p in vparams.clone() {
+			next.append(if k == self.v.j_k { self.v.make(vbody, Op.Add, LType.I64, p, self.v.konst(vf)) } else { p })
+		}
+		for s in self.sums {
+			next[s.k] = self.v.map.get(s.op) else panic("khan bug: a sum not made on lanes")
+		}
+		let back := self.v.edge(vhead, next[..])
+		self.v.f.blocks[vbody as i64].term = low.LTerm.Goto(back)
+		let mut order: [..]u32
+		for b in 0..len(self.v.f.blocks) {
+			let first := len(order) as u32
+			order.append_all(self.v.codes[b][..])
+			self.v.f.blocks[b].first = first
+			self.v.f.blocks[b].n = len(order) as u32 - first
+		}
+		self.v.f.order = order
+	}
+
+	// Block `b` ends going to `on` when `c`, else to the loop as it was.
+	fn branch(mut self, b: u32, c: u32, on: u32, args: []u32) {
+		let yes := self.v.edge(on, [])
+		let no := self.v.edge(self.v.head, args)
+		self.v.f.blocks[b as i64].term = low.LTerm.If(c, yes, no)
+	}
+
+	// The tests in front of the loop (see the head comment) joined, `NONE`
+	// for none: `first_at` and `last_at` hold what is made of `j` in the first
+	// turn and in the last.
+	fn tests(mut self, a: u32, last: u32, first_at: mut map[u32]u32, last_at: mut map[u32]u32) -> u32 {
+		let b := self.v.vpre2
+		let mut ok := NONE
+		if len(self.guards) > 0 {
+			let turns := self.v.make(b, Op.Sub, LType.I64, last, a)
+			for g in self.guards.clone() {
+				// Read by an access, or by nothing.
+				if len(self.readers(g)) == 0 {
+					continue
+				}
+				let from := self.v.rebuild(b, g, first_at)
+				let to := self.v.rebuild(b, g, last_at)
+				let went := self.v.make(b, Op.Sub, LType.I64, to, from)
+				let s := self.v.stride.get(g) else 1
+				let should := if s == 1 { turns } else { self.v.make(b, Op.Mul, LType.I64, turns, self.v.konst(s)) }
+				ok = self.also(b, ok, self.v.make(b, Op.Eq, LType.Bool, went, should))
+			}
+		}
+		let mut all: [..]u32
+		for v in self.code {
+			let i := self.v.f.insts[v as i64]
+			if (i.op == Op.Load and self.what_of(v) == What.Number) or i.op == Op.Store {
+				all.append(v)
+			}
+		}
+		for s in all {
+			let si := self.v.f.insts[s as i64]
+			if si.op != Op.Store {
+				continue
+			}
+			for x in all {
+				let xi := self.v.f.insts[x as i64]
+				if s == x or si.a == xi.a or (xi.op == Op.Store and x < s) {
+					continue
+				}
+				let s_lo, s_hi := self.reach(b, s, first_at, last_at)
+				let x_lo, x_hi := self.reach(b, x, first_at, last_at)
+				let c1 := self.v.make(b, Op.LeU, LType.Bool, s_hi, x_lo)
+				let c2 := self.v.make(b, Op.LeU, LType.Bool, x_hi, s_lo)
+				ok = self.also(b, ok, self.v.make(b, Op.Or, LType.Bool, c1, c2))
+			}
+		}
+		ok
+	}
+
+	fn also(mut self, b: u32, ok: u32, c: u32) -> u32 {
+		if ok == NONE { c } else { self.v.make(b, Op.And, LType.Bool, ok, c) }
+	}
+
+	// The bytes access `v` reaches over the turns: its first address, and
+	// the one past its last.
+	fn reach(mut self, b: u32, v: u32, first_at: mut map[u32]u32, last_at: mut map[u32]u32) -> (u32, u32) {
+		let i := self.v.f.insts[v as i64]
+		let size := low.bits_of(if i.op == Op.Store { self.v.f.insts[i.b as i64].ty } else { i.ty }) as i128 / 8
+		let lo := self.v.rebuild(b, i.a, first_at)
+		let hi := self.v.rebuild(b, i.a, last_at)
+		let lo_bits := self.v.make(b, Op.Bits, LType.I64, lo, NONE)
+		let hi_bits := self.v.make(b, Op.Bits, LType.I64, hi, NONE)
+		(lo_bits, self.v.make(b, Op.Add, LType.I64, hi_bits, self.v.konst(size)))
+	}
+
+	// --- The body ------------------------------------------------------------
+
+	fn lower(mut self, v: u32) {
+		let i := self.v.f.insts[v as i64]
+		let b := self.vbody
+		match self.what_of(v) {
+			Part => {}
+			Same, Affine => {
+				if low.is_free(i.op) {
+					return
+				}
+				let mut c := i
+				c.a = self.v.scalar(i.a)
+				if low.takes_b(i.op) {
+					c.b = self.v.scalar(i.b)
+				}
+				self.v.map[v] = self.v.value(b, c)
+			}
+			Sum => {
+				for s in self.sums.clone() {
+					if s.op == v {
+						self.v.map[v] = self.sum(s, i.ty)
+					}
+				}
+			}
+			Mask, Number => {
+				let regs := self.on_lanes(v, i)
+				if i.op != Op.Store {
+					let bytes := self.bytes.get(v) else panic("khan bug: lanes of no width")
+					self.made["{v} {bytes}"] = regs
+				}
+			}
+		}
+	}
+
+	// The registers of `v`, in lanes of its own width.
+	fn on_lanes(mut self, v: u32, i: low.Inst) -> [..]u32 {
+		let b := self.vbody
+		if i.op == Op.Load or i.op == Op.Store {
+			let bytes := low.bits_of(if i.op == Op.Store { self.v.f.insts[i.b as i64].ty } else { i.ty }) / 8
+			let xs := if i.op == Op.Store { self.lanes_of(i.b, bytes) } else { [] }
+			let at := self.v.scalar(i.a)
+			let mut out: [..]u32
+			for k in 0..(self.vf * bytes / 16) {
+				let p := if k == 0 { at } else { self.v.make(b, Op.Offset, LType.Ptr, at, self.v.konst(16 * k as i128)) }
+				if i.op == Op.Store {
+					let _ := self.v.value(b, low.Inst{op: Op.Store, ty: LType.None, kind: i.kind, a: p, b: xs[k as i64]})
+				} else {
+					out.append(self.v.value(b, low.Inst{op: Op.Load, ty: LType.V2F64, kind: i.kind, a: p}))
+				}
+			}
+			return out
+		}
+		let bytes := self.bytes.get(v) else panic("khan bug: lanes of no width")
+		if let x := self.wholes.get(v) {
+			let xs := self.lanes_of(x.x, bytes)
+			let ys := if x.word == "abs" { xs.clone() } else { self.lanes_of(x.y, bytes) }
+			return self.each(x.word, bytes, xs, ys)
+		}
+		if low.is_compare(i.op) {
+			return self.compare(i)
+		}
+		match i.op {
+			Select => {
+				let m := self.lanes_of(low.operand_at(self.v.f, v, 0), bytes)
+				let xs := self.lanes_of(low.operand_at(self.v.f, v, 1), bytes)
+				let ys := self.lanes_of(low.operand_at(self.v.f, v, 2), bytes)
+				let mut out: [..]u32
+				for k in 0..len(m) {
+					let refs := len(self.v.f.refs) as u32
+					self.v.f.refs.append_all([m[k], xs[k], ys[k]])
+					out.append(self.v.value(b, low.Inst{op: Op.Simd3, ty: LType.V2F64, a: refs, b: lanes.code("bsl", 1, true)}))
+				}
+				out
+			}
+			ExtS, ExtU => {
+				let xs := self.lanes_of(i.a, bytes)
+				// (A mask is all ones; a `bool` made a number is 1.)
+				if self.what_of(i.a) == What.Mask { self.by("ushr", bytes, xs, bytes * 8 - 1) } else { xs }
+			}
+			Trunc => self.lanes_of(i.a, bytes)
+			Shl => {
+				let k := self.shift(v) else panic("khan bug: a shift by no constant")
+				let xs := self.lanes_of(i.a, bytes)
+				if k >= bytes * 8 { self.each("eor", 1, xs, xs) } else { self.by("shl", bytes, xs, k) }
+			}
+			ShrS, ShrU => {
+				let k := self.shift(v) else panic("khan bug: a shift by no constant")
+				let _, by_sign := self.shifted(i)
+				let xs := self.lanes_of(i.a, bytes)
+				self.by(if by_sign { "sshr" } else { "ushr" }, bytes, xs, min(k, bytes * 8))
+			}
+			Neg => {
+				let xs := self.lanes_of(i.a, bytes)
+				self.each("neg", bytes, xs, xs)
+			}
+			Not => {
+				let xs := self.lanes_of(i.a, bytes)
+				self.each("not", 1, xs, xs)
+			}
+			_ => {
+				let word, size := match i.op {
+					Add => ("add", bytes)
+					Sub => ("sub", bytes)
+					Mul => ("mul", bytes)
+					And => ("and", 1)
+					Or => ("orr", 1)
+					Xor => ("eor", 1)
+					_ => panic("khan bug: no lanes' operation {i.op as u32}")
+				}
+				let xs := self.lanes_of(i.a, bytes)
+				let ys := self.lanes_of(i.b, bytes)
+				self.each(word, size, xs, ys)
+			}
+		}
+	}
+
+	fn compare(mut self, i: low.Inst) -> [..]u32 {
+		let bytes, by_sign := self.compared(i)
+		let xs := self.lanes_of(i.a, bytes)
+		let ys := self.lanes_of(i.b, bytes)
+		let more := if by_sign { "cmgt" } else { "cmhi" }
+		let most := if by_sign { "cmge" } else { "cmhs" }
+		match i.op {
+			Eq => self.each("cmeq", bytes, xs, ys)
+			Ne => {
+				let same := self.each("cmeq", bytes, xs, ys)
+				self.each("not", 1, same, same)
+			}
+			GtS, GtU => self.each(more, bytes, xs, ys)
+			GeS, GeU => self.each(most, bytes, xs, ys)
+			LtS, LtU => self.each(more, bytes, ys, xs)
+			_ => self.each(most, bytes, ys, xs)
+		}
+	}
+
+	// `word` on each register of `xs` and the one of `ys` beside it.
+	fn each(mut self, word: str, bytes: u32, xs: [..]u32, ys: [..]u32) -> [..]u32 {
+		let mut out: [..]u32
+		for k in 0..len(xs) {
+			out.append(self.simd(self.vbody, lanes.code(word, bytes, true), xs[k], ys[k]))
+		}
+		out
+	}
+
+	fn by(mut self, word: str, bytes: u32, xs: [..]u32, k: u32) -> [..]u32 {
+		if k == 0 {
+			return xs.clone()
+		}
+		let mut out: [..]u32
+		for x in xs {
+			out.append(self.simd(self.vbody, lanes.code(word, bytes, true, i: k as i64), x, x))
+		}
+		out
+	}
+
+	fn simd(mut self, b: u32, c: u32, x: u32, y: u32) -> u32 {
+		self.v.value(b, low.Inst{op: Op.Simd, ty: LType.V2F64, a: x, b: y, c: c})
+	}
+
+	// `v`'s lanes of `bytes` bytes: its own made narrower or wider.
+	fn lanes_of(mut self, v: u32, bytes: u32) -> [..]u32 {
+		let key := "{v} {bytes}"
+		if let xs := self.made.get(key) {
+			return xs
+		}
+		let w := self.what_of(v)
+		let out := if w != What.Number and w != What.Mask {
+			// The same in every lane.
+			let at := if self.v.outside(v) { self.v.vpre2 } else { self.vbody }
+			let s := self.v.scalar(v)
+			let one := self.simd(at, lanes.code("dup.gp", bytes, true), s, s)
+			let mut xs: [..]u32
+			for _ in 0..(self.vf * bytes / 16) {
+				xs.append(one)
+			}
+			xs
+		} else {
+			let kept := self.bytes.get(v) else panic("khan bug: lanes of no width")
+			if kept > bytes {
+				// The low halves of twice as wide.
+				let xs := self.lanes_of(v, bytes * 2)
+				let mut half: [..]u32
+				for k in 0..(len(xs) / 2) {
+					half.append(self.simd(self.vbody, lanes.code("uzp1", bytes, true), xs[2 * k], xs[2 * k + 1]))
+				}
+				half
+			} else {
+				let xs := self.lanes_of(v, bytes / 2)
+				let word := if w == What.Mask or not self.within(v).unsigned(kept) { "sshll" } else { "ushll" }
+				let mut wide: [..]u32
+				for x in xs {
+					wide.append(self.simd(self.vbody, lanes.code(word, bytes / 2, false), x, x))
+					wide.append(self.simd(self.vbody, lanes.code(word, bytes / 2, true), x, x))
+				}
+				wide
+			}
+		}
+		self.made[key] = out.clone()
+		out
+	}
+
+	// Sum `s` with a turn's lanes added.
+	fn sum(mut self, s: Sum, ty: LType) -> u32 {
+		let b := self.vbody
+		let p := self.v.f.block_params(self.v.head)[s.k]
+		let mut acc := self.v.map.get(p) else panic("khan bug: a sum's parameter")
+		let bytes := self.bytes.get(s.x) else panic("khan bug: lanes of no width")
+		let by_sign := not self.within(s.x).unsigned(bytes)
+		let word := if bytes == 4 { "addv" } else if by_sign { "saddlv" } else { "uaddlv" }
+		for x in self.lanes_of(s.x, bytes) {
+			let one := self.v.value(b, low.Inst{op: Op.Simd, ty: LType.F32, a: x, b: x, c: lanes.code(word, bytes, true)})
+			let mut r := self.v.make(b, Op.Bits, LType.I32, one, NONE)
+			// (Bytes with a sign sum up in 16 bits, the rest of the register
+			// zero.)
+			if by_sign and bytes == 1 {
+				r = self.v.make(b, Op.ExtS, LType.I32, self.v.make(b, Op.Trunc, LType.I16, r, NONE), NONE)
+			}
+			if ty == LType.I64 {
+				r = self.v.make(b, if by_sign { Op.ExtS } else { Op.ExtU }, LType.I64, r, NONE)
+			}
+			acc = self.v.make(b, Op.Add, ty, acc, r)
+		}
+		acc
+	}
+}
+
+// Every value of type `t`, as `Span` reads it.
+fn all_of(t: LType) -> Span {
+	match t {
+		I8 => Span{lo: 0, hi: 0xFF}
+		I16 => Span{lo: 0, hi: 0xFFFF}
+		_ => Span{lo: -0x8000_0000, hi: 0x7FFF_FFFF}
+	}
+}
+
+fn min_of(a: i128, b: i128) -> i128 {
+	if a < b { a } else { b }
+}
+
+fn max_of(a: i128, b: i128) -> i128 {
+	if a > b { a } else { b }
+}
+
+fn min(a: u32, b: u32) -> u32 {
+	if a < b { a } else { b }
+}
+
+fn max(a: u32, b: u32) -> u32 {
+	if a > b { a } else { b }
+}

@@ -1,0 +1,1260 @@
+// The loop vectorizer.
+//
+// A loop of the shape the optimizer leaves for `for j in a..n` with no
+// check left in it:
+//
+//     head(j, s ...)   c = lt.s j, n        if c goto body else out
+//     body             straight code        goto head(add j, 1, s' ...)
+//
+// runs `VF` turns at once (2 lanes of 64 bits, 4 of 32) in NEON
+// registers when every access of the body is an item of an array at
+// `base + j * size` (`size` its lanes' bytes, `base` from outside the
+// loop), and every other value either does not change between turns or
+// is an operation lane by lane on such items. In front of the loop:
+//
+//     vpre      c0 = lt.s a, n          if c0 goto vpre2 else head(a, s ...)
+//     vpre2     vend = a + ((n - a) & -(VF * UF)); the arrays written
+//               and the others apart over [a, vend), else head(a, s ...)
+//     vhead(j, s ...)  lt.s j, vend      vbody / head(j, s ...)
+//     vbody     UF copies of the body on vectors, each 16 bytes past
+//               the one before       goto vhead(j + VF * UF, s ...)
+//
+// and the loop as it was takes the turns left. A float sum (`s' = s + x`) adds
+// the lanes of `x` one by one in order: the same operations in the same order
+// as the plain loop, bit for bit (no reordering of a float sum). A sum of bytes
+// (`s' = s + ext.u x`, `x` an `i8` or a `bool` loaded at `base + j`, a count of
+// the true items of an array) runs on 16 lanes: each vector's bytes summed at
+// once (`sum.lanes`, `uaddlv`) and added to `s`, an integer sum in any order.
+// Any other integer sum (`s' = s + x`, wrapping, `x` lanes of the sum's type)
+// is kept as vectors of sums, one for each copy of the body: parameters of
+// `vhead` that start at zero, each copy adding its `x` to its own; on the way
+// out of the vector loop (`vsum`) the vectors are added, their lanes too, and
+// that to `s`: the plain loop's sum, in another order. The loop is vectorized
+// only when that saves instructions (`gains`).
+//
+// Input: a function after the optimizer and `hoist_loads`, with its
+// loops (`induction.Loop`). Output: the function with the vector loops
+// in front; nothing changes for a loop of any other shape.
+
+const std := @import("std")
+const mem := std.mem
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const induction := @import("induction.mete")
+const profile := @import("profile.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+// What a division or a square root of floats weighs in `gains` against
+// one instruction: its lanes take about the time of one (Apple's cores:
+// `fdiv d` and `fdiv v.2d` alike, several cycles a result).
+const DIV_WEIGHT: i64 = 4
+
+/// Each loop of `f` of the shape above vectorized; whether any was. `sse`:
+/// for x86-64's SSE2 (fewer operations, half the registers), not NEON.
+pub fn vectorize(f: mut low.LFunction, loops: []induction.Loop, sse: bool) -> bool {
+	let mut changed := false
+	for l in loops {
+		// Not a loop the profile says is not worth a vector form.
+		if not profile.worth(f, l.header, l.preheader) {
+			continue
+		}
+		let mut v := Vec{f: mem.take(f), l: l.clone(), sse: sse}
+		if v.run() {
+			changed = true
+		}
+		f = mem.take(v.f)
+	}
+	changed
+}
+
+/// What a body value is in the vector loop.
+pub enum Kind {
+	// The same in every turn: copied as it is (`map`).
+	Same
+	// Affine in `j` (an index, an address): copied with lane 0's `j`, its
+	// bytes per turn (`stride`).
+	Affine
+	// A vector (`vmap`).
+	Lanes
+}
+
+// A sum the vector loop keeps in order: the header's parameter (by its
+// place), the operation that adds to it each turn.
+struct Sum {
+	k: i64
+	op: u32
+	// An integer sum kept as vectors of sums (see the head comment).
+	wide: bool = false
+}
+
+/// The work on one loop. `items.mete` builds its vector loop with the same
+/// parts.
+pub struct Vec {
+	pub f: low.LFunction
+	pub l: induction.Loop
+	sse: bool = false
+	// The loop's parts: header, body, the edge into the header from the
+	// preheader, the way back, the place of `j`, its bound.
+	pub head: u32 = 0
+	pub body: u32 = 0
+	pub pre_edge: u32 = 0
+	pub back_edge: u32 = 0
+	pub j_k: i64 = 0
+	pub bound: u32 = 0
+	vf: u32 = 0
+	lanes_ty: LType = LType.None
+	pub kind: map[u32]Kind = {}
+	pub stride: map[u32]i128 = {}
+	/// Body values in no block's code (`items.mete`'s choices).
+	pub inner: map[u32]bool = {}
+	sums: [..]Sum = []
+	// Sums of bytes: the sum's add, the bytes' load (see the head
+	// comment); the load and its widening are theirs alone.
+	byte_sums: map[u32]u32 = {}
+	byte_parts: map[u32]bool = {}
+	// The values of the vector body: each body value's copy (`Same`,
+	// `Affine`, a sum's) or vector (`Lanes`), and the splat of each
+	// value from outside.
+	pub map: map[u32]u32 = {}
+	vmap: map[u32]u32 = {}
+	splats: map[u32]u32 = {}
+	pub codes: [..][..]u32 = []
+	// The block in front of the vector loop: values from outside it
+	// are splatted there once.
+	pub vpre2: u32 = 0
+	// The vectors one turn of the vector loop takes (its body copied,
+	// interleaved: more independent work, fewer jumps), and the copy
+	// being made.
+	uf: u32 = 1
+	copy: u32 = 0
+	// The addresses made for the copies after the first.
+	copy_addrs: map[u32]bool = {}
+	// The vectors of sums of the integer sums, by `wide_key`: what a copy
+	// of the body adds to (a parameter of `vhead`) and what it made.
+	wide_in: map[i64]u32 = {}
+	wide_out: map[i64]u32 = {}
+
+	/// The work on loop `l` of `f`, nothing of it known yet.
+	pub fn new(f: own low.LFunction, l: induction.Loop) -> Vec {
+		Vec{f: f, l: l.clone()}
+	}
+
+	fn run(mut self) -> bool {
+		if not self.shape() or not self.classify() {
+			return false
+		}
+		self.rewrite()
+		// Neither loop is unrolled by turns after (`unroll.by_turns`):
+		// the vector loop has its copies already, the plain one runs
+		// fewer turns than a vector's.
+		self.f.blocks[self.head as i64].no_unroll = true
+		true
+	}
+
+	// --- The shape -------------------------------------------------------
+
+	// The loop is a header with the compare only and one body block that
+	// goes back; `j` the parameter that grows by 1, bounded by `n` from
+	// outside the loop.
+	fn shape(mut self) -> bool {
+		let h := self.l.header
+		self.head = h
+		let hb := self.f.blocks[h as i64]
+		if hb.n != 1 or hb.pad != low.NO_PAD {
+			return false
+		}
+		let c := self.f.block_code(h)[0]
+		let ci := self.f.insts[c as i64]
+		let mut cond := NONE
+		let mut then := NONE
+		if let If(x, t, _) := hb.term {
+			cond = x
+			then = t
+		}
+		if cond != c or ci.op != Op.LtS {
+			return false
+		}
+		let body := self.f.edges[then as i64].target
+		if not self.l.body[body as i64] or self.f.edges[then as i64].args_n != 0 or body == h {
+			return false
+		}
+		let bb := self.f.blocks[body as i64]
+		let mut back := NONE
+		if let Goto(e) := bb.term {
+			back = e
+		}
+		if back == NONE or self.f.edges[back as i64].target != h or bb.pad != low.NO_PAD or bb.params_n != 0 {
+			return false
+		}
+		// The loop is these two blocks (`l.body` covers the blocks before
+		// an earlier loop of the function was vectorized).
+		for b in 0..len(self.l.body) {
+			if self.l.body[b] and b as u32 != h and b as u32 != body {
+				return false
+			}
+		}
+		let mut pre := NONE
+		if let Goto(e) := self.f.blocks[self.l.preheader as i64].term {
+			pre = e
+		}
+		if pre == NONE {
+			return false
+		}
+		self.body = body
+		self.back_edge = back
+		self.pre_edge = pre
+		// `j`: compared, and passed back as `add j, 1`.
+		let params := self.f.block_params(h).clone()
+		let mut found := false
+		for k, p in params {
+			if ci.a == p and self.f.insts[p as i64].ty == LType.I64 {
+				let next := self.f.edge_args(back)[k]
+				let ni := self.f.insts[next as i64]
+				if ni.op == Op.Add and ni.a == p and self.is_const(ni.b, 1) {
+					self.j_k = k
+					found = true
+				}
+			}
+		}
+		if not found or not self.outside(ci.b) {
+			return false
+		}
+		self.bound = ci.b
+		true
+	}
+
+	// --- What each value is ------------------------------------------------
+
+	// Each body value a kind, the sums found, the lanes chosen; false
+	// when something cannot run on lanes.
+	fn classify(mut self) -> bool {
+		let h := self.head
+		let params := self.f.block_params(h).clone()
+		let back_args := self.f.edge_args(self.back_edge).clone()
+		let j := params[self.j_k]
+		self.kind[j] = Kind.Affine
+		self.stride[j] = 1
+		// The other parameters: passed back as they are, or a sum.
+		for k, p in params {
+			if k == self.j_k {
+				continue
+			}
+			let next := back_args[k]
+			if next == p {
+				self.kind[p] = Kind.Same
+				continue
+			}
+			let ni := self.f.insts[next as i64]
+			if not (ni.op == Op.AddFuse or ni.op == Op.AddExact or ni.op == Op.Add) or (ni.a != p and ni.b != p) or not (next in self.f.block_code(self.body)) {
+				return false
+			}
+			self.sums.append(Sum{k: k, op: next})
+			// The sum's running value in the body: its own kind.
+			self.kind[p] = Kind.Same
+		}
+		self.find_byte_sums()
+		for v in self.f.block_code(self.body).clone() {
+			if not self.classify_one(v) {
+				return false
+			}
+		}
+		if not self.classify_byte_sums() {
+			return false
+		}
+		// The sums' operands added: lanes; in the body the sum read only by
+		// its add, and the new sum by nothing (but the way back).
+		for n in 0..len(self.sums) {
+			let s := self.sums[n]
+			let p := params[s.k]
+			let oi := self.f.insts[s.op as i64]
+			let x := if oi.a == p { oi.b } else { oi.a }
+			if self.kind_of(x) != Kind.Lanes or len(self.readers(p)) != 1 or len(self.readers(s.op)) != 0 {
+				return false
+			}
+			// An integer sum may add in any order: a sum of bytes is summed a
+			// vector at a time, any other wrapping sum of the loop's lanes is
+			// kept as vectors of sums, added up after the loop.
+			if not low.is_float(oi.ty) and self.byte_sums.get(s.op) == none {
+				if oi.op != Op.Add or not self.lane_type(oi.ty) {
+					return false
+				}
+				self.sums[n].wide = true
+			}
+			self.kind[s.op] = Kind.Same
+		}
+		// An affine value read as lanes is an `i64` (an index vector of
+		// it); a pointer only by accesses.
+		for v in self.f.block_code(self.body) {
+			if self.kind_of(v) == Kind.Affine and v != back_args[self.j_k] {
+				for r in self.readers(v) {
+					if self.kind.get(r) == Kind.Lanes and not self.is_access_of(r, v) and self.f.insts[v as i64].ty != LType.I64 {
+						return false
+					}
+				}
+			}
+		}
+		self.vf != 0 and self.gains()
+	}
+
+	// Whether the lanes save work: the instructions of VF plain turns
+	// against those of one vector turn. The addresses' arithmetic is
+	// left out of both (folded into the plain loop's accesses; a pointer
+	// that grows by 16 for each access in the vector loop). A product
+	// one add reads fuses into it (`fmadd`, `fmla`), but not when the
+	// add is a sum's: the vector loop then takes each lane out and adds
+	// it (two instructions a lane).
+	fn gains(self) -> bool {
+		let mut plain := 3 + len(self.sums)
+		let mut vector: i64 = 3
+		for s in self.sums {
+			// A sum of bytes: `uaddlv`, its move out, the add. A vector of
+			// sums: its add.
+			vector += if s.wide { 1 } else if self.byte_sums.get(s.op) != none { 3 } else { 2 * self.vf as i64 }
+		}
+		for v in self.f.block_code(self.body) {
+			if self.kind_of(v) != Kind.Lanes {
+				continue
+			}
+			// The widening of a sum's bytes: the plain loop's load makes it
+			// (`ldrb`), the vector loop has none.
+			if self.byte_parts.get(v) == true and self.f.insts[v as i64].op != Op.Load {
+				continue
+			}
+			let i := self.f.insts[v as i64]
+			if i.op == Op.Load or i.op == Op.Store {
+				// The access, and its pointer's step.
+				plain += 1
+				vector += 2
+				continue
+			}
+			if i.op == Op.Mul and low.bits_of(i.ty) == 64 {
+				// Lane by lane (`mul_by_lanes`): each operand's lanes, the
+				// products, a `dup` and `ins`s.
+				plain += 1
+				vector += 2 * self.vf as i64
+				for k62 in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, k62)
+					vector += match self.kind_of(a) {
+						Affine => self.vf as i64 - 1
+						Lanes => self.vf as i64
+						Same => 0
+					}
+				}
+				continue
+			}
+			// Four products of 32 bits in SSE2: seven instructions.
+			if self.sse and i.op == Op.Mul {
+				vector += 6
+			}
+			// An index vector read (a `dup` and an `add` a copy).
+			for k63 in 0..low.operand_n(self.f, v) {
+				let a := low.operand_at(self.f, v, k63)
+				if self.kind_of(a) == Kind.Affine {
+					vector += 2
+				}
+			}
+			let into := self.fused_into(v)
+			if i.op == Op.DivF or i.op == Op.Sqrt {
+				// As slow on two lanes as on one: weighed by its time.
+				plain += DIV_WEIGHT
+				vector += DIV_WEIGHT
+			} else if into == NONE {
+				plain += 1
+				vector += 1
+			} else if self.kind_of(into) != Kind.Lanes {
+				// Fused into a sum: in the plain loop only.
+				vector += 1
+			}
+		}
+		vector < plain * self.vf as i64
+	}
+
+	// The add or subtract product `v` fuses into (its one reader), or NONE
+	// (always on x86-64, which has no fused one before FMA3).
+	fn fused_into(self, v: u32) -> u32 {
+		if self.sse or self.f.insts[v as i64].op != Op.MulFuse {
+			return NONE
+		}
+		let rs := self.readers(v)
+		if len(rs) != 1 {
+			return NONE
+		}
+		let op := self.f.insts[rs[0] as i64].op
+		if op == Op.AddFuse or op == Op.SubFuse { rs[0] } else { NONE }
+	}
+
+	// One body value's kind (false: not on lanes).
+	fn classify_one(mut self, v: u32) -> bool {
+		let i := self.f.insts[v as i64]
+		let back_j := self.f.edge_args(self.back_edge)[self.j_k]
+		if v == back_j {
+			self.kind[v] = Kind.Affine
+			self.stride[v] = 1
+			return true
+		}
+		// A sum's own add, a sum of bytes' load and widening: done by
+		// `classify`.
+		for s in self.sums.clone() {
+			if s.op == v {
+				return true
+			}
+		}
+		if self.byte_parts.get(v) == true {
+			return true
+		}
+		match i.op {
+			Load => {
+				if i.c != 0 or not self.lane_type(i.ty) {
+					return false
+				}
+				let s := self.stride_of(i.a) else return false
+				if s != low.bits_of(i.ty) as i128 / 8 {
+					return false
+				}
+				self.kind[v] = Kind.Lanes
+				return true
+			}
+			Store => {
+				let t := self.f.insts[i.b as i64].ty
+				if i.c != 0 or not self.lane_type(t) {
+					return false
+				}
+				let s := self.stride_of(i.a) else return false
+				if s != low.bits_of(t) as i128 / 8 {
+					return false
+				}
+				self.kind[v] = Kind.Lanes
+				return true
+			}
+			_ => {}
+		}
+		// An index or an address: affine in `j`.
+		if let s := self.stride_of(v) {
+			if s != 0 {
+				self.kind[v] = Kind.Affine
+				self.stride[v] = s
+				return true
+			}
+		}
+		let ops := low.operands(self.f, v)
+		let mut lanes := false
+		for a in ops {
+			match self.kind_of(a) {
+				Lanes => lanes = true
+				// An integer affine in `j` read as a value: its lanes an index
+				// vector (`index_vector`).
+				Affine => if self.f.insts[a as i64].ty == LType.I64 and self.lane_type(LType.I64) {
+					lanes = true
+				} else {
+					return false
+				}
+				Same => {}
+			}
+		}
+		if not lanes {
+			// The same in every turn: pure code only (nothing may trap or
+			// write).
+			if not pure_op(i.op) {
+				return false
+			}
+			self.kind[v] = Kind.Same
+			return true
+		}
+		if not lane_op(i) or not self.lane_type(i.ty) or (self.sse and not sse_op(i)) {
+			return false
+		}
+		// A shift by the same constant in every lane only.
+		if (i.op == Op.Shl or i.op == Op.ShrS or i.op == Op.ShrU) and (self.kind_of(i.b) != Kind.Same or self.f.insts[i.b as i64].op != Op.Const) {
+			return false
+		}
+		// A conversion between lanes of one size.
+		if (i.op == Op.ToFloatS or i.op == Op.ToFloatU or i.op == Op.ToIntSatS or i.op == Op.ToIntSatU or i.op == Op.ToIntLow) and low.bits_of(i.ty) != low.bits_of(self.f.insts[i.a as i64].ty) {
+			return false
+		}
+		self.kind[v] = Kind.Lanes
+		true
+	}
+
+	// The sums of bytes (see the head comment) among the sums: an integer
+	// `add` of the sum and `ext.u x`, `x` an `i8` or a `bool` loaded with
+	// no other reader, the widening read by the add alone. Their parts
+	// are left to `classify_byte_sums`.
+	fn find_byte_sums(mut self) {
+		let params := self.f.block_params(self.head).clone()
+		let code := self.f.block_code(self.body).clone()
+		for s in self.sums.clone() {
+			let oi := self.f.insts[s.op as i64]
+			if oi.op != Op.Add {
+				continue
+			}
+			let p := params[s.k]
+			let x := if oi.a == p { oi.b } else { oi.a }
+			let xi := self.f.insts[x as i64]
+			if xi.op != Op.ExtU or not (x in code) or self.readers(x) != [s.op] {
+				continue
+			}
+			let y := xi.a
+			let yi := self.f.insts[y as i64]
+			if yi.op != Op.Load or yi.c != 0 or not (yi.ty == LType.I8 or yi.ty == LType.Bool) or not (y in code) or self.readers(y) != [x] {
+				continue
+			}
+			self.byte_sums[s.op] = y
+			self.byte_parts[x] = true
+			self.byte_parts[y] = true
+		}
+	}
+
+	// The parts of the sums of bytes lanes, once the addresses' kinds are
+	// known: each load's address grows by a byte a turn. Their 16 lanes
+	// are the loop's: no other lanes go with them.
+	fn classify_byte_sums(mut self) -> bool {
+		if len(self.byte_sums) == 0 {
+			return true
+		}
+		if self.vf != 0 {
+			return false
+		}
+		for _, y in self.byte_sums {
+			let s := self.stride_of(self.f.insts[y as i64].a) else return false
+			if s != 1 {
+				return false
+			}
+		}
+		for x, _ in self.byte_parts.clone() {
+			self.kind[x] = Kind.Lanes
+		}
+		self.vf = 16
+		true
+	}
+
+	// Whether a value of type `t` may be a lane; the first chooses the
+	// lanes of the loop (2 of 64 bits, 4 of 32), the others match them.
+	fn lane_type(mut self, t: LType) -> bool {
+		let vt := low.vector_of(t) else return false
+		let lanes := low.lanes(vt)
+		if self.vf == 0 {
+			self.vf = lanes
+		}
+		self.vf == lanes
+	}
+
+	// A value's kind: a body value's, else (from outside) `Same`.
+	fn kind_of(self, v: u32) -> Kind {
+		self.kind.get(v) else Kind.Same
+	}
+
+	/// The bytes `v` grows by each turn, when it is affine in `j`: `j` 1, a
+	/// value from outside 0, sums, differences, products and shifts by
+	/// constants of such, an `offset` of them.
+	pub fn stride_of(self, v: u32) -> ?i128 {
+		if let s := self.stride.get(v) {
+			return s
+		}
+		if self.outside(v) {
+			return 0
+		}
+		if let k := self.kind.get(v) {
+			if k == Kind.Same {
+				return 0
+			}
+		}
+		let i := self.f.insts[v as i64]
+		match i.op {
+			Add, Offset => {
+				let x := self.stride_of(i.a) else return none
+				let y := self.stride_of(i.b) else return none
+				x + y
+			}
+			Sub => {
+				let x := self.stride_of(i.a) else return none
+				let y := self.stride_of(i.b) else return none
+				x - y
+			}
+			Mul => {
+				let c := self.const_of(i.b) else return none
+				let x := self.stride_of(i.a) else return none
+				x * c
+			}
+			Shl => {
+				let c := self.const_of(i.b) else return none
+				if c < 0 or c > 32 {
+					return none
+				}
+				let x := self.stride_of(i.a) else return none
+				x << c
+			}
+			_ => none
+		}
+	}
+
+	// Whether `r` is a load or a store whose address is `v`.
+	fn is_access_of(self, r: u32, v: u32) -> bool {
+		let i := self.f.insts[r as i64]
+		(i.op == Op.Load or i.op == Op.Store) and i.a == v and not (i.op == Op.Store and i.b == v)
+	}
+
+	// The body's instructions that read `v` (the back edge's arguments
+	// aside).
+	fn readers(self, v: u32) -> [..]u32 {
+		let mut out: [..]u32
+		for r in self.f.block_code(self.body) {
+			if v in low.operands(self.f, r) {
+				out.append(r)
+			}
+		}
+		out
+	}
+
+	/// Whether `v` is made outside the loop (or is free).
+	pub fn outside(self, v: u32) -> bool {
+		let i := self.f.insts[v as i64]
+		if low.is_free(i.op) {
+			return true
+		}
+		if self.inner.get(v) == true {
+			return false
+		}
+		// The blocks of the loop (the vector loop's, made later, are not).
+		for b in 0..len(self.l.body) {
+			if not self.l.body[b] {
+				continue
+			}
+			if v in self.f.block_code(b as u32) or v in self.f.block_params(b as u32) {
+				return false
+			}
+		}
+		true
+	}
+
+	fn const_of(self, v: u32) -> ?i128 {
+		let i := self.f.insts[v as i64]
+		if i.op != Op.Const {
+			return none
+		}
+		egraph.signed(self.f.consts[i.a as i64], 64)
+	}
+
+	/// Whether `v` is the constant `x`.
+	pub fn is_const(self, v: u32, x: i128) -> bool {
+		self.const_of(v) == x
+	}
+
+	// --- The vector loop -----------------------------------------------------
+
+	// The blocks in front of the loop (see the head comment).
+	fn rewrite(mut self) {
+		for b in 0..len(self.f.blocks) {
+			self.codes.append(self.f.block_code(b as u32).clone())
+		}
+		let h := self.head
+		let params := self.f.block_params(h).clone()
+		let inits := self.f.edge_args(self.pre_edge).clone()
+		let n := self.bound
+		let a := inits[self.j_k]
+		let vpre := self.new_block("{self.f.blocks[h as i64].name}.vpre", 0)
+		let vpre2 := self.new_block("{self.f.blocks[h as i64].name}.vpre2", 0)
+		self.vpre2 = vpre2
+		// The vectors of sums: parameters of `vhead` after the header's,
+		// one for each copy of the body.
+		self.uf = self.interleave()
+		let mut sum_types: [..]LType
+		for s in self.sums {
+			if s.wide {
+				let vt := low.vector_of(self.f.insts[params[s.k] as i64].ty) else panic("khan bug: a sum of no lane")
+				for _ in 0..self.uf {
+					sum_types.append(vt)
+				}
+			}
+		}
+		let vhead := self.new_block("{self.f.blocks[h as i64].name}.vhead", len(params) as u32, more: sum_types[..])
+		self.f.blocks[vhead as i64].no_unroll = true
+		let vbody := self.new_block("{self.f.blocks[h as i64].name}.vbody", 0)
+		// The preheader goes to `vpre` now.
+		self.f.edges[self.pre_edge as i64] = low.Edge{target: vpre}
+		// vpre: the loop runs at all.
+		let c0 := self.make(vpre, Op.LtS, LType.Bool, a, n)
+		let to_vpre2 := self.edge(vpre2, [])
+		let skip := self.edge(h, inits[..])
+		self.f.blocks[vpre as i64].term = low.LTerm.If(c0, to_vpre2, skip)
+		// vpre2: where the vector loop stops, and the arrays apart.
+		let total := self.make(vpre2, Op.Sub, LType.I64, n, a)
+		let mask := self.make(vpre2, Op.And, LType.I64, total, self.konst(-((self.vf * self.uf) as i128)))
+		let vend := self.make(vpre2, Op.Add, LType.I64, a, mask)
+		let apart := self.apart_test(vpre2, a, vend)
+		let mut first: [..]u32 = inits.clone()
+		for t in sum_types {
+			let lt := low.lane_type(t)
+			self.f.consts.append(0)
+			let zero := self.new_value(low.Inst{op: Op.Const, ty: lt, a: (len(self.f.consts) - 1) as u32})
+			first.append(self.value(vpre2, low.Inst{op: Op.Splat, ty: t, a: zero}))
+		}
+		let into := self.edge(vhead, first[..])
+		let not_apart := self.edge(h, inits[..])
+		self.f.blocks[vpre2 as i64].term = if apart == NONE { low.LTerm.Goto(into) } else { low.LTerm.If(apart, into, not_apart) }
+		// vhead: a whole vector's turns left.
+		let vparams := self.f.block_params(vhead).clone()
+		let c1 := self.make(vhead, Op.LtS, LType.Bool, vparams[self.j_k], vend)
+		let to_vbody := self.edge(vbody, [])
+		let mut at := len(params)
+		for s in self.sums.clone() {
+			if s.wide {
+				for u in 0..self.uf {
+					self.wide_in[wide_key(s, u)] = vparams[at]
+					at += 1
+				}
+			}
+		}
+		let rest := if len(sum_types) == 0 { self.edge(h, vparams[..len(params)]) } else { self.sums_out(vparams[..]) }
+		self.f.blocks[vhead as i64].term = low.LTerm.If(c1, to_vbody, rest)
+		// vbody.
+		for k, p in params {
+			self.map[p] = vparams[k]
+		}
+		for u in 0..self.uf {
+			self.copy = u
+			self.vmap = {}
+			for v in self.f.block_code(self.body).clone() {
+				self.lower(vbody, v)
+			}
+			// The next copy adds its lanes to this one's sums.
+			for s in self.sums.clone() {
+				if s.wide {
+					continue
+				}
+				let x := self.map.get(s.op) else panic("khan bug: a sum not made in the vector body")
+				self.map[params[s.k]] = x
+			}
+		}
+		self.codes[vbody as i64] = self.grouped(self.codes[vbody as i64].clone())
+		let back_args := self.f.edge_args(self.back_edge).clone()
+		let mut next: [..]u32
+		for k, p in params {
+			if k == self.j_k {
+				next.append(self.make(vbody, Op.Add, LType.I64, vparams[k], self.konst((self.vf * self.uf) as i128)))
+			} else if back_args[k] == p or self.is_wide(k) {
+				// A sum kept as vectors: `s` itself waits for the way out.
+				next.append(vparams[k])
+			} else {
+				let x := self.map.get(back_args[k]) else panic("khan bug: a sum not made in the vector body")
+				next.append(x)
+			}
+		}
+		for s in self.sums {
+			if s.wide {
+				for u in 0..self.uf {
+					let x := self.wide_out.get(wide_key(s, u)) else panic("khan bug: a vector of sums not made")
+					next.append(x)
+				}
+			}
+		}
+		let back := self.edge(vhead, next[..])
+		self.f.blocks[vbody as i64].term = low.LTerm.Goto(back)
+		let mut order: [..]u32
+		for b in 0..len(self.f.blocks) {
+			let first := len(order) as u32
+			order.append_all(self.codes[b][..])
+			self.f.blocks[b].first = first
+			self.f.blocks[b].n = len(order) as u32 - first
+		}
+		self.f.order = order
+	}
+
+	// Whether the header's parameter at `k` is a sum kept as vectors.
+	fn is_wide(self, k: i64) -> bool {
+		for s in self.sums {
+			if s.k == k and s.wide {
+				return true
+			}
+		}
+		false
+	}
+
+	// The way out of the vector loop when it keeps vectors of sums: a block
+	// that adds the vectors of each sum, their lanes, and that to the sum
+	// the plain loop goes on with; the edge to it. `vparams`: the
+	// parameters of `vhead`.
+	fn sums_out(mut self, vparams: []u32) -> u32 {
+		let h := self.head
+		let n := len(self.f.block_params(h))
+		let out := self.new_block("{self.f.blocks[h as i64].name}.vsum", 0)
+		let mut args: [..]u32
+		for k in 0..n {
+			args.append(vparams[k])
+		}
+		for s in self.sums.clone() {
+			if not s.wide {
+				continue
+			}
+			let mut all := self.wide_in.get(wide_key(s, 0)) else panic("khan bug: a vector of sums not made")
+			let vt := self.f.insts[all as i64].ty
+			for u in 1..self.uf {
+				let x := self.wide_in.get(wide_key(s, u)) else panic("khan bug: a vector of sums not made")
+				all = self.value(out, low.Inst{op: Op.Add, ty: vt, a: all, b: x})
+			}
+			let lt := low.lane_type(vt)
+			let mut sum := args[s.k]
+			for lane in 0..low.lanes(vt) {
+				let one := self.value(out, low.Inst{op: Op.Lane, ty: lt, a: all, c: lane})
+				sum = self.make(out, Op.Add, lt, sum, one)
+			}
+			args[s.k] = sum
+		}
+		let to_head := self.edge(h, args[..])
+		self.f.blocks[out as i64].term = low.LTerm.Goto(to_head)
+		self.edge(out, [])
+	}
+
+	// One body value in the vector body.
+	fn lower(mut self, b: u32, v: u32) {
+		let i := self.f.insts[v as i64]
+		// A sum: its lanes added one by one, in order; a sum of bytes, a
+		// vector's bytes at once.
+		for s in self.sums.clone() {
+			if s.op == v {
+				let p := self.f.block_params(self.head)[s.k]
+				if s.wide {
+					// This copy's vector of sums, and its lanes added.
+					let x := if i.a == p { i.b } else { i.a }
+					let xv := self.vmap.get(x) else panic("khan bug: a sum of no vector")
+					let acc := self.wide_in.get(wide_key(s, self.copy)) else panic("khan bug: a vector of sums not made")
+					self.wide_out[wide_key(s, self.copy)] = self.value(b, low.Inst{op: Op.Add, ty: self.f.insts[xv as i64].ty, a: acc, b: xv})
+					return
+				}
+				if let y := self.byte_sums.get(v) {
+					let yv := self.vmap.get(y) else panic("khan bug: a sum of bytes not loaded")
+					let acc := self.map.get(p) else panic("khan bug: a sum's parameter")
+					let t := self.value(b, low.Inst{op: Op.SumLanes, ty: i.ty, a: yv})
+					self.map[v] = if i.a == p { self.make(b, i.op, i.ty, acc, t) } else { self.make(b, i.op, i.ty, t, acc) }
+					return
+				}
+				let x := if i.a == p { i.b } else { i.a }
+				let xv := self.vmap.get(x) else panic("khan bug: a sum of no vector")
+				let mut acc := self.map.get(p) else panic("khan bug: a sum's parameter")
+				for lane in 0..self.vf {
+					let one := self.value(b, low.Inst{op: Op.Lane, ty: low.lane_type(self.f.insts[xv as i64].ty), a: xv, c: lane})
+					acc = if i.a == p { self.make(b, i.op, i.ty, acc, one) } else { self.make(b, i.op, i.ty, one, acc) }
+				}
+				self.map[v] = acc
+				return
+			}
+		}
+		match self.kind_of(v) {
+			// The first copy made them for all.
+			Same, Affine => if self.copy == 0 {
+				// Copied with its operands' copies (lane 0's for `j`).
+				let mut c := i
+				c.a = self.scalar(i.a)
+				if low.takes_b(i.op) {
+					c.b = self.scalar(i.b)
+				}
+				self.map[v] = self.value(b, c)
+			}
+			Lanes => {
+				// A sum of bytes' widening: summed by the sum itself.
+				if self.byte_parts.get(v) == true and i.op != Op.Load {
+					return
+				}
+				match i.op {
+					Load => {
+						let vt := if self.byte_parts.get(v) == true { LType.V16I8 } else { low.vector_of(i.ty) else panic("khan bug: a lane's type") }
+						let at := self.lane_address(b, i.a)
+						self.vmap[v] = self.value(b, low.Inst{op: Op.Load, ty: vt, kind: i.kind, a: at})
+					}
+					Store => {
+						let x := self.vector(b, i.b)
+						let at := self.lane_address(b, i.a)
+						let _ := self.value(b, low.Inst{op: Op.Store, ty: LType.None, kind: i.kind, a: at, b: x})
+					}
+					Mul => if low.bits_of(i.ty) == 64 {
+						self.vmap[v] = self.mul_by_lanes(b, i)
+					} else {
+						let vt := low.vector_of(i.ty) else panic("khan bug: a lane's type")
+						self.vmap[v] = self.value(b, low.Inst{op: i.op, ty: vt, a: self.vector(b, i.a), b: self.vector(b, i.b)})
+					}
+					Shl, ShrS, ShrU => {
+						let x := self.vector(b, i.a)
+						let by := self.splat(b, i.b)
+						let vt := low.vector_of(i.ty) else panic("khan bug: a lane's type")
+						self.vmap[v] = self.value(b, low.Inst{op: i.op, ty: vt, a: x, b: by})
+					}
+					_ => {
+						let vt := low.vector_of(i.ty) else panic("khan bug: a lane's type")
+						let x := self.vector(b, i.a)
+						let y := if low.takes_b(i.op) { self.vector(b, i.b) } else { 0 }
+						self.vmap[v] = self.value(b, low.Inst{op: i.op, ty: vt, a: x, b: y})
+					}
+				}
+			}
+		}
+	}
+
+	// The vector body's code in four groups, each in its order: what
+	// reads no load (addresses, values from before), the loads, what
+	// reads them, the stores. Each array the loop writes is apart from
+	// the others it reads over the turns (`apart_test`), and a store and
+	// a load of one array are of one item: each copy's load is still
+	// before its store. The copies of an access are made one after
+	// another, so `pair` joins them (`ldp q`, `stp q`).
+	fn grouped(self, code: [..]u32) -> [..]u32 {
+		let mut on_load: map[u32]bool = {}
+		let mut groups: [4][..]u32 = [[], [], [], []]
+		for v in code {
+			let i := self.f.insts[v as i64]
+			let mut g := 0
+			if i.op == Op.Load {
+				g = 1
+			} else if i.op == Op.Store {
+				g = 3
+			} else {
+				for k64 in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, k64)
+					if on_load.get(a) == true {
+						g = 2
+					}
+				}
+			}
+			if g == 1 or g == 2 {
+				on_load[v] = true
+			}
+			groups[g].append(v)
+		}
+		let mut out: [..]u32
+		for g in 0..4 {
+			if g == 1 or g == 3 {
+				out.append_all(self.by_access(groups[g])[..])
+			} else {
+				out.append_all(groups[g][..])
+			}
+		}
+		out
+	}
+
+	// Accesses of the copies ordered by address: an access's copies
+	// (made `offset p, 16 * u` of the first's `p`) next to each other.
+	fn by_access(self, xs: [..]u32) -> [..]u32 {
+		let mut root: [..]u32
+		for v in xs {
+			let a := self.f.insts[v as i64].a
+			let ai := self.f.insts[a as i64]
+			root.append(if ai.op == Op.Offset and self.f.insts[ai.b as i64].op == Op.Const and self.in_copies(a) { ai.a } else { a })
+		}
+		let mut out: [..]u32
+		let mut done: [..]bool
+		for _ in xs {
+			done.append(false)
+		}
+		for k in 0..len(xs) {
+			if done[k] {
+				continue
+			}
+			for j in k..len(xs) {
+				if not done[j] and root[j] == root[k] {
+					out.append(xs[j])
+					done[j] = true
+				}
+			}
+		}
+		out
+	}
+
+	// Whether `a` is an address `lane_address` made for a later copy.
+	fn in_copies(self, a: u32) -> bool {
+		self.copy_addrs.get(a) == true
+	}
+
+	// How many copies of the body one turn of the vector loop runs: four
+	// when their vectors fit the registers (32, x86-64's 16, a few kept for splats
+	// and the scratch), else two, else one.
+	fn interleave(self) -> u32 {
+		let mut live: u32 = 0
+		for v in self.f.block_code(self.body) {
+			if self.kind_of(v) == Kind.Lanes and self.f.insts[v as i64].op != Op.Store {
+				live += 1
+			}
+		}
+		// Each copy's vectors of sums live around the loop.
+		for s in self.sums {
+			if s.wide {
+				live += 1
+			}
+		}
+		let room: u32 = if self.sse { 10 } else { 20 }
+		if live * 4 <= room { 4 } else if live * 2 <= room { 2 } else { 1 }
+	}
+
+	// The address of an access of copy `copy`: 16 bytes a copy past the
+	// first's.
+	fn lane_address(mut self, b: u32, a: u32) -> u32 {
+		let at := self.scalar(a)
+		if self.copy == 0 {
+			return at
+		}
+		let x := self.make(b, Op.Offset, LType.Ptr, at, self.konst((16 * self.copy) as i128))
+		self.copy_addrs[x] = true
+		x
+	}
+
+	/// A scalar operand's value in the vector body.
+	pub fn scalar(self, v: u32) -> u32 {
+		self.map.get(v) else v
+	}
+
+	// A vector operand: a body vector, or a value from outside in every
+	// lane.
+	fn vector(mut self, b: u32, v: u32) -> u32 {
+		if let x := self.vmap.get(v) {
+			return x
+		}
+		if self.kind_of(v) == Kind.Affine {
+			let x := self.index_vector(b, v)
+			self.vmap[v] = x
+			return x
+		}
+		self.splat(b, v)
+	}
+
+	// A product of `i64` lanes, which NEON has no instruction for: each
+	// lane's product of scalars (an affine operand's lane its own sum,
+	// not taken out of a vector), the products put in a vector (as LLVM,
+	// which takes the lanes out).
+	fn mul_by_lanes(mut self, b: u32, i: low.Inst) -> u32 {
+		let mut out := NONE
+		for k in 0..self.vf {
+			let x := self.lane_value(b, i.a, k)
+			let y := self.lane_value(b, i.b, k)
+			let p := self.make(b, Op.Mul, LType.I64, x, y)
+			out = if k == 0 { self.value(b, low.Inst{op: Op.Splat, ty: LType.V2I64, a: p}) } else { self.value(b, low.Inst{op: Op.Insert, ty: LType.V2I64, a: out, b: p, c: k}) }
+		}
+		out
+	}
+
+	// Lane `k` of operand `v` in this copy, as a scalar.
+	fn lane_value(mut self, b: u32, v: u32, k: u32) -> u32 {
+		match self.kind_of(v) {
+			Same => self.scalar(v)
+			Affine => {
+				let s := self.stride.get(v) else panic("khan bug: an affine value of no stride")
+				self.make(b, Op.Add, LType.I64, self.scalar(v), self.konst(((self.copy * self.vf + k) as i128) * s))
+			}
+			Lanes => {
+				let x := self.vector(b, v)
+				self.value(b, low.Inst{op: Op.Lane, ty: LType.I64, a: x, c: k})
+			}
+		}
+	}
+
+	// The lanes of `v`, affine in `j`, in this copy: lane 0's value in
+	// every lane, plus `(copy * VF + lane) * stride` (an `i64` vector
+	// made once in front of the loop).
+	fn index_vector(mut self, b: u32, v: u32) -> u32 {
+		let s := self.stride.get(v) else panic("khan bug: an index vector of no stride")
+		let first := self.scalar(v)
+		let base := self.value(b, low.Inst{op: Op.Splat, ty: LType.V2I64, a: first})
+		let k0 := (self.copy * self.vf) as i128
+		let number2 := self.konst(k0 * s)
+		let mut steps := self.value(self.vpre2, low.Inst{op: Op.Splat, ty: LType.V2I64, a: number2})
+		for lane in 1..self.vf {
+			let number := self.konst((k0 + lane as i128) * s)
+			steps = self.value(self.vpre2, low.Inst{op: Op.Insert, ty: LType.V2I64, a: steps, b: number, c: lane})
+		}
+		self.value(b, low.Inst{op: Op.Add, ty: LType.V2I64, a: base, b: steps})
+	}
+
+	// `splat v` (once for each value).
+	fn splat(mut self, b: u32, v: u32) -> u32 {
+		if let x := self.splats.get(v) {
+			return x
+		}
+		let s := self.scalar(v)
+		let vt := low.vector_of(self.f.insts[s as i64].ty) else panic("khan bug: a splat of no lane")
+		// A value from outside the loop: once, in front of it.
+		let at := if self.outside(v) { self.vpre2 } else { b }
+		let x := self.value(at, low.Inst{op: Op.Splat, ty: vt, a: s})
+		self.splats[v] = x
+		x
+	}
+
+	// The test that the arrays the loop writes and the others it reads
+	// are apart over `[a, vend)` (a `bool` made in `b`), or NONE when it
+	// writes none. Each access's bytes are from its address at `a` to its
+	// address at `vend`; two accesses through one address are the same
+	// item of the same turn.
+	fn apart_test(mut self, b: u32, a: u32, vend: u32) -> u32 {
+		let mut stores: [..]u32
+		let mut all: [..]u32
+		for v in self.f.block_code(self.body) {
+			let i := self.f.insts[v as i64]
+			if self.kind_of(v) == Kind.Lanes and (i.op == Op.Load or i.op == Op.Store) {
+				all.append(v)
+				if i.op == Op.Store {
+					stores.append(v)
+				}
+			}
+		}
+		let mut ok := NONE
+		for s in stores {
+			for x in all {
+				let sa := self.f.insts[s as i64].a
+				let xa := self.f.insts[x as i64].a
+				if s == x or sa == xa or (self.f.insts[x as i64].op == Op.Store and x < s) {
+					continue
+				}
+				// apart: s.hi <= x.lo or x.hi <= s.lo (as integers).
+				let s_lo := self.at_j(b, sa, a)
+				let s_hi := self.at_j(b, sa, vend)
+				let x_lo := self.at_j(b, xa, a)
+				let x_hi := self.at_j(b, xa, vend)
+				let c1 := self.make(b, Op.LeU, LType.Bool, s_hi, x_lo)
+				let c2 := self.make(b, Op.LeU, LType.Bool, x_hi, s_lo)
+				let one := self.make(b, Op.Or, LType.Bool, c1, c2)
+				ok = if ok == NONE { one } else { self.make(b, Op.And, LType.Bool, ok, one) }
+			}
+		}
+		ok
+	}
+
+	// Address `addr` (affine in `j`) with `j` = `x`, as an `i64`, made in
+	// block `b`.
+	fn at_j(mut self, b: u32, addr: u32, x: u32) -> u32 {
+		let mut m: map[u32]u32 = {}
+		let j := self.f.block_params(self.head)[self.j_k]
+		m[j] = x
+		let p := self.rebuild(b, addr, m)
+		self.make(b, Op.Bits, LType.I64, p, NONE)
+	}
+
+	/// `v` made again in block `b` with the values of `m` for those it
+	/// names (the affine chain of an address).
+	pub fn rebuild(mut self, b: u32, v: u32, m: mut map[u32]u32) -> u32 {
+		if let x := m.get(v) {
+			return x
+		}
+		if self.outside(v) {
+			return v
+		}
+		let i := self.f.insts[v as i64]
+		let mut c := i
+		c.a = self.rebuild(b, i.a, m)
+		if low.takes_b(i.op) {
+			c.b = self.rebuild(b, i.b, m)
+		}
+		let x := self.value(b, c)
+		m[v] = x
+		x
+	}
+
+	// --- Making code -----------------------------------------------------------
+
+	/// A new block, its first `params` parameters of the header's types,
+	/// then one of each type of `more`.
+	pub fn new_block(mut self, name: str, params: u32, more: []LType = []) -> u32 {
+		let k := len(self.f.blocks) as u32
+		let first := len(self.f.params) as u32
+		let h := self.head
+		for p in 0..params {
+			let ty := self.f.insts[self.f.block_params(h)[p as i64] as i64].ty
+			let v := self.new_value(low.Inst{op: Op.Param, ty: ty, a: k, b: p})
+			self.f.params.append(v)
+		}
+		for n, ty in more {
+			let v := self.new_value(low.Inst{op: Op.Param, ty: ty, a: k, b: params + n as u32})
+			self.f.params.append(v)
+		}
+		self.f.blocks.append(low.LBlock{name: name, params_first: first, params_n: params + len(more) as u32, term: low.LTerm.Unreachable})
+		self.codes.append([])
+		k
+	}
+
+	/// A new edge.
+	pub fn edge(mut self, target: u32, args: []u32) -> u32 {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all(args)
+		self.f.edges.append(low.Edge{target: target, args_first: first, args_n: len(args) as u32})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	/// `op x, y` at the end of block `b`'s code (`value`).
+	pub fn make(mut self, b: u32, op: Op, ty: LType, x: u32, y: u32) -> u32 {
+		self.value(b, low.Inst{op: op, ty: ty, a: x, b: if y == NONE { 0 } else { y }})
+	}
+
+	/// A new value written at the end of block `b`'s code; `x + 0`, `0 +
+	/// x`, `x - 0`, `x << 0`, `offset p, 0` are their operand, `0 << k`
+	/// and `0 * x` zero (the bounds' and the test's code, made with
+	/// `j` = 0 often).
+	pub fn value(mut self, b: u32, i: low.Inst) -> u32 {
+		match i.op {
+			Add, Sub, Shl, Offset => if self.is_const(i.b, 0) {
+				return i.a
+			}
+			_ => {}
+		}
+		if i.op == Op.Add and self.is_const(i.a, 0) {
+			return i.b
+		}
+		if (i.op == Op.Shl or i.op == Op.Mul) and self.is_const(i.a, 0) {
+			return i.a
+		}
+		let v := self.new_value(i)
+		self.codes[b as i64].append(v)
+		v
+	}
+
+	/// A new value, in no block's code yet.
+	pub fn new_value(mut self, i: low.Inst) -> u32 {
+		self.f.insts.append(i)
+		self.f.names.append("")
+		(len(self.f.insts) - 1) as u32
+	}
+
+	/// An `i64` constant.
+	pub fn konst(mut self, x: i128) -> u32 {
+		self.f.consts.append(x as u128)
+		self.new_value(low.Inst{op: Op.Const, ty: LType.I64, a: (len(self.f.consts) - 1) as u32})
+	}
+}
+
+// The key of copy `u`'s vector of sums of `s` (`Vec.wide_in`).
+fn wide_key(s: Sum, u: u32) -> i64 {
+	s.k * 64 + u as i64
+}
+
+/// Whether an operation may be copied into the vector body as it is:
+/// pure (no trap, no memory).
+pub fn pure_op(op: Op) -> bool {
+	match op {
+		Add, Sub, Mul, And, Or, Xor, Not, Neg, Shl, ShrS, ShrU, Offset => true
+		AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, DivF, NegF, Sqrt => true
+		ToFloatS, ToFloatU, Trunc, ExtS, ExtU, Bits => true
+		_ => false
+	}
+}
+
+// Whether SSE2 has the lane operation `i` (`x86/vector.mete`): nothing
+// that multiplies or converts lanes of 64 bits, no shift of them that
+// keeps the sign, and from a float or an unsigned integer no conversion.
+fn sse_op(i: low.Inst) -> bool {
+	let wide := low.bits_of(i.ty) == 64
+	match i.op {
+		Mul, ShrS, ToFloatS, ToIntLow => not wide
+		ToFloatU, ToIntSatS, ToIntSatU => false
+		_ => true
+	}
+}
+
+// Whether instruction `i` has a lane-by-lane form on arm64 (`select.vector`).
+fn lane_op(i: low.Inst) -> bool {
+	match i.op {
+		AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, DivF, NegF, Sqrt => true
+		Add, Sub, And, Or, Xor, Shl, ShrS, ShrU => true
+		// NEON multiplies lanes of up to 32 bits; those of 64 one by one
+		// (`select.mul_lanes`).
+		Mul => true
+		ToFloatS, ToFloatU, ToIntSatS, ToIntSatU, ToIntLow => true
+		_ => false
+	}
+}

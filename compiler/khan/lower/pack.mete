@@ -1,0 +1,1273 @@
+// Operations side by side made lanes.
+//
+// Code that does one thing to a few numbers next to each other, with no
+// loop over them:
+//
+//     r += c[i].r; g += c[i].g; b += c[i].b; a += c[i].a;
+//
+// `pack` is four values made alike, one of each lane; the four operations
+// become one on a register (as LLVM's SLP vectorizer). It is found from its
+// end: four stores next to each other, or a sum or a difference of two
+// values made alike. From there up: the values stored are a pack when each is
+// the same operation, in the same block; so are their operands, and so on
+// to loads next to each other, which are one load. The parameters of a block
+// are a pack when what every edge passes to them is made one, so the four
+// sums of a loop stay in one register round it. Where the values are not
+// alike they are gathered: put in a register one by one.
+//
+// What it saves and costs is counted in instructions, each times 8 for each
+// loop around it: a pack of `n` saves `n - 1`; a gather costs one a value, and
+// so does a lane that something outside reads, taken out again. A pack is made
+// only when more is saved than costs. (On x86-64, a gather of `n` integers
+// costs `2n - 1`: each moves to a vector register first.)
+//
+// An operation of lanes stands where the last of its values did, so:
+//   * what is read or written between them may not overlap theirs
+//     (`alias.apart`, `alias.apart_stores`), and no call stands there;
+//   * what reads one of the values stands after the last.
+//
+// The order of the operations of each lane is the program's: no float result
+// changes. An operation that may be fused (`add.fuse`, Mete's) is left, since
+// fused or not is chosen later, for scalars.
+//
+// Input: a function whose loops are on vectors where they can be and unrolled
+// (`vectorize.mete`, `items.mete`, `unroll.mete`), their addresses not yet made
+// steps (`alias.mete` follows no pointer round a loop). Output: the same function; the values the lanes
+// replaced are left unread, for `opt.drop_unread_params` and `drop_dead`.
+// A function with cleanup code (a pad) is left alone.
+
+const std := @import("std")
+const mem := std.mem
+const lanes := @import("../ir/lanes.mete")
+const low := @import("../ir/low.mete")
+const alias := @import("alias.mete")
+const egraph := @import("egraph.mete")
+const induction := @import("induction.mete")
+const inline := @import("inline.mete")
+const sse := @import("sse.mete")
+const vectorize := @import("vectorize.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+// The most packs one seed may have, and the most seeds a function.
+const MAX_NODES: i64 = 200
+const MAX_SEEDS: i64 = 400
+
+// A place after all of a block's code.
+const END: i64 = 0x7FFFFFFF
+
+/// Each group of operations of `f` that is cheaper on lanes made so;
+/// whether any was. `free`: `alias.free_slots`.
+pub fn pack(f: mut low.LFunction, loops: []induction.Loop, free: map[u32]bool) -> bool {
+	for b in f.blocks {
+		if b.pad != low.NO_PAD or b.catches {
+			return false
+		}
+	}
+	let mut weight: [..]i64
+	for b in 0..len(f.blocks) {
+		let mut w: i64 = 1
+		for l in loops {
+			if b < len(l.body) and l.body[b] and w < 512 {
+				w *= 8
+			}
+		}
+		weight.append(w)
+	}
+	let mut p := Pack{f: mem.take(f), free: free.clone(), weight: weight}
+	let changed := p.run()
+	f = mem.take(p.f)
+	changed
+}
+
+// What a pack is.
+enum Kind {
+	// One operation on each lane.
+	Op
+	Load
+	Store
+	// Parameters of one block; its operands are what each edge passes.
+	Param
+	// Bytes next to each other, each extended to 32 bits.
+	Bytes
+	// Numbers of 32 bits cut to a byte or 16 bits and extended again, C's
+	// `(unsigned char)x` read as an `int`.
+	Low
+	// The low byte of each of four numbers of 32 bits stored.
+	StoreBytes
+	// Values not alike, put in one by one.
+	Gather
+}
+
+struct Node {
+	kind: Kind
+	vals: [..]u32
+	// The bytes of a lane.
+	size: u32
+	block: u32 = 0
+	// The place of the last of `vals` in the block's code, -1 for `Param`.
+	last: i64 = -1
+	kids: [..]u32 = []
+	// A `Param`'s edges, one a kid.
+	edges: [..]u32 = []
+	// An operation's instruction (`lanes.code`).
+	code: u32 = 0
+	// The register it is made in.
+	made: u32 = NONE
+}
+
+// Where a value is made: its block and its place in the code, -1 for a
+// parameter.
+struct Place {
+	block: u32
+	at: i64
+}
+
+struct Pack {
+	f: low.LFunction
+	free: map[u32]bool
+	weight: [..]i64
+	// Of each value, by its number.
+	place: map[u32]Place = {}
+	// The instructions that read each value, and whether an end of a block
+	// does (a branch, a `return`).
+	readers: map[u32][..]u32 = {}
+	in_term: map[u32]bool = {}
+	// The edges into each block, and each edge's block.
+	into: map[u32][..]u32 = {}
+	from: map[u32]u32 = {}
+	// The seed being looked at: its packs, those by their values, and the
+	// pack and the lane of each value.
+	nodes: [..]Node = []
+	by_vals: map[str]u32 = {}
+	lane_of: map[u32](u32, i64) = {}
+	// Packs that cannot be (a value read too early).
+	banned: map[str]bool = {}
+	// What is put after an instruction, in front of a block's code and at
+	// its end.
+	after: map[u32][..]u32 = {}
+	// The gathers put after an instruction, before `after`, and the register
+	// of each in each block.
+	gathers: map[u32][..]u32 = {}
+	gathered: map[(u32, u32)]u32 = {}
+	front: map[u32][..]u32 = {}
+	back: map[u32][..]u32 = {}
+	// A load that is half of a load of two, and which half (`share_loads`).
+	halves: map[u32](u32, i64) = {}
+	// Two such loads put by turns, by the two (x86-64).
+	zips: map[(u32, u32)]u32 = {}
+	// The lane that stands for a value outside the packs.
+	taken: map[u32]u32 = {}
+
+	fn run(mut self) -> bool {
+		let mut changed := false
+		let mut tried: map[str]bool = {}
+		self.look()
+		let mut n: i64 = 0
+		while n < MAX_SEEDS {
+			let mut any := false
+			for s in self.seeds() {
+				let key := key_of(s[..])
+				if key in tried {
+					continue
+				}
+				tried[key] = true
+				n += 1
+				if self.grow(s) and self.cost() < 0 {
+					self.rewrite()
+					self.look()
+					any = true
+					changed = true
+					break
+				}
+			}
+			if not any {
+				break
+			}
+		}
+		changed
+	}
+
+	// What the function's code says of each value.
+	fn look(mut self) {
+		self.place = {}
+		self.readers = {}
+		self.in_term = {}
+		self.into = {}
+		self.from = {}
+		for b in 0..len(self.f.blocks) {
+			for p in self.f.block_params(b as u32) {
+				self.place[p] = Place{block: b as u32, at: -1}
+			}
+			for k, v in self.f.block_code(b as u32) {
+				self.place[v] = Place{block: b as u32, at: k}
+				for q in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, q)
+					let mut rs := self.readers.get(a) else []
+					rs.append(v)
+					self.readers[a] = rs
+				}
+			}
+			let t := self.f.blocks[b].term
+			for a in low.term_values(t) {
+				self.in_term[a] = true
+			}
+			for q in 0..self.f.edge_n(t) {
+				let e := self.f.edge_at(t, q)
+				self.from[e] = b as u32
+				let to := self.f.edges[e as i64].target
+				let mut es := self.into.get(to) else []
+				es.append(e)
+				self.into[to] = es
+			}
+		}
+	}
+
+	// --- Where to begin ----------------------------------------------------
+
+	// Groups of stores next to each other, four before two; then the two
+	// sides of a sum or a difference, the last of the code first.
+	fn seeds(self) -> [..][..]u32 {
+		let mut out: [..][..]u32
+		for b in 0..len(self.f.blocks) {
+			let mut stores: [..](u32, u32, i128)
+			for v in self.f.block_code(b as u32) {
+				let i := self.f.insts[v as i64]
+				if i.op != Op.Store or i.c != 0 or not (self.f.insts[i.b as i64].ty in [LType.I8, LType.I32, LType.I64, LType.F32, LType.F64]) {
+					continue
+				}
+				let r, o := self.base_of(i.a)
+				stores.append((v, r, o))
+			}
+			for n in [4, 2] {
+				for s in stores {
+					let t := self.stored(s.0)
+					let size := low.bits_of(t) as i64 / 8
+					if size * n > 16 or (size == 1 and n != 4) {
+						continue
+					}
+					let mut g: [..]u32 = [s.0]
+					for k in 1..n {
+						for x in stores {
+							if x.1 == s.1 and x.2 == s.2 + (k * size) as i128 and self.stored(x.0) == t and len(g) == k {
+								g.append(x.0)
+							}
+						}
+					}
+					if len(g) == n {
+						out.append(g)
+					}
+				}
+			}
+		}
+		for r in 0..len(self.f.blocks) {
+			let code := self.f.block_code((len(self.f.blocks) - 1 - r) as u32)
+			for k in 0..len(code) {
+				let i := self.f.insts[code[len(code) - 1 - k] as i64]
+				if (i.op == Op.AddExact or i.op == Op.SubExact) and i.a != i.b and self.f.insts[i.a as i64].op == self.f.insts[i.b as i64].op and self.f.insts[i.a as i64].op in [Op.AddExact, Op.SubExact, Op.MulExact] {
+					out.append([i.a, i.b])
+				}
+			}
+		}
+		out
+	}
+
+	fn stored(self, v: u32) -> LType {
+		self.f.insts[self.f.insts[v as i64].b as i64].ty
+	}
+
+	// --- The packs of a seed -----------------------------------------------
+
+	// The packs from `seed` up; false when it is none.
+	fn grow(mut self, seed: [..]u32) -> bool {
+		self.banned = {}
+		for _ in 0..20 {
+			self.nodes = []
+			self.by_vals = {}
+			self.lane_of = {}
+			let top := self.node(seed)
+			if self.nodes[top as i64].kind == Kind.Gather or len(self.nodes) >= MAX_NODES {
+				return false
+			}
+			let bad := self.too_early() else return true
+			self.banned[key_of(self.nodes[bad as i64].vals[..])] = true
+		}
+		false
+	}
+
+	// The pack of `vals`, made (with those it reads) if it is not there.
+	fn node(mut self, vals: [..]u32) -> u32 {
+		let key := key_of(vals[..])
+		if let n := self.by_vals.get(key) {
+			return n
+		}
+		let id := len(self.nodes) as u32
+		let mut made := if key in self.banned or id as i64 >= MAX_NODES { none } else { self.alike(vals[..]) }
+		for v in vals {
+			if v in self.lane_of {
+				made = none
+			}
+		}
+		let ty := self.f.insts[vals[0] as i64].ty
+		let n := made else {
+			self.nodes.append(Node{kind: Kind.Gather, vals: vals.clone(), size: low.bits_of(ty) / 8})
+			self.by_vals[key] = id
+			return id
+		}
+		// (Known before what it reads is looked at: a loop's parameters read
+		// themselves.)
+		let kind := n.kind
+		let block := n.block
+		self.nodes.append(n)
+		self.by_vals[key] = id
+		for k, v in vals {
+			self.lane_of[v] = (id, k)
+		}
+		let mut kids: [..]u32
+		let mut edges: [..]u32
+		match kind {
+			Param => {
+				for e in self.into.get(block) else [] {
+					let mut xs: [..]u32
+					for v in vals {
+						xs.append(self.f.edge_args(e)[self.f.insts[v as i64].b as i64])
+					}
+					kids.append(self.node(xs))
+					edges.append(e)
+				}
+			}
+			Store => {
+				let mut xs: [..]u32
+				for v in vals {
+					xs.append(self.f.insts[v as i64].b)
+				}
+				kids.append(self.node(xs))
+			}
+			StoreBytes => {
+				let mut xs: [..]u32
+				for v in vals {
+					xs.append(self.f.insts[self.f.insts[v as i64].b as i64].a)
+				}
+				kids.append(self.node(xs))
+			}
+			Low => {
+				let mut xs: [..]u32
+				for v in vals {
+					xs.append(self.f.insts[self.f.insts[v as i64].a as i64].a)
+				}
+				kids.append(self.node(xs))
+			}
+			Op => {
+				let xs, ys := self.sides(vals[..])
+				kids.append(self.node(xs))
+				if len(ys) > 0 {
+					kids.append(self.node(ys))
+				}
+			}
+			_ => {}
+		}
+		self.nodes[id as i64].kids = kids
+		self.nodes[id as i64].edges = edges
+		id
+	}
+
+	// The pack `vals` is when they are alike, but for what it reads.
+	fn alike(self, vals: []u32) -> ?Node {
+		let i := self.f.insts[vals[0] as i64]
+		let at := self.place.get(vals[0]) else return none
+		let mut last := at.at
+		for k, v in vals {
+			let x := self.f.insts[v as i64]
+			let p := self.place.get(v) else return none
+			if x.op != i.op or x.ty != i.ty or p.block != at.block or v in vals[..k] {
+				return none
+			}
+			if p.at > last {
+				last = p.at
+			}
+		}
+		let n := len(vals) as u32
+		let ty := if i.op == Op.Store { self.f.insts[i.b as i64].ty } else { i.ty }
+		let size := low.bits_of(ty) / 8
+		let base := Node{kind: Kind.Op, vals: vals.clone(), size: size, block: at.block, last: last}
+		let words := ty in [LType.I32, LType.I64, LType.F32, LType.F64] and size * n <= 16 and size * n >= 8
+		match i.op {
+			Param => {
+				if at.block == 0 or not words or not (at.block in self.into) {
+					return none
+				}
+				return Node{kind: Kind.Param, vals: vals.clone(), size: size, block: at.block}
+			}
+			Load => {
+				if not words or not self.next_to(vals) or not self.movable(vals, at.block, last) {
+					return none
+				}
+				return Node{kind: Kind.Load, vals: vals.clone(), size: size, block: at.block, last: last}
+			}
+			Store => {
+				if not self.next_to(vals) or not self.movable(vals, at.block, last) {
+					return none
+				}
+				if ty == LType.I8 {
+					for v in vals {
+						let x := self.f.insts[self.f.insts[v as i64].b as i64]
+						if n != 4 or x.op != Op.Trunc or self.f.insts[x.a as i64].ty != LType.I32 {
+							return none
+						}
+					}
+					return Node{kind: Kind.StoreBytes, vals: vals.clone(), size: 1, block: at.block, last: last}
+				}
+				return if words { Node{kind: Kind.Store, vals: vals.clone(), size: size, block: at.block, last: last} } else { none }
+			}
+			ExtU => {
+				let mut low_part := words and ty == LType.I32
+				for v in vals {
+					let x := self.f.insts[self.f.insts[v as i64].a as i64]
+					if x.op != Op.Trunc or x.ty != self.f.insts[i.a as i64].ty or self.f.insts[x.a as i64].ty != LType.I32 {
+						low_part = false
+					}
+				}
+				if low_part {
+					return Node{kind: Kind.Low, vals: vals.clone(), size: 4, block: at.block, last: last}
+				}
+				// Four bytes in one load, only for these.
+				let mut from: [..]u32
+				for v in vals {
+					let x := self.f.insts[v as i64].a
+					let rs := self.readers.get(x) else []
+					let p := self.place.get(x) else return none
+					if self.f.insts[x as i64].op != Op.Load or self.f.insts[x as i64].ty != LType.I8 or len(rs) != 1 or x in self.in_term or p.block != at.block {
+						return none
+					}
+					from.append(x)
+				}
+				if n != 4 or ty != LType.I32 or not self.next_to(from[..]) or not self.movable(from[..], at.block, last) {
+					return none
+				}
+				return Node{kind: Kind.Bytes, vals: vals.clone(), size: 4, block: at.block, last: last}
+			}
+			_ => {}
+		}
+		if not words or not (vectorize.pure_op(i.op) or i.op in PLAIN) or i.op == Op.Select {
+			return none
+		}
+		let mut made := base
+		let float := low.is_float(ty)
+		let from := self.f.insts[i.a as i64].ty
+		let word := match i.op {
+			AddExact => "fadd"
+			SubExact => "fsub"
+			MulExact => "fmul"
+			DivF => "fdiv"
+			Add => "add"
+			Sub => "sub"
+			// (SSE2's is seven instructions: `mul32` of `x86/lanes.mete`.)
+			Mul => if size == 4 and not self.f.sse { "mul" } else { return none }
+			And => "and"
+			Or => "orr"
+			Xor => "eor"
+			ToFloatS => if low.bits_of(from) == size * 8 { "scvtf" } else { return none }
+			ToFloatU => if low.bits_of(from) == size * 8 { "ucvtf" } else { return none }
+			ToIntSatS => if low.bits_of(from) == size * 8 { "fcvtzs" } else { return none }
+			ToIntLow => if low.bits_of(from) == 32 and size == 4 { "cut.x86" } else { return none }
+			ToIntSatU => if low.bits_of(from) == size * 8 { "fcvtzu" } else { return none }
+			_ => return none
+		}
+		if float and word in ["add", "sub", "mul", "and", "orr", "eor"] {
+			return none
+		}
+		if self.f.sse and not sse.has(word, size) {
+			return none
+		}
+		made.code = lanes.code(word, if word in ["and", "orr", "eor"] { 1 } else { size }, size * n == 16)
+		made
+	}
+
+	// The operands of the operations `vals`, each side together: those of
+	// one that may be the other way round so that they are alike the first
+	// one's. The second side is empty for an operation of one operand.
+	fn sides(self, vals: []u32) -> ([..]u32, [..]u32) {
+		let i := self.f.insts[vals[0] as i64]
+		let mut xs: [..]u32
+		let mut ys: [..]u32
+		let either := i.op in [Op.AddExact, Op.MulExact, Op.Add, Op.Mul, Op.And, Op.Or, Op.Xor]
+		for v in vals {
+			let x := self.f.insts[v as i64]
+			if not low.takes_b(i.op) {
+				xs.append(x.a)
+				continue
+			}
+			let straight := self.like(i.a, x.a) + self.like(i.b, x.b)
+			let turned := self.like(i.a, x.b) + self.like(i.b, x.a)
+			if either and turned > straight {
+				xs.append(x.b)
+				ys.append(x.a)
+			} else {
+				xs.append(x.a)
+				ys.append(x.b)
+			}
+		}
+		(xs, ys)
+	}
+
+	// How alike two values are.
+	fn like(self, a: u32, b: u32) -> i64 {
+		if a == b {
+			return 3
+		}
+		let x := self.f.insts[a as i64]
+		let y := self.f.insts[b as i64]
+		if x.op != y.op {
+			return 0
+		}
+		if x.op != Op.Load {
+			return 2
+		}
+		let ar, _ := self.base_of(x.a)
+		let br, _ := self.base_of(y.a)
+		if ar == br { 3 } else { 1 }
+	}
+
+	// The address `a` is some bytes past, and how many: `a` without its
+	// constant offsets. (`alias.root_of` goes on through the others.)
+	fn base_of(self, a: u32) -> (u32, i128) {
+		let mut x := a
+		let mut off: i128 = 0
+		while self.f.insts[x as i64].op == Op.Offset {
+			let i := self.f.insts[x as i64]
+			let b := self.f.insts[i.b as i64]
+			if b.op != Op.Const {
+				break
+			}
+			off += egraph.signed(self.f.consts[b.a as i64] & 0xFFFF_FFFF_FFFF_FFFF, 64)
+			x = i.a
+		}
+		(x, off)
+	}
+
+	// Whether two loads or stores are at one base and do not overlap.
+	fn beside(self, v: u32, w: u32) -> bool {
+		let vr, vo := self.base_of(self.f.insts[v as i64].a)
+		let wr, wo := self.base_of(self.f.insts[w as i64].a)
+		vr == wr and (vo + self.bytes_at(v) <= wo or wo + self.bytes_at(w) <= vo)
+	}
+
+	fn bytes_at(self, v: u32) -> i128 {
+		let i := self.f.insts[v as i64]
+		alias.size_of(if i.op == Op.Store { self.stored(v) } else { i.ty }, self.f.ptr_bits)
+	}
+
+	// Whether loads or stores `vals` are of places next to each other, in
+	// their order.
+	fn next_to(self, vals: []u32) -> bool {
+		let i := self.f.insts[vals[0] as i64]
+		let size := low.bits_of(if i.op == Op.Store { self.stored(vals[0]) } else { i.ty }) as i128 / 8
+		let r, first := self.base_of(i.a)
+		for k, v in vals {
+			let x := self.f.insts[v as i64]
+			let xr, o := self.base_of(x.a)
+			if xr != r or o != first + size * k as i128 or x.c != 0 {
+				return false
+			}
+		}
+		true
+	}
+
+	// Whether loads or stores `vals` of block `b` may all be made where the
+	// code's place `last` is.
+	fn movable(self, vals: []u32, b: u32, last: i64) -> bool {
+		let mut first := last
+		for v in vals {
+			let p := self.place.get(v) else return false
+			if p.at < first {
+				first = p.at
+			}
+		}
+		let writes := self.f.insts[vals[0] as i64].op == Op.Store
+		let code := self.f.block_code(b)
+		for k in first..last {
+			let w := code[k]
+			let i := self.f.insts[w as i64]
+			if w in vals {
+				continue
+			}
+			if i.op == Op.Store or i.op == Op.Load {
+				if i.c != 0 {
+					return false
+				}
+				if i.op == Op.Load and not writes {
+					continue
+				}
+				for v in vals {
+					// (Only those it passes.)
+					let p := self.place.get(v) else return false
+					if p.at > k {
+						continue
+					}
+					let clear := if self.beside(w, v) {
+						true
+					} else if i.op == Op.Load { alias.apart(self.f, w, v, self.free) } else if writes { alias.apart_stores(self.f, w, v, self.free) } else { alias.apart(self.f, v, w, self.free) }
+					if not clear {
+						return false
+					}
+				}
+				continue
+			}
+			if not (low.is_free(i.op) or vectorize.pure_op(i.op) or low.is_compare(i.op) or i.op in PLAIN) {
+				return false
+			}
+		}
+		true
+	}
+
+	// A pack one of whose values is read before its last is made.
+	fn too_early(self) -> ?u32 {
+		for id, n in self.nodes {
+			if n.kind == Kind.Gather or n.kind == Kind.Param or n.kind == Kind.Store or n.kind == Kind.StoreBytes {
+				continue
+			}
+			for v in n.vals {
+				for r in self.readers.get(v) else [] {
+					let p := self.place.get(r) else continue
+					if self.inside_bytes(r) {
+						continue
+					}
+					let at := if let q := self.lane_of.get(r) { self.nodes[q.0 as i64].last } else { p.at }
+					if p.block == n.block and at <= n.last {
+						return id as u32
+					}
+				}
+			}
+		}
+		none
+	}
+
+	// --- What it costs -----------------------------------------------------
+
+	fn cost(self) -> i64 {
+		let mut sum: i64 = 0
+		let mut works := false
+		for id, n in self.nodes {
+			let w := self.weight[n.block as i64]
+			let lanes_n := len(n.vals)
+			match n.kind {
+				Gather => {
+					// Once a block it is read in.
+					for b in self.read_in(id as u32) {
+						sum += self.weight[b.0 as i64] * self.gather_cost(n.vals[..])
+					}
+				}
+				Param => works = true
+				// (Two loads or stores are one instruction as they are.)
+				Load, Store => sum -= w * (lanes_n / 2 - 1)
+				Bytes => sum -= w * (lanes_n * 2 - 3 - 2)
+				Low => sum -= w * (lanes_n - 3)
+				StoreBytes => sum -= w * (lanes_n - 3)
+				Op => {
+					sum -= w * (lanes_n - 1)
+					works = true
+				}
+			}
+			if n.kind == Kind.Gather {
+				continue
+			}
+			for k, v in n.vals {
+				if self.read_outside(v) and (k > 0 or not low.is_float(self.f.insts[v as i64].ty)) {
+					sum += w
+				}
+			}
+		}
+		// Loads and stores alone are left: a value read back in pieces, or
+		// written so, waits for the wide access.
+		if works { sum } else { 1 }
+	}
+
+	// The blocks gather `id` is read in, and the first place there: that of
+	// the last value of the pack that reads it, `END` for an edge.
+	fn read_in(self, id: u32) -> [..](u32, i64) {
+		let mut out: [..](u32, i64)
+		for u in self.nodes {
+			for k, kid in u.kids {
+				if kid != id or self.by_lane(u) == k {
+					continue
+				}
+				let b := if u.kind == Kind.Param { self.from.get(u.edges[k]) else 0 } else { u.block }
+				let at := if u.kind == Kind.Param { END } else { u.last }
+				let mut found := false
+				for q in 0..len(out) {
+					if out[q].0 == b {
+						found = true
+						if at < out[q].1 {
+							out[q].1 = at
+						}
+					}
+				}
+				if not found {
+					out.append((b, at))
+				}
+			}
+		}
+		out
+	}
+
+	// Which operand of product `n` is one number for every lane: the
+	// instruction takes it as it is (`fmul v0.4s, v1.4s, v2.s[0]`); -1: none,
+	// and on x86-64.
+	fn by_lane(self, n: Node) -> i64 {
+		if self.f.sse or n.kind != Kind.Op or lanes.word(n.code) != "fmul" {
+			return -1
+		}
+		for k in [1, 0] {
+			let x := self.nodes[n.kids[k] as i64].clone()
+			if x.kind == Kind.Gather and same(x.vals[..]) and not same(self.nodes[n.kids[1 - k] as i64].vals[..]) {
+				return k
+			}
+		}
+		-1
+	}
+
+	fn gather_cost(self, vals: []u32) -> i64 {
+		if same(vals) {
+			return 1
+		}
+		let float := low.is_float(self.f.insts[vals[0] as i64].ty)
+		if self.f.sse {
+			// Two and two put together, integers moved to a float register
+			// first.
+			return if float { len(vals) - 1 } else { 2 * len(vals) - 1 }
+		}
+		len(vals) - (if float { 1 } else { 0 })
+	}
+
+	// Whether something but the packs reads value `v` of one.
+	fn read_outside(self, v: u32) -> bool {
+		if v in self.in_term {
+			return true
+		}
+		for r in self.readers.get(v) else [] {
+			let q := self.lane_of.get(r) else {
+				if not self.inside_bytes(r) {
+					return true
+				}
+				continue
+			}
+			for kid in self.nodes[q.0 as i64].kids {
+				if self.nodes[kid as i64].kind == Kind.Gather and v in self.nodes[kid as i64].vals {
+					return true
+				}
+			}
+		}
+		// What an edge passes on: read there unless the parameter's pack has
+		// it as a pack.
+		for e, ed in self.f.edges {
+			if not (e as u32 in self.from) {
+				continue
+			}
+			for k, a in self.f.edge_args(e as u32) {
+				if a != v {
+					continue
+				}
+				let p := self.f.block_params(ed.target)[k]
+				let q := self.lane_of.get(p) else return true
+				let n := self.nodes[q.0 as i64].clone()
+				for j, x in n.edges {
+					if x == e as u32 and self.nodes[n.kids[j] as i64].kind == Kind.Gather {
+						return true
+					}
+				}
+			}
+		}
+		false
+	}
+
+	// Whether `r` is the cut of a value a pack reads whole (`StoreBytes`,
+	// `Low`), read by nothing else.
+	fn inside_bytes(self, r: u32) -> bool {
+		if self.f.insts[r as i64].op != Op.Trunc or r in self.in_term {
+			return false
+		}
+		for u in self.readers.get(r) else [] {
+			let q := self.lane_of.get(u) else return false
+			if not (self.nodes[q.0 as i64].kind in [Kind.StoreBytes, Kind.Low]) {
+				return false
+			}
+		}
+		for e in 0..len(self.f.edges) {
+			if e as u32 in self.from and r in self.f.edge_args(e as u32) {
+				return false
+			}
+		}
+		true
+	}
+
+	// --- The lanes ---------------------------------------------------------
+
+	fn rewrite(mut self) {
+		self.after = {}
+		self.gathers = {}
+		self.gathered = {}
+		self.front = {}
+		self.back = {}
+		self.taken = {}
+		self.halves = {}
+		self.zips = {}
+		self.share_loads()
+		// The parameters first: a loop's packs read each other.
+		for id in 0..len(self.nodes) {
+			if self.nodes[id].kind == Kind.Param {
+				let b := self.nodes[id].block
+				self.nodes[id].made = self.new(low.Inst{op: Op.Param, ty: self.register(id as u32), a: b, b: self.f.blocks[b as i64].params_n})
+				self.add_param(b, self.nodes[id].made)
+			}
+		}
+		for id in 0..len(self.nodes) {
+			if self.nodes[id].kind != Kind.Gather {
+				continue
+			}
+			for p in self.read_in(id as u32) {
+				let b, at := p
+				let n := self.nodes[id].clone()
+				if at == END {
+					let mut code := self.back.get(b) else []
+					self.gathered[(id as u32, b)] = self.gather(n, code)
+					self.back[b] = code
+				} else {
+					let v := self.f.block_code(b)[at]
+					let mut code := self.gathers.get(v) else []
+					self.gathered[(id as u32, b)] = self.gather(n, code)
+					self.gathers[v] = code
+				}
+			}
+		}
+		for id in 0..len(self.nodes) {
+			let _ := self.make(id as u32)
+		}
+		// The lanes read outside, each after its register.
+		for id in 0..len(self.nodes) {
+			let n := self.nodes[id].clone()
+			if n.kind == Kind.Gather or n.kind == Kind.Store or n.kind == Kind.StoreBytes {
+				continue
+			}
+			for k, v in n.vals {
+				if self.read_outside(v) {
+					let ty := self.f.insts[v as i64].ty
+					let word := if low.is_float(ty) { "lane" } else { "lane.gp" }
+					let x := self.new(low.Inst{op: Op.Simd, ty: ty, a: n.made, b: n.made, c: lanes.code(word, n.size, true, i: k)})
+					self.put(id as u32, x)
+					self.taken[v] = x
+				}
+			}
+		}
+		// What the edges pass to the new parameters, in the parameters'
+		// order.
+		for id in 0..len(self.nodes) {
+			let n := self.nodes[id].clone()
+			if n.kind != Kind.Param {
+				continue
+			}
+			for k, e in n.edges {
+				let kid := n.kids[k]
+				let x := if self.nodes[kid as i64].kind == Kind.Gather {
+					let b := self.from.get(e) else panic("khan bug: an edge of no block")
+					self.gathered.get((kid, b)) else panic("khan bug: a gather not made")
+				} else {
+					self.nodes[kid as i64].made
+				}
+				let mut args := self.f.edge_args(e).clone()
+				args.append(x)
+				self.f.edges[e as i64].args_first = len(self.f.refs) as u32
+				self.f.edges[e as i64].args_n = len(args) as u32
+				self.f.refs.append_all(args[..])
+			}
+		}
+		self.write()
+	}
+
+	// Two gathers of two loads, `[a, b]` and `[c, d]`, `c` next to `a` and `d`
+	// next to `b`: `a c` and `b d` are one load each and the gathers take the
+	// first lanes of both and the second ones (`zip1`, `zip2`). As many
+	// instructions, half the registers.
+	fn share_loads(mut self) {
+		let mut twos: [..][..]u32
+		let mut ids: [..]u32
+		for id, n in self.nodes {
+			if n.kind != Kind.Gather or len(n.vals) != 2 or n.vals[0] == n.vals[1] or len(self.read_in(id as u32)) == 0 {
+				continue
+			}
+			let mut fit := true
+			for v in n.vals {
+				let i := self.f.insts[v as i64]
+				if i.op != Op.Load or i.ty != LType.F32 or i.c != 0 or not (v in self.place) or self.read_alone(v) {
+					fit = false
+				}
+			}
+			if fit {
+				twos.append(n.vals.clone())
+				ids.append(id as u32)
+			}
+		}
+		for xi, x in twos {
+			for yi, y in twos {
+				if x[0] in self.halves or y[0] in self.halves or x[1] in self.halves or y[1] in self.halves {
+					continue
+				}
+				if not (self.may_join(x[0], y[0]) and self.may_join(x[1], y[1])) or x[0] == y[1] or x[1] == y[0] {
+					continue
+				}
+				// (Each is loaded where the later of its two was: what reads
+				// either gather stands after that.)
+				if not (self.read_after(ids[xi], x, y) and self.read_after(ids[yi], x, y)) {
+					continue
+				}
+				// (On x86-64 the two loads are put by turns once, all four
+				// lanes, where the second is read: each gather is a half.)
+				let mut joined := [NONE, NONE]
+				let mut last := Place{block: NONE, at: -1}
+				let mut one_block := self.f.sse
+				for k in 0..2 {
+					let a := x[k]
+					let b := y[k]
+					let i := self.f.insts[a as i64]
+					let d := self.new(low.Inst{op: Op.Load, ty: LType.F64, kind: i.kind, a: i.a})
+					let pa := self.place.get(a) else return
+					let pb := self.place.get(b) else return
+					let v := if pa.at > pb.at { a } else { b }
+					let mut code := self.gathers.get(v) else []
+					code.append(d)
+					self.gathers[v] = code
+					self.halves[a] = (d, 0)
+					self.halves[b] = (d, 1)
+					joined[k] = d
+					let p := if pa.at > pb.at { pa } else { pb }
+					one_block = one_block and (last.block == NONE or last.block == p.block)
+					if p.at > last.at {
+						last = p
+					}
+				}
+				if one_block {
+					let z := self.new(low.Inst{op: Op.Simd, ty: LType.V2F64, a: joined[0], b: joined[1], c: lanes.code("zip1", 4, true)})
+					let v := self.f.block_code(last.block)[last.at]
+					let mut code := self.gathers.get(v) else []
+					code.append(z)
+					self.gathers[v] = code
+					self.zips[(joined[0], joined[1])] = z
+				}
+			}
+		}
+	}
+
+	// Whether what reads gather `id` stands after all of loads `x` and `y` in
+	// its block.
+	fn read_after(self, id: u32, x: []u32, y: []u32) -> bool {
+		for p in self.read_in(id) {
+			for v in [x[0], x[1], y[0], y[1]] {
+				let at := self.place.get(v) else return false
+				if at.block == p.0 and p.1 != END and p.1 <= at.at {
+					return false
+				}
+			}
+		}
+		true
+	}
+
+	// Whether loads `a` and `b` may be one of both.
+	fn may_join(self, a: u32, b: u32) -> bool {
+		let pa := self.place.get(a) else return false
+		let pb := self.place.get(b) else return false
+		pa.block == pb.block and self.next_to([a, b][..]) and self.movable([a, b][..], pa.block, if pa.at > pb.at { pa.at } else { pb.at })
+	}
+
+	// Whether something but a pack reads value `v`.
+	fn read_alone(self, v: u32) -> bool {
+		if v in self.in_term {
+			return true
+		}
+		for x in self.readers.get(v) else [] {
+			if not (x in self.lane_of) {
+				return true
+			}
+		}
+		for e in 0..len(self.f.edges) {
+			if e as u32 in self.from and v in self.f.edge_args(e as u32) {
+				return true
+			}
+		}
+		false
+	}
+
+	// The type of a pack's register.
+	fn register(self, id: u32) -> LType {
+		if self.nodes[id as i64].size as i64 * len(self.nodes[id as i64].vals) == 16 { LType.V2F64 } else { LType.F64 }
+	}
+
+	// Pack `id` in its register, those it reads made before.
+	fn make(mut self, id: u32) -> u32 {
+		let n := self.nodes[id as i64].clone()
+		if n.kind == Kind.Gather or n.made != NONE {
+			return n.made
+		}
+		let mut xs: [..]u32
+		let by := self.by_lane(n)
+		for k, kid in n.kids {
+			if self.nodes[kid as i64].kind != Kind.Gather {
+				xs.append(self.make(kid))
+			} else if by == k {
+				xs.append(self.nodes[kid as i64].vals[0])
+			} else {
+				xs.append(self.gathered.get((kid, n.block)) else panic("khan bug: a gather not made"))
+			}
+		}
+		let ty := self.register(id)
+		let first := self.f.insts[n.vals[0] as i64]
+		let x := match n.kind {
+			Load => self.new(low.Inst{op: Op.Load, ty: ty, kind: first.kind, a: first.a})
+			Store => self.new(low.Inst{op: Op.Store, ty: LType.None, kind: first.kind, a: first.a, b: xs[0]})
+			Bytes => {
+				let from := self.f.insts[first.a as i64]
+				let four := self.new(low.Inst{op: Op.Load, ty: LType.F32, kind: from.kind, a: from.a})
+				self.put(id, four)
+				// (Its register as a vector's; on x86-64 it is one.)
+				let reg := if self.f.sse { four } else { self.simd(id, LType.V2F64, "dup", 4, true, four, four) }
+				let half := self.simd(id, LType.V2F64, "ushll", 1, false, reg, reg)
+				self.new(low.Inst{op: Op.Simd, ty: LType.V2F64, a: half, b: half, c: lanes.code("ushll", 2, false)})
+			}
+			Low => {
+				let m := self.konst(egraph.mask(self.f.insts[first.a as i64].ty))
+				let every := self.simd(id, ty, "dup.gp", 4, ty == LType.V2F64, m, m)
+				self.new(low.Inst{op: Op.Simd, ty: ty, a: xs[0], b: every, c: lanes.code("and", 1, ty == LType.V2F64)})
+			}
+			StoreBytes => {
+				let low8 := if self.f.sse {
+					// The low bytes alone, which SSE2's cuts, with their ends,
+					// leave as they are.
+					let m := self.konst(0xFF)
+					let every := self.simd(id, LType.V2F64, "dup.gp", 4, true, m, m)
+					let bytes := self.simd(id, LType.V2F64, "and", 1, true, xs[0], every)
+					let half := self.simd(id, LType.F64, "sqxtn", 2, false, bytes, bytes)
+					self.simd(id, LType.F64, "sqxtun", 1, false, half, half)
+				} else {
+					let half := self.simd(id, LType.V2F64, "uzp1", 2, true, xs[0], xs[0])
+					self.simd(id, LType.V2F64, "uzp1", 1, true, half, half)
+				}
+				let four := self.simd(id, LType.F32, "lane", 4, true, low8, low8)
+				self.new(low.Inst{op: Op.Store, ty: LType.None, kind: first.kind, a: first.a, b: four})
+			}
+			_ => if by >= 0 {
+				self.new(low.Inst{op: Op.Simd, ty: ty, a: xs[1 - by], b: xs[by], c: lanes.code("fmul.by", n.size, ty == LType.V2F64)})
+			} else {
+				self.new(low.Inst{op: Op.Simd, ty: ty, a: xs[0], b: if len(xs) > 1 { xs[1] } else { xs[0] }, c: n.code})
+			}
+		}
+		self.put(id, x)
+		self.nodes[id as i64].made = x
+		x
+	}
+
+	fn simd(mut self, id: u32, ty: LType, word: str, bytes: u32, full: bool, a: u32, b: u32) -> u32 {
+		let x := self.new(low.Inst{op: Op.Simd, ty: ty, a: a, b: b, c: lanes.code(word, bytes, full)})
+		self.put(id, x)
+		x
+	}
+
+	// The last of a pack's values.
+	fn last_of(self, n: Node) -> u32 {
+		self.f.block_code(n.block)[n.last]
+	}
+
+	// `x` after what pack `id` has so far.
+	fn put(mut self, id: u32, x: u32) {
+		let n := self.nodes[id as i64].clone()
+		if n.kind == Kind.Param {
+			let mut code := self.front.get(n.block) else []
+			code.append(x)
+			self.front[n.block] = code
+			return
+		}
+		let last := self.last_of(n)
+		let mut code := self.after.get(last) else []
+		code.append(x)
+		self.after[last] = code
+	}
+
+	// The values of `n` put in one register, at the end of `code`.
+	fn gather(mut self, n: Node, code: mut [..]u32) -> u32 {
+		let float := low.is_float(self.f.insts[n.vals[0] as i64].ty)
+		let full := n.size as i64 * len(n.vals) == 16
+		let ty := if full { LType.V2F64 } else { LType.F64 }
+		let first := n.vals[0]
+		if len(n.vals) == 2 {
+			if let a := self.halves.get(n.vals[0]) {
+				if let b := self.halves.get(n.vals[1]) {
+					if let z := self.zips.get((a.0, b.0)) {
+						let x := self.new(low.Inst{op: Op.Simd, ty: ty, a: z, b: z, c: lanes.code("lane", 8, true, i: a.1)})
+						code.append(x)
+						return x
+					}
+					let x := self.new(low.Inst{op: Op.Simd, ty: ty, a: a.0, b: b.0, c: lanes.code(if a.1 == 0 { "zip1" } else { "zip2" }, n.size, full)})
+					code.append(x)
+					return x
+				}
+			}
+		}
+		// Floats two and two: `zip1` puts the first lanes of two side by side.
+		// (On x86-64 integers too, each moved to a float register.)
+		if (float or self.f.sse) and not same(n.vals[..]) {
+			let mut xs := n.vals.clone()
+			if not float {
+				for k in 0..len(xs) {
+					xs[k] = self.new(low.Inst{op: Op.Bits, ty: if n.size == 8 { LType.F64 } else { LType.F32 }, a: xs[k]})
+					code.append(xs[k])
+				}
+			}
+			while len(xs) > 1 {
+				let half := len(xs) / 2
+				let mut ys: [..]u32
+				for k in 0..half {
+					// (`a c`, `b d`, then `a b c d`.)
+					let x := self.new(low.Inst{op: Op.Simd, ty: ty, a: xs[k], b: xs[k + half], c: lanes.code("zip1", n.size, full)})
+					code.append(x)
+					ys.append(x)
+				}
+				xs = ys
+			}
+			return xs[0]
+		}
+		let mut r := self.new(low.Inst{op: Op.Simd, ty: ty, a: first, b: first, c: lanes.code(if float { "dup" } else { "dup.gp" }, n.size, full)})
+		code.append(r)
+		if same(n.vals[..]) {
+			return r
+		}
+		for k in 1..len(n.vals) {
+			let v := n.vals[k]
+			// (Already in every lane.)
+			if v == first {
+				continue
+			}
+			r = self.new(low.Inst{op: Op.Simd, ty: ty, a: r, b: v, c: lanes.code("ins.gp", n.size, true, i: k)})
+			code.append(r)
+		}
+		r
+	}
+
+	fn new(mut self, i: low.Inst) -> u32 {
+		self.f.insts.append(i)
+		self.f.names.append("")
+		(len(self.f.insts) - 1) as u32
+	}
+
+	// The constant `x` of 32 bits.
+	fn konst(mut self, x: u128) -> u32 {
+		self.f.consts.append(x)
+		self.new(low.Inst{op: Op.Const, ty: LType.I32, a: (len(self.f.consts) - 1) as u32})
+	}
+
+	// Parameter `p` after block `b`'s others.
+	fn add_param(mut self, b: u32, p: u32) {
+		let mut ps := self.f.block_params(b).clone()
+		ps.append(p)
+		self.f.blocks[b as i64].params_first = len(self.f.params) as u32
+		self.f.blocks[b as i64].params_n = len(ps) as u32
+		self.f.params.append_all(ps[..])
+	}
+
+	// The code with what was made in its places, the lanes read where a
+	// value of a pack was, and the stores packed gone. The values
+	// themselves stay, unread.
+	fn write(mut self) {
+		let mut order: [..]u32
+		for b in 0..len(self.f.blocks) {
+			let code := self.f.block_code(b as u32).clone()
+			let first := len(order) as u32
+			for x in self.front.get(b as u32) else [] {
+				self.reads_lanes(x)
+				order.append(x)
+			}
+			for v in code {
+				let mut kept := true
+				if let q := self.lane_of.get(v) {
+					let k := self.nodes[q.0 as i64].kind
+					kept = k != Kind.Store and k != Kind.StoreBytes
+				} else {
+					self.reads_lanes(v)
+				}
+				if kept {
+					order.append(v)
+				}
+				for x in self.gathers.get(v) else [] {
+					self.reads_lanes(x)
+					order.append(x)
+				}
+				for x in self.after.get(v) else [] {
+					self.reads_lanes(x)
+					order.append(x)
+				}
+			}
+			for x in self.back.get(b as u32) else [] {
+				self.reads_lanes(x)
+				order.append(x)
+			}
+			self.f.blocks[b].first = first
+			self.f.blocks[b].n = len(order) as u32 - first
+			let t := self.f.blocks[b].term
+			let mut end := t
+			for a in low.term_values(t) {
+				if let x := self.taken.get(a) {
+					end = inline.map_term(end, a, x)
+				}
+			}
+			self.f.blocks[b].term = end
+			for q in 0..self.f.edge_n(t) {
+				self.edge_reads_lanes(self.f.edge_at(t, q))
+			}
+		}
+		self.f.order = order
+	}
+
+	// Each operand of `v` that a lane stands for, that lane.
+	fn reads_lanes(mut self, v: u32) {
+		for k in 0..low.operand_n(self.f, v) {
+			if let x := self.taken.get(low.operand_at(self.f, v, k)) {
+				low.set_operand(self.f, v, k, x)
+			}
+		}
+	}
+
+	// The same of what an edge passes, but to a parameter in a pack: it is
+	// not read any more, and its value may not be made yet.
+	fn edge_reads_lanes(mut self, e: u32) {
+		let ed := self.f.edges[e as i64]
+		let ps := self.f.block_params(ed.target).clone()
+		for k in 0..ed.args_n as i64 {
+			if ps[k] in self.lane_of {
+				continue
+			}
+			let at := ed.args_first as i64 + k
+			if let x := self.taken.get(self.f.refs[at]) {
+				self.f.refs[at] = x
+			}
+		}
+	}
+}
+
+// Operations with no effect that `vectorize.pure_op` leaves out.
+const PLAIN := [Op.Select, Op.Simd, Op.Simd3, Op.ToIntSatS, Op.ToIntSatU, Op.ToIntLow, Op.FloatWiden, Op.FloatNarrow, Op.EqF, Op.NeF, Op.LtF, Op.LeF, Op.GtF, Op.GeF, Op.Floor, Op.Ceil, Op.RoundF, Op.TruncF, Op.Clz, Op.Ctz, Op.Bswap, Op.Popcount, Op.Rbit]
+
+fn same(vals: []u32) -> bool {
+	for v in vals {
+		if v != vals[0] {
+			return false
+		}
+	}
+	true
+}
+
+fn key_of(vals: []u32) -> str {
+	let mut out := ""
+	for v in vals {
+		out = "{out} {v}"
+	}
+	out
+}

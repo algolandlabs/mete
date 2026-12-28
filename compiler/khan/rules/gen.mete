@@ -1,0 +1,691 @@
+// Mete code made of rewrite rules: `generate.mete` writes `gen/NAME.mete` for
+// each `NAME.rules`, and the files are kept in the repository; the compiler reads
+// no rules when it runs.
+//
+// The code is a decision tree. Each rule is a list of tests, in one
+// order for every rule: the matched value's operation, then its operands
+// left to right, depth first (an operand made by another `match` line:
+// that line's operation, then its operands; a name met again: the same
+// value; a name `is const` or an integer: a constant, and its value),
+// then the `where` conditions. Rules whose lists start alike share
+// those tests: each is written once, and the rules below it are tried
+// inside it. At each test, the rules that go on testing (they match
+// more lines, or more of them) are tried before the rules that end
+// there, so the rule that matches more lines wins.
+//
+// The generated `rewrite(w, v)` tries the rules on value `v` and makes
+// the first that matches; `apply(f)` runs it over a function (`edit.mete`).
+//
+// A file of rules of instruction choice (`rule arm64 ...`) gives `select(w, v)`
+// instead, over the selector's state (`arm64/state.mete`): the same tree, and
+// `make` lines that write machine instructions:
+//
+//     make   OP[.w|.x] operand, operand, ...
+//            flag COND
+//
+// `OP` is a word of `machine.MOP_WORDS`; `.w` / `.x` force the 32- / 64-bit
+// form (else the matched value's width, `Sel.work_wide`). An operand is a
+// register (the matched value's name: its register, written; a name `match`
+// binds: its register, read, or for a load's or store's address the slot
+// itself; `zr`; any other name: a new register, the same for each line of the
+// rule), `imm E`, a shift `lsl E` / `lsr E` / `asr E`, an extension (`uxtb` ...
+// `sxtw`, of `cmp.ext`) or a condition (`eq` ..., of `cset` / `csel`). `E` is a
+// name `is const` (its value), an integer, or a call (`size(x)`: `x`'s bytes).
+// `flag COND` says the instructions end by setting the flags and COND holds
+// when the operation overflowed. The values of the other `match` lines are
+// covered: the selector does not write a pure one no other instruction uses. In
+// a target's rules, a line other than the first matches only a value nothing
+// else uses (one use, the line it is folded into): a value still needed
+// elsewhere is made by its own instructions, and an instruction folded into it
+// may have covered what the fold would read (`ldr [p, i]` read an `i` the
+// address's own `add p, i, lsl #3` had folded away). `where t is shared` lifts
+// that for `t`, whose own operands are registers: it is folded in and made too,
+// for its other uses (LLVM's aggressive fusion of a product into a sum).
+
+const m := @import("../arm64/machine.mete")
+const low := @import("../ir/low.mete")
+const lex := @import("../text/lex.mete")
+const fns := @import("fns.mete")
+const rr := @import("read.mete")
+const std := @import("std")
+const Arg := rr.Arg
+
+/// The Mete code of `rules` (from `file`, named in the header), or the
+/// mistakes that keep a rule from being written.
+pub fn generate(file: str, rules: []rr.Rule) -> (str, [..]str) {
+	// The file's target: its first rule's; every rule must name it.
+	let target := if len(rules) > 0 { rules[0].target } else { "" }
+	let mut g := Gen{rules: [], nodes: [], errors: [], target: target}
+	g.nodes.append(Node{code: "", children: [], ends: [], most: 0})
+	for r in rules {
+		if r.target != target {
+			let want := if target == "" { "a rewrite" } else { "a rule of `{target}`" }
+			g.bad(r, r.line, "a file holds one kind of rule: this one is not {want}")
+			continue
+		}
+		g.add(r)
+	}
+	if len(g.errors) > 0 {
+		return ("", std.mem.take(g.errors))
+	}
+	if target != "" {
+		return (g.select_file(file), [])
+	}
+	(g.file(file), [])
+}
+
+// A test of the tree: its condition, and the instruction it lets the
+// tests below read (`let i_b := ...`, "" when none).
+struct Test {
+	code: str
+	bind: str
+}
+
+// A node: the test that leads to it, the nodes below, the rules that end
+// here, the most `match` lines of a rule at or below it.
+struct Node {
+	code: str
+	bind: str = ""
+	children: [..]u32
+	ends: [..]u32
+	most: i64
+}
+
+// A rule ready to be written: what its `make` writes.
+struct Ready {
+	rule: rr.Rule
+	// Each name `match` binds, as the expression of its value.
+	vals: map[str]str
+}
+
+struct Gen {
+	rules: [..]Ready
+	nodes: [..]Node
+	errors: [..]str
+	target: str
+
+	fn bad(mut self, r: rr.Rule, line: i64, msg: str) {
+		self.errors.append("rule {r.name}, line {line}: {msg}")
+	}
+
+	// The rule's tests, added to the tree.
+	fn add(mut self, r: rr.Rule) {
+		let mut tests: [..]Test
+		let mut vals: map[str]str = {}
+		let mut consts: [..]str
+		for c in r.conds {
+			match c {
+				IsConst(n) => consts.append(n)
+				_ => {}
+			}
+		}
+		// The matched value's own name (a rule of instruction choice may
+		// ask its kind and writes its register).
+		vals[rr.root(r).dest] = "v"
+		if not self.walk(r, rr.root(r), "", tests, vals, consts[..]) {
+			return
+		}
+		if r.target != "" and not self.pure_inner(r) {
+			return
+		}
+		for c in r.conds {
+			match c {
+				IsConst(_) => {}
+				// `shared` drops the one-use test of `walk` instead.
+				IsType(n, t) => if t != "shared" {
+					tests.append(Test{code: kind_test(t, vals.get(n) else n), bind: ""})
+				}
+				Compare(op, a, b) => tests.append(Test{code: "{value_expr(r, vals, a)} {op} {value_expr(r, vals, b)}", bind: ""})
+				Test(c) => tests.append(Test{code: call_expr(r, vals, c), bind: ""})
+			}
+		}
+		let ri := len(self.rules) as u32
+		self.rules.append(Ready{rule: r.clone(), vals: vals})
+		let lines := len(r.matches)
+		// Down the tree, sharing the nodes of equal tests.
+		let mut at: u32 = 0
+		if self.nodes[0].most < lines {
+			self.nodes[0].most = lines
+		}
+		for t in tests {
+			let mut next: ?u32 = none
+			for c in self.nodes[at as i64].children {
+				if self.nodes[c as i64].code == t.code {
+					next = c
+				}
+			}
+			let n := next else {
+				let id := len(self.nodes) as u32
+				self.nodes.append(Node{code: t.code, bind: t.bind, children: [], ends: [], most: 0})
+				self.nodes[at as i64].children.append(id)
+				id
+			}
+			if self.nodes[n as i64].most < lines {
+				self.nodes[n as i64].most = lines
+			}
+			at = n
+		}
+		self.nodes[at as i64].ends.append(ri)
+	}
+
+	// The tests of a `match` line at `path` (see the head comment).
+	fn walk(mut self, r: rr.Rule, l: rr.PLine, path: str, tests: mut [..]Test, vals: mut map[str]str, consts: []str) -> bool {
+		let name := variant(l.op) else {
+			self.bad(r, l.no, "a rule cannot match `{l.op}`")
+			return false
+		}
+		if len(l.args) > 2 {
+			self.bad(r, l.no, "a rule matches operations of one or two operands")
+			return false
+		}
+		let ins := inst_var(path)
+		if path == "" {
+			tests.append(Test{code: "i.op == Op.{name}", bind: ""})
+		} else {
+			tests.append(Test{code: "w.f.insts[{val_of(path)} as i64].op == Op.{name}", bind: "let {ins} := w.f.insts[{val_of(path)} as i64]"})
+			// A target's rule only (a rewrite leaves the inner value where it
+			// is, for its other uses).
+			if self.target != "" and not is_shared(r, l.dest) {
+				// An address is tested as one (`Sel.foldable_address`): a
+				// constant past a register folds into every access that
+				// reads it. Every rule folding an `offset` asks the same,
+				// so they stay in one subtree, in the order of their lines.
+				let ask := if name == "Offset" { "foldable_address" } else { "foldable" }
+				tests.append(Test{code: "w.{ask}({val_of(path)})", bind: ""})
+			}
+		}
+		for k, a in l.args {
+			let sub := if path == "" { FIELDS[k] } else { "{path}.{FIELDS[k]}" }
+			let e := val_of(sub)
+			match a {
+				Name(n) => {
+					if let inner := made_by(r, n) {
+						// `make` may use what an inner line made too.
+						vals[n] = e
+						if not self.walk(r, inner, sub, tests, vals, consts) {
+							return false
+						}
+					} else if let first := vals.get(n) {
+						tests.append(Test{code: "{e} == {first}", bind: ""})
+					} else {
+						vals[n] = e
+						if n in consts {
+							tests.append(Test{code: "w.is_const({e})", bind: ""})
+						}
+					}
+				}
+				Lit(v) => {
+					tests.append(Test{code: "w.is_const({e})", bind: ""})
+					tests.append(Test{code: "w.value({e}) == {v}", bind: ""})
+				}
+				Call(_) => {}
+			}
+		}
+		true
+	}
+
+	// The values a rule of instruction choice folds into its own may be
+	// left out by the selector: they must be pure (a load moved past a
+	// store would read another value).
+	fn pure_inner(mut self, r: rr.Rule) -> bool {
+		for k in 0..len(r.matches) - 1 {
+			let l := r.matches[k].clone()
+			if l.op in ["load", "store", "flag"] or l.op.contains(".flag.") {
+				self.bad(r, l.no, "`{l.op}` cannot be folded into another instruction: only a pure operation can")
+				return false
+			}
+		}
+		true
+	}
+
+	// --- Writing ---------------------------------------------------------
+
+	fn file(self, file: str) -> str {
+		let body := self.node_body(0, 1)
+		let mut b := std.fmt.Builder.new()
+		b.write("// Made of {file} by `mete run compiler/khan/rules/generate.mete`.\n\n")
+		b.write("const egraph := @import(\"../../lower/egraph.mete\")\n")
+		b.write("const low := @import(\"../../ir/low.mete\")\n")
+		b.write("const edit := @import(\"../edit.mete\")\n")
+		if body.contains("fns.") {
+			b.write("const fns := @import(\"../fns.mete\")\n")
+		}
+		// A rule's `x is i64` names a type.
+		if body.contains("LType.") {
+			b.write("const LType := low.LType\n")
+		}
+		b.write("const Op := low.Op\n\n")
+		b.write("/// Tries the rules on value `v`; true when one rewrote it.\n")
+		b.write("pub fn rewrite(w: mut edit.Edit, v: u32) -> bool \{\n")
+		b.write("\tlet i := w.f.insts[v as i64]\n")
+		b.write(body)
+		b.write("\tfalse\n\}\n\n")
+		// The same tree on the optimizer's nodes: `egraph.Graph` offers what
+		// `edit.Edit` does.
+		b.write("/// Tries the rules on node `v` of the optimizer's graph; true when\n")
+		b.write("/// one replaced it.\n")
+		b.write("pub fn rewrite_node(w: mut egraph.Graph, v: u32) -> bool \{\n")
+		b.write("\tlet i := w.f.insts[v as i64]\n")
+		b.write(body)
+		b.write("\tfalse\n\}\n\n")
+		b.write("/// Every value of `f` rewritten by the rules (up to 8 times each: a\n")
+		b.write("/// rewrite may let another rule match).\n")
+		b.write("pub fn apply(f: low.LFunction) -> low.LFunction \{\n")
+		b.write("\tlet mut w := edit.Edit.new(f.clone())\n")
+		b.write("\tfor v in w.values() \{\n")
+		b.write("\t\tw.start(v)\n")
+		b.write("\t\tlet mut n := 0\n")
+		b.write("\t\twhile n < 8 and rewrite(w, v) \{\n")
+		b.write("\t\t\tn += 1\n")
+		b.write("\t\t\}\n")
+		b.write("\t\}\n")
+		b.write("\tw.done()\n")
+		b.write("\}\n")
+		b.done()
+	}
+
+	// What is inside node `n`: its children (the rules that match more
+	// lines first), then the rules that end there.
+	fn node_body(self, n: u32, depth: i64) -> str {
+		let tabs := "\t".repeat(depth)
+		let mut b := std.fmt.Builder.new()
+		let node := self.nodes[n as i64].clone()
+		let kids := node.children.clone()
+		// A stable sort by `most`, largest first: a rule that matches
+		// more lines is tried first.
+		let mut sorted: [..]u32
+		let mut most := 0
+		for c in kids {
+			if self.nodes[c as i64].most > most {
+				most = self.nodes[c as i64].most
+			}
+		}
+		while most > 0 {
+			for c in kids {
+				if self.nodes[c as i64].most == most {
+					sorted.append(c)
+				}
+			}
+			most -= 1
+		}
+		for c in sorted {
+			let child := self.nodes[c as i64].clone()
+			let inner := self.node_body(c, depth + 1)
+			b.write("{tabs}if {child.code} \{\n")
+			// The instruction the tests below read, when they do.
+			if child.bind != "" {
+				let end := child.bind.find(" :=") else 4
+				let var := child.bind[4..end]
+				if inner.contains("{var}.") {
+					b.write("{tabs}\t{child.bind}\n")
+				}
+			}
+			b.write(inner)
+			b.write("{tabs}\}\n")
+		}
+		for ri in node.ends {
+			if self.target != "" {
+				b.write(self.make_target(self.rules[ri as i64], depth))
+			} else {
+				b.write(self.make(self.rules[ri as i64], depth))
+			}
+		}
+		b.done()
+	}
+
+	// The file of a target's rules: `select(w, v)`.
+	fn select_file(self, file: str) -> str {
+		let body := self.node_body(0, 1)
+		let mut b := std.fmt.Builder.new()
+		b.write("// Made of {file} by `mete run compiler/khan/rules/generate.mete`.\n\n")
+		// In the order `mete fmt` keeps imports: by path.
+		b.write("const m := @import(\"../../{self.target}/machine.mete\")\n")
+		b.write("const state := @import(\"../../{self.target}/state.mete\")\n")
+		b.write("const low := @import(\"../../ir/low.mete\")\n")
+		if body.contains("fns.") {
+			b.write("const fns := @import(\"../fns.mete\")\n")
+		}
+		b.write("const LType := low.LType\n")
+		b.write("const MOp := m.MOp\n")
+		b.write("const Op := low.Op\n\n")
+		b.write("/// Chooses the instructions of value `v` by the first rule that\n")
+		b.write("/// matches; false when none does.\n")
+		b.write("pub fn select(w: mut state.Sel, v: u32) -> bool \{\n")
+		b.write("\tlet i := w.f.insts[v as i64]\n")
+		b.write(body)
+		b.write("\tfalse\n\}\n")
+		b.done()
+	}
+
+	// A rule of instruction choice's `make`: its machine instructions.
+	fn make_target(self, rd: Ready, depth: i64) -> str {
+		let tabs := "\t".repeat(depth)
+		let r := rd.rule.clone()
+		let mut b := std.fmt.Builder.new()
+		b.write("{tabs}// rule {r.name} (line {r.line})\n")
+		for k in 0..len(r.matches) - 1 {
+			b.write("{tabs}w.cover({rd.vals[r.matches[k].dest]})\n")
+		}
+		let mut ml := MakeLines{r: r.clone(), vals: rd.vals.clone(), root: rr.root(r).dest, temps: {}, out: std.fmt.Builder.new(), tabs: tabs, n: 0}
+		for l in r.target_makes {
+			ml.line(l)
+		}
+		if ml.uses_wd {
+			b.write("{tabs}let wd := w.work_wide(v)\n")
+		}
+		b.write(ml.out.done())
+		b.write("{tabs}return true\n")
+		b.done()
+	}
+
+	// A rule's `make`: new values for its first lines, the matched value
+	// made again by its last.
+	fn make(self, rd: Ready, depth: i64) -> str {
+		let tabs := "\t".repeat(depth)
+		let r := rd.rule.clone()
+		let mut b := std.fmt.Builder.new()
+		b.write("{tabs}// rule {r.name} (line {r.line})\n")
+		let mut vals := rd.vals.clone()
+		for k, l in r.makes {
+			let op := variant(l.op) else "Nop"
+			// The type of the line's constants and value: its first
+			// name's.
+			let mut ty := "i.ty"
+			for a in l.args {
+				match a {
+					Name(n) => {
+						if ty == "i.ty" {
+							ty = "w.ty({vals[n]})"
+						}
+					}
+					_ => {}
+				}
+			}
+			let mut args: [..]str
+			for a in l.args {
+				args.append(match a {
+					Name(n) => vals[n]
+					Lit(v) => "w.konst({ty}, {v})"
+					Call(c) => "w.konst({ty}, {call_expr(r, vals, c)})"
+				})
+			}
+			while len(args) < 2 {
+				args.append("0")
+			}
+			let result_ty := if is_compare(l.op) { "low.LType.Bool" } else { ty }
+			if k == len(r.makes) - 1 {
+				b.write("{tabs}w.replace(v, Op.{op}, {args[0]}, {args[1]})\n")
+			} else {
+				b.write("{tabs}let m_{l.dest} := w.make(Op.{op}, {result_ty}, {args[0]}, {args[1]})\n")
+				vals[l.dest] = "m_{l.dest}"
+			}
+		}
+		b.write("{tabs}return true\n")
+		b.done()
+	}
+}
+
+// Whether rule `r` says `where NAME is shared` of `name`.
+fn is_shared(r: rr.Rule, name: str) -> bool {
+	for c in r.conds {
+		match c {
+			IsType(n, t) => if n == name and t == "shared" {
+				return true
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+// The test of a kind of value (`where x is wide`).
+fn kind_test(kind: str, e: str) -> str {
+	match kind {
+		"wide" => "w.wide({e})"
+		"narrow" => "w.narrow({e})"
+		"bool" => "w.is_bool({e})"
+		"int" => "w.is_int({e})"
+		_ => "w.ty({e}) == LType.{kind.upper()[..1]}{kind[1..]}"
+	}
+}
+
+// The code of one rule's machine `make` lines (the checks of their words
+// and names were made by `check_target`, so a mistake left here is only
+// written as a comment the compiler then refuses).
+struct MakeLines {
+	r: rr.Rule
+	vals: map[str]str
+	root: str
+	// The new registers, by name.
+	temps: map[str]str
+	out: std.fmt.Builder
+	tabs: str
+	// Registers read so far (`r0`, `r1`, ... in the code).
+	n: i64
+	// A line took the matched value's width (`wd`): only then is it
+	// written, else Mete warns of a variable never read.
+	uses_wd: bool = false
+	// The register each value read so far is in (`w.use(i.b)` → `r1`):
+	// a value read by two lines is read once (a constant is made once).
+	read: map[str]str = {}
+
+	fn line(mut self, l: lex.Line) {
+		let toks := l.tokens.clone()
+		let word := toks[0].text
+		if word == "flag" {
+			self.out.write("{self.tabs}w.set_flag(v, m.Cond.{cap(toks[1].text)})\n")
+			return
+		}
+		let op, width := split_width(word)
+		let lw := match width {
+			"w" => "false"
+			"x" => "true"
+			_ => "wd"
+		}
+		if lw == "wd" {
+			self.uses_wd = true
+		}
+		let memory := op in ["ldr.i", "str.i", "ldr.r", "str.r"]
+		let mut regs: [..]str
+		let mut imm := "0"
+		let mut shift := "0"
+		let mut cond := "m.Cond.Al"
+		for a in operands(toks[1..]) {
+			let first := a[0].text
+			if len(a) == 1 and first == "zr" {
+				regs.append("m.ZR")
+			} else if len(a) == 1 and first in COND_WORDS {
+				cond = "m.Cond.{cap(first)}"
+			} else if len(a) == 1 and first in EXT_WORDS {
+				shift = "m.{first.upper()}"
+			} else if first in ["lsl", "lsr", "asr"] {
+				shift = "m.{first.upper()}"
+				imm = self.expr(a[1..])
+			} else if first == "imm" {
+				imm = self.expr(a[1..])
+			} else {
+				regs.append(self.reg(first, memory and len(regs) == 1, lw))
+			}
+		}
+		let size := if memory { "w.mem_size(v)" } else { "0" }
+		let mut names: [..]str
+		for e in regs {
+			if e.starts_with("w.use(") or e.starts_with("w.base(") {
+				// Read before the instruction: a constant's or a symbol's
+				// instructions come first; once for the rule.
+				if let known := self.read.get(e) {
+					names.append(known)
+					continue
+				}
+				let var := "r{self.n}"
+				self.n += 1
+				self.out.write("{self.tabs}let {var} := {e}\n")
+				self.read[e] = var
+				names.append(var)
+			} else {
+				names.append(e)
+			}
+		}
+		self.out.write("{self.tabs}w.op(MOp.{cap(op)}, {lw}, [{names[..].join(", ")}], {imm}, {shift}, {size}, {cond})\n")
+	}
+
+	// A register operand.
+	fn reg(mut self, name: str, base: bool, lw: str) -> str {
+		if name == self.root {
+			return "w.def(v)"
+		}
+		if let e := self.vals.get(name) {
+			return if base { "w.base({e})" } else { "w.use({e})" }
+		}
+		if let t := self.temps.get(name) {
+			return t
+		}
+		let var := "t_{name}"
+		self.out.write("{self.tabs}let {var} := w.new_vreg({lw})\n")
+		self.temps[name] = var
+		var
+	}
+
+	// An immediate: a constant's value, an integer, a call.
+	fn expr(self, toks: []lex.Token) -> str {
+		if len(toks) == 0 {
+			return "0"
+		}
+		let t := toks[0]
+		if t.kind == lex.Kind.Number {
+			return t.text
+		}
+		if len(toks) > 1 and toks[1].text == "(" {
+			let mut args: [..]str
+			for a in operands(toks[2..len(toks) - 1]) {
+				args.append(self.expr(a[..]))
+			}
+			if t.text == "size" {
+				let e := self.vals.get(toks[2].text) else "v"
+				return "w.size({e})"
+			}
+			return "fns.{t.text}({args[..].join(", ")})"
+		}
+		"w.value({self.vals.get(t.text) else t.text})"
+	}
+}
+
+/// The words of conditions in `make` lines.
+pub const COND_WORDS := ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"]
+/// The words of extensions (`cmp.ext`).
+pub const EXT_WORDS := ["uxtb", "uxth", "uxtw", "sxtb", "sxth", "sxtw"]
+
+// `add.r.w` is `add.r` of 32 bits; `add.r.x` of 64; `add.r` as the value.
+fn split_width(word: str) -> (str, str) {
+	if word.ends_with(".w") or word.ends_with(".x") {
+		return (word[..len(word) - 2], word[len(word) - 1..])
+	}
+	(word, "")
+}
+
+// The operands of a line: its tokens split at the commas outside calls.
+fn operands(toks: []lex.Token) -> [..][..]lex.Token {
+	let mut out: [..][..]lex.Token
+	let mut cur: [..]lex.Token
+	let mut depth := 0
+	for t in toks {
+		if t.text == "(" {
+			depth += 1
+		} else if t.text == ")" {
+			depth -= 1
+		}
+		if t.text == "," and depth == 0 {
+			out.append(std.mem.take(cur))
+			continue
+		}
+		cur.append(t)
+	}
+	if len(cur) > 0 {
+		out.append(cur)
+	}
+	out
+}
+
+// `add.rs` → `AddRs`, `lt` → `Lt`.
+fn cap(word: str) -> str {
+	let mut b := std.fmt.Builder.new()
+	for part in word.split(".") {
+		b.write(part[..1].upper())
+		b.write(part[1..])
+	}
+	b.done()
+}
+
+// The names of an instruction's operands, by position.
+const FIELDS := ["a", "b"]
+
+// The variable holding the instruction at `path` (`i`, `i_b`, `i_b_a`).
+fn inst_var(path: str) -> str {
+	if path == "" { "i" } else { "i_{path.replace(".", "_")}" }
+}
+
+// The value at `path` (`v`, `i.b`, `i_b.a`).
+fn val_of(path: str) -> str {
+	if path == "" {
+		return "v"
+	}
+	let dot := path.rfind(".") else -1
+	if dot < 0 {
+		return "i.{path}"
+	}
+	"{inst_var(path[..dot])}.{path[dot + 1..]}"
+}
+
+// The `match` line that makes `n`, when one does.
+fn made_by(r: rr.Rule, n: str) -> ?rr.PLine {
+	for l in r.matches {
+		if l.dest == n {
+			return l.clone()
+		}
+	}
+	none
+}
+
+// An operand of `where`, read as a constant's value.
+fn value_expr(r: rr.Rule, vals: map[str]str, a: Arg) -> str {
+	match a {
+		Name(n) => "w.value({vals.get(n) else n})"
+		Lit(v) => "{v}"
+		Call(c) => call_expr(r, vals, c)
+	}
+}
+
+fn call_expr(r: rr.Rule, vals: map[str]str, c: u32) -> str {
+	let call := r.calls[c as i64].clone()
+	// `size(x)`: the bytes of `x`'s type, from the selector.
+	if call.name == "size" and len(call.args) == 1 {
+		match call.args[0] {
+			Name(n) => return "w.size({vals.get(n) else n})"
+			_ => {}
+		}
+	}
+	let mut parts: [..]str
+	for a in call.args {
+		parts.append(value_expr(r, vals, a))
+	}
+	"fns.{call.name}({parts[..].join(", ")})"
+}
+
+fn is_compare(op: str) -> bool {
+	op in ["eq", "ne", "lt.s", "lt.u", "le.s", "le.u", "gt.s", "gt.u", "ge.s", "ge.u"]
+}
+
+/// The `Op` variant of an operation's word (`add.flag.s` → `AddFlagS`);
+/// `none` for the words rules do not match (calls, the asks of overflow,
+/// the free values).
+pub fn variant(word: str) -> ?str {
+	if word.starts_with("call") or word.starts_with("overflows") or word in ["const", "symbol", "slot", "param"] {
+		return none
+	}
+	let mut b := std.fmt.Builder.new()
+	for part in word.split(".") {
+		b.write(part[..1].upper())
+		b.write(part[1..])
+	}
+	b.done()
+}

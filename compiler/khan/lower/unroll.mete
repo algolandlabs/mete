@@ -1,0 +1,1195 @@
+// Loops of a few known turns written out whole (as LLVM's full unrolling).
+//
+// A loop
+//
+//     pre   ...                       goto h(a ...)
+//     h(j ...)  c = lt.s j, n         if c goto body else exit(...)
+//     ...   the loop's blocks         goto h(add j, s ...)
+//
+// with `a`, `n` and `s` constants runs `t = ceil((n - a) / s)` turns. When `t`
+// is small and the copies' code is not too much, the loop's blocks are copied
+// `t` times, one after another: the way back of each copy goes to the next
+// copy's header, whose test is known true (a jump into its body), and the last
+// copy's to a copy of the header that leaves (a jump to the exit). The loop as
+// it was is left unreached, for `opt.compact`. The optimizer then sees each
+// turn's `j` as a constant: the addresses of the items are known, a value
+// stored in one turn is the value loaded in the next (an n-body program's five
+// bodies: `bodies[i].vx` stays in a register over the inner loop), and an inner
+// loop's bounds become constants for the next round.
+//
+// Input and output: a function in SSA form; `loops` its loops with a
+// preheader (`induction.Loop`).
+//
+// A loop of the same shape whose bounds are not known (`by_turns`, as
+// LLVM's runtime unrolling) runs `U` turns a time while they are all in
+// its range:
+//
+//     pre    goto g
+//     g      lim = n - (U - 1) * s    `s` within 0 .. MAX / U, `lim`
+//                                     not overflowing, else goto h(a ...)
+//            goto u0(a ...)
+//     u0(j ...)  c = lt.s j, lim      if c goto copy 0 else h(j ...)
+//     copy 0 ... copy U-1 of the loop's blocks, each going on to the next
+//     copy (its header's test known true) with `j + k * s`, the last
+//     back to `u0` with `j + U * s`
+//
+// (each copy's counter made from `j`, not from the copy's before: no
+// chain of `U` adds a turn, as LLVM's scalar evolution writes them)
+//
+// and the loop as it was takes the turns left (fewer than `U`). Its
+// branch back is taken once in `U` turns, and the copies' work can
+// overlap (sieve's inner loop: four `strb` a turn). Only an innermost
+// loop with no call, no other way out, and few operations is (LLVM's
+// thresholds for Apple's cores: `TURNS_BUDGET`).
+
+const low := @import("../ir/low.mete")
+const induction := @import("induction.mete")
+const inline := @import("inline.mete")
+const profile := @import("profile.mete")
+const std := @import("std")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// The most instructions a loop's copies may have (not counting
+/// constants and the like): LLVM's full unroll threshold at `-O3` (300),
+/// a little over for the constants each copy folds (LLVM's own estimate
+/// of them lets it go up to four times as far).
+pub const MAX_UNROLLED: i64 = 400
+
+/// The most turns of a loop written out.
+pub const MAX_TURNS: i64 = 16
+
+/// Each loop of `loops` of the shape above written out, the largest
+/// first; a loop inside one written out waits for the next round (its
+/// copies are other blocks now). Whether any was.
+pub fn unroll(f: mut low.LFunction, loops: []induction.Loop) -> bool {
+	let mut sorted: [..](i64, i64)
+	for k, l in loops {
+		sorted.append((-blocks_of(l.body[..]), k))
+	}
+	sorted.sort_by(fn(x: (i64, i64), y: (i64, i64)) -> Order { x.0.cmp(y.0) })
+	let mut taken: [..]bool
+	for _ in f.blocks {
+		taken.append(false)
+	}
+	// Everything that asks the whole function is asked once for all the loops,
+	// and the copies' code put in order once (a `main` with a thousand loops
+	// took a walk of it for each).
+	let into := edges_into(f)
+	let out := read_outside(f, loops)
+	let mut plans: [..](i64, Plan)
+	for s in sorted {
+		let l := loops[s.1].clone()
+		let mut overlaps := false
+		for b in 0..len(l.body) {
+			if l.body[b] and taken[b] {
+				overlaps = true
+			}
+		}
+		if overlaps {
+			continue
+		}
+		let plan := shape(f, l, into[l.header as i64][..], out[s.1]) else continue
+		for b in 0..len(l.body) {
+			if l.body[b] {
+				taken[b] = true
+			}
+		}
+		plans.append((s.1, plan))
+	}
+	if len(plans) == 0 {
+		return false
+	}
+	let mut codes: [..][..]u32
+	for b in 0..len(f.blocks) {
+		codes.append(f.block_code(b as u32).clone())
+	}
+	let mut last: map[u32]u32 = {}
+	for p in plans {
+		write_out(f, loops[p.0], p.1, codes, last)
+	}
+	// What a header makes, read after its loop: the last copy's.
+	inline.replace_many(f, last)
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		order.append_all(codes[b][..])
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	true
+}
+
+// The edges into each block of `f`.
+fn edges_into(f: low.LFunction) -> [..][..]u32 {
+	let mut into: [..][..]u32
+	for _ in f.blocks {
+		into.append([])
+	}
+	for b in 0..len(f.blocks) {
+		for k in 0..f.edge_n(f.blocks[b].term) {
+			let e := f.edge_at(f.blocks[b].term, k)
+			into[f.edges[e as i64].target as i64].append(e)
+		}
+	}
+	into
+}
+
+// What the blocks outside a loop read of it.
+struct Outside {
+	// A value its header makes.
+	header: bool = false
+	// Another block's value, or a pad of the loop landed in.
+	other: bool = false
+}
+
+// `Outside` of each loop of `loops`.
+fn read_outside(f: low.LFunction, loops: []induction.Loop) -> [..]Outside {
+	let mut out: [..]Outside
+	let mut around: [..][..]i64
+	for _ in f.blocks {
+		around.append([])
+	}
+	for k, l in loops {
+		out.append(Outside{})
+		for b in 0..len(l.body) {
+			if l.body[b] {
+				around[b].append(k)
+			}
+		}
+	}
+	// The block each value is made in.
+	let mut home: [..]u32
+	for _ in f.insts {
+		home.append(NONE)
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			home[v as i64] = b as u32
+		}
+		for v in f.block_params(b as u32) {
+			home[v as i64] = b as u32
+		}
+	}
+	let mut reads: [..]u32
+	for b in 0..len(f.blocks) {
+		let bl := f.blocks[b]
+		if bl.pad != low.NO_PAD and (bl.pad as i64) < len(around) {
+			for k in around[bl.pad as i64] {
+				if not in_body(loops[k].body[..], b) {
+					out[k].other = true
+				}
+			}
+		}
+		reads.clear()
+		for v in f.block_code(b as u32) {
+			for k in 0..low.operand_n(f, v) {
+				reads.append(low.operand_at(f, v, k))
+			}
+		}
+		reads.append_all(low.term_values(bl.term)[..])
+		for k in 0..f.edge_n(bl.term) {
+			reads.append_all(f.edge_args(f.edge_at(bl.term, k)))
+		}
+		for x in reads {
+			let h := home[x as i64]
+			if h == NONE or h as i64 == b {
+				continue
+			}
+			for k in around[h as i64] {
+				if in_body(loops[k].body[..], b) {
+					continue
+				}
+				if h == loops[k].header {
+					out[k].header = true
+				} else {
+					out[k].other = true
+				}
+			}
+		}
+	}
+	out
+}
+
+/// The operations a loop unrolled by turns may have, times its copies:
+/// LLVM's partial unrolling threshold on Apple's cores (their schedule's
+/// loop buffer, 16 micro-operations), twice that for a loop inside
+/// another (LLVM's `getUnrollingPreferences` for AArch64).
+pub const TURNS_BUDGET: i64 = 16
+
+/// The most copies of a loop unrolled by turns (LLVM's runtime count).
+pub const MAX_COPIES: i64 = 8
+
+const I64_MAX: i128 = 0x7FFFFFFFFFFFFFFF
+
+/// Each innermost loop of `loops` of the shape in the head comment,
+/// whose bounds are not both known, unrolled by turns (`by_turns` there);
+/// whether any was.
+pub fn by_turns(f: mut low.LFunction, loops: []induction.Loop) -> bool {
+	let mut changed := false
+	for l in loops {
+		if f.blocks[l.header as i64].no_unroll or not innermost(loops, l) {
+			continue
+		}
+		// Not a loop the profile says is not worth the copies.
+		if not profile.worth(f, l.header, l.preheader) {
+			continue
+		}
+		let plan := turns_shape(f, l, nested(loops, l)) else continue
+		write_turns(f, l, plan)
+		changed = true
+	}
+	changed
+}
+
+// Whether no other loop of `loops` has its header in `l`.
+fn innermost(loops: []induction.Loop, l: induction.Loop) -> bool {
+	for o in loops {
+		if o.header != l.header and in_body(l.body[..], o.header as i64) {
+			return false
+		}
+	}
+	true
+}
+
+// Whether loop `l` is inside another of `loops`.
+fn nested(loops: []induction.Loop, l: induction.Loop) -> bool {
+	for o in loops {
+		if o.header != l.header and in_body(o.body[..], l.header as i64) {
+			return true
+		}
+	}
+	false
+}
+
+// A loop's parts for `by_turns`, found by `turns_shape`.
+struct TurnsPlan {
+	copies: i64
+	pre_edge: u32
+	back_edge: u32
+	then_edge: u32
+	exit_edge: u32
+	// The counter's place among the header's parameters, the bound, the
+	// step (values from outside the loop), and the test (`lt.s` or
+	// `le.s`).
+	k: i64
+	n: u32
+	s: u32
+	test: Op
+}
+
+// The plan of loop `l` for `by_turns` when it is of the shape in the head
+// comment and small: no call, no way out but the header's test, a counter
+// `j` of 64 bits stepped by a value from outside the loop.
+fn turns_shape(f: low.LFunction, l: induction.Loop, inner: bool) -> ?TurnsPlan {
+	let h := l.header
+	let body := l.body.clone()
+	let pre_edge, back_edge := ends(f, h, body[..]) else return none
+	let c, t, e := match f.blocks[h as i64].term {
+		If(c, t, e) => (c, t, e)
+		_ => return none
+	}
+	// The way back from a block of its own (the header's end is
+	// rewritten in each copy).
+	if t == back_edge {
+		return none
+	}
+	if not in_body(body[..], f.edges[t as i64].target as i64) or in_body(body[..], f.edges[e as i64].target as i64) {
+		return none
+	}
+	let ci := f.insts[c as i64]
+	if not (ci.op == Op.LtS or ci.op == Op.LeS) {
+		return none
+	}
+	let ji := f.insts[ci.a as i64]
+	if ji.op != Op.Param or ji.a != h or ji.ty != LType.I64 {
+		return none
+	}
+	let k := ji.b as i64
+	let inside := made_inside(f, body[..])
+	if inside[ci.b as i64] {
+		return none
+	}
+	let next := f.insts[f.edge_args(back_edge)[k] as i64]
+	if next.op != Op.Add {
+		return none
+	}
+	let s := if next.a == ci.a { next.b } else if next.b == ci.a { next.a } else { return none }
+	if inside[s as i64] {
+		return none
+	}
+	// A step known not positive: no turns to put together. Both ends
+	// known: the full unrolling's, or a loop of known turns.
+	if let x := const_of(f, s) {
+		if x <= 0 or x > I64_MAX / MAX_COPIES as i128 {
+			return none
+		}
+	}
+	if const_of(f, ci.b) != none and const_of(f, f.edge_args(pre_edge)[k]) != none {
+		return none
+	}
+	let size := turns_size(f, body[..], e) else return none
+	if not closed(f, body[..], h, e, false) {
+		return none
+	}
+	let budget := if inner { 2 * TURNS_BUDGET } else { TURNS_BUDGET }
+	let mut copies: i64 = 1
+	while copies * 2 <= MAX_COPIES and copies * 2 * size <= budget {
+		copies *= 2
+	}
+	if copies < 2 {
+		return none
+	}
+	TurnsPlan{copies: copies, pre_edge: pre_edge, back_edge: back_edge, then_edge: t, exit_edge: e, k: k, n: ci.b, s: s, test: ci.op}
+}
+
+// The one edge into header `h` from outside the loop and the one way
+// back, or none.
+fn ends(f: low.LFunction, h: u32, body: []bool) -> ?(u32, u32) {
+	let mut pre_edge := NONE
+	let mut back_edge := NONE
+	for b in 0..len(f.blocks) {
+		for k in 0..f.edge_n(f.blocks[b].term) {
+			let e := f.edge_at(f.blocks[b].term, k)
+			if f.edges[e as i64].target != h {
+				continue
+			}
+			if in_body(body, b) {
+				if back_edge != NONE {
+					return none
+				}
+				back_edge = e
+			} else {
+				if pre_edge != NONE {
+					return none
+				}
+				pre_edge = e
+			}
+		}
+	}
+	if pre_edge == NONE or back_edge == NONE {
+		return none
+	}
+	(pre_edge, back_edge)
+}
+
+// Which values the loop's blocks make (their parameters and code).
+fn made_inside(f: low.LFunction, body: []bool) -> [..]bool {
+	let mut inside: [..]bool
+	for _ in f.insts {
+		inside.append(false)
+	}
+	for b in 0..len(body) {
+		if in_body(body, b) {
+			for v in f.block_params(b as u32) {
+				inside[v as i64] = true
+			}
+			for v in f.block_code(b as u32) {
+				inside[v as i64] = true
+			}
+		}
+	}
+	inside
+}
+
+// The size of a loop for `by_turns`, as LLVM counts it: an operation
+// each (an `offset` none: it goes into its access), a branch each, and
+// the way back; none when the loop calls, lands in a pad, has more than
+// 8 blocks (LLVM's bound on Apple's cores) or another way out than
+// `exit`.
+fn turns_size(f: low.LFunction, body: []bool, exit: u32) -> ?i64 {
+	let mut size: i64 = 1
+	let mut blocks: i64 = 0
+	for b in 0..len(body) {
+		if not in_body(body, b) {
+			continue
+		}
+		blocks += 1
+		let bl := f.blocks[b]
+		if bl.pad != low.NO_PAD {
+			return none
+		}
+		for v in f.block_code(b as u32) {
+			let op := f.insts[v as i64].op
+			match op {
+				Call, CallExtern, CallIndirect, Asm, Landing, VaWord => return none
+				_ => {}
+			}
+			if not low.is_free(op) and op != Op.Offset {
+				size += 1
+			}
+		}
+		match bl.term {
+			Goto(_) => {}
+			If(_, _, _) => size += 1
+			Switch(_, _, n, _) => size += n as i64
+			_ => return none
+		}
+		for k in 0..f.edge_n(bl.term) {
+			let e := f.edge_at(bl.term, k)
+			if not in_body(body, f.edges[e as i64].target as i64) and e != exit {
+				return none
+			}
+		}
+	}
+	if blocks > 8 {
+		return none
+	}
+	size
+}
+
+// Loop `l` unrolled by turns as `plan` says (the head comment).
+fn write_turns(f: mut low.LFunction, l: induction.Loop, plan: TurnsPlan) {
+	let h := l.header
+	let mut codes: [..][..]u32
+	for b in 0..len(f.blocks) {
+		codes.append(f.block_code(b as u32).clone())
+	}
+	let mut members: [..]u32 = [h]
+	for b in 0..len(l.body) {
+		if l.body[b] and b as u32 != h {
+			members.append(b as u32)
+		}
+	}
+	// The guard in front.
+	let g := len(f.blocks) as u32
+	f.blocks.append(low.LBlock{name: "{f.blocks[h as i64].name}.upre", term: low.LTerm.Unreachable})
+	codes.append([])
+	// Each copy's blocks: `firsts[k] + place in members`.
+	let mut firsts: [..]u32
+	for k in 0..plan.copies {
+		firsts.append(len(f.blocks) as u32)
+		for m in 0..len(members) {
+			let src := f.blocks[members[m] as i64].clone()
+			let head := k == 0 and m == 0
+			f.blocks.append(low.LBlock{name: "{src.name}.t{k}", is_loop: head, no_unroll: head, cold: src.cold, term: low.LTerm.Unreachable})
+			codes.append([])
+		}
+	}
+	f.blocks[h as i64].no_unroll = true
+	// g: `lim`, whether the copies may run, and `k * s` for each `k`.
+	let lim, ok, steps := guard(f, codes[g as i64], plan)
+	let latch, back_at := edge_place(f, plan.back_edge)
+	let inits := f.edge_args(plan.pre_edge).clone()
+	let into := new_edge(f, firsts[0], inits[..])
+	let rest := new_edge(f, h, inits[..])
+	f.blocks[g as i64].term = if ok == NONE { low.LTerm.Goto(into) } else { low.LTerm.If(ok, into, rest) }
+	f.edges[plan.pre_edge as i64] = low.Edge{target: g}
+	for k in 0..plan.copies {
+		let next := firsts[((k + 1) % plan.copies) as i64]
+		let mut c := Copy{f: std.mem.take(f), members: members.clone(), first: firsts[k], next: next, header: h, map: {}, codes: []}
+		c.copy(len(members))
+		let then := c.edge_copy(plan.then_edge)
+		let hc := firsts[k]
+		f = std.mem.take(c.f)
+		for m in 0..len(members) {
+			codes[(firsts[k] + m as u32) as i64] = c.codes[m].clone()
+		}
+		// The counter this copy passes on: `j + (k + 1) * s` of the first
+		// copy's `j`, made in the block going back.
+		let j0 := f.block_params(firsts[0])[plan.k]
+		let lc := firsts[k] + place(members[..], latch) as u32
+		let step := add_value(f, codes[lc as i64], low.Inst{op: Op.Add, ty: LType.I64, a: j0, b: steps[k]})
+		let be := f.edge_at(f.blocks[lc as i64].term, back_at)
+		f.refs[(f.edges[be as i64].args_first + plan.k as u32) as i64] = step
+		if k == 0 {
+			// The copies' header: all `U` turns in range, or the loop as
+			// it was for the rest, from here.
+			let params := f.block_params(hc).clone()
+			let test := add_value(f, codes[hc as i64], low.Inst{op: plan.test, ty: LType.Bool, a: params[plan.k], b: lim})
+			let out := new_edge(f, h, params[..])
+			f.blocks[hc as i64].term = low.LTerm.If(test, then, out)
+		} else {
+			f.blocks[hc as i64].term = low.LTerm.Goto(then)
+		}
+	}
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		order.append_all(codes[b][..])
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+}
+
+// The guard's code, written into `code`: `lim = n - (U - 1) * s`, the
+// bool that lets the copies run (`NONE`: always), and `(k + 1) * s` for
+// each copy `k`. A step from outside may be anything: it is taken
+// within 0 .. MAX / U (one unsigned compare: a negative one is above),
+// so no product overflows; `lim` must not either. Then each copy's
+// counter is at most `n` (or under it) as the loop's own test would
+// have it, and the sum it passes on is the loop's own step from the
+// last copy's (no overflow where the loop's has none).
+fn guard(f: mut low.LFunction, code: mut [..]u32, plan: TurnsPlan) -> (u32, u32, [..]u32) {
+	let mut steps: [..]u32
+	let mut bad: [..]u32
+	if let x := const_of(f, plan.s) {
+		for k in 1..plan.copies + 1 {
+			steps.append(if k == 1 { plan.s } else { konst(f, x * k as i128) })
+		}
+	} else {
+		let top := konst(f, I64_MAX / plan.copies as i128)
+		bad.append(add_value(f, code, low.Inst{op: Op.GtU, ty: LType.Bool, a: plan.s, b: top}))
+		for k in 1..plan.copies + 1 {
+			steps.append(if k == 1 { plan.s } else { add_value(f, code, low.Inst{op: Op.Mul, ty: LType.I64, a: plan.s, b: konst(f, k as i128)}) })
+		}
+	}
+	let m := steps[(plan.copies - 2) as i64]
+	let lim := add_value(f, code, low.Inst{op: Op.SubFlagS, ty: LType.I64, a: plan.n, b: m})
+	bad.append(add_value(f, code, low.Inst{op: Op.Flag, ty: LType.Bool, a: lim}))
+	let mut any := bad[0]
+	for x in bad[1..] {
+		any = add_value(f, code, low.Inst{op: Op.Or, ty: LType.Bool, a: any, b: x})
+	}
+	(lim, add_value(f, code, low.Inst{op: Op.Not, ty: LType.Bool, a: any}), steps)
+}
+
+// The block whose end has edge `e`, and the edge's place among its ends.
+fn edge_place(f: low.LFunction, e: u32) -> (u32, i64) {
+	for b in 0..len(f.blocks) {
+		for k in 0..f.edge_n(f.blocks[b].term) {
+			if f.edge_at(f.blocks[b].term, k) == e {
+				return (b as u32, k)
+			}
+		}
+	}
+	panic("khan: an edge of no block")
+}
+
+// The place of block `b` among `members`.
+fn place(members: []u32, b: u32) -> i64 {
+	for m, x in members {
+		if x == b {
+			return m
+		}
+	}
+	panic("khan: a block of the loop not among its members")
+}
+
+fn add_value(f: mut low.LFunction, code: mut [..]u32, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	let v := (len(f.insts) - 1) as u32
+	code.append(v)
+	v
+}
+
+fn konst(f: mut low.LFunction, x: i128) -> u32 {
+	f.consts.append(x as u128)
+	f.insts.append(low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+fn new_edge(f: mut low.LFunction, target: u32, args: []u32) -> u32 {
+	let first := len(f.refs) as u32
+	f.refs.append_all(args)
+	f.edges.append(low.Edge{target: target, args_first: first, args_n: len(args) as u32})
+	(len(f.edges) - 1) as u32
+}
+
+// How many blocks a loop has.
+fn blocks_of(body: []bool) -> i64 {
+	let mut n: i64 = 0
+	for x in body {
+		if x {
+			n += 1
+		}
+	}
+	n
+}
+
+// A loop's parts, found by `shape`.
+struct Plan {
+	turns: i64
+	// The edge into the header from the preheader, the way back, the
+	// header's test's ways in and out.
+	pre_edge: u32
+	back_edge: u32
+	then_edge: u32
+	exit_edge: u32
+}
+
+// The plan of loop `l` when it is of the shape above and small enough:
+// `into` the edges into its header, `out` what is read of it outside.
+fn shape(f: low.LFunction, l: induction.Loop, into: []u32, out: Outside) -> ?Plan {
+	let h := l.header
+	let body := l.body.clone()
+	let mut pre_edge := NONE
+	let mut back_edge := NONE
+	let mut back: [..]u32
+	for b in 0..len(body) {
+		if body[b] {
+			for k59 in 0..f.edge_n(f.blocks[b].term) {
+				back.append(f.edge_at(f.blocks[b].term, k59))
+			}
+		}
+	}
+	for e in into {
+		if e in back {
+			if back_edge != NONE {
+				return none
+			}
+			back_edge = e
+		} else {
+			if pre_edge != NONE {
+				return none
+			}
+			pre_edge = e
+		}
+	}
+	if pre_edge == NONE or back_edge == NONE {
+		return none
+	}
+	// The test: `lt j, n` of a parameter `j` and a constant `n`.
+	let c, t, e := match f.blocks[h as i64].term {
+		If(c, t, e) => (c, t, e)
+		_ => return none
+	}
+	if not in_body(body[..], f.edges[t as i64].target as i64) or in_body(body[..], f.edges[e as i64].target as i64) {
+		return none
+	}
+	let ci := f.insts[c as i64]
+	if not (ci.op == Op.LtS or ci.op == Op.LtU) {
+		return none
+	}
+	let ji := f.insts[ci.a as i64]
+	if ji.op != Op.Param or ji.a != h {
+		return none
+	}
+	let k := ji.b as i64
+	let n := const_of(f, ci.b) else return none
+	let a := const_of(f, f.edge_args(pre_edge)[k]) else return none
+	let next := f.insts[f.edge_args(back_edge)[k] as i64]
+	if next.op != Op.Add or next.a != ci.a {
+		return none
+	}
+	let step := const_of(f, next.b) else return none
+	if step <= 0 or (ci.op == Op.LtU and (a < 0 or n < 0)) {
+		return none
+	}
+	let turns := if n > a { (n - a + step - 1) / step } else { 0 }
+	if turns > MAX_TURNS as i128 {
+		return none
+	}
+	// The copies' code.
+	let mut size: i64 = 0
+	for b in 0..len(body) {
+		if in_body(body[..], b) {
+			for v in f.block_code(b as u32) {
+				if not low.is_free(f.insts[v as i64].op) {
+					size += 1
+				}
+			}
+		}
+	}
+	if size * turns as i64 > MAX_UNROLLED {
+		return none
+	}
+	if out.other or (out.header and not one_exit(f, body[..], e, false)) {
+		return none
+	}
+	Plan{turns: turns as i64, pre_edge: pre_edge, back_edge: back_edge, then_edge: t, exit_edge: e}
+}
+
+// Whether no block outside the loop lands in a pad of it nor reads a value the
+// loop makes (the arguments of its edges carry them out), but the header's when
+// the header's exit is the one way out: those are the values of the last copy's
+// header then (`write_out`). A way out to a panic that reads nothing (no code,
+// no pad: an overflow check's) is no other way out (a recursive program's
+// `total` of an `[8]i64`, its sum checked, was left a loop). With `pads`, a
+// panic that reads nothing but lands in a pad outside the loop (a drop's, in a
+// release build) is one too.
+fn closed(f: low.LFunction, body: []bool, h: u32, exit: u32, pads: bool) -> bool {
+	let one_exit := one_exit(f, body, exit, pads)
+	let mut inside: [..]bool
+	for _ in f.insts {
+		inside.append(false)
+	}
+	for b in 0..len(body) {
+		if in_body(body[..], b) and not (b as u32 == h and one_exit) {
+			for v in f.block_code(b as u32) {
+				inside[v as i64] = true
+			}
+			for v in f.block_params(b as u32) {
+				inside[v as i64] = true
+			}
+		}
+	}
+	for b in 0..len(f.blocks) {
+		if in_body(body[..], b) {
+			continue
+		}
+		let bl := f.blocks[b]
+		if bl.pad != low.NO_PAD and in_body(body[..], bl.pad as i64) {
+			return false
+		}
+		for v in f.block_code(b as u32) {
+			for k in 0..low.operand_n(f, v) {
+				if inside[low.operand_at(f, v, k) as i64] {
+					return false
+				}
+			}
+		}
+		for x in low.term_values(bl.term) {
+			if inside[x as i64] {
+				return false
+			}
+		}
+		for k61 in 0..f.edge_n(bl.term) {
+			for x in f.edge_args(f.edge_at(bl.term, k61)) {
+				if inside[x as i64] {
+					return false
+				}
+			}
+		}
+	}
+	true
+}
+
+// Whether `exit` is the loop's one way out, as `closed` counts them.
+fn one_exit(f: low.LFunction, body: []bool, exit: u32, pads: bool) -> bool {
+	for b in 0..len(body) {
+		if in_body(body[..], b) {
+			for k60 in 0..f.edge_n(f.blocks[b].term) {
+				let e := f.edge_at(f.blocks[b].term, k60)
+				let t := f.edges[e as i64].target
+				if not in_body(body[..], t as i64) and e != exit and not quiet_panic(f, t) and not (pads and panic_only(f, t, body[..])) {
+					return false
+				}
+			}
+		}
+	}
+	true
+}
+
+// Whether block `b` is in the loop (`body` covers the blocks there were
+// when the loops were found).
+fn in_body(body: []bool, b: i64) -> bool {
+	b < len(body) and body[b]
+}
+
+fn const_of(f: low.LFunction, v: u32) -> ?i128 {
+	let i := f.insts[v as i64]
+	if i.op != Op.Const {
+		return none
+	}
+	let w := low.bits_of(i.ty)
+	if w == 0 or w > 64 {
+		return none
+	}
+	let x := f.consts[i.a as i64]
+	// Signed, at its width.
+	let shift := 128 - w
+	((x << shift) as i128) >> shift
+}
+
+// The loop written out as the plan says: the copies' code in `codes`, what
+// is to be read after the loop for a value its header makes in `last`.
+fn write_out(f: mut low.LFunction, l: induction.Loop, plan: Plan, codes: mut [..][..]u32, last: mut map[u32]u32) {
+	let h := l.header
+	// The loop's blocks, the header first (the last copy's one block).
+	let mut members: [..]u32 = [h]
+	for b in 0..len(l.body) {
+		if l.body[b] and b as u32 != h {
+			members.append(b as u32)
+		}
+	}
+	// Each copy's blocks: `firsts[k] + place in members`; the last copy
+	// (`turns`) is the header's only.
+	let mut firsts: [..]u32
+	for k in 0..plan.turns + 1 {
+		firsts.append(len(f.blocks) as u32)
+		let n := if k == plan.turns { 1 } else { len(members) }
+		for m in 0..n {
+			let src := f.blocks[members[m] as i64].clone()
+			f.blocks.append(low.LBlock{name: "{src.name}.u{k}", is_loop: src.is_loop and members[m] != h, cold: src.cold, pad: src.pad, catches: src.catches, term: low.LTerm.Unreachable})
+			codes.append([])
+		}
+	}
+	for k in 0..plan.turns + 1 {
+		let n := if k == plan.turns { 1 } else { len(members) }
+		let mut c := Copy{f: std.mem.take(f), members: members.clone(), first: firsts[k], next: if k < plan.turns { firsts[k + 1] } else { NONE }, header: h, map: {}, codes: []}
+		c.copy(n)
+		if k == plan.turns {
+			for v in f_header_values(c.f, h) {
+				last[v] = c.value(v)
+			}
+		}
+		// The header's test: known true in a turn, false after the last.
+		let hc := firsts[k]
+		let then := c.edge_copy(plan.then_edge)
+		let exit := c.edge_copy(plan.exit_edge)
+		f = std.mem.take(c.f)
+		for m in 0..n {
+			codes[(firsts[k] + m as u32) as i64] = c.codes[m].clone()
+		}
+		f.blocks[hc as i64].term = low.LTerm.Goto(if k == plan.turns { exit } else { then })
+	}
+	f.edges[plan.pre_edge as i64].target = firsts[0]
+}
+
+/// Whether block `b` of `f` only panics: no code, no parameters, no pad.
+pub fn quiet_panic(f: low.LFunction, b: u32) -> bool {
+	let bl := f.blocks[b as i64]
+	let panics := match bl.term {
+		Panic(_, _) => true
+		_ => false
+	}
+	panics and bl.n == 0 and bl.params_n == 0 and bl.pad == low.NO_PAD
+}
+
+// Whether block `b` only panics, reading nothing (no code, no
+// parameters), its pad, if any, outside the loop `body`.
+fn panic_only(f: low.LFunction, b: u32, body: []bool) -> bool {
+	let bl := f.blocks[b as i64]
+	let panics := match bl.term {
+		Panic(_, _) => true
+		_ => false
+	}
+	panics and bl.n == 0 and bl.params_n == 0 and (bl.pad == low.NO_PAD or not in_body(body, bl.pad as i64))
+}
+
+// The values header `h` makes: its parameters and code.
+fn f_header_values(f: low.LFunction, h: u32) -> [..]u32 {
+	let mut out := f.block_params(h).clone()
+	out.append_all(f.block_code(h)[..])
+	out
+}
+
+// One copy of a loop's blocks: `members[m]`'s copy is block `first + m`;
+// the way back goes to `next` (the next copy's header).
+struct Copy {
+	f: low.LFunction
+	members: [..]u32
+	first: u32
+	next: u32
+	header: u32
+	map: map[u32]u32
+	codes: [..][..]u32
+
+	// The first `n` members copied: their parameters and code (every
+	// value first, the operands after: a value may be read before the
+	// instruction that makes it comes in the list), and their ends.
+	fn copy(mut self, n: i64) {
+		let mut made: [..]u32
+		for m in 0..n {
+			let b := self.members[m]
+			let nb := self.first + m as u32
+			let pf := len(self.f.params) as u32
+			for p in self.f.block_params(b).clone() {
+				let mut i := self.f.insts[p as i64]
+				i.a = nb
+				let v := self.add(i, p)
+				self.f.params.append(v)
+			}
+			self.f.blocks[nb as i64].params_first = pf
+			self.f.blocks[nb as i64].params_n = len(self.f.params) as u32 - pf
+			let mut code: [..]u32
+			for v in self.f.block_code(b).clone() {
+				let nv := self.add(self.f.insts[v as i64], v)
+				code.append(nv)
+				made.append(nv)
+			}
+			self.codes.append(code)
+		}
+		for v in made {
+			let i := self.f.insts[v as i64]
+			match i.op {
+				Call, CallExtern, CallIndirect, Asm => self.f.insts[v as i64].b = self.list(i.b, i.c)
+				Select, SliceCheck, AtomicCas, Simd3 => self.f.insts[v as i64].a = self.list(i.a, 3)
+				Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => {}
+				_ => {
+					self.f.insts[v as i64].a = self.value(i.a)
+					if low.takes_b(i.op) {
+						self.f.insts[v as i64].b = self.value(i.b)
+					}
+				}
+			}
+		}
+		for m in 0..n {
+			let b := self.members[m]
+			let nb := self.first + m as u32
+			// The header's end is the caller's to set.
+			if b != self.header {
+				self.f.blocks[nb as i64].term = self.term(self.f.blocks[b as i64].term)
+			}
+			let pad := self.f.blocks[b as i64].pad
+			if pad != low.NO_PAD {
+				self.f.blocks[nb as i64].pad = self.block(pad)
+			}
+		}
+	}
+
+	// A copy of instruction `i` (value `old`), its operands as they were.
+	fn add(mut self, i: low.Inst, old: u32) -> u32 {
+		self.f.insts.append(i)
+		self.f.names.append(self.f.names[old as i64])
+		let v := (len(self.f.insts) - 1) as u32
+		self.map[old] = v
+		if old in self.f.quiet {
+			self.f.quiet.append(v)
+		}
+		v
+	}
+
+	fn value(self, v: u32) -> u32 {
+		self.map.get(v) else v
+	}
+
+	// A block's copy: a member's in this copy, the header's the next
+	// copy's, any other as it is.
+	fn block(self, b: u32) -> u32 {
+		if b == self.header and self.next != NONE {
+			return self.next
+		}
+		for m, x in self.members {
+			if x == b and b != self.header {
+				return self.first + m as u32
+			}
+		}
+		b
+	}
+
+	fn list(mut self, first: u32, n: u32) -> u32 {
+		let at := len(self.f.refs) as u32
+		for k in 0..n {
+			let x := self.f.refs[(first + k) as i64]
+			self.f.refs.append(self.value(x))
+		}
+		at
+	}
+
+	// Edge `e` in this copy: its target's copy, its arguments'.
+	fn edge_copy(mut self, e: u32) -> u32 {
+		let ed := self.f.edges[e as i64]
+		let args := self.list(ed.args_first, ed.args_n)
+		self.f.edges.append(low.Edge{target: self.block(ed.target), args_first: args, args_n: ed.args_n})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	fn term(mut self, t: low.LTerm) -> low.LTerm {
+		match t {
+			Return(v) => low.LTerm.Return(if let x := v { self.value(x) } else { none })
+			Goto(e) => low.LTerm.Goto(self.edge_copy(e))
+			If(c, x, y) => low.LTerm.If(self.value(c), self.edge_copy(x), self.edge_copy(y))
+			Switch(v, first, n, other) => {
+				let cf := len(self.f.cases) as u32
+				for k in first..first + n {
+					let cs := self.f.cases[k as i64]
+					let ne := self.edge_copy(cs.edge)
+					self.f.cases.append(low.LCase{value: cs.value, edge: ne})
+				}
+				low.LTerm.Switch(self.value(v), cf, n, self.edge_copy(other))
+			}
+			PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(self.value(i), self.value(n), at, bytes)
+			PanicSlice(a, e, n, at) => low.LTerm.PanicSlice(self.value(a), self.value(e), self.value(n), at)
+			_ => t
+		}
+	}
+}
+
+// A loop versioned on a pointer's null test (as LLVM's loop unswitching of an
+// invariant condition).
+//
+// An empty dynamic array's pointer is 0, read through `S = select (eq p, 0), E,
+// p` (`E` a static empty one): a loop that pops an array reads its length at `S
+// + 16` and writes it at `p + 16`, the same place through two registers.
+// Apple's cores pass a stored value on to the load of the next turn fast only
+// when the two have one base register (a program of array pushes's `pop` loop:
+// 18 % slower with two). When the loop reads both `S` and `p`, both made
+// outside it, the preheader tests `p` once: not 0, a copy of the loop runs in
+// which `S` is `p` (one base, and the passes after keep the length in a
+// register); else the loop as it was. The copy leaves by its header's way out
+// into the loop as it was, whose header tests again and leaves (its values are
+// the ones read after the loop, as before), so the header's code must be free
+// of effects. The loop: innermost, of few operations, its pads and panics'
+// outside it, values read after it only from its header.
+
+/// The most operations a loop versioned on a null test may have.
+pub const MAX_VERSIONED: i64 = 48
+
+/// Each innermost loop of `loops` that reads a pointer both as it is
+/// and as `select (eq p, 0), E, p` versioned on `p`'s test; whether any
+/// was.
+pub fn by_null_test(f: mut low.LFunction, loops: []induction.Loop) -> bool {
+	let mut changed := false
+	for l in loops {
+		if not innermost(loops, l) {
+			continue
+		}
+		let s := null_select(f, l) else continue
+		if version_on_null(f, l, s) {
+			changed = true
+		}
+	}
+	changed
+}
+
+// The `select (eq p, 0), E, p` made outside loop `l` that the loop reads,
+// with `p` read in it too, or none.
+fn null_select(f: low.LFunction, l: induction.Loop) -> ?u32 {
+	let inside := made_inside(f, l.body[..])
+	let mut reads: [..]u32
+	let mut size: i64 = 0
+	for b in 0..len(l.body) {
+		if not in_body(l.body[..], b) {
+			continue
+		}
+		for v in f.block_code(b as u32) {
+			let op := f.insts[v as i64].op
+			if op in [Op.Call, Op.CallExtern, Op.CallIndirect, Op.Asm, Op.Landing] {
+				return none
+			}
+			if not low.is_free(op) and op != Op.Offset {
+				size += 1
+			}
+			reads.append_all(low.operands(f, v)[..])
+		}
+	}
+	if size > MAX_VERSIONED {
+		return none
+	}
+	// An address made outside the loop, `offset X, k`, reads `X` there.
+	for r in reads.clone() {
+		let ri := f.insts[r as i64]
+		if not inside[r as i64] and ri.op == Op.Offset {
+			reads.append(ri.a)
+		}
+	}
+	for s in reads {
+		let si := f.insts[s as i64]
+		if inside[s as i64] or si.op != Op.Select {
+			continue
+		}
+		let c := f.refs[si.a as i64]
+		let p := f.refs[(si.a + 2) as i64]
+		let ci := f.insts[c as i64]
+		let zero := ci.op == Op.Eq and ci.a == p and is_zero(f, ci.b)
+		if zero and not inside[p as i64] and p in reads {
+			return s
+		}
+	}
+	none
+}
+
+fn is_zero(f: low.LFunction, v: u32) -> bool {
+	let i := f.insts[v as i64]
+	i.op == Op.Const and f.consts[i.a as i64] == 0
+}
+
+// Loop `l` versioned on the test of select `s` (the comment above);
+// whether it could be.
+fn version_on_null(f: mut low.LFunction, l: induction.Loop, s: u32) -> bool {
+	let h := l.header
+	let pre_edge, _ := ends(f, h, l.body[..]) else return false
+	let c, t, e := match f.blocks[h as i64].term {
+		If(c, t, e) => (c, t, e)
+		_ => return false
+	}
+	let t_in := in_body(l.body[..], f.edges[t as i64].target as i64)
+	let e_in := in_body(l.body[..], f.edges[e as i64].target as i64)
+	if t_in == e_in {
+		return false
+	}
+	let exit := if t_in { e } else { t }
+	if not closed(f, l.body[..], h, exit, true) or not quiet_header(f, h) {
+		return false
+	}
+	// A pad of the loop's blocks is outside it (the copy's blocks land
+	// in it too).
+	for b in 0..len(l.body) {
+		let pad := f.blocks[b].pad
+		if in_body(l.body[..], b) and pad != low.NO_PAD and in_body(l.body[..], pad as i64) {
+			return false
+		}
+	}
+	// The preheader ends with a jump to the header.
+	let ph := l.preheader
+	match f.blocks[ph as i64].term {
+		Goto(x) => if x != pre_edge { return false }
+		_ => return false
+	}
+	let si := f.insts[s as i64]
+	let test := f.refs[si.a as i64]
+	let p := f.refs[(si.a + 2) as i64]
+	let mut codes: [..][..]u32
+	for b in 0..len(f.blocks) {
+		codes.append(f.block_code(b as u32).clone())
+	}
+	let mut members: [..]u32 = [h]
+	for b in 0..len(l.body) {
+		if l.body[b] and b as u32 != h {
+			members.append(b as u32)
+		}
+	}
+	let first := len(f.blocks) as u32
+	for m in 0..len(members) {
+		let src := f.blocks[members[m] as i64].clone()
+		f.blocks.append(low.LBlock{name: "{src.name}.p", is_loop: m == 0, cold: src.cold, no_unroll: src.no_unroll, term: low.LTerm.Unreachable})
+		codes.append([])
+	}
+	// In the copy `p` is not 0: `S` is `p`, and an address `offset S, k`
+	// made outside the loop is `offset p, k`, made in the preheader.
+	let mut map: map[u32]u32 = {}
+	map[s] = p
+	let inside := made_inside(f, l.body[..])
+	for b in 0..len(l.body) {
+		if in_body(l.body[..], b) {
+			for v in f.block_code(b as u32).clone() {
+				for r in low.operands(f, v) {
+					let ri := f.insts[r as i64]
+					if not inside[r as i64] and ri.op == Op.Offset and ri.a == s and not (r in map) {
+						f.insts.append(low.Inst{op: Op.Offset, ty: ri.ty, a: p, b: ri.b})
+						f.names.append("")
+						let o := (len(f.insts) - 1) as u32
+						codes[ph as i64].append(o)
+						map[r] = o
+					}
+				}
+			}
+		}
+	}
+	let mut cp := Copy{f: std.mem.take(f), members: members.clone(), first: first, next: first, header: h, map: map, codes: []}
+	cp.copy(len(members))
+	let inner := cp.edge_copy(if t_in { t } else { e })
+	let cc := cp.value(c)
+	f = std.mem.take(cp.f)
+	for m in 0..len(members) {
+		codes[(first + m as u32) as i64] = cp.codes[m].clone()
+	}
+	// The copy's way out: into the loop as it was, with the copy header's
+	// values.
+	let out := new_edge(f, h, f.block_params(first).clone()[..])
+	f.blocks[first as i64].term = if t_in { low.LTerm.If(cc, inner, out) } else { low.LTerm.If(cc, out, inner) }
+	// The preheader: `p` is 0, the loop as it was; else the copy.
+	let into := new_edge(f, first, f.edge_args(pre_edge).clone()[..])
+	f.blocks[ph as i64].term = low.LTerm.If(test, pre_edge, into)
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		order.append_all(codes[b][..])
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+	true
+}
+
+// Whether header `h`'s code may run twice: loads and operations of
+// values only (no store, call or atomic).
+fn quiet_header(f: low.LFunction, h: u32) -> bool {
+	for v in f.block_code(h) {
+		let op := f.insts[v as i64].op
+		let ok := low.is_free(op) or op in [Op.Load, Op.Offset, Op.Select, Op.Add, Op.Sub, Op.And, Op.Or, Op.Xor, Op.Not, Op.Shl, Op.ShrS, Op.ShrU, Op.Trunc, Op.ExtS, Op.ExtU, Op.Eq, Op.Ne, Op.LtS, Op.LtU, Op.LeS, Op.LeU, Op.GtS, Op.GtU, Op.GeS, Op.GeU]
+		if not ok {
+			return false
+		}
+	}
+	true
+}

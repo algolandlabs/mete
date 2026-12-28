@@ -1,0 +1,609 @@
+// The frame made only where it is needed (shrink-wrapping, as LLVM's ShrinkWrap
+// pass).
+//
+// A function that often returns early (a release whose count is not yet
+// 0, a check that finds nothing to do) pays for its frame on every call
+// when the frame is made at the entry: the kept registers saved and
+// loaded back around a few instructions. Here the frame is made at the
+// start of block `P` instead: the block that dominates every block that
+// needs it (a call, a slot, an argument in memory, `sp`), when
+//
+//   * `P` is not the entry, and not in a loop (made once);
+//   * the region `R` of the blocks `P` dominates is closed: a way out of
+//     it is only a return (a block of a `ret` and the moves before it,
+//     copied for `R` when the blocks outside reach it too), so each way
+//     out of `R` goes through a way back of the frame, and no block
+//     outside `R` sees a register the frame keeps;
+//   * a block outside `R` returns (else every call makes the frame
+//     anyway).
+//
+// The values made outside `R` and read in it are split at `P`: a copy at
+// `P`'s start is read in `R` instead (the allocator may then keep it in a
+// register a call keeps, the value before it in any other). After the
+// registers are chosen, `fits` checks that no block outside `R` uses a
+// kept register or a spill slot; if one does, those blocks are taken as
+// needing the frame too and `P` is found again (as LLVM's ShrinkWrap,
+// which runs after the registers are chosen and counts the uses of the
+// kept ones: `hash_with`'s loop keeps values in `x19`…`x25`, its
+// 8-byte keys' way returned without a frame only once the loop's blocks
+// counted), a few times at most; then the frame goes back to the entry
+// (the copies cost a move at most).
+
+const m := @import("machine.mete")
+const regs := @import("regs.mete")
+const MOp := m.MOp
+
+/// Where a function's frame is made: block `at` (0: the entry, as
+/// always), and the blocks of its region (`inside`, empty for all).
+pub struct Wrap {
+	pub at: u32 = 0
+	pub inside: [..]bool = []
+}
+
+/// `f` made ready for a frame at a block after the entry (its exits
+/// copied, its values split), and where; `f` as it is and `Wrap{}` when
+/// it cannot be or is no help. The blocks of `more` (empty: none) need
+/// the frame too.
+pub fn prepare(f: m.MFunction, more: []bool) -> (m.MFunction, Wrap) {
+	if f.naked or f.has_asm() or f.chained or f.twice or len(f.blocks) < 2 {
+		return (f.clone(), Wrap{})
+	}
+	let nb := len(f.blocks)
+	// Copies go after the last block: it may not fall on into them.
+	let last := f.block_insts((nb - 1) as u32)
+	if len(last) == 0 or not (last[len(last) - 1].op in [MOp.B, MOp.Ret, MOp.Brk, MOp.JumpCase]) {
+		return (f.clone(), Wrap{})
+	}
+	let succ := regs.successors(f)
+	let preds := regs.predecessors(succ[..])
+	let mut need: [..]bool
+	let mut any := false
+	for b in 0..nb {
+		let n := needs_frame(f, b as u32) or b < len(more) and more[b]
+		need.append(n)
+		any = any or n
+	}
+	if not any {
+		return (f.clone(), Wrap{})
+	}
+	let idom := dominators(succ[..], preds[..])
+	// The nearest block that dominates every one that needs the frame.
+	let mut p: i64 = -1
+	for b in 0..nb {
+		if need[b] and idom[b] >= 0 {
+			p = if p < 0 { b } else { common(idom[..], p, b) }
+		}
+	}
+	if p <= 0 or reaches_itself(succ[..], p as u32) {
+		return (f.clone(), Wrap{})
+	}
+	// Not in a pad: it is entered by unwinding, the frame made already.
+	for bl in f.blocks {
+		if bl.pad == p as u32 {
+			return (f.clone(), Wrap{})
+		}
+	}
+	let mut g := f.clone()
+	let mut inside := dominated(idom[..], p, nb)
+	// The ways out of `R`: to a return block outside (copied once for
+	// `R`), else no region.
+	let mut copy_of: [..]i64
+	for _ in 0..nb {
+		copy_of.append(-1)
+	}
+	for b in 0..nb {
+		if not inside[b] {
+			continue
+		}
+		for t in succ[b] {
+			let ti := t as i64
+			if inside[ti] {
+				continue
+			}
+			if not returns_only(f, t) {
+				return (f.clone(), Wrap{})
+			}
+			if copy_of[ti] < 0 {
+				copy_of[ti] = len(g.blocks) as i64
+				copy_block(g, t)
+				inside.append(true)
+			}
+			retarget(g, b as u32, t, copy_of[ti] as u32)
+		}
+	}
+	// A return outside `R`, reached: the point of it.
+	let mut early := false
+	for b in 0..nb {
+		if not inside[b] and idom[b] >= 0 and len(succ[b]) == 0 {
+			early = true
+		}
+	}
+	if not early {
+		return (f.clone(), Wrap{})
+	}
+	split(g, p as u32, inside[..])
+	(g, Wrap{at: p as u32, inside: inside})
+}
+
+/// Whether `w` still holds once the registers are chosen: no block
+/// outside its region uses a kept register, a spill slot or the frame's
+/// registers.
+pub fn fits(f: m.MFunction, a: regs.Allocation, w: Wrap) -> bool {
+	for x in outside_users(f, a, w) {
+		if x {
+			return false
+		}
+	}
+	true
+}
+
+/// The blocks outside `w`'s region that use a kept register, a spill
+/// slot or the frame's registers, as `fits` finds them: each true.
+pub fn outside_users(f: m.MFunction, a: regs.Allocation, w: Wrap) -> [..]bool {
+	let mut out: [..]bool
+	for _ in 0..len(f.blocks) {
+		out.append(false)
+	}
+	if w.at == 0 {
+		return out
+	}
+	for b in 0..len(f.blocks) {
+		if w.inside[b] or not uses_kept(f, a, b as u32) {
+			continue
+		}
+		out[b] = true
+	}
+	out
+}
+
+// Whether block `b` uses a kept register, a spill slot or the frame's
+// registers.
+fn uses_kept(f: m.MFunction, a: regs.Allocation, b: u32) -> bool {
+	for i in f.block_insts(b) {
+		for r in operands(f, i) {
+			let x := if m.is_vreg(r) {
+				let k := (r - m.VREG) as i64
+				match a.locs[k] {
+					Reg(x) => x
+					// A constant made again needs no slot.
+					Spill(_) => if k < len(a.remat) and a.remat[k] != m.NONE {
+						continue
+					} else {
+						return true
+					}
+					Unused => continue
+				}
+			} else {
+				r
+			}
+			if kept(x) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+// A register a call keeps, or one of the frame's.
+fn kept(r: u32) -> bool {
+	(r >= 19 and r <= 30) or r == m.SP or (r >= m.V0 + 8 and r <= m.V0 + 15)
+}
+
+// Every register an instruction names: its fields and its moves' pairs.
+fn operands(f: m.MFunction, i: m.MInst) -> [..]u32 {
+	let mut out: [..]u32
+	for r in [i.d, i.n, i.m, i.a] {
+		if r != m.NONE and regs.is_reg(r) or r == m.SP {
+			out.append(r)
+		}
+	}
+	if i.op == MOp.Copies {
+		for k in i.aux..i.aux + i.imm as u32 {
+			out.append(f.pairs[k as i64].0)
+			out.append(f.pairs[k as i64].1)
+		}
+	}
+	out
+}
+
+/// Whether block `b` needs the frame: a call, an `@asm`, a slot, an
+/// argument in memory, `sp`, `x29` or `x30` named, a stack probe.
+pub fn needs_frame(f: m.MFunction, b: u32) -> bool {
+	for i in f.block_insts(b) {
+		match i.op {
+			Bl, Blr, ArgIn, SlotAddr, Probe, StpPre, LdpPost => return true
+			Asm => {
+				if not f.asms[i.aux as i64].made or m.LR in f.asms[i.aux as i64].clobbers {
+					return true
+				}
+			}
+			_ => {}
+		}
+		for r in [i.d, i.n, i.m, i.a] {
+			if r != m.NONE and (m.is_slot(r) or r == m.SP or r == m.FP or r == m.LR) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+// A block of moves and a `ret` only (a function's way out), short.
+fn returns_only(f: m.MFunction, b: u32) -> bool {
+	let code := f.block_insts(b)
+	if len(code) == 0 or len(code) > 6 or needs_frame(f, b) {
+		return false
+	}
+	for k, i in code {
+		let last := k == len(code) - 1
+		if last != (i.op == MOp.Ret) {
+			return false
+		}
+		if not last and not (i.op == MOp.Mov or i.op == MOp.MovZ or i.op == MOp.Copies) {
+			return false
+		}
+	}
+	true
+}
+
+// Block `t` copied to the end of `g`.
+fn copy_block(g: mut m.MFunction, t: u32) {
+	let mut bl := g.blocks[t as i64].clone()
+	let code := g.block_insts(t).clone()
+	bl.name = "{bl.name}.ret"
+	bl.first = len(g.insts) as u32
+	bl.n = len(code) as u32
+	for i in code {
+		g.insts.append(i)
+	}
+	g.blocks.append(bl)
+}
+
+// Block `b`'s ways to `from` sent to `to` instead: its branches, and a
+// fall into `from` (the next block) made a branch.
+fn retarget(g: mut m.MFunction, b: u32, from: u32, to: u32) {
+	let bl := g.blocks[b as i64]
+	let mut falls := true
+	for k in bl.first..bl.first + bl.n {
+		let i := g.insts[k as i64]
+		match i.op {
+			BCond, Cbz, Cbnz, Tbz, Tbnz, JumpCase => if i.aux == from {
+				g.insts[k as i64].aux = to
+			}
+			B => {
+				if i.aux == from {
+					g.insts[k as i64].aux = to
+				}
+				falls = false
+			}
+			Ret, Brk, JumpTable => falls = false
+			_ => {}
+		}
+	}
+	if falls and from == b + 1 {
+		insert(g, b, bl.n, m.MInst{op: MOp.B, aux: to})
+	}
+}
+
+// Instruction `i` put at position `at` of block `b` (the blocks after
+// moved on).
+fn insert(g: mut m.MFunction, b: u32, at: u32, i: m.MInst) {
+	let pos := (g.blocks[b as i64].first + at) as i64
+	g.insts.insert(pos, i)
+	g.blocks[b as i64].n += 1
+	for k in 0..len(g.blocks) {
+		if k != b as i64 and g.blocks[k].first as i64 >= pos {
+			g.blocks[k].first += 1
+		}
+	}
+}
+
+// The values made outside the region and read in it: each one copied at
+// `p`'s start, the copy read (and written) in the region instead.
+fn split(g: mut m.MFunction, p: u32, inside: []bool) {
+	let nv := len(g.vreg_wide)
+	let live := live_in(g, p, inside)
+	let mut out_w: [..]bool
+	let mut in_r: [..]bool
+	for _ in 0..nv {
+		out_w.append(false)
+		in_r.append(false)
+	}
+	for v in live {
+		in_r[v as i64] = true
+	}
+	for b in 0..len(g.blocks) {
+		if inside[b] {
+			continue
+		}
+		for i in g.block_insts(b as u32) {
+			for r in regs.writes(g, i) {
+				if m.is_vreg(r) {
+					out_w[(r - m.VREG) as i64] = true
+				}
+			}
+		}
+	}
+	let mut to: [..]u32
+	let first := len(g.pairs) as u32
+	for v in 0..nv {
+		if out_w[v] and in_r[v] {
+			let nv2 := m.VREG + len(g.vreg_wide) as u32
+			g.vreg_wide.append(g.vreg_wide[v])
+			let fl := v < len(g.vreg_float) and g.vreg_float[v]
+			while len(g.vreg_float) < len(g.vreg_wide) - 1 {
+				g.vreg_float.append(false)
+			}
+			g.vreg_float.append(fl)
+			let vc := v < len(g.vreg_vec) and g.vreg_vec[v]
+			while len(g.vreg_vec) < len(g.vreg_wide) - 1 {
+				g.vreg_vec.append(false)
+			}
+			g.vreg_vec.append(vc)
+			to.append(nv2)
+			g.pairs.append((nv2, m.VREG + v as u32))
+		} else {
+			to.append(m.NONE)
+		}
+	}
+	let n := len(g.pairs) as u32 - first
+	if n == 0 {
+		return
+	}
+	// The region's registers renamed (its moves' pairs too).
+	for b in 0..len(g.blocks) {
+		if not inside[b] {
+			continue
+		}
+		let bl := g.blocks[b]
+		for k in bl.first..bl.first + bl.n {
+			let i := g.insts[k as i64]
+			g.insts[k as i64].d = rename(to[..], i.d)
+			g.insts[k as i64].n = rename(to[..], i.n)
+			g.insts[k as i64].m = rename(to[..], i.m)
+			g.insts[k as i64].a = rename(to[..], i.a)
+			if i.op == MOp.Copies {
+				for j in i.aux..i.aux + i.imm as u32 {
+					let pr := g.pairs[j as i64]
+					g.pairs[j as i64] = (rename(to[..], pr.0), rename(to[..], pr.1))
+				}
+			}
+		}
+	}
+	insert(g, p, 0, m.MInst{op: MOp.Copies, aux: first, imm: n as i64})
+}
+
+// The virtual registers live into block `p`: read in the region on a
+// way from `p`'s start with no write before (the region's blocks only:
+// it is entered through `p` alone). Per register, backward from the
+// blocks that read it first, as `regs.intervals` does.
+fn live_in(g: m.MFunction, p: u32, inside: []bool) -> [..]u32 {
+	let nb := len(g.blocks)
+	let nv := len(g.vreg_wide)
+	let succ := regs.successors(g)
+	let preds := regs.predecessors(succ[..])
+	let mut exposed: [..][..]u32
+	let mut written: [..][..]u32
+	for _ in 0..nv {
+		exposed.append([])
+		written.append([])
+	}
+	let mut wrote_in: [..]i64
+	let mut read_in: [..]i64
+	for _ in 0..nv {
+		wrote_in.append(-1)
+		read_in.append(-1)
+	}
+	for b in 0..nb {
+		if not inside[b] {
+			continue
+		}
+		for i in g.block_insts(b as u32) {
+			for r in regs.reads(g, i) {
+				if m.is_vreg(r) {
+					let v := (r - m.VREG) as i64
+					if wrote_in[v] != b and read_in[v] != b {
+						exposed[v].append(b as u32)
+						read_in[v] = b
+					}
+				}
+			}
+			for r in regs.writes(g, i) {
+				if m.is_vreg(r) {
+					let v := (r - m.VREG) as i64
+					if wrote_in[v] != b {
+						written[v].append(b as u32)
+						wrote_in[v] = b
+					}
+				}
+			}
+		}
+	}
+	let mut out: [..]u32
+	let mut seen: [..]i64
+	let mut writes_here: [..]i64
+	for _ in 0..nb {
+		seen.append(-1)
+		writes_here.append(-1)
+	}
+	for v in 0..nv {
+		if len(exposed[v]) == 0 {
+			continue
+		}
+		for b in written[v] {
+			writes_here[b as i64] = v
+		}
+		let mut work: [..]u32 = exposed[v].clone()
+		let mut found := false
+		while len(work) > 0 and not found {
+			let b := work.pop()
+			if seen[b as i64] == v {
+				continue
+			}
+			seen[b as i64] = v
+			if b == p {
+				found = true
+				break
+			}
+			for q in preds[b as i64] {
+				if inside[q as i64] and writes_here[q as i64] != v {
+					work.append(q)
+				}
+			}
+		}
+		if found {
+			out.append(v as u32)
+		}
+	}
+	out
+}
+
+fn rename(to: []u32, r: u32) -> u32 {
+	if not m.is_vreg(r) {
+		return r
+	}
+	let k := (r - m.VREG) as i64
+	if k < len(to) and to[k] != m.NONE { to[k] } else { r }
+}
+
+// --- Dominators ----------------------------------------------------------
+
+/// Each block's immediate dominator (the entry its own; -1 for a block
+/// not reached), by the iteration of Cooper, Harvey and Kennedy.
+pub fn dominators(succ: [][..]u32, preds: [][..]u32) -> [..]i64 {
+	let nb := len(succ)
+	// Reverse postorder from the entry.
+	let mut post: [..]u32
+	let mut seen: [..]bool
+	for _ in 0..nb {
+		seen.append(false)
+	}
+	let mut stack: [..](u32, i64) = [(0, 0)]
+	seen[0] = true
+	while len(stack) > 0 {
+		let top := len(stack) - 1
+		let b, k := stack[top]
+		if k < len(succ[b as i64]) {
+			stack[top] = (b, k + 1)
+			let t := succ[b as i64][k]
+			if not seen[t as i64] {
+				seen[t as i64] = true
+				stack.append((t, 0))
+			}
+		} else {
+			stack.pop()
+			post.append(b)
+		}
+	}
+	let mut num: [..]i64
+	let mut idom: [..]i64
+	for _ in 0..nb {
+		num.append(-1)
+		idom.append(-1)
+	}
+	for k, b in post {
+		num[b as i64] = k as i64
+	}
+	idom[0] = 0
+	let mut changed := true
+	while changed {
+		changed = false
+		let mut k := len(post)
+		while k > 0 {
+			k -= 1
+			let b := post[k] as i64
+			if b == 0 {
+				continue
+			}
+			let mut d: i64 = -1
+			for q in preds[b] {
+				if idom[q as i64] < 0 {
+					continue
+				}
+				d = if d < 0 { q as i64 } else { meet(idom[..], num[..], d, q as i64) }
+			}
+			if d != idom[b] {
+				idom[b] = d
+				changed = true
+			}
+		}
+	}
+	idom
+}
+
+fn meet(idom: []i64, num: []i64, a: i64, b: i64) -> i64 {
+	let mut x := a
+	let mut y := b
+	while x != y {
+		while num[x] < num[y] {
+			x = idom[x]
+		}
+		while num[y] < num[x] {
+			y = idom[y]
+		}
+	}
+	x
+}
+
+/// The nearest block dominating both `a` and `b`.
+pub fn common(idom: []i64, a: i64, b: i64) -> i64 {
+	let mut on: [..]bool
+	for _ in idom {
+		on.append(false)
+	}
+	let mut x := a
+	while true {
+		on[x] = true
+		if x == 0 {
+			break
+		}
+		x = idom[x]
+	}
+	let mut y := b
+	while not on[y] {
+		y = idom[y]
+	}
+	y
+}
+
+/// The blocks `p` dominates.
+pub fn dominated(idom: []i64, p: i64, nb: i64) -> [..]bool {
+	let mut out: [..]bool
+	for b in 0..nb {
+		let mut x := b
+		let mut is := false
+		while x >= 0 {
+			if x == p {
+				is = true
+				break
+			}
+			if x == 0 {
+				break
+			}
+			x = idom[x]
+		}
+		out.append(is)
+	}
+	out
+}
+
+/// Whether block `p` can be reached again from itself.
+pub fn reaches_itself(succ: [][..]u32, p: u32) -> bool {
+	let mut seen: [..]bool
+	for _ in succ {
+		seen.append(false)
+	}
+	let mut work: [..]u32 = succ[p as i64].clone()
+	while len(work) > 0 {
+		let b := work.pop()
+		if b == p {
+			return true
+		}
+		if seen[b as i64] {
+			continue
+		}
+		seen[b as i64] = true
+		work.append_all(succ[b as i64][..])
+	}
+	false
+}

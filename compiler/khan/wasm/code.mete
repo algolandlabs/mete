@@ -1,0 +1,2161 @@
+// A function of the low IR as a WebAssembly function's body.
+//
+// Input: an expanded (and maybe optimized) function of a program whose
+// pointers are 32 bits; the module's types and symbols (`Module`).
+// Output: its wasm type, its body (locals and code) and the places in it
+// the linker sets (`Body`).
+//
+// The function's values:
+//
+//   * a value read once, near, is made where it is read (`stack.mete`);
+//     each other value with a place in the code is in a local, set where
+//     it is made and read where it is used, shared with values not live
+//     at the same time (`locals.mete`); the function's parameters (block
+//     0's) are its first locals. An `i128` is two `i64` locals;
+//   * a free value (a constant, a slot's, a text's, data's or a
+//     function's address) is made where it is used;
+//   * a block's parameters are set on each edge to it: the arguments
+//     are pushed first, then the parameters set last first, so that one
+//     argument may be another parameter's old value (a parallel copy);
+//   * an `i8` or `i16` lives in an `i32` whose upper bits are whatever
+//     the operation that made it left (an `add` wraps where it is read);
+//     what reads them (a compare, a division, a right shift, a widening,
+//     a switch) makes them right first. A `bool` is always 0 or 1.
+//
+// The convention (khan builds every function of the module): a parameter is a
+// wasm parameter, an aggregate passed by value its address (the callee copies
+// it into its frame: it may write its copy), a result written through an
+// address passed last; an `i128` two `i64`s (a result: two values, wasm's
+// multi-value). Slots live in the frame on the stack in memory below
+// `__stack_pointer` (LLVM's "shadow stack"), 16-aligned, given back at every
+// return.
+//
+// The control flow is `flow.mete`'s: the blocks nested by the dominator
+// tree (Ramsey, "Beyond Relooper"): `tree(x)` is block `x` and what it
+// dominates, `within(x, ys)` the code of `x` inside a wasm `block` for
+// each of its children that are merges (`ys`, latest first), each
+// written after its `block` ends; a branch to a merge or back to a loop
+// header is a `br` to its label, else the target is written in place.
+
+const wasm := @import("../../objfile/wasm.mete")
+const m := @import("../arm64/machine.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const egraph := @import("../lower/egraph.mete")
+const layouts := @import("../lower/layout.mete")
+const syms := @import("../mach/symbols.mete")
+const flow := @import("flow.mete")
+const locals := @import("locals.mete")
+const ops := @import("ops.mete")
+const stack := @import("stack.mete")
+const std := @import("std")
+const LType := low.LType
+const Op := low.Op
+
+/// No local, no symbol.
+pub const NONE: u32 = 0xFFFFFFFF
+
+/// The symbol a relocation names when it is not one of the program's:
+/// the stack pointer global and the table of functions called by
+/// address (the linker's, `__stack_pointer` and
+/// `__indirect_function_table`).
+pub const SYM_STACK_POINTER: u32 = 0xFFFFFFF0
+pub const SYM_TABLE: u32 = 0xFFFFFFF1
+/// The tag of a panic's exception (`__cpp_exception`, as LLVM's: one
+/// `i32`, the exception's address; the web glue throws it too).
+pub const SYM_TAG: u32 = 0xFFFFFFF2
+
+/// The runtime's function a cleanup's end calls (`resume`, as SSA makes
+/// it): on wasm32 a `throw` of the exception it is given.
+const UNWIND_RESUME := "mete_unwind_resume"
+
+/// The names of the runtime's panics (their calls end a block).
+const PANIC := "mete_panic"
+const PANIC_INDEX := "mete_panic_index"
+const PANIC_STR_INDEX := "mete_panic_str_index"
+const PANIC_SLICE := "mete_panic_slice"
+
+// A switch is a table from this many cases (a `match` of four variants
+// has three and the other way), each with at most this many places of
+// the table (`table_switch`).
+const TABLE_CASES: i64 = 3
+const TABLE_SPREAD: i64 = 4
+
+// An aggregate passed by value is copied by loads and stores up to this
+// many words, then by `memory.copy` (`copy_in`).
+const COPY_WORDS: i64 = 8
+
+/// What the functions of a module share: its types and its symbols.
+pub struct Module {
+	pub types: [..]wasm.FuncType = []
+	type_ids: map[str]u32 = {}
+	/// The program's symbols (functions, externs, data), as the other
+	/// machines' (`mach/symbols.mete`).
+	pub syms: syms.Symbols
+	/// The externs whose address is data's (`symbol "S"`: `__heap_base`).
+	pub data_externs: map[u32]bool = {}
+	/// The functions called by address (their table entries).
+	pub uses_table: bool = false
+	/// A body throws or catches the panics' tag.
+	pub uses_tag: bool = false
+
+	/// The module of program `p`: the symbols of its functions and
+	/// externs made.
+	pub fn new(p: low.LProgram) -> Module {
+		Module{syms: syms.Symbols.new(p)}
+	}
+
+	/// The index of the function type `params -> results`, made once.
+	pub fn type_index(mut self, params: []u8, results: []u8) -> u32 {
+		let key := "{params}>{results}"
+		if let k := self.type_ids.get(key) {
+			return k
+		}
+		let k := len(self.types) as u32
+		let mut ps: [..]u8
+		ps.append_all(params)
+		let mut rs: [..]u8
+		rs.append_all(results)
+		self.types.append(wasm.FuncType{params: ps, results: rs})
+		self.type_ids[key] = k
+		k
+	}
+}
+
+/// A function's body: its type's index, the locals' declarations and
+/// the code (with its closing `end`), and the places the linker sets
+/// (offsets from the body's start, `index` a symbol of `Module.syms` or
+/// `SYM_*`, a type's for `R_TYPE_INDEX_LEB`).
+pub struct Body {
+	pub ty: u32
+	pub bytes: [..]u8
+	pub relocs: [..]wasm.Reloc
+}
+
+/// The wasm parameters of a function of low parameters `params`.
+pub fn param_types(params: []LType) -> [..]u8 {
+	let mut out: [..]u8
+	for t in params {
+		out.append_all(ops.value_types(t)[..])
+	}
+	out
+}
+
+/// The body of function `fi` of the module's program, and what khan
+/// cannot write of it yet ("" when nothing).
+pub fn body(md: mut Module, fi: u32) -> (Body, str) {
+	let f := md.syms.p.fns[fi as i64].clone()
+	let fl := flow.flow(f)
+	if fl.irreducible {
+		return (Body{ty: 0, bytes: [], relocs: []}, "irreducible control flow")
+	}
+	let mut g := Gen{md: std.mem.take(md), f: f, fl: fl, fi: fi}
+	g.start()
+	if g.failed == "" {
+		g.prologue()
+		g.tree(0)
+		if g.return_end == len(g.code) and len(g.code) > 0 {
+			// A `return` last: the function's end returns too.
+			g.code.pop()
+		} else if g.trap_end != len(g.code) {
+			// The end of the function is never reached (every block ends
+			// in a jump, a return or a trap), but wasm checks what is left
+			// there.
+			g.op(ops.UNREACHABLE)
+		}
+		g.op(ops.END)
+	}
+	let out := g.finish()
+	md = std.mem.take(g.md)
+	(out, g.failed)
+}
+
+// A label of the code around: a `block` whose end is where `target`'s
+// code starts, a `loop` whose start is header `target`'s, or an `if`
+// (no label a branch names).
+enum Label {
+	Block(target: u32)
+	Loop(target: u32)
+	If
+}
+
+struct Gen {
+	md: Module
+	f: low.LFunction
+	fl: flow.Flow
+	fi: u32
+	// Each value's local (NONE: none), an `i128`'s high word's.
+	local: [..]u32 = []
+	// The values made where they are read, and those made nowhere
+	// (`stack.mete`).
+	plan: stack.Plan = stack.Plan{}
+	high: map[u32]u32 = {}
+	// The wasm parameters and the types of the locals after them.
+	n_params: u32 = 0
+	locals: [..]u8 = []
+	// The frame: its pointer's local (NONE: no frame), its size, each
+	// slot's offset in it, the local of the stack pointer before it when
+	// the frame is aligned past 16.
+	fp: u32 = NONE
+	frame: i64 = 0
+	frame_align: i64 = 16
+	slot_at: [..]i64 = []
+	old_sp: u32 = NONE
+	// The stack pointer at the entry of a function with no frame whose
+	// calls may land in a pad (NONE: none kept): a catch sets it back.
+	entry_sp: u32 = NONE
+	// The block whose code is being written.
+	cur: u32 = 0
+	// The copies of aggregates passed by value: (parameter's local,
+	// offset in the frame, bytes).
+	copies: [..](u32, i64, i64) = []
+	// Scratch locals of each type, made once (`scratch`).
+	scratch_of: map[str]u32 = {}
+	labels: [..]Label = []
+	code: [..]u8 = []
+	// The last `local.set`: where it is, where it ends, its local (`get`).
+	set_at: ?i64 = none
+	set_end: i64 = 0
+	set_local: u32 = NONE
+	// The last `br` with only `end`s after it: where it starts and ends,
+	// how many labels out its target is now, where the `end`s end
+	// (`close_label`).
+	jump_at: i64 = 0
+	jump_end: i64 = 0
+	jump_depth: i64 = 0
+	jump_tail: i64 = -1
+	// Where the last `return` ends.
+	return_end: i64 = -1
+	// Where the last panic's `unreachable` ends.
+	trap_end: i64 = -1
+	relocs: [..]wasm.Reloc = []
+	failed: str = ""
+
+	fn fail(mut self, why: str) {
+		if self.failed == "" {
+			self.failed = why
+		}
+	}
+
+	// --- Locals ------------------------------------------------------
+
+	// A new local of value type `t`.
+	fn new_local(mut self, t: u8) -> u32 {
+		self.locals.append(t)
+		self.n_params + len(self.locals) as u32 - 1
+	}
+
+	// Scratch local `k` of type `t` (each operation that needs a few uses
+	// its own numbers; one never holds a value across another's).
+	fn scratch(mut self, t: u8, k: i64) -> u32 {
+		let key := "{t}.{k}"
+		if let l := self.scratch_of.get(key) {
+			return l
+		}
+		let l := self.new_local(t)
+		self.scratch_of[key] = l
+		l
+	}
+
+	// The locals of the parameters, the values, the frame.
+	fn start(mut self) {
+		self.plan = stack.plan(self.f, self.fl, self.catches()[..])
+		let c := locals.color(self.f, self.fl, self.plan)
+		if c.failed != "" {
+			self.fail(c.failed)
+		}
+		self.local = c.local.clone()
+		self.high = c.high.clone()
+		self.n_params = c.n_params
+		self.locals = c.types.clone()
+		self.lay_out_frame()
+	}
+
+	// Whether value `v` lives in a local: not one made where it is read,
+	// or made nowhere.
+	fn has_local(self, v: u32) -> bool {
+		not self.plan.inline[v as i64] and not self.plan.dead[v as i64]
+	}
+
+	// The calls that open a catch (`call`), by value.
+	fn catches(self) -> [..]bool {
+		let mut out: [..]bool
+		for _ in self.f.insts {
+			out.append(false)
+		}
+		for b in self.fl.order {
+			if self.f.blocks[b as i64].pad == low.NO_PAD {
+				continue
+			}
+			for v in self.f.block_code(b) {
+				let i := self.f.insts[v as i64]
+				if flow.may_land(self.f, v) and not self.never_unwinds(i) {
+					out[v as i64] = true
+				}
+			}
+		}
+		out
+	}
+
+	// The frame: each slot at the next offset its alignment allows, then
+	// the copies of the aggregates passed by value; 16-aligned.
+	fn lay_out_frame(mut self) {
+		let mut ls := layouts.Layouts.new()
+		let mut off: i64 = 0
+		for s in self.f.slots {
+			let l := ls.of(self.md.syms.p.types, s.ty)
+			off = layouts.round_up(off, l.align)
+			self.slot_at.append(off)
+			off += if l.size > 0 { l.size } else { 1 }
+			if l.align > self.frame_align {
+				self.frame_align = l.align
+			}
+		}
+		for k in 0..len(self.f.param_types) {
+			let t := self.f.by_value_of(k)
+			if t == low.NO_TYPE {
+				continue
+			}
+			let l := ls.of(self.md.syms.p.types, t)
+			off = layouts.round_up(off, l.align)
+			if l.align > self.frame_align {
+				self.frame_align = l.align
+			}
+			// The parameter's local: block 0's parameter `k` (an `i128`
+			// before it takes two).
+			let pv := self.f.block_params(0)[k]
+			self.copies.append((self.local[pv as i64], off, l.size))
+			off += l.size
+		}
+		self.frame = layouts.round_up(off, 16)
+		if self.frame > 0 {
+			self.fp = self.new_local(wasm.I32)
+			if self.frame_align > 16 {
+				self.old_sp = self.new_local(wasm.I32)
+			}
+		}
+	}
+
+	// --- Bytes ---------------------------------------------------------
+
+	fn op(mut self, b: u8) {
+		self.code.append(b)
+	}
+
+	fn uleb(mut self, v: u64) {
+		wasm.push_uleb(self.code, v)
+	}
+
+	fn sleb(mut self, v: i64) {
+		wasm.push_sleb(self.code, v)
+	}
+
+	fn i32_const(mut self, v: i64) {
+		self.op(ops.I32_CONST)
+		self.sleb((v as i32) as i64)
+	}
+
+	fn i64_const(mut self, v: i64) {
+		self.op(ops.I64_CONST)
+		self.sleb(v)
+	}
+
+	fn get(mut self, l: u32) {
+		// Read right after it was set: a `tee` in the `set`'s place (any
+		// byte written since, a label's too, makes the places differ).
+		if let at := self.set_at {
+			if self.set_local == l and self.set_end == len(self.code) {
+				self.code[at] = ops.LOCAL_TEE
+				self.set_at = none
+				return
+			}
+		}
+		self.op(ops.LOCAL_GET)
+		self.uleb(l as u64)
+	}
+
+	fn set(mut self, l: u32) {
+		self.set_at = len(self.code)
+		self.op(ops.LOCAL_SET)
+		self.uleb(l as u64)
+		self.set_local = l
+		self.set_end = len(self.code)
+	}
+
+	fn tee(mut self, l: u32) {
+		self.op(ops.LOCAL_TEE)
+		self.uleb(l as u64)
+	}
+
+	// A field the linker sets: `kind` of `index`, written 5 bytes long.
+	fn reloc(mut self, kind: u8, index: u32, signed: bool) {
+		self.relocs.append(wasm.Reloc{kind: kind, offset: len(self.code) as u32, index: index})
+		if signed {
+			wasm.push_uleb5(self.code, 0)
+		} else {
+			wasm.push_uleb5(self.code, 0)
+		}
+	}
+
+	// A memory access: `opcode`, its alignment's power of two and offset.
+	fn mem(mut self, opcode: u8, align: u32, offset: u64) {
+		self.op(opcode)
+		self.uleb(align as u64)
+		self.uleb(offset)
+	}
+
+	fn stack_pointer(mut self, set: bool) {
+		self.op(if set { ops.GLOBAL_SET } else { ops.GLOBAL_GET })
+		self.reloc(wasm.R_GLOBAL_INDEX_LEB, SYM_STACK_POINTER, false)
+	}
+
+	// --- The frame -----------------------------------------------------
+
+	// `fp = __stack_pointer - frame` (aligned down past 16), the stack
+	// pointer moved there; the aggregates passed by value copied in.
+	fn prologue(mut self) {
+		if self.fp == NONE {
+			// A callee that unwinds does not give its frame back: a catch
+			// here sets the stack pointer as it was.
+			if true in self.fl.throws {
+				self.entry_sp = self.new_local(wasm.I32)
+				self.stack_pointer(false)
+				self.set(self.entry_sp)
+			}
+			return
+		}
+		self.stack_pointer(false)
+		if self.old_sp != NONE {
+			self.tee(self.old_sp)
+		}
+		self.i32_const(self.frame)
+		self.op(ops.I32_SUB)
+		if self.old_sp != NONE {
+			self.i32_const(-self.frame_align)
+			self.op(ops.I32_AND)
+		}
+		self.tee(self.fp)
+		self.stack_pointer(true)
+		for c in self.copies.clone() {
+			let l, off, size := c
+			// memory.copy(fp + off, param, size); param = fp + off.
+			self.copy_in(l, off, size)
+			self.frame_addr(off)
+			self.set(l)
+		}
+	}
+
+	// `size` bytes at the address in local `l` copied to `off` in the
+	// frame: a small aggregate a word at a time (an engine's
+	// `memory.copy` is a call, and this is at every call of the function).
+	fn copy_in(mut self, l: u32, off: i64, size: i64) {
+		if size > COPY_WORDS * 8 {
+			self.frame_addr(off)
+			self.get(l)
+			self.i32_const(size)
+			self.op(ops.PREFIX_FC)
+			self.uleb(ops.MEMORY_COPY as u64)
+			self.op(0)
+			self.op(0)
+			return
+		}
+		let mut at: i64 = 0
+		for t in [LType.I64, LType.I32, LType.I16, LType.I8] {
+			let w := low.bits_of(t) as i64 / 8
+			let load, al := ops.load_op(t)
+			let store, sal := ops.store_op(t)
+			while size - at >= w {
+				self.get(self.fp)
+				self.get(l)
+				self.mem(load, al, at as u64)
+				self.mem(store, sal, (off + at) as u64)
+				at += w
+			}
+		}
+	}
+
+	// The address `off` bytes into the frame.
+	fn frame_addr(mut self, off: i64) {
+		self.get(self.fp)
+		if off != 0 {
+			self.i32_const(off)
+			self.op(ops.I32_ADD)
+		}
+	}
+
+	// The stack pointer given back before a return.
+	fn epilogue(mut self) {
+		if self.fp == NONE {
+			return
+		}
+		if self.old_sp != NONE {
+			self.get(self.old_sp)
+		} else {
+			self.frame_addr(self.frame)
+		}
+		self.stack_pointer(true)
+	}
+
+	// --- The structure (Ramsey's `doTree`, `nodeWithin`, `doBranch`) -----
+
+	// Block `x` and the blocks it dominates.
+	fn tree(mut self, x: u32) {
+		// Its children that are merges, latest first: the first is
+		// written after everything else here.
+		let mut ys: [..]u32
+		let kids := self.fl.children[x as i64].clone()
+		let mut i := len(kids) - 1
+		while i >= 0 {
+			if self.fl.merge[kids[i] as i64] {
+				ys.append(kids[i])
+			}
+			i -= 1
+		}
+		if self.fl.loop_head[x as i64] {
+			self.op(ops.LOOP)
+			self.op(ops.VOID)
+			self.labels.append(Label.Loop(x))
+			self.within(x, ys[..], 0)
+			self.labels.pop()
+			// The loop's code ends in a jump: its end is never reached
+			// (and needs no `unreachable`: what follows takes no value), or
+			// the way out of it (`close_label`).
+			self.close_label(true)
+		} else {
+			self.within(x, ys[..], 0)
+		}
+	}
+
+	// Block `x`'s code inside a `block` for each of merges `ys[k..]`.
+	fn within(mut self, x: u32, ys: []u32, k: i64) {
+		if k == len(ys) {
+			self.block_code(x)
+			return
+		}
+		self.op(ops.BLOCK)
+		self.op(ops.VOID)
+		self.labels.append(Label.Block(ys[k]))
+		self.within(x, ys, k + 1)
+		self.labels.pop()
+		self.close_label(false)
+		self.tree(ys[k])
+	}
+
+	// The edge `e` from block `from`: its arguments into the target's
+	// parameters, then a `br` to the target, or its code in place.
+	fn branch(mut self, from: u32, e: u32) {
+		let to := self.f.edges[e as i64].target
+		self.pass_args(e)
+		if self.fl.backward(from, to) or self.fl.merge[to as i64] {
+			self.jump_at = len(self.code)
+			self.jump_depth = self.depth(to)
+			self.op(ops.BR)
+			self.uleb(self.jump_depth as u64)
+			self.jump_end = len(self.code)
+			self.jump_tail = self.jump_end
+			return
+		}
+		self.tree(to)
+	}
+
+	// The `end` of a label of the structure (`loop`: a `loop`'s). A `br` to the
+	// end of that label with only `end`s between them is nothing: the code goes
+	// there by itself. Taken out: three bytes and more, of those V8 counts when
+	// it inlines.
+	fn close_label(mut self, loop_label: bool) {
+		let open := self.jump_tail == len(self.code)
+		if open and self.jump_depth == 0 and not loop_label {
+			let ends := self.code[self.jump_end..].clone()
+			self.code.truncate(self.jump_at)
+			self.code.append_all(ends[..])
+			// The code is shorter now: the old place must not be met again
+			// as its end, or a second `br` would be taken out there.
+			self.jump_tail = -1
+		}
+		self.op(ops.END)
+		if open and self.jump_depth > 0 {
+			self.jump_depth -= 1
+			self.jump_tail = len(self.code)
+		}
+	}
+
+	// Whether edge `e` from block `from` is only a `br`: no arguments to
+	// move, to a merge or back to a loop's header (`branch`).
+	fn plain_br(self, from: u32, e: u32) -> bool {
+		let to := self.f.edges[e as i64].target
+		let params := self.f.block_params(to)
+		for k, a in self.f.edge_args(e) {
+			if not self.in_place(a, params[k]) {
+				return false
+			}
+		}
+		self.fl.backward(from, to) or self.fl.merge[to as i64]
+	}
+
+	// How many labels out the label of `target` is.
+	fn depth(mut self, target: u32) -> i64 {
+		let mut d: i64 = 0
+		let mut i := len(self.labels) - 1
+		while i >= 0 {
+			let hit := match self.labels[i] {
+				Block(t) => t == target
+				Loop(t) => t == target
+				If => false
+			}
+			if hit {
+				return d
+			}
+			d += 1
+			i -= 1
+		}
+		self.fail("khan bug: no label of block {self.f.blocks[target as i64].name}")
+		0
+	}
+
+	// The arguments of edge `e` into its target's parameters: all pushed,
+	// then set last first; one that has its parameter's local already
+	// (`locals.mete`) is there.
+	fn pass_args(mut self, e: u32) {
+		let args := self.f.edge_args(e).clone()
+		let params := self.f.block_params(self.f.edges[e as i64].target).clone()
+		for k, a in args {
+			if not self.in_place(a, params[k]) {
+				self.push(a)
+			}
+		}
+		let mut k := len(params) - 1
+		while k >= 0 {
+			let v := params[k]
+			if not self.in_place(args[k], v) {
+				if let h := self.high.get(v) {
+					self.set(h)
+				}
+				self.set(self.local[v as i64])
+			}
+			k -= 1
+		}
+	}
+
+	// Whether argument `a` is in the local(s) of parameter `p`.
+	fn in_place(self, a: u32, p: u32) -> bool {
+		self.local[a as i64] != NONE and self.local[a as i64] == self.local[p as i64] and self.high.get(a) == self.high.get(p)
+	}
+
+	// --- A block -------------------------------------------------------
+
+	fn block_code(mut self, b: u32) {
+		self.cur = b
+		for v in self.f.block_code(b).clone() {
+			if self.failed != "" {
+				return
+			}
+			if self.has_local(v) or self.f.insts[v as i64].ty == LType.None {
+				self.inst(v)
+			}
+		}
+		self.term(b)
+	}
+
+	fn term(mut self, b: u32) {
+		let t := self.f.blocks[b as i64].term
+		match t {
+			Return(v) => {
+				// The value first, below what the epilogue pushes: a
+				// tree that reads the frame, or calls, may make it.
+				if let x := v {
+					self.push(x)
+				}
+				self.epilogue()
+				self.op(ops.RETURN)
+				self.return_end = len(self.code)
+			}
+			Goto(e) => self.branch(b, e)
+			If(c, then, els) => {
+				// A way that is only a `br` is a `br_if` (the other way's
+				// code after it), not an `if` with a `br` in it.
+				if self.plain_br(b, then) {
+					self.push_cond(c, false)
+					self.op(ops.BR_IF)
+					self.uleb(self.depth(self.f.edges[then as i64].target) as u64)
+					self.branch(b, els)
+					return
+				}
+				if self.plain_br(b, els) {
+					self.push_cond(c, true)
+					self.op(ops.BR_IF)
+					self.uleb(self.depth(self.f.edges[els as i64].target) as u64)
+					self.branch(b, then)
+					return
+				}
+				self.push_cond(c, false)
+				self.op(ops.IF)
+				self.op(ops.VOID)
+				self.labels.append(Label.If)
+				self.branch(b, then)
+				self.op(ops.ELSE)
+				self.branch(b, els)
+				self.labels.pop()
+				// Both ways jump: the end is never reached, and what
+				// follows (an `end`, an `else`, the function's last
+				// `unreachable`) takes no value: no `unreachable` here.
+				self.close_label(false)
+			}
+			Switch(v, first, n, other) => self.switch(b, v, first, n, other)
+			// The runtime's panics unwind into the block's pad, as its
+			// calls do.
+			Panic(msg, at) => {
+				let pad := self.open_panic(b)
+				self.text_arg(msg)
+				self.text_arg(at)
+				self.call_named(PANIC)
+				self.close_panic(pad)
+			}
+			PanicIndex(index, n, at, bytes) => {
+				let pad := self.open_panic(b)
+				self.push(index)
+				self.push(n)
+				self.text_arg(at)
+				self.call_named(if bytes { PANIC_STR_INDEX } else { PANIC_INDEX })
+				self.close_panic(pad)
+			}
+			PanicSlice(start, end, n, at) => {
+				let pad := self.open_panic(b)
+				self.push(start)
+				self.push(end)
+				self.push(n)
+				self.text_arg(at)
+				self.call_named(PANIC_SLICE)
+				self.close_panic(pad)
+			}
+			// SSA makes a cleanup's `resume` a call of the runtime's
+			// `mete_unwind_resume` (a `throw` here): none is left.
+			Unreachable, Resume => self.op(ops.UNREACHABLE)
+			Open => self.fail("khan bug: an open block")
+		}
+	}
+
+	// A switch: a jump through a table when its cases are close together
+	// (`table_switch`); else a compare and a branch a case (each target a
+	// merge, left to by a `br`), then the other way.
+	fn switch(mut self, b: u32, v: u32, first: u32, n: u32, other: u32) {
+		if self.table_switch(b, v, first, n, other) {
+			return
+		}
+		let t := self.f.insts[v as i64].ty
+		let wide := ops.is_wide(t)
+		let nowhere := self.is_unreachable(self.f.edges[other as i64].target)
+		for k, c in self.f.cases[first as i64..(first + n) as i64].clone() {
+			// The last case when nothing else can be: no test.
+			if nowhere and k == n as i64 - 1 {
+				self.branch(b, c.edge)
+				return
+			}
+			self.push_unsigned(v)
+			if wide {
+				self.i64_const(c.value as i64)
+			} else {
+				self.i32_const((c.value & mask_of(t)) as i64)
+			}
+			self.op(ops.compare_op(ops.I32_EQ, t))
+			if self.plain_br(b, c.edge) {
+				self.op(ops.BR_IF)
+				self.uleb(self.depth(self.f.edges[c.edge as i64].target) as u64)
+				continue
+			}
+			self.op(ops.IF)
+			self.op(ops.VOID)
+			self.labels.append(Label.If)
+			self.branch(b, c.edge)
+			self.labels.pop()
+			self.op(ops.END)
+		}
+		self.branch(b, other)
+	}
+
+	// Whether block `b` is only `unreachable` (a `match` of every variant
+	// has such an other way).
+	fn is_unreachable(self, b: u32) -> bool {
+		let end := match self.f.blocks[b as i64].term {
+			Unreachable => true
+			_ => false
+		}
+		end and self.f.blocks[b as i64].n == 0
+	}
+
+	// A switch as a `br_table`, when every way is only a `br`, there are
+	// `TABLE_CASES` or more, and at least one place in `TABLE_SPREAD` of
+	// the table is a case's; whether it was written. The table is
+	// indexed by the value less the smallest case, as an `i32`, which
+	// `br_table` reads unsigned: a value below or above the cases is
+	// past the table's end, the other way. An `i64` is compared with the
+	// table's size first: its low word alone could name a case.
+	fn table_switch(mut self, b: u32, v: u32, first: u32, n: u32, other: u32) -> bool {
+		let t := self.f.insts[v as i64].ty
+		if (n as i64) < TABLE_CASES or t == LType.I128 or not self.plain_br(b, other) {
+			return false
+		}
+		let cases := self.f.cases[first as i64..(first + n) as i64].clone()
+		// (The cases' values are the type's bits, unsigned.)
+		let m: u128 = if ops.is_wide(t) { 0xFFFF_FFFF_FFFF_FFFF } else { mask_of(t) }
+		let mut low_case := m
+		let mut high_case: u128 = 0
+		for c in cases {
+			if not self.plain_br(b, c.edge) {
+				return false
+			}
+			low_case = if c.value & m < low_case { c.value & m } else { low_case }
+			high_case = if c.value & m > high_case { c.value & m } else { high_case }
+		}
+		if high_case - low_case >= (n as i64 * TABLE_SPREAD) as u128 {
+			return false
+		}
+		let size := (high_case - low_case) as i64 + 1
+		let past := self.depth(self.f.edges[other as i64].target)
+		let mut ways: [..]i64
+		for _ in 0..size {
+			ways.append(past)
+		}
+		for c in cases {
+			ways[((c.value & m) - low_case) as i64] = self.depth(self.f.edges[c.edge as i64].target)
+		}
+		let index := fn(g: mut Gen) {
+			g.push_unsigned(v)
+			if low_case != 0 {
+				g.constant(t, low_case)
+				g.op(ops.int_op(ops.I32_SUB, t))
+			}
+		}
+		if ops.is_wide(t) {
+			index(self)
+			self.i64_const(size - 1)
+			self.op(ops.compare_op(ops.I32_GT_U, t))
+			self.op(ops.BR_IF)
+			self.uleb(past as u64)
+		}
+		index(self)
+		if ops.is_wide(t) {
+			self.op(ops.I32_WRAP_I64)
+		}
+		self.op(ops.BR_TABLE)
+		self.uleb(size as u64)
+		for w in ways {
+			self.uleb(w as u64)
+		}
+		self.uleb(past as u64)
+		true
+	}
+
+	// Before a panic's call in block `b`: its catch opened when the block
+	// has a pad; the pad (or NO_PAD).
+	fn open_panic(mut self, b: u32) -> u32 {
+		let pad := self.f.blocks[b as i64].pad
+		if pad != low.NO_PAD {
+			self.open_catch()
+		}
+		pad
+	}
+
+	// After it: the panic never returns, and `unreachable` says so. wasm would
+	// take the code without it, but V8's optimizing compiler then has the
+	// panic's way go on into what follows, and keeps what is read there in
+	// memory over the call, on the way that does not panic too (a Fibonacci
+	// program's `fib`: 7 % of its time).
+	fn close_panic(mut self, pad: u32) {
+		self.op(ops.UNREACHABLE)
+		self.trap_end = len(self.code)
+		if pad != low.NO_PAD {
+			self.close_catch(pad)
+		}
+	}
+
+	// A text's address and length (`i64`), as the panics take them.
+	fn text_arg(mut self, t: u32) {
+		self.op(ops.I32_CONST)
+		self.reloc(wasm.R_MEMORY_ADDR_SLEB, self.md.syms.text(t), true)
+		self.i64_const(len(self.md.syms.p.texts[t as i64]))
+	}
+
+	// A call of the program's function or extern of symbol `name`.
+	fn call_named(mut self, name: str) {
+		self.op(ops.CALL)
+		self.reloc(wasm.R_FUNCTION_INDEX_LEB, self.md.syms.symbol(name, m.SymKind.Extern), false)
+	}
+
+	// --- Values ----------------------------------------------------------
+
+	// Value `v` on the stack (an `i128`: its low word, then its high).
+	fn push(mut self, v: u32) {
+		let i := self.f.insts[v as i64]
+		if low.is_free(i.op) {
+			self.free_value(v, i)
+			return
+		}
+		if self.plan.inline[v as i64] {
+			// Made here, on the stack (`stack.mete`).
+			if i.op == Op.Call or i.op == Op.CallExtern or i.op == Op.CallIndirect {
+				self.call_code(i)
+			} else {
+				self.value(i)
+			}
+			return
+		}
+		let l := self.local[v as i64]
+		if l == NONE {
+			self.fail("khan bug: value {v} (`{low.op_word(i.op)}`, dead {self.plan.dead[v as i64]}) of fn {self.f.name} has no local")
+			return
+		}
+		self.get(l)
+		if let h := self.high.get(v) {
+			self.get(h)
+		}
+	}
+
+	// A narrow value with its upper bits made zeros, or sign copies.
+	fn push_unsigned(mut self, v: u32) {
+		self.push(v)
+		self.zero_extend(self.f.insts[v as i64].ty)
+	}
+
+	fn push_signed(mut self, v: u32) {
+		self.push(v)
+		let t := self.f.insts[v as i64].ty
+		if t == LType.I8 {
+			self.op(ops.I32_EXTEND8_S)
+		} else if t == LType.I16 {
+			self.op(ops.I32_EXTEND16_S)
+		}
+	}
+
+	// The `i32` on the stack, of narrow type `t`, with zeros above it.
+	fn zero_extend(mut self, t: LType) {
+		if ops.is_narrow(t) {
+			self.i32_const(mask_of(t) as i64)
+			self.op(ops.I32_AND)
+		}
+	}
+
+	fn free_value(mut self, v: u32, i: low.Inst) {
+		match i.op {
+			Const => self.constant(i.ty, self.f.consts[i.a as i64])
+			Slot => self.frame_addr(self.slot_at[i.a as i64])
+			Text => {
+				self.op(ops.I32_CONST)
+				self.reloc(wasm.R_MEMORY_ADDR_SLEB, self.md.syms.text(i.a), true)
+			}
+			Data => {
+				self.op(ops.I32_CONST)
+				self.reloc(wasm.R_MEMORY_ADDR_SLEB, self.md.syms.data(i.a), true)
+			}
+			Symbol => {
+				// A function's address is its entry in the table; `symbol
+				// "S"` (an extern named `symbol.S`) is data's address.
+				if i.b == 1 {
+					let s := self.md.syms.externs[i.a as i64]
+					if self.md.syms.p.externs[i.a as i64].name.starts_with("symbol.") {
+						self.md.data_externs[s] = true
+						self.op(ops.I32_CONST)
+						self.reloc(wasm.R_MEMORY_ADDR_SLEB, s, true)
+						return
+					}
+					self.table_index(s)
+					return
+				}
+				self.table_index(self.md.syms.fns[i.a as i64])
+			}
+			_ => self.fail("khan bug: value {v} is not free")
+		}
+	}
+
+	fn table_index(mut self, s: u32) {
+		self.md.uses_table = true
+		self.op(ops.I32_CONST)
+		self.reloc(wasm.R_TABLE_INDEX_SLEB, s, true)
+	}
+
+	// The constant `bits` of type `t`.
+	fn constant(mut self, t: LType, bits: u128) {
+		match t {
+			I64 => self.i64_const(bits as i64)
+			F32 => {
+				self.op(ops.F32_CONST)
+				for k in 0..4 {
+					self.op((bits >> (8 * k) as u128) as u8)
+				}
+			}
+			F64 => {
+				self.op(ops.F64_CONST)
+				for k in 0..8 {
+					self.op((bits >> (8 * k) as u128) as u8)
+				}
+			}
+			I128 => {
+				self.i64_const(bits as i64)
+				self.i64_const((bits >> 64) as i64)
+			}
+			_ => self.i32_const((bits & 0xFFFF_FFFF) as i64)
+		}
+	}
+
+	// --- Instructions ------------------------------------------------------
+
+	// Instruction `v`: its value into its local, or what it does.
+	fn inst(mut self, v: u32) {
+		let i := self.f.insts[v as i64]
+		if low.is_free(i.op) or i.op == Op.Param {
+			return
+		}
+		match i.op {
+			Store => {
+				self.address(i.a)
+				self.push(i.b)
+				let o, al := ops.store_op(self.f.insts[i.b as i64].ty)
+				self.mem(o, al, self.offset_of(i.a))
+				return
+			}
+			AtomicStore => {
+				self.push(i.a)
+				self.push(i.b)
+				let o, al := ops.store_op(self.f.insts[i.b as i64].ty)
+				self.mem(o, al, 0)
+				return
+			}
+			Fence, Breakpoint => {
+				if i.op == Op.Breakpoint {
+					self.op(ops.UNREACHABLE)
+				}
+				return
+			}
+			Call, CallExtern, CallIndirect => {
+				self.call(v, i)
+				return
+			}
+			// Its local is set by the catch that branches here (`call`).
+			Landing => return
+			Asm => {
+				self.fail("`@asm` on wasm32")
+				return
+			}
+			_ => {}
+		}
+		if i.ty == LType.None {
+			self.fail("khan bug: `{low.op_word(i.op)}` with no value")
+			return
+		}
+		if i.op == Op.Pair {
+			self.push(i.a)
+			self.set(self.local[v as i64])
+			self.push(i.b)
+			if let h := self.high.get(v) {
+				self.set(h)
+			}
+			return
+		}
+		self.value(i)
+		self.set(self.local[v as i64])
+	}
+
+	// Instruction `v`'s value on the stack.
+	fn value(mut self, i: low.Inst) {
+		let t := i.ty
+		match i.op {
+			Add, Sub, Mul, And, Or, Xor, Shl => {
+				self.push(i.a)
+				if i.op == Op.Shl {
+					self.push_unsigned(i.b)
+				} else {
+					self.push(i.b)
+				}
+				self.op(ops.int_op(int_opcode(i.op), t))
+			}
+			DivS, RemS, ShrS => {
+				self.push_signed(i.a)
+				if i.op == Op.ShrS {
+					self.push_unsigned(i.b)
+				} else {
+					self.push_signed(i.b)
+				}
+				self.op(ops.int_op(int_opcode(i.op), t))
+			}
+			DivU, RemU, ShrU => {
+				self.push_unsigned(i.a)
+				self.push_unsigned(i.b)
+				self.op(ops.int_op(int_opcode(i.op), t))
+			}
+			Neg => {
+				if ops.is_wide(t) { self.i64_const(0) } else { self.i32_const(0) }
+				self.push(i.a)
+				self.op(ops.int_op(ops.I32_SUB, t))
+			}
+			Not => {
+				self.push(i.a)
+				if t == LType.Bool {
+					self.i32_const(1)
+				} else if ops.is_wide(t) {
+					self.i64_const(-1)
+				} else {
+					self.i32_const(-1)
+				}
+				self.op(ops.int_op(ops.I32_XOR, t))
+			}
+			Eq, Ne, LtU, LeU, GtU, GeU => {
+				let at := self.f.insts[i.a as i64].ty
+				if (i.op == Op.Eq or i.op == Op.Ne) and self.is_zero(i.b) and at != LType.I128 {
+					// `eqz`, not a compare with a 0 pushed.
+					self.push_unsigned(i.a)
+					self.op(if ops.is_wide(at) { ops.I64_EQZ } else { ops.I32_EQZ })
+					if i.op == Op.Ne {
+						self.op(ops.I32_EQZ)
+					}
+					return
+				}
+				self.push_unsigned(i.a)
+				self.push_unsigned(i.b)
+				self.op(ops.compare_op(compare_opcode(i.op), at))
+			}
+			LtS, LeS, GtS, GeS => {
+				let at := self.f.insts[i.a as i64].ty
+				self.push_signed(i.a)
+				self.push_signed(i.b)
+				self.op(ops.compare_op(compare_opcode(i.op), at))
+			}
+			Trunc => self.trunc(i)
+			ExtS => self.extend(i, true)
+			ExtU => self.extend(i, false)
+			Select => {
+				let r := self.f.ref_list(i.a, 3).clone()
+				self.push(r[1])
+				self.push(r[2])
+				self.push(r[0])
+				self.op(ops.SELECT)
+			}
+			Load => {
+				self.address(i.a)
+				let o, al := ops.load_op(t)
+				self.mem(o, al, self.offset_of(i.a))
+			}
+			// The whole address: no offset taken into the access.
+			AtomicLoad => {
+				self.push(i.a)
+				let o, al := ops.load_op(t)
+				self.mem(o, al, 0)
+			}
+			Offset => {
+				self.push(i.a)
+				self.push_index(i.b)
+				self.op(ops.I32_ADD)
+			}
+			AddFlagS, AddFlagU, SubFlagS, SubFlagU, MulFlagS, MulFlagU => {
+				// The value; `flag` of it asks whether it overflowed.
+				self.push(i.a)
+				self.push(i.b)
+				self.op(ops.int_op(int_opcode(flag_base(i.op)), t))
+			}
+			Flag => self.flag(i.a)
+			MulHiU, MulHiS => self.mul_high(i)
+			AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, DivF => {
+				self.push(i.a)
+				self.push(i.b)
+				self.op(ops.float_op(float_opcode(i.op), t))
+			}
+			NegF, Sqrt, Floor, Ceil, TruncF => {
+				self.push(i.a)
+				self.op(ops.float_op(float_opcode(i.op), t))
+			}
+			RoundF => self.round(i)
+			EqF, NeF, LtF, LeF, GtF, GeF => {
+				self.push(i.a)
+				self.push(i.b)
+				self.op(ops.float_compare_op(float_compare_opcode(i.op), self.f.insts[i.a as i64].ty))
+			}
+			ToFloatS, ToFloatU => {
+				let from := self.f.insts[i.a as i64].ty
+				self.push(i.a)
+				// `f32.convert_i32_s` 0xB2, `_u` +1, `_i64` +2; `f64`'s +5.
+				let mut o: u8 = 0xB2
+				if ops.is_wide(from) {
+					o += 2
+				}
+				if i.op == Op.ToFloatU {
+					o += 1
+				}
+				if t == LType.F64 {
+					o += 5
+				}
+				self.op(o)
+			}
+			ToIntSatS, ToIntSatU => {
+				let from := self.f.insts[i.a as i64].ty
+				self.push(i.a)
+				// `i32.trunc_sat_f32_s` 0, `_u` +1, `_f64` +2; `i64`'s +4.
+				let mut o: u64 = 0
+				if from == LType.F64 {
+					o += 2
+				}
+				if i.op == Op.ToIntSatU {
+					o += 1
+				}
+				if ops.is_wide(t) {
+					o += 4
+				}
+				self.op(ops.PREFIX_FC)
+				self.uleb(o)
+			}
+			FloatWiden => {
+				self.push(i.a)
+				self.op(ops.F64_PROMOTE_F32)
+			}
+			FloatNarrow => {
+				self.push(i.a)
+				self.op(ops.F32_DEMOTE_F64)
+			}
+			Bits => self.bits(i)
+			Popcount, Clz, Ctz => {
+				let from := self.f.insts[i.a as i64].ty
+				self.push(i.a)
+				let base := match i.op {
+					Popcount => ops.I32_POPCNT
+					Clz => ops.I32_CLZ
+					_ => ops.I32_CTZ
+				}
+				self.op(ops.int_op(base, from))
+				self.resize(from, t)
+			}
+			Bswap => self.bswap(i)
+			AtomicAdd => {
+				// No threads: the old value, the sum stored, or what `c` says.
+				let rmw := low.rmw_of(i.c)
+				let s := self.scratch(ops.value_type(t) else wasm.I32, 0)
+				self.push(i.a)
+				self.push(i.a)
+				let o, al := ops.load_op(t)
+				self.mem(o, al, 0)
+				if rmw == low.RMW_SWAP {
+					self.set(s)
+					self.push(i.b)
+				} else {
+					self.tee(s)
+					self.push(i.b)
+					let does := match rmw {
+						low.RMW_AND, low.RMW_NAND => ops.I32_AND
+						low.RMW_OR => ops.I32_OR
+						low.RMW_XOR => ops.I32_XOR
+						_ => ops.I32_ADD
+					}
+					self.op(ops.int_op(does, t))
+					if rmw == low.RMW_NAND {
+						if ops.is_wide(t) { self.i64_const(-1) } else { self.i32_const(-1) }
+						self.op(ops.int_op(ops.I32_XOR, t))
+					}
+				}
+				let so, sal := ops.store_op(t)
+				self.mem(so, sal, 0)
+				self.get(s)
+			}
+			AtomicCas => self.compare_swap(i)
+			Lo, Hi => {
+				let x := i.a
+				if i.op == Op.Lo {
+					self.get(self.local[x as i64])
+				} else if let h := self.high.get(x) {
+					self.get(h)
+				} else {
+					self.fail("khan bug: `hi` of a value with one word")
+				}
+			}
+			Splat, Lane, Insert, SumLanes => self.fail("vectors on wasm32")
+			_ => self.fail("`{low.op_word(i.op)}` on wasm32")
+		}
+	}
+
+	// Whether value `v` is the integer constant 0.
+	fn is_zero(self, v: u32) -> bool {
+		let x := self.f.insts[v as i64]
+		if x.op != Op.Const or low.is_float(x.ty) {
+			return false
+		}
+		// (`mask_of` is 32 bits for an `i64`: all its 64 here.)
+		let m: u128 = if ops.is_wide(x.ty) { 0xFFFF_FFFF_FFFF_FFFF } else { mask_of(x.ty) }
+		self.f.consts[x.a as i64] & m == 0
+	}
+
+	// The condition `c` of an `if` or a `br_if` on the stack (`negate`:
+	// its opposite): one made here that is `x != 0` of 32 bits is `x`
+	// itself, which wasm tests the same way.
+	fn push_cond(mut self, c: u32, negate: bool) {
+		let i := self.f.insts[c as i64]
+		if self.plan.inline[c as i64] and (i.op == Op.Ne or i.op == Op.Eq) and self.is_zero(i.b) {
+			let at := self.f.insts[i.a as i64].ty
+			if not ops.is_wide(at) and at != LType.I128 and not low.is_float(at) {
+				self.push_unsigned(i.a)
+				if (i.op == Op.Eq) != negate {
+					self.op(ops.I32_EQZ)
+				}
+				return
+			}
+		}
+		// A signed sum's overflow: its two compares the same, not differing.
+		if negate and self.plan.inline[c as i64] and i.op == Op.Flag {
+			let x := self.f.insts[i.a as i64]
+			let sum := x.op == Op.AddFlagS or x.op == Op.SubFlagS
+			if sum and (x.ty == LType.I32 or x.ty == LType.I64) and self.f.insts[x.a as i64].op != Op.Const and self.f.insts[x.b as i64].op != Op.Const {
+				self.sum_flag(x, i.a, true)
+				return
+			}
+		}
+		// The opposite of a compare of integers is a compare.
+		if negate and self.plan.inline[c as i64] {
+			if let o := opposite(i.op) {
+				self.value(low.Inst{op: o, ty: i.ty, kind: i.kind, a: i.a, b: i.b, c: i.c})
+				return
+			}
+		}
+		self.push(c)
+		if negate {
+			self.op(ops.I32_EQZ)
+		}
+	}
+
+	// An `i64` count of bytes (or an index) as the `i32` an address adds.
+	fn push_index(mut self, v: u32) {
+		let x := self.f.insts[v as i64]
+		if x.op == Op.Const {
+			self.i32_const((self.f.consts[x.a as i64] & 0xFFFF_FFFF) as i64)
+			return
+		}
+		self.push(v)
+		if ops.is_wide(x.ty) {
+			self.op(ops.I32_WRAP_I64)
+		}
+	}
+
+	// The address of a load or a store: an `offset` of a constant that
+	// is not negative becomes the access's own offset (`offset_of`).
+	fn address(mut self, a: u32) {
+		// An offset by 0 too reads its base (`stack.address_read`, as
+		// the plan counts the reads).
+		let base := stack.address_read(self.f, a)
+		// A slot's place in the frame is part of the offset too.
+		if self.f.insts[base as i64].op == Op.Slot {
+			self.get(self.fp)
+			return
+		}
+		self.push(base)
+	}
+
+	// The bytes an access at `a` adds to its base (`address`): a slot's
+	// place in the frame, and `a`'s own constant when it is an `offset`
+	// by one of 0 to 2^31 - 1.
+	fn offset_of(self, a: u32) -> u64 {
+		let base := self.f.insts[stack.address_read(self.f, a) as i64]
+		let place := if base.op == Op.Slot { self.slot_at[base.a as i64] as u64 } else { 0 }
+		place + self.own_offset(a)
+	}
+
+	fn own_offset(self, a: u32) -> u64 {
+		let i := self.f.insts[a as i64]
+		if i.op != Op.Offset {
+			return 0
+		}
+		let k := self.f.insts[i.b as i64]
+		if k.op != Op.Const {
+			return 0
+		}
+		let c := self.f.consts[k.a as i64] & 0xFFFF_FFFF_FFFF_FFFF
+		if c >= 0x8000_0000 { 0 } else { c as u64 }
+	}
+
+	// `trunc` to a narrower integer: an `i64`'s low word; a `bool` the
+	// lowest bit; a narrow type keeps its upper bits as they are.
+	fn trunc(mut self, i: low.Inst) {
+		let from := self.f.insts[i.a as i64].ty
+		// A 32-bit value widened (a pointer's `bits`, an `i32`'s `ext`),
+		// made here, and cut back: the 32-bit value (wasm32's pointers
+		// as `usize`: `extend_i32_u` then `wrap_i64` is nothing).
+		if from == LType.I64 and not ops.is_wide(i.ty) and i.ty != LType.Bool and self.plan.inline[i.a as i64] {
+			let x := self.f.insts[i.a as i64]
+			// (`x.a` is a value only of a conversion: a call's is the
+			// function's index.)
+			let converts := x.op == Op.ExtU or x.op == Op.ExtS or x.op == Op.Bits
+			let inner := if converts { self.f.insts[x.a as i64].ty } else { LType.None }
+			let widened := inner == LType.I32 or (x.op == Op.Bits and inner == LType.Ptr)
+			if widened {
+				self.push(x.a)
+				return
+			}
+		}
+		self.push(i.a)
+		if from == LType.I128 {
+			// The high word pushed after the low one goes.
+			self.op(ops.DROP)
+		}
+		if ops.is_wide(from) and not ops.is_wide(i.ty) {
+			self.op(ops.I32_WRAP_I64)
+		}
+		if i.ty == LType.Bool {
+			self.i32_const(1)
+			self.op(ops.I32_AND)
+		}
+	}
+
+	// A widening of an integer, by its sign or with zeros.
+	fn extend(mut self, i: low.Inst, signed: bool) {
+		let from := self.f.insts[i.a as i64].ty
+		if from == LType.Bool and signed {
+			// `true` is -1.
+			if ops.is_wide(i.ty) { self.i64_const(0) } else { self.i32_const(0) }
+			self.push(i.a)
+			if ops.is_wide(i.ty) {
+				self.op(ops.I64_EXTEND_I32_U)
+			}
+			self.op(ops.int_op(ops.I32_SUB, i.ty))
+			return
+		}
+		if signed {
+			self.push_signed(i.a)
+		} else {
+			self.push_unsigned(i.a)
+		}
+		if ops.is_wide(i.ty) and not ops.is_wide(from) {
+			self.op(if signed { ops.I64_EXTEND_I32_S } else { ops.I64_EXTEND_I32_U })
+		}
+	}
+
+	// The integer on the stack, of type `from`, as one of type `to`.
+	fn resize(mut self, from: LType, to: LType) {
+		if ops.is_wide(from) and not ops.is_wide(to) {
+			self.op(ops.I32_WRAP_I64)
+		} else if not ops.is_wide(from) and ops.is_wide(to) {
+			self.op(ops.I64_EXTEND_I32_U)
+		}
+	}
+
+	// `bits`: a float's as an integer or back, a pointer's as an `i64` or
+	// back (its 32 bits with zeros above), a half's (its 16 bits in an
+	// `i32` either way).
+	fn bits(mut self, i: low.Inst) {
+		let from := self.f.insts[i.a as i64].ty
+		let to := i.ty
+		// A pointer of an `i32` widened here is that `i32`.
+		if from == LType.I64 and to == LType.Ptr and self.plan.inline[i.a as i64] {
+			let x := self.f.insts[i.a as i64]
+			if (x.op == Op.ExtU or x.op == Op.ExtS) and self.f.insts[x.a as i64].ty == LType.I32 {
+				self.push(x.a)
+				return
+			}
+		}
+		self.push(i.a)
+		if from == LType.F32 and to == LType.I32 {
+			self.op(ops.I32_REINTERPRET_F32)
+		} else if from == LType.F64 and to == LType.I64 {
+			self.op(ops.I64_REINTERPRET_F64)
+		} else if from == LType.I32 and to == LType.F32 {
+			self.op(ops.F32_REINTERPRET_I32)
+		} else if from == LType.I64 and to == LType.F64 {
+			self.op(ops.F64_REINTERPRET_I64)
+		} else if from == LType.Ptr and to == LType.I64 {
+			self.op(ops.I64_EXTEND_I32_U)
+		} else if from == LType.I64 and to == LType.Ptr {
+			self.op(ops.I32_WRAP_I64)
+		}
+	}
+
+	// `flag x`: whether the operation `x` overflowed, from its operands
+	// and its value (x86's and arm64's flags, by arithmetic).
+	fn flag(mut self, x: u32) {
+		let i := self.f.insts[x as i64]
+		let t := i.ty
+		// An `i32`'s sum or difference as an `i64`'s, in 32 bits; a
+		// narrower one's and an `i32`'s product done again in 64 bits.
+		let mul := i.op == Op.MulFlagS or i.op == Op.MulFlagU
+		if self.const_flag(i, x) {
+			return
+		}
+		if not ops.is_wide(t) and (t != LType.I32 or mul) {
+			self.narrow_flag(i)
+			return
+		}
+		let lt_u := ops.compare_op(ops.I32_LT_U, t)
+		match i.op {
+			AddFlagS, SubFlagS => self.sum_flag(i, x, false)
+			// Unsigned: the sum wrapped below an operand.
+			AddFlagU => {
+				self.push(x)
+				self.push(i.a)
+				self.op(lt_u)
+			}
+			SubFlagU => {
+				self.push(i.a)
+				self.push(i.b)
+				self.op(lt_u)
+			}
+			MulFlagS, MulFlagU => self.mul_flag(i, x)
+			_ => self.fail("khan bug: `flag` of `{low.op_word(i.op)}`")
+		}
+	}
+
+	// Whether the signed sum or difference `x` of `i32`s or `i64`s overflowed
+	// (`negate`: did not): `a + b` is less than `a` exactly when `b` is
+	// negative, else it wrapped; `a - b` when `b` is over 0. Few bytes matter
+	// here: V8 inlines by a function's size.
+	fn sum_flag(mut self, i: low.Inst, x: u32, negate: bool) {
+		let lt_s := ops.compare_op(ops.I32_LT_S, i.ty)
+		self.push(i.b)
+		self.constant(i.ty, 0)
+		self.op(if i.op == Op.AddFlagS { lt_s } else { ops.compare_op(ops.I32_GT_S, i.ty) })
+		self.push(x)
+		self.push(i.a)
+		self.op(lt_s)
+		self.op(if negate { ops.I32_EQ } else { ops.I32_NE })
+	}
+
+	// The flag of an `i32`'s or `i64`'s operation `x` by a constant, from
+	// one compare; whether it was written:
+	//
+	//   * `a + c` overflowed when the sum is on the wrong side of `a`
+	//     (less for c >= 0, greater for c < 0); `a - c` the other way;
+	//   * `a * c`, c > 0, when `a` is outside MIN / c ..= MAX / c
+	//     (signed: `a - MIN / c` past the range's size, unsigned);
+	//     unsigned when `a` is over MAX / c.
+	fn const_flag(mut self, i: low.Inst, x: u32) -> bool {
+		let t := i.ty
+		if t != LType.I32 and t != LType.I64 {
+			return false
+		}
+		let mut a := i.a
+		let mut k := i.b
+		let sum := i.op == Op.AddFlagS or i.op == Op.MulFlagS or i.op == Op.MulFlagU
+		if sum and self.f.insts[a as i64].op == Op.Const {
+			a = i.b
+			k = i.a
+		}
+		if self.f.insts[k as i64].op != Op.Const {
+			return false
+		}
+		let w := low.bits_of(t) as i64
+		let c := egraph.signed(self.f.consts[self.f.insts[k as i64].a as i64], low.bits_of(t))
+		let half: i128 = 1 as i128 << (w - 1) as i128
+		match i.op {
+			AddFlagS, SubFlagS => {
+				self.push(x)
+				self.push(a)
+				let less := (c >= 0) == (i.op == Op.AddFlagS)
+				self.op(ops.compare_op(if less { ops.I32_LT_S } else { ops.I32_GT_S }, t))
+			}
+			MulFlagS => {
+				if c <= 0 {
+					return false
+				}
+				// (Both divisions cut toward 0.)
+				let first := -half / c
+				let last := (half - 1) / c
+				self.push(a)
+				self.constant(t, (-first) as u128)
+				self.op(ops.int_op(ops.I32_ADD, t))
+				self.constant(t, (last - first) as u128)
+				self.op(ops.compare_op(ops.I32_GT_U, t))
+			}
+			MulFlagU => {
+				let u := if c < 0 { c + 2 * half } else { c }
+				if u == 0 {
+					return false
+				}
+				self.push(a)
+				self.constant(t, ((2 * half - 1) / u) as u128)
+				self.op(ops.compare_op(ops.I32_GT_U, t))
+			}
+			_ => return false
+		}
+		true
+	}
+
+	// The flag of an operation of 32 bits or fewer: done again exactly in
+	// 64 bits, the result compared with the narrow one widened.
+	fn narrow_flag(mut self, i: low.Inst) {
+		let signed := i.op == Op.AddFlagS or i.op == Op.SubFlagS or i.op == Op.MulFlagS
+		let t := i.ty
+		for v in [i.a, i.b] {
+			if signed { self.push_signed(v) } else { self.push_unsigned(v) }
+			self.op(if signed { ops.I64_EXTEND_I32_S } else { ops.I64_EXTEND_I32_U })
+		}
+		self.op(ops.int_op(int_opcode(flag_base(i.op)), LType.I64))
+		let exact := self.scratch(wasm.I64, 0)
+		self.tee(exact)
+		// The exact result cut to `t` and widened again.
+		if t == LType.I32 {
+			self.op(ops.I32_WRAP_I64)
+			self.op(if signed { ops.I64_EXTEND_I32_S } else { ops.I64_EXTEND_I32_U })
+		} else {
+			let bits := if t == LType.I8 { 56 } else { 48 }
+			self.i64_const(bits)
+			self.op(ops.I64_SHL)
+			self.i64_const(bits)
+			self.op(if signed { ops.I64_SHR_S } else { ops.I64_SHR_U })
+		}
+		self.get(exact)
+		self.op(ops.I64_NE)
+	}
+
+	// Whether a 64-bit product overflowed: with `a` not 0, the product
+	// divided by `a` is `b` exactly when it did not (signed: and not
+	// `MIN * -1`, whose division would trap).
+	//
+	// Two operands that fit 32 bits, nearly every product's, cannot
+	// overflow: asked first, with no division.
+	fn mul_flag(mut self, i: low.Inst, x: u32) {
+		let signed := i.op == Op.MulFlagS
+		for v in [i.a, i.b] {
+			self.push(v)
+			if signed {
+				// -2^31 .. 2^31 - 1 moved to 0 .. 2^32 - 1.
+				self.i64_const(0x8000_0000)
+				self.op(ops.I64_ADD)
+			}
+		}
+		self.op(ops.I64_OR)
+		self.i64_const(32)
+		self.op(ops.I64_SHR_U)
+		self.op(ops.I64_EQZ)
+		self.op(ops.IF)
+		self.op(wasm.I32)
+		self.i32_const(0)
+		self.op(ops.ELSE)
+		self.mul_flag_exact(i, x, signed)
+		self.op(ops.END)
+	}
+
+	// `mul_flag` of any operands.
+	fn mul_flag_exact(mut self, i: low.Inst, x: u32, signed: bool) {
+		if signed {
+			// a = -1: only -1 * MIN overflows (and MIN / -1 would trap).
+			self.push(i.b)
+			self.i64_const(-0x8000_0000_0000_0000)
+			self.op(ops.I64_EQ)
+		}
+		// a != 0 and x / a != b, a divided by 1 in its place when it is 0
+		// (or -1, the case above).
+		self.push(x)
+		self.push(i.a)
+		if signed {
+			let d := self.scratch(wasm.I64, 0)
+			self.tee(d)
+			self.i64_const(-1)
+			self.op(ops.I64_EQ)
+			self.op(ops.I64_EXTEND_I32_U)
+			self.i64_const(1)
+			self.op(ops.I64_SHL)
+			self.get(d)
+			self.op(ops.I64_ADD)
+		}
+		self.push(i.a)
+		self.op(ops.I64_EQZ)
+		self.op(ops.I64_EXTEND_I32_U)
+		self.op(ops.I64_OR)
+		self.op(if signed { ops.I64_DIV_S } else { ops.I64_DIV_U })
+		self.push(i.b)
+		self.op(ops.I64_NE)
+		self.push(i.a)
+		self.i64_const(0)
+		self.op(ops.I64_NE)
+		self.op(ops.I32_AND)
+		if signed {
+			// The first when a = -1, else the second.
+			self.push(i.a)
+			self.i64_const(-1)
+			self.op(ops.I64_EQ)
+			self.op(ops.SELECT)
+		}
+	}
+
+	// The high 64 bits of the 128-bit product of two `i64`s, from the
+	// four products of their 32-bit halves (unsigned); signed takes off
+	// `b` when `a` is negative and `a` when `b` is.
+	fn mul_high(mut self, i: low.Inst) {
+		let a := self.scratch(wasm.I64, 0)
+		let b := self.scratch(wasm.I64, 1)
+		let t := self.scratch(wasm.I64, 2)
+		let k := self.scratch(wasm.I64, 3)
+		self.push(i.a)
+		self.set(a)
+		self.push(i.b)
+		self.set(b)
+		let lo := fn(g: mut Gen, l: u32) {
+			g.get(l)
+			g.i64_const(0xFFFF_FFFF)
+			g.op(ops.I64_AND)
+		}
+		let hi := fn(g: mut Gen, l: u32) {
+			g.get(l)
+			g.i64_const(32)
+			g.op(ops.I64_SHR_U)
+		}
+		// t = lo(a) * lo(b); k = t >> 32
+		lo(self, a)
+		lo(self, b)
+		self.op(ops.I64_MUL)
+		self.i64_const(32)
+		self.op(ops.I64_SHR_U)
+		self.set(k)
+		// t = hi(a) * lo(b) + k
+		hi(self, a)
+		lo(self, b)
+		self.op(ops.I64_MUL)
+		self.get(k)
+		self.op(ops.I64_ADD)
+		self.set(t)
+		// k = lo(a) * hi(b) + lo(t)
+		lo(self, a)
+		hi(self, b)
+		self.op(ops.I64_MUL)
+		lo(self, t)
+		self.op(ops.I64_ADD)
+		self.set(k)
+		// hi(a) * hi(b) + hi(t) + hi(k)
+		hi(self, a)
+		hi(self, b)
+		self.op(ops.I64_MUL)
+		hi(self, t)
+		self.op(ops.I64_ADD)
+		hi(self, k)
+		self.op(ops.I64_ADD)
+		if i.op == Op.MulHiS {
+			for (x, y) in [(a, b), (b, a)] {
+				// - (x < 0 ? y : 0)
+				self.get(y)
+				self.get(x)
+				self.i64_const(63)
+				self.op(ops.I64_SHR_S)
+				self.op(ops.I64_AND)
+				self.op(ops.I64_SUB)
+			}
+		}
+	}
+
+	// `round.f`: the nearest whole number, halves away from zero:
+	// `trunc(x)`, then one more toward `x`'s sign when what was cut is a
+	// half or more.
+	fn round(mut self, i: low.Inst) {
+		let t := i.ty
+		let vt := if t == LType.F64 { wasm.F64 } else { wasm.F32 }
+		let x := self.scratch(vt, 0)
+		let r := self.scratch(vt, 1)
+		self.push(i.a)
+		self.tee(x)
+		self.op(ops.float_op(0x8F, t))
+		self.set(r)
+		// r + copysign(1, x)
+		self.get(r)
+		self.float_const(t, 1.0)
+		self.get(x)
+		self.op(ops.float_op(0x98, t))
+		self.op(ops.float_op(0x92, t))
+		self.get(r)
+		// |x - r| >= 0.5
+		self.get(x)
+		self.get(r)
+		self.op(ops.float_op(0x93, t))
+		self.op(ops.float_op(ops.F32_ABS, t))
+		self.float_const(t, 0.5)
+		self.op(ops.float_compare_op(0x60, t))
+		self.op(ops.SELECT)
+	}
+
+	fn float_const(mut self, t: LType, x: f64) {
+		if t == LType.F64 {
+			self.constant(LType.F64, @bitCast[u64](x) as u128)
+		} else {
+			self.constant(LType.F32, @bitCast[u32](x as f32) as u128)
+		}
+	}
+
+	// The bytes of an integer in reverse order.
+	fn bswap(mut self, i: low.Inst) {
+		let t := i.ty
+		self.push(i.a)
+		match t {
+			I16 => {
+				let x := self.scratch(wasm.I32, 0)
+				self.tee(x)
+				self.i32_const(8)
+				self.op(ops.I32_SHL)
+				self.get(x)
+				self.i32_const(8)
+				self.op(ops.I32_SHR_U)
+				self.i32_const(0xFF)
+				self.op(ops.I32_AND)
+				self.op(ops.I32_OR)
+			}
+			I32 => self.bswap32()
+			I64 => {
+				let x := self.scratch(wasm.I64, 0)
+				self.set(x)
+				// bswap32(low) << 32 | bswap32(high)
+				self.get(x)
+				self.op(ops.I32_WRAP_I64)
+				self.bswap32()
+				self.op(ops.I64_EXTEND_I32_U)
+				self.i64_const(32)
+				self.op(ops.I64_SHL)
+				self.get(x)
+				self.i64_const(32)
+				self.op(ops.I64_SHR_U)
+				self.op(ops.I32_WRAP_I64)
+				self.bswap32()
+				self.op(ops.I64_EXTEND_I32_U)
+				self.op(ops.I64_OR)
+			}
+			_ => self.fail("`bswap` of `{low.type_name(t)}`")
+		}
+	}
+
+	// The `i32` on the stack with its bytes in reverse order.
+	fn bswap32(mut self) {
+		let x := self.scratch(wasm.I32, 1)
+		self.set(x)
+		// x << 24 | (x & 0xFF00) << 8 | (x >> 8) & 0xFF00 | x >> 24
+		self.get(x)
+		self.i32_const(24)
+		self.op(ops.I32_SHL)
+		self.get(x)
+		self.i32_const(0xFF00)
+		self.op(ops.I32_AND)
+		self.i32_const(8)
+		self.op(ops.I32_SHL)
+		self.op(ops.I32_OR)
+		self.get(x)
+		self.i32_const(8)
+		self.op(ops.I32_SHR_U)
+		self.i32_const(0xFF00)
+		self.op(ops.I32_AND)
+		self.op(ops.I32_OR)
+		self.get(x)
+		self.i32_const(24)
+		self.op(ops.I32_SHR_U)
+		self.op(ops.I32_OR)
+	}
+
+	// `atomic.cas p, old, new` with no threads: whether `*p` was `old`;
+	// then `new` stored.
+	fn compare_swap(mut self, i: low.Inst) {
+		let r := self.f.ref_list(i.a, 3).clone()
+		let t := self.f.insts[r[1] as i64].ty
+		// C's: the value found is the answer.
+		if i.b & low.CAS_OLD != 0 {
+			let found := self.scratch(ops.value_type(t) else wasm.I32, 0)
+			let lo, lal := ops.load_op(t)
+			self.push(r[0])
+			self.mem(lo, lal, 0)
+			self.tee(found)
+			self.push(r[1])
+			self.op(ops.compare_op(ops.I32_EQ, t))
+			self.op(ops.IF)
+			self.op(ops.VOID)
+			self.push(r[0])
+			self.push(r[2])
+			let so, sal := ops.store_op(t)
+			self.mem(so, sal, 0)
+			self.op(ops.END)
+			self.get(found)
+			return
+		}
+		let ok := self.scratch(wasm.I32, 2)
+		self.push(r[0])
+		let o, al := ops.load_op(t)
+		self.mem(o, al, 0)
+		self.push(r[1])
+		self.op(ops.compare_op(ops.I32_EQ, t))
+		self.tee(ok)
+		self.op(ops.IF)
+		self.op(ops.VOID)
+		self.push(r[0])
+		self.push(r[2])
+		let so, sal := ops.store_op(t)
+		self.mem(so, sal, 0)
+		self.op(ops.END)
+		self.get(ok)
+	}
+
+	// --- Calls -----------------------------------------------------------
+
+	// Call `v`; one that may land in its block's pad inside a `try_table`
+	// whose catch of the panics' tag hands the exception to the pad:
+	//
+	//     block                          ;; the call returned
+	//       block (result i32)           ;; caught: the exception
+	//         try_table (catch $tag 0)
+	//           ...the call, its results set
+	//         end
+	//         br 1
+	//       end
+	//       local.set LANDING            ;; the pad's `landing`
+	//       ...the stack pointer set back
+	//       br PAD
+	//     end
+	fn call(mut self, v: u32, i: low.Inst) {
+		let pad := self.f.blocks[self.cur as i64].pad
+		if pad == low.NO_PAD or not flow.may_land(self.f, v) or self.never_unwinds(i) {
+			self.call_plain(v, i)
+			return
+		}
+		self.open_catch()
+		self.call_plain(v, i)
+		self.close_catch(pad)
+	}
+
+	// The start of a call's catch (`call`): the two blocks and the
+	// `try_table`.
+	fn open_catch(mut self) {
+		self.md.uses_tag = true
+		self.op(ops.BLOCK)
+		self.op(ops.VOID)
+		self.labels.append(Label.If)
+		self.op(ops.BLOCK)
+		self.op(wasm.I32)
+		self.labels.append(Label.If)
+		self.op(ops.TRY_TABLE)
+		self.op(ops.VOID)
+		self.uleb(1)
+		self.op(ops.CATCH)
+		self.reloc(wasm.R_TAG_INDEX_LEB, SYM_TAG, false)
+		self.uleb(0)
+		self.labels.append(Label.If)
+	}
+
+	// The end of a call's catch: the exception into `pad`'s `landing`,
+	// the stack pointer set back, a branch to the pad.
+	fn close_catch(mut self, pad: u32) {
+		self.labels.pop()
+		self.op(ops.END)
+		self.op(ops.BR)
+		self.uleb(1)
+		self.labels.pop()
+		self.op(ops.END)
+		self.set(self.local[self.landing_of(pad) as i64])
+		if self.fp != NONE {
+			self.get(self.fp)
+			self.stack_pointer(true)
+		} else if self.entry_sp != NONE {
+			self.get(self.entry_sp)
+			self.stack_pointer(true)
+		}
+		self.op(ops.BR)
+		self.uleb(self.depth(pad) as u64)
+		self.labels.pop()
+		self.op(ops.END)
+	}
+
+	// Whether call `i` is of one of wasm's instructions, which do not
+	// unwind (`memory.size`, `memory.grow`).
+	fn never_unwinds(self, i: low.Inst) -> bool {
+		if i.op != Op.CallExtern {
+			return false
+		}
+		let name := self.md.syms.p.externs[i.a as i64].name
+		name == low.WASM_MEMORY_SIZE or name == low.WASM_MEMORY_GROW
+	}
+
+	// The `landing` of pad `b`: its first instruction.
+	fn landing_of(mut self, b: u32) -> u32 {
+		for v in self.f.block_code(b) {
+			if self.f.insts[v as i64].op == Op.Landing {
+				return v
+			}
+		}
+		self.fail("khan bug: pad {self.f.blocks[b as i64].name} has no `landing`")
+		0
+	}
+
+	fn call_plain(mut self, v: u32, i: low.Inst) {
+		self.call_code(i)
+		if i.ty == LType.None {
+			return
+		}
+		if let h := self.high.get(v) {
+			self.set(h)
+		}
+		self.set(self.local[v as i64])
+	}
+
+	// Call `i`'s arguments and the call: its value left on the stack.
+	fn call_code(mut self, i: low.Inst) {
+		let args := self.f.ref_list(i.b, i.c).clone()
+		match i.op {
+			Call => {
+				for a in args {
+					self.push(a)
+				}
+				self.op(ops.CALL)
+				self.reloc(wasm.R_FUNCTION_INDEX_LEB, self.md.syms.fns[i.a as i64], false)
+			}
+			CallExtern => {
+				let name := self.md.syms.p.externs[i.a as i64].name.clone()
+				let variadic := self.md.syms.p.externs[i.a as i64].variadic
+				for a in args {
+					self.push(a)
+				}
+				if name == low.WASM_MEMORY_SIZE {
+					self.op(ops.MEMORY_SIZE)
+					self.op(0)
+				} else if name == low.WASM_MEMORY_GROW {
+					self.op(ops.MEMORY_GROW)
+					self.op(0)
+				} else if name == low.WASM_THROW or name == UNWIND_RESUME {
+					// A panic's exception thrown (`mete_panic_unwind`), or
+					// thrown again at a cleanup's end.
+					self.md.uses_tag = true
+					self.op(ops.THROW)
+					self.reloc(wasm.R_TAG_INDEX_LEB, SYM_TAG, false)
+				} else {
+					if variadic {
+						self.fail("a call of C's variadic `{name}`")
+					}
+					self.op(ops.CALL)
+					self.reloc(wasm.R_FUNCTION_INDEX_LEB, self.md.syms.externs[i.a as i64], false)
+				}
+			}
+			_ => {
+				// `code(env, args...)`: the code's table index last.
+				let mut params: [..]LType
+				for a in args[1..] {
+					self.push(a)
+					params.append(self.f.insts[a as i64].ty)
+				}
+				self.push(args[0])
+				let ty := self.md.type_index(param_types(params[..])[..], ops.value_types(i.ty)[..])
+				self.md.uses_table = true
+				self.op(ops.CALL_INDIRECT)
+				self.reloc(wasm.R_TYPE_INDEX_LEB, ty, false)
+				self.reloc(wasm.R_TABLE_NUMBER_LEB, SYM_TABLE, false)
+			}
+		}
+	}
+
+	// --- The end -----------------------------------------------------------
+
+	// The locals' declarations (runs of one type) before the code, the
+	// relocations moved by their bytes.
+	fn finish(mut self) -> Body {
+		let mut head: [..]u8
+		let mut runs: [..](u32, u8)
+		for t in self.locals {
+			let n := len(runs)
+			if n > 0 and runs[n - 1].1 == t {
+				runs[n - 1] = (runs[n - 1].0 + 1, t)
+			} else {
+				runs.append((1, t))
+			}
+		}
+		wasm.push_uleb(head, len(runs) as u64)
+		for r in runs {
+			wasm.push_uleb(head, r.0 as u64)
+			head.append(r.1)
+		}
+		let shift := len(head) as u32
+		let mut relocs: [..]wasm.Reloc
+		for r in self.relocs {
+			relocs.append(wasm.Reloc{kind: r.kind, offset: r.offset + shift, index: r.index, addend: r.addend})
+		}
+		head.append_all(self.code[..])
+		let params := param_types(self.f.param_types[..])
+		let ty := self.md.type_index(params[..], ops.value_types(self.f.result)[..])
+		Body{ty: ty, bytes: head, relocs: relocs}
+	}
+}
+
+// The compare true when integers' compare `op` is false; `none` for any
+// other operation.
+fn opposite(op: Op) -> ?Op {
+	match op {
+		Eq => Op.Ne
+		Ne => Op.Eq
+		LtS => Op.GeS
+		LeS => Op.GtS
+		GtS => Op.LeS
+		GeS => Op.LtS
+		LtU => Op.GeU
+		LeU => Op.GtU
+		GtU => Op.LeU
+		GeU => Op.LtU
+		_ => none
+	}
+}
+
+// The bits of a narrow integer type.
+fn mask_of(t: LType) -> u128 {
+	match t {
+		Bool => 1
+		I8 => 0xFF
+		I16 => 0xFFFF
+		_ => 0xFFFF_FFFF
+	}
+}
+
+// The `i32` opcode of an integer operation.
+fn int_opcode(op: Op) -> u8 {
+	match op {
+		Add => ops.I32_ADD
+		Sub => ops.I32_SUB
+		Mul => ops.I32_MUL
+		DivS => 0x6D
+		DivU => 0x6E
+		RemS => 0x6F
+		RemU => 0x70
+		And => ops.I32_AND
+		Or => ops.I32_OR
+		Xor => ops.I32_XOR
+		Shl => ops.I32_SHL
+		ShrS => 0x75
+		_ => ops.I32_SHR_U
+	}
+}
+
+// The operation an overflow-flag operation does.
+fn flag_base(op: Op) -> Op {
+	match op {
+		AddFlagS, AddFlagU => Op.Add
+		SubFlagS, SubFlagU => Op.Sub
+		_ => Op.Mul
+	}
+}
+
+// The `i32` compare of an integer compare.
+fn compare_opcode(op: Op) -> u8 {
+	match op {
+		Eq => ops.I32_EQ
+		Ne => ops.I32_NE
+		LtS => ops.I32_LT_S
+		LtU => ops.I32_LT_U
+		GtS => ops.I32_GT_S
+		GtU => ops.I32_GT_U
+		LeS => ops.I32_LE_S
+		LeU => ops.I32_LE_U
+		GeS => ops.I32_GE_S
+		_ => ops.I32_GE_U
+	}
+}
+
+// The `f32` opcode of a float operation.
+fn float_opcode(op: Op) -> u8 {
+	match op {
+		NegF => 0x8C
+		Ceil => 0x8D
+		Floor => 0x8E
+		TruncF => 0x8F
+		Sqrt => 0x91
+		AddFuse, AddExact => 0x92
+		SubFuse, SubExact => 0x93
+		MulFuse, MulExact => 0x94
+		_ => 0x95
+	}
+}
+
+// The `f32` compare of a float compare.
+fn float_compare_opcode(op: Op) -> u8 {
+	match op {
+		EqF => 0x5B
+		NeF => 0x5C
+		LtF => 0x5D
+		GtF => 0x5E
+		LeF => 0x5F
+		_ => 0x60
+	}
+}

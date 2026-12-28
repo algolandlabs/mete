@@ -1,0 +1,436 @@
+// Values kept in a frame's slot read from their register, before the registers
+// are chosen.
+//
+// A value that a landing pad drops when a call unwinds lives in a slot
+// (`slot._7`), stored after it is made and loaded where it is used, past
+// calls: `mov [slot._7], %3; call g; ...; mov %11, [slot._7]`. Where
+// nobody but the function itself can reach the slot, the load is the
+// value stored: `mov %11, %3`, the store kept for the pad. Three steps:
+//
+// * An address of a slot in a register (`lea %0, [slot.result]`, made
+//   once) is the slot itself in every access through it: `[%0 + 8]` is
+//   `[slot.result + 8]`, and the `lea`, read by nobody then, goes.
+// * A slot whose address nothing takes (no `lea` of it, but in the
+//   blocks a pad leads to that never come back: they end the function by
+//   unwinding further, the slot is theirs to read) is written only by the
+//   instructions that name it. A load of 8 or 4 bytes from it is then the
+//   value of the store of those bytes that dominates it, when no other
+//   write to them stands on a path between the two, and the value is
+//   written once at most (a block's parameter may change between).
+// * A slot nobody reads (in no access but a store, its address taken
+//   nowhere) is stored to for nothing: the stores go.
+//
+// Input: a function of the machine form, registers not chosen. Output:
+// the same function.
+
+const doms := @import("../arm64/shrink.mete")
+const alloc := @import("../mach/alloc.mete")
+const m := @import("machine.mete")
+const tied := @import("tied.mete")
+const uses := @import("uses.mete")
+const MOp := m.MOp
+const Form := m.Form
+
+/// The slots of `f` read from registers where they can be.
+pub fn forward(f: mut m.MFunction) {
+	if f.naked or f.twice or len(f.slots) == 0 or len(f.asms) > 0 {
+		return
+	}
+	through_lea(f)
+	let nb := len(f.blocks)
+	let succ := uses.successors(f)
+	let preds := alloc.predecessors(succ[..])
+	let ignored := pads_only(f, succ[..], preds[..])
+	let escaped := escapes(f, ignored[..])
+	let idom := doms.dominators(succ[..], preds[..])
+	let writes := write_counts(f)
+	for b in 0..nb {
+		if idom[b] < 0 {
+			continue
+		}
+		let first := f.blocks[b].first as i64
+		for k in 0..f.blocks[b].n as i64 {
+			let i := f.insts[first + k]
+			let load := (i.op == MOp.Load or i.op == MOp.Fload) and i.form == Form.M and not i.fixed
+			if not load or (i.bytes != 8 and i.bytes != 4) or not m.is_slot(i.base) or i.index != m.NONE or escaped[(i.base - m.SLOT) as i64] {
+				continue
+			}
+			let s := stored(f, succ[..], preds[..], idom[..], b, k) else continue
+			let made := value_of(s, i) else continue
+			if m.is_vreg(made.n) and writes[(made.n - m.VREG) as i64] > 1 {
+				continue
+			}
+			let mut j := made
+			j.d = i.d
+			f.insts[first + k] = j
+		}
+	}
+	unread_stores(f, escaped[..])
+	drop_unused(f)
+}
+
+// --- Addresses of slots in registers -----------------------------------------
+
+// Each access through a register made once by `lea r, [slot + k]` made one
+// of the slot; the `lea` dropped when nothing reads it then.
+fn through_lea(f: mut m.MFunction) {
+	let writes := write_counts(f)
+	let mut lea_of: [..]i64
+	for _ in f.vreg_float {
+		lea_of.append(-1)
+	}
+	for k, i in f.insts {
+		if i.op == MOp.Lea and i.form == Form.M and m.is_vreg(i.d) and m.is_slot(i.base) and i.index == m.NONE and i.sym == m.NONE and writes[(i.d - m.VREG) as i64] == 1 {
+			lea_of[(i.d - m.VREG) as i64] = k
+		}
+	}
+	for k in 0..len(f.insts) {
+		let i := f.insts[k]
+		if not m.is_vreg(i.base) or not uses_memory(i) {
+			continue
+		}
+		let at := lea_of[(i.base - m.VREG) as i64]
+		if at < 0 {
+			continue
+		}
+		let l := f.insts[at]
+		f.insts[k].base = l.base
+		f.insts[k].disp = i.disp + l.disp
+	}
+	// The `lea`s nobody reads now.
+	let reads := tied.count_reads(f)
+	let mut code: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let first := len(code) as u32
+		for i in f.block_insts(b as u32) {
+			if i.op == MOp.Lea and m.is_vreg(i.d) and lea_of[(i.d - m.VREG) as i64] >= 0 and reads[(i.d - m.VREG) as i64] == 0 {
+				continue
+			}
+			code.append(i)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(code) as u32 - first
+	}
+	f.insts = code
+}
+
+// Whether `i`'s `base` is a memory operand's (not a `lea`'s: its address
+// is a value).
+fn uses_memory(i: m.MInst) -> bool {
+	i.op != MOp.Lea and (i.form == Form.M or i.form == Form.MR or i.form == Form.MI)
+}
+
+// --- Which slots only their accesses reach -----------------------------------
+
+// The blocks only unwinding comes to and that never go back to the
+// function's own way: entered from a pad, ending by unwinding further.
+fn pads_only(f: m.MFunction, succ: [][..]u32, preds: [][..]u32) -> [..]bool {
+	let nb := len(f.blocks)
+	// The blocks reached from the entry without entering a pad.
+	let mut normal: [..]bool
+	for _ in 0..nb {
+		normal.append(false)
+	}
+	let mut todo: [..]u32 = [0]
+	normal[0] = true
+	while len(todo) > 0 {
+		let b := todo.pop()
+		for s in succ[b as i64] {
+			if s == f.blocks[b as i64].pad or normal[s as i64] {
+				continue
+			}
+			normal[s as i64] = true
+			todo.append(s)
+		}
+	}
+	// And those from which one of them is reached.
+	let mut back := normal.clone()
+	for b in 0..nb {
+		if normal[b] {
+			todo.append(b as u32)
+		}
+	}
+	while len(todo) > 0 {
+		let b := todo.pop()
+		for p in preds[b as i64] {
+			if not back[p as i64] {
+				back[p as i64] = true
+				todo.append(p)
+			}
+		}
+	}
+	let mut out: [..]bool
+	for b in 0..nb {
+		out.append(not back[b])
+	}
+	out
+}
+
+// For each slot, whether something but an access names it (its address
+// taken: a `lea`, an operand) in a block that is not `ignored`.
+fn escapes(f: m.MFunction, ignored: []bool) -> [..]bool {
+	let mut out: [..]bool
+	for _ in f.slots {
+		out.append(false)
+	}
+	for b in 0..len(f.blocks) {
+		if ignored[b] {
+			continue
+		}
+		for i in f.block_insts(b as u32) {
+			let mut named: [..]u32 = [i.d, i.a, i.n, i.index]
+			if not uses_memory(i) {
+				named.append(i.base)
+			}
+			for r in named {
+				if m.is_slot(r) and (r - m.SLOT) as i64 < len(out) {
+					out[(r - m.SLOT) as i64] = true
+				}
+			}
+		}
+	}
+	// `Copies` names slots only after the registers are chosen; a pair
+	// before that would be a value's own.
+	for pr in f.pairs {
+		for r in [pr.0, pr.1] {
+			if m.is_slot(r) and (r - m.SLOT) as i64 < len(out) {
+				out[(r - m.SLOT) as i64] = true
+			}
+		}
+	}
+	out
+}
+
+// --- The store a load reads --------------------------------------------------
+
+// The store whose bytes load `k` of block `b` reads on every path: the
+// last write to them before it in its block or in the nearest block above
+// that dominates it with one, when that write is a store of the same
+// bytes and no block on a path between the two writes them.
+fn stored(f: m.MFunction, succ: [][..]u32, preds: [][..]u32, idom: []i64, b: i64, k: i64) -> ?m.MInst {
+	let l := f.insts[f.blocks[b].first as i64 + k]
+	if let w := last_write(f, b, k, l) {
+		return if exact(w, l) { w } else { none }
+	}
+	let mut x := b
+	while x != 0 {
+		x = idom[x]
+		let n := f.blocks[x].n as i64
+		let w := last_write(f, x, n, l) else continue
+		if not exact(w, l) or written_between(f, succ, preds, x, b, l) or unwinds_past(f, succ, x, l, b) {
+			return none
+		}
+		return w
+	}
+	none
+}
+
+// Whether a call of block `x` before its last write of the bytes load `l` reads
+// may land in the block's pad, and the pad leads to block `b`: that path leaves
+// `x` before the store, though `x` dominates `b`.
+fn unwinds_past(f: m.MFunction, succ: [][..]u32, x: i64, l: m.MInst, b: i64) -> bool {
+	let pad := f.blocks[x].pad
+	if pad == m.NONE {
+		return false
+	}
+	let mut call := false
+	let mut before_write := false
+	for i in f.block_insts(x as u32) {
+		if writes_over(i, l) {
+			before_write = call
+		}
+		call = call or ((i.op == MOp.Call or i.op == MOp.CallTo) and i.aux != m.CALL_QUIET)
+	}
+	before_write and closure(succ, [pad], len(f.blocks))[b]
+}
+
+// The last instruction before place `end` of block `b` that writes bytes
+// load `l` reads.
+fn last_write(f: m.MFunction, b: i64, end: i64, l: m.MInst) -> ?m.MInst {
+	let first := f.blocks[b].first as i64
+	for back in 0..end {
+		let i := f.insts[first + end - 1 - back]
+		if writes_over(i, l) {
+			return i
+		}
+	}
+	none
+}
+
+// Whether `i` writes any of the bytes load `l` reads of its slot.
+fn writes_over(i: m.MInst, l: m.MInst) -> bool {
+	if not m.writes_memory(i) or i.base != l.base {
+		return false
+	}
+	let size := if i.bytes == 0 { 16 } else { i.bytes as i64 }
+	i.index != m.NONE or (i.disp < l.disp + l.bytes as i64 and l.disp < i.disp + size)
+}
+
+// Whether store `w` writes exactly the bytes `l` reads, of its class.
+fn exact(w: m.MInst, l: m.MInst) -> bool {
+	let class := (w.op == MOp.Store and l.op == MOp.Load) or (w.op == MOp.Fstore and l.op == MOp.Fload and w.form == Form.MR)
+	class and w.index == m.NONE and w.disp == l.disp and w.bytes == l.bytes and not w.fixed
+}
+
+// Whether a block on a path from block `x` to block `b` (`x` and `b`
+// themselves when a loop leads back to them) writes the bytes `l` reads.
+fn written_between(f: m.MFunction, succ: [][..]u32, preds: [][..]u32, x: i64, b: i64, l: m.MInst) -> bool {
+	let from := closure(succ, succ[x], len(f.blocks))
+	let to := closure(preds, preds[b], len(f.blocks))
+	for c in 0..len(f.blocks) {
+		if from[c] and to[c] {
+			for i in f.block_insts(c as u32) {
+				if writes_over(i, l) {
+					return true
+				}
+			}
+		}
+	}
+	false
+}
+
+// The blocks reached from `start` along `edges`, `start` among them.
+fn closure(edges: [][..]u32, start: []u32, nb: i64) -> [..]bool {
+	let mut seen: [..]bool
+	for _ in 0..nb {
+		seen.append(false)
+	}
+	let mut todo: [..]u32
+	for s in start {
+		if not seen[s as i64] {
+			seen[s as i64] = true
+			todo.append(s)
+		}
+	}
+	while len(todo) > 0 {
+		let c := todo.pop()
+		for s in edges[c as i64] {
+			if not seen[s as i64] {
+				seen[s as i64] = true
+				todo.append(s)
+			}
+		}
+	}
+	seen
+}
+
+// The instruction that gives load `l` the value store `w` wrote: a move
+// of its register or of its immediate. None when the register is a
+// machine one (it may have changed since).
+fn value_of(w: m.MInst, l: m.MInst) -> ?m.MInst {
+	if w.form == Form.MI {
+		return m.MInst{op: MOp.MovI, bytes: l.bytes, imm: w.imm}
+	}
+	if not m.is_vreg(w.n) {
+		return none
+	}
+	if l.op == MOp.Fload {
+		return m.MInst{op: MOp.Fmov, bytes: 8, n: w.n}
+	}
+	m.MInst{op: MOp.Mov, bytes: l.bytes, n: w.n}
+}
+
+// How many instructions write each virtual register.
+fn write_counts(f: m.MFunction) -> [..]i64 {
+	let mut n: [..]i64
+	for _ in f.vreg_float {
+		n.append(0)
+	}
+	for i in f.insts {
+		for r in uses.writes(f, i) {
+			if m.is_vreg(r) {
+				n[(r - m.VREG) as i64] += 1
+			}
+		}
+	}
+	n
+}
+
+// --- Stores nobody reads -----------------------------------------------------
+
+// The stores to a slot no instruction reads and whose address nothing
+// takes, dropped.
+fn unread_stores(f: mut m.MFunction, escaped: []bool) {
+	// (A debugger reads the ones shown.)
+	let mut read: [..]bool
+	for s in f.slots {
+		read.append(s.shown)
+	}
+	for i in f.insts {
+		if m.is_slot(i.base) and (i.base - m.SLOT) as i64 < len(read) and not plain_store(i) {
+			read[(i.base - m.SLOT) as i64] = true
+		}
+	}
+	let mut code: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let first := len(code) as u32
+		for i in f.block_insts(b as u32) {
+			if plain_store(i) and m.is_slot(i.base) {
+				let s := (i.base - m.SLOT) as i64
+				if s < len(read) and not read[s] and not escaped[s] {
+					continue
+				}
+			}
+			code.append(i)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(code) as u32 - first
+	}
+	f.insts = code
+}
+
+// The slots no instruction names any more taken out of the frame, the
+// others numbered again.
+fn drop_unused(f: mut m.MFunction) {
+	// (One a debugger is told of stays: a variable set only in code no path
+	// reaches has no store left, and still a place.)
+	let mut used: [..]bool
+	for s in f.slots {
+		used.append(s.shown)
+	}
+	for i in f.insts {
+		for r in [i.d, i.a, i.n, i.base, i.index] {
+			if m.is_slot(r) and (r - m.SLOT) as i64 < len(used) {
+				used[(r - m.SLOT) as i64] = true
+			}
+		}
+	}
+	for pr in f.pairs {
+		for r in [pr.0, pr.1] {
+			if m.is_slot(r) and (r - m.SLOT) as i64 < len(used) {
+				used[(r - m.SLOT) as i64] = true
+			}
+		}
+	}
+	if not (false in used) {
+		return
+	}
+	let mut to: [..]u32
+	let mut kept: [..]m.MSlot
+	for k, sl in f.slots {
+		to.append(m.SLOT + len(kept) as u32)
+		if used[k] {
+			kept.append(sl)
+		}
+	}
+	f.slots = kept
+	for k in 0..len(f.insts) {
+		f.insts[k].d = renumbered(to[..], f.insts[k].d)
+		f.insts[k].a = renumbered(to[..], f.insts[k].a)
+		f.insts[k].n = renumbered(to[..], f.insts[k].n)
+		f.insts[k].base = renumbered(to[..], f.insts[k].base)
+		f.insts[k].index = renumbered(to[..], f.insts[k].index)
+	}
+	for k in 0..len(f.pairs) {
+		f.pairs[k] = (renumbered(to[..], f.pairs[k].0), renumbered(to[..], f.pairs[k].1))
+	}
+}
+
+fn renumbered(to: []u32, r: u32) -> u32 {
+	if m.is_slot(r) and (r - m.SLOT) as i64 < len(to) { to[(r - m.SLOT) as i64] } else { r }
+}
+
+// Whether `i` only writes memory: a store, not an operation on it.
+fn plain_store(i: m.MInst) -> bool {
+	(i.op == MOp.Store or i.op == MOp.Fstore) and (i.form == Form.MR or i.form == Form.MI) and not i.fixed
+}

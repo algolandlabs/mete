@@ -1,0 +1,209 @@
+// A value a loop computes again in its next turn carried there ("predictive
+// commoning").
+//
+// A turn of a Mandelbrot program's loop ends with `zr * zr + zi * zi > 4.0` of
+// the new `zr` and `zi`, and the next one starts with `zr * zr - zi * zi` of
+// the same two: each product is made twice. LLVM writes two turns in one and
+// saves the products between the two; here the products are parameters of the
+// loop, and every turn saves them:
+//
+//     head(zr, zi):               head(zr, zi, q, r):
+//         a = mul zr, zr              t = sub q, r
+//         b = mul zi, zi              ..
+//         t = sub a, b                c = mul zr2, zr2
+//         ..                          d = mul zi2, zi2
+//         c = mul zr2, zr2            ..
+//         d = mul zi2, zi2            goto head(zr2, zi2, c, d)
+//         ..
+//         goto head(zr2, zi2)
+//
+// An operation `op x, y` of the loop is carried when each operand is a
+// parameter of the header or made outside the loop (one at least a
+// parameter), and the same operation of what the way back passes for them
+// is made in every turn (in a block that dominates the way back). Its
+// first value is made in the preheader: it does nothing but give it, so
+// made for a loop that never reads it it is only time. Only operations
+// that take longer than keeping a value does: products and float
+// arithmetic. The operation is the same one on the same operands, so a
+// float's bits are too.
+//
+// Input: an optimized function, its loops with preheaders
+// (`induction.Loop`) and its dominators. Output: the function changed;
+// whether any value was carried (the operations no longer read are left
+// for `drop_dead`).
+
+const low := @import("../ir/low.mete")
+const hoist := @import("hoist.mete")
+const induction := @import("induction.mete")
+const inline := @import("inline.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+/// The most values carried by one loop: each is a register more for the
+/// whole of it.
+const MAX_CARRIED: i64 = 4
+
+/// What each loop of `loops` computes again in its next turn carried
+/// there (the head comment); whether anything was.
+pub fn carry(f: mut low.LFunction, loops: []induction.Loop, idom: []u32, depth: []i64) -> bool {
+	let mut changed := false
+	for l in loops {
+		for _ in 0..MAX_CARRIED {
+			if not carry_one(f, l, idom, depth) {
+				break
+			}
+			changed = true
+		}
+	}
+	changed
+}
+
+// One more value of loop `l` carried; whether there was one.
+fn carry_one(f: mut low.LFunction, l: induction.Loop, idom: []u32, depth: []i64) -> bool {
+	let h := l.header
+	// The one way in and the one way back.
+	let mut into: ?u32 = none
+	let mut back: ?u32 = none
+	let mut latch: u32 = 0
+	for b in 0..len(f.blocks) {
+		let t := f.blocks[b].term
+		for k in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k)
+			if f.edges[e as i64].target != h {
+				continue
+			}
+			if b < len(l.body) and l.body[b] {
+				if back != none {
+					return false
+				}
+				back = e
+				latch = b as u32
+			} else {
+				if into != none or b as u32 != l.preheader {
+					return false
+				}
+				into = e
+			}
+		}
+	}
+	let e_in := into else return false
+	let e_back := back else return false
+	// What each header parameter is in the first turn, and in the next.
+	let mut first: map[u32]u32 = {}
+	let mut next: map[u32]u32 = {}
+	for k, p in f.block_params(h) {
+		first[p] = f.edge_args(e_in)[k]
+		next[p] = f.edge_args(e_back)[k]
+	}
+	let mut made_in: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		if l.body[b] {
+			for p in f.block_params(b as u32) {
+				made_in[p] = true
+			}
+			for v in f.block_code(b as u32) {
+				made_in[v] = true
+			}
+		}
+	}
+	// The operations made in every turn, by what they are.
+	let mut every: map[(u8, u8, u32, u32)]u32 = {}
+	for b in 0..len(f.blocks) {
+		if l.body[b] and hoist.dominates(idom, depth, b as u32, latch) {
+			for v in f.block_code(b as u32) {
+				let i := f.insts[v as i64]
+				if worth(i.op) {
+					every[key(i, i.a, i.b)] = v
+				}
+			}
+		}
+	}
+	for b in 0..len(f.blocks) {
+		if not l.body[b] {
+			continue
+		}
+		for v in f.block_code(b as u32).clone() {
+			let i := f.insts[v as i64]
+			if not worth(i.op) or (next.get(i.a) == none and next.get(i.b) == none) {
+				continue
+			}
+			// The operands in the next turn and in the first: what the way
+			// passes for a parameter, else a value made outside the loop.
+			let mut ok := true
+			for x in [i.a, i.b] {
+				if next.get(x) == none and made_in.get(x) == true {
+					ok = false
+				}
+			}
+			if not ok {
+				continue
+			}
+			let again := every.get(key(i, next.get(i.a) else i.a, next.get(i.b) else i.b)) else continue
+			if again == v {
+				continue
+			}
+			let start := add(f, low.Inst{op: i.op, ty: i.ty, kind: i.kind, a: first.get(i.a) else i.a, b: first.get(i.b) else i.b, c: i.c})
+			append_code(f, l.preheader, start)
+			let q := add_param(f, h, i.ty)
+			add_arg(f, e_in, start)
+			add_arg(f, e_back, again)
+			inline.replace_uses(f, v, q)
+			return true
+		}
+	}
+	false
+}
+
+// Whether an operation takes longer than keeping its value does.
+fn worth(op: Op) -> bool {
+	op == Op.Mul or low.is_float_arith(op)
+}
+
+// Operation `i` of operands `a` and `b`, as a key.
+fn key(i: low.Inst, a: u32, b: u32) -> (u8, u8, u32, u32) {
+	(i.op as u8, i.ty as u8, a, b)
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn add(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+// Value `v` made at the end of block `b`.
+fn append_code(f: mut low.LFunction, b: u32, v: u32) {
+	let mut order: [..]u32
+	for k in 0..len(f.blocks) {
+		let at := len(order) as u32
+		order.append_all(f.block_code(k as u32))
+		if k as u32 == b {
+			order.append(v)
+		}
+		f.blocks[k].first = at
+		f.blocks[k].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// A parameter of type `t` added to block `h`, last.
+fn add_param(f: mut low.LFunction, h: u32, t: LType) -> u32 {
+	let n := f.blocks[h as i64].params_n
+	let p := add(f, low.Inst{op: Op.Param, ty: t, a: h, b: n})
+	let old := f.block_params(h).clone()
+	f.blocks[h as i64].params_first = len(f.params) as u32
+	f.params.append_all(old[..])
+	f.params.append(p)
+	f.blocks[h as i64].params_n = n + 1
+	p
+}
+
+// Argument `v` added to edge `e`, last.
+fn add_arg(f: mut low.LFunction, e: u32, v: u32) {
+	let old := f.edge_args(e).clone()
+	f.edges[e as i64].args_first = len(f.refs) as u32
+	f.refs.append_all(old[..])
+	f.refs.append(v)
+	f.edges[e as i64].args_n = len(old) as u32 + 1
+}

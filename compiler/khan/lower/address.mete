@@ -1,0 +1,428 @@
+// An address made once for each access that folds it (as LLVM's CodeGenPrepare
+// sinks addresses): the selector folds `offset p, shl i, k` into a load or
+// store of `2^k` bytes (`ldr x, [p, i, lsl #k]`) only when the access is its
+// one reader, so an address read and written back (`c[j] += ...`) was an `add`
+// and two accesses through it; a shift two addresses share (`c[j]`, `b[j]`)
+// folds into neither. Each such access gets its own copy of the address and its
+// shift, made just before it: the copies fold, and what they copied is left for
+// `drop_dead`.
+//
+// Input and output: a function in SSA form; only its blocks' code and
+// the accesses' address operands change.
+
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+/// Each access of the shape above given its own address; whether any was.
+/// `floats`: an `f32`'s too (a Cortex-M's FPU loads from no such address).
+pub fn split_addresses(f: mut low.LFunction, floats: bool = true) -> bool {
+	let readers := reader_counts(f)
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			let single := f.insts[v as i64].ty == LType.F32 or (f.insts[v as i64].op == Op.Store and f.insts[f.insts[v as i64].b as i64].ty == LType.F32)
+			if single and not floats {
+				order.append(v)
+				continue
+			}
+			if let a := split_one(f, v, readers[..]) {
+				let s := f.insts[f.insts[a as i64].b as i64]
+				let s2 := new_value(f, low.Inst{op: s.op, ty: s.ty, a: s.a, b: s.b})
+				let a2 := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: f.insts[a as i64].a, b: s2})
+				order.append(s2)
+				order.append(a2)
+				f.insts[v as i64].a = a2
+				changed = true
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	changed
+}
+
+/// How far from its base an item's address is made (`share_bases`): what a
+/// Thumb-2 load holds.
+const MAX_FROM_BASE: i128 = 4096
+
+/// The addresses of a block that are items of one array at constant places from
+/// each other (`p + (x + 1) * 4`, `p + (x + 2) * 4`: a loop written out) made
+/// from one base, `(p + x * 4) + 4` (on a Cortex-M: each was an `add` and a
+/// shifted `add`, and, made before a loop, a register or a word of the stack
+/// held over it; from the base, a load's own offset). The same address whatever
+/// the sum, in 64 bits or 32. Whether any was.
+pub fn share_bases(f: mut low.LFunction) -> bool {
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		let code := f.block_code(b as u32).clone()
+		// How many addresses each base has here, then the base made.
+		let mut many: map[(u32, u32, u128)]i64 = {}
+		let mut made: map[(u32, u32, u128)]u32 = {}
+		for v in code {
+			if let item := item_from(f, v) {
+				let key := (item.p, item.x, item.shift as u128)
+				many[key] = (many.get(key) else 0) + 1
+			}
+		}
+		for v in code {
+			if let item := item_from(f, v) {
+				let key := (item.p, item.x, item.shift as u128)
+				if many[key] > 1 or made.get(key) != none {
+					let base := if let a := made.get(key) { a } else {
+						f.consts.append(item.shift as u128)
+						let k := new_value(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+						let s := new_value(f, low.Inst{op: Op.Shl, ty: LType.I64, a: item.x, b: k})
+						let a := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: item.p, b: s})
+						order.append(s)
+						order.append(a)
+						made[key] = a
+						a
+					}
+					f.consts.append(item.off as u128)
+					f.insts[v as i64].a = base
+					f.insts[v as i64].b = new_value(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+					changed = true
+				}
+			} else if f.insts[v as i64].op == Op.Offset {
+				// The item at `x` itself is the base of those after it.
+				let a := f.insts[v as i64]
+				let s := f.insts[a.b as i64]
+				if let k := scale_shift(f, s) {
+					let key := (a.a, s.a, k as u128)
+					if made.get(key) == none {
+						made[key] = v
+					}
+				}
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	changed
+}
+
+// An address `p + ((x << shift) + off)`.
+struct Item {
+	p: u32
+	x: u32
+	shift: i128
+	off: i128
+}
+
+// `v` as the address of an item a constant from `x`'s, when it is one.
+fn item_from(f: low.LFunction, v: u32) -> ?Item {
+	let a := f.insts[v as i64]
+	if a.op != Op.Offset {
+		return none
+	}
+	let s := f.insts[a.b as i64]
+	if s.ty != LType.I64 {
+		return none
+	}
+	let shift := scale_shift(f, s) else return none
+	let sum := f.insts[s.a as i64]
+	if sum.op != Op.Add or f.insts[sum.b as i64].op != Op.Const {
+		return none
+	}
+	let c := egraph.signed(f.consts[f.insts[sum.b as i64].a as i64], 64)
+	if c < 0 or c >= MAX_FROM_BASE >> shift {
+		return none
+	}
+	Item{p: a.a, x: sum.a, shift: shift, off: c << shift}
+}
+
+/// An address `offset p, C` (a constant `C`, `p` no slot) made in another block
+/// than an access that reads it (a load, a store, an atomic) or a call it is an
+/// argument of: the access gets its own copy, made just before it (as LLVM's
+/// CodeGenPrepare sinks an address into the block of its access, and its
+/// allocator makes such an `add` again rather than keep it). The selector folds
+/// the copy into a load or a store (`ldr x, [p, #C]`), or makes it one `add`
+/// before an atomic; made far away, the address was a register held across the
+/// calls between (`gs_worker_loop`: four addresses in the scheduler, each
+/// stored to the frame after a switch and loaded back for its access). Whether
+/// any was copied.
+pub fn split_far_offsets(f: mut low.LFunction) -> bool {
+	let home := value_blocks(f)
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		// The copies made in this block for atomics that fold no offset:
+		// (address copied, its copy). Another such atomic of the block reads
+		// the same copy (`enqueue`'s `ldar` and `casal` of one place made `add
+		// x9, x21, #16` twice; LLVM's one).
+		let mut shared: [..](u32, u32)
+		for v in f.block_code(b as u32).clone() {
+			// A call's arguments (as LLVM remakes an address it would keep in a
+			// kept register across calls): `send`'s lock `h + 16` held from its
+			// `lock` to its `unlock`, `h + 96` made before the loop for its
+			// cold `wait`. A copy each, made before the call (one for the
+			// arguments alike).
+			let ci := f.insts[v as i64]
+			if ci.op == Op.Call or ci.op == Op.CallExtern or ci.op == Op.CallIndirect {
+				let mut made: [..](u32, u32)
+				for k in 0..ci.c as i64 {
+					let a := low.operand_at(f, v, k)
+					if not far_offset(f, home[..], a, b as u32) {
+						continue
+					}
+					let mut a2 := NO_BLOCK
+					for c in made {
+						if c.0 == a {
+							a2 = c.1
+						}
+					}
+					if a2 == NO_BLOCK {
+						let ai := f.insts[a as i64]
+						a2 = new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: ai.a, b: ai.b})
+						order.append(a2)
+						made.append((a, a2))
+					}
+					set_operand(f, v, k, a2)
+					changed = true
+				}
+			}
+			if let k := address_operand(f, v) {
+				let a := low.operand_at(f, v, k)
+				let ai := f.insts[a as i64]
+				let far := (a as i64) < len(home) and home[a as i64] != b as u32
+				if far and ai.op == Op.Offset and f.insts[ai.b as i64].op == Op.Const and f.insts[ai.a as i64].op != Op.Slot {
+					let unfolded := folds_no_offset(f.insts[v as i64])
+					let mut a2 := NO_BLOCK
+					if unfolded {
+						for c in shared {
+							if c.0 == a {
+								a2 = c.1
+							}
+						}
+					}
+					if a2 == NO_BLOCK {
+						a2 = new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: ai.a, b: ai.b})
+						order.append(a2)
+						if unfolded {
+							shared.append((a, a2))
+						}
+					}
+					set_operand(f, v, k, a2)
+					changed = true
+				}
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	changed
+}
+
+// Which operand of `v` is the address it accesses: a load's or a store's
+// (not volatile), an atomic's; none for anything else.
+fn address_operand(f: low.LFunction, v: u32) -> ?i64 {
+	match f.insts[v as i64].op {
+		Op.Load, Op.Store => if access_size(f, v) != none { 0 } else { none }
+		Op.AtomicLoad, Op.AtomicStore, Op.AtomicAdd, Op.AtomicCas => 0
+		_ => none
+	}
+}
+
+// Whether value `a` is an address of a constant offset from a value
+// not a slot, made in a block other than `b`.
+fn far_offset(f: low.LFunction, home: []u32, a: u32, b: u32) -> bool {
+	let ai := f.insts[a as i64]
+	let far := (a as i64) < len(home) and home[a as i64] != b
+	far and ai.op == Op.Offset and f.insts[ai.b as i64].op == Op.Const and f.insts[ai.a as i64].op != Op.Slot
+}
+
+// Whether atomic `i` takes its address in a register, an offset folded
+// into none of its forms: `cas`, `ldadd`, a `seq_cst` load (`ldar`). A
+// relaxed or acquire load and any store fold one (`ldr`, `ldapur`,
+// `str`, `stlur`; `arm64/select.mete`).
+fn folds_no_offset(i: low.Inst) -> bool {
+	match i.op {
+		Op.AtomicCas, Op.AtomicAdd => true
+		Op.AtomicLoad => i.c > 1
+		_ => false
+	}
+}
+
+// The block that makes each value (a block's parameter its block's);
+// `NO_BLOCK` for a value no block makes.
+fn value_blocks(f: low.LFunction) -> [..]u32 {
+	let mut out: [..]u32
+	for _ in f.insts {
+		out.append(NO_BLOCK)
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			out[v as i64] = b as u32
+		}
+		for v in f.block_params(b as u32) {
+			out[v as i64] = b as u32
+		}
+	}
+	out
+}
+
+const NO_BLOCK: u32 = 0xFFFFFFFF
+
+/// A place in a slot (`offset slot, k`) read by more than one instruction: each
+/// gets its own copy, made just before it. The selector folds a copy into its
+/// access (`ldr x, [sp, #k]`) or makes it one `add` from `sp` where it is read,
+/// as LLVM makes a frame's address where it is used: the place shared was a
+/// register held across calls (`make` of a binary trees program kept three,
+/// each a callee-saved register to save and restore). Whether any was copied.
+pub fn split_slot_places(f: mut low.LFunction) -> bool {
+	let readers := reader_counts(f)
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			for k, a in low.operands(f, v) {
+				if readers[a as i64].all < 2 or not slot_place(f, a) {
+					continue
+				}
+				let ai := f.insts[a as i64]
+				let a2 := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: ai.a, b: ai.b})
+				order.append(a2)
+				set_operand(f, v, k, a2)
+				changed = true
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	changed
+}
+
+// Operand `k` of `v` (in `low.operands`' order) made `x`.
+fn set_operand(f: mut low.LFunction, v: u32, k: i64, x: u32) {
+	let i := f.insts[v as i64]
+	match i.op {
+		Call, CallExtern, CallIndirect, Asm => f.refs[i.b as i64 + k] = x
+		Select, SliceCheck, AtomicCas, Simd3 => f.refs[i.a as i64 + k] = x
+		_ => {
+			if k == 0 {
+				f.insts[v as i64].a = x
+			} else {
+				f.insts[v as i64].b = x
+			}
+		}
+	}
+}
+
+// Whether `a` is `offset slot, k` with `k` a constant.
+fn slot_place(f: low.LFunction, a: u32) -> bool {
+	let i := f.insts[a as i64]
+	i.op == Op.Offset and f.insts[i.a as i64].op == Op.Slot and f.insts[i.b as i64].op == Op.Const
+}
+
+// The address access `v` reads, when it is one to copy: an `offset p,
+// shl i, k` (or `mul i, 2^k`) for `2^k` bytes, that is not already the
+// access's own (the address and the shift each read once).
+fn split_one(f: low.LFunction, v: u32, readers: []AddrReaders) -> ?u32 {
+	let i := f.insts[v as i64]
+	let size := access_size(f, v) else return none
+	let a := i.a
+	let ai := f.insts[a as i64]
+	if ai.op != Op.Offset {
+		return none
+	}
+	let s := f.insts[ai.b as i64]
+	let shift := scale_shift(f, s) else return none
+	if ((1 as i128) << shift) != size {
+		return none
+	}
+	if readers[a as i64].all == 1 and readers[ai.b as i64].all == 1 {
+		return none
+	}
+	a
+}
+
+// The bytes a load or store (not volatile, its value not its own
+// address) moves, else none.
+fn access_size(f: low.LFunction, v: u32) -> ?i128 {
+	let i := f.insts[v as i64]
+	if i.c != 0 {
+		return none
+	}
+	match i.op {
+		Load => low.mem_bytes(i.ty, f.ptr_bits) as i128
+		Store => if i.b == i.a { none } else { low.mem_bytes(f.insts[i.b as i64].ty, f.ptr_bits) as i128 }
+		_ => none
+	}
+}
+
+// The shift `s` scales by: `shl x, k`, or `mul x, 2^k`.
+fn scale_shift(f: low.LFunction, s: low.Inst) -> ?i128 {
+	let c := f.insts[s.b as i64]
+	if c.op != Op.Const or (s.op != Op.Shl and s.op != Op.Mul) {
+		return none
+	}
+	let k := egraph.signed(f.consts[c.a as i64], 64)
+	if s.op == Op.Shl {
+		return if k >= 0 and k <= 4 { k } else { none }
+	}
+	for x in 0..5 {
+		if ((1 as i128) << x) == k {
+			return x as i128
+		}
+	}
+	none
+}
+
+// How many instructions, ends and edges read a value, and how many of
+// them are accesses (loads, stores) reading it as their address.
+struct AddrReaders {
+	all: i64 = 0
+	accesses: i64 = 0
+}
+
+fn reader_counts(f: low.LFunction) -> [..]AddrReaders {
+	let mut out: [..]AddrReaders
+	for _ in f.insts {
+		out.append(AddrReaders{})
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let access := access_size(f, v) != none
+			for k, a in low.operands(f, v) {
+				out[a as i64].all += 1
+				if access and k == 0 {
+					out[a as i64].accesses += 1
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			out[a as i64].all += 1
+		}
+		for k1 in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k1)
+			for a in f.edge_args(e) {
+				out[a as i64].all += 1
+			}
+		}
+	}
+	out
+}
+
+fn new_value(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}

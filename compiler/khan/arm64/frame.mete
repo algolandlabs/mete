@@ -1,0 +1,909 @@
+// The function's frame and its code over machine registers only: from the
+// machine form and an `Allocation` (`regs.mete`), the instructions the encoder
+// writes.
+//
+// The frame, from the caller's stack pointer down:
+//
+//     [caller's outgoing area: our arguments after the eighth]
+//     x29, x30                  the frame record
+//     x19, x20, x21, ...        the registers a call keeps, the ones used
+//     d8, d9, ...               the kept float registers used
+//     slots (locals in memory)
+//     spill slots (8 bytes each)
+//     outgoing area             <- sp (arguments after the eighth)
+//
+// written by `stp` of the lowest pair moving `sp` once, the others and `x29,
+// x30` stored above it (`x20, x19` nearest the record), and `sub sp` of the
+// rest, in pages of 4096 bytes each touched when it is more than one (the stack
+// probe the runtime expects). `x29` is not set to the frame (as LLVM's build):
+// `sp` is its base all through it, and DWARF call frame information tells the
+// unwinder so (`encode.cfi`); a frame that rounds `sp` down, or has an `@asm`,
+// sets `x29` (`Frame.fp`). Each `ret` is preceded by the way back: `add sp`
+// (from `x29`: `sub sp, x29`) to the kept registers, `ldp` of them and of `x29,
+// x30`.
+//
+// A function that calls nothing, keeps nothing in memory and uses no
+// register a call keeps has no frame.
+//
+// A value in a spill slot is loaded into a scratch register before the
+// instruction that reads it (`x16` for the operand `n`, `x17` for `m`,
+// `x15` for `a` and for the value a store stores) and stored from `x15`
+// after the instruction that writes it. The moves to a block's
+// parameters (`copies`) are put in an order where no move overwrites a
+// value another still reads; a cycle is broken through `x17`, a float's
+// too (its bits).
+//
+// A float in a spill slot goes through `v29` .. `v31` the same way; when a
+// slot is too far for the load, its address is made in `x15`, which no
+// instruction with a float operand uses.
+
+const cores := @import("../cores.mete")
+const ends := @import("ends.mete")
+const imm := @import("imm.mete")
+const m := @import("machine.mete")
+const pair := @import("pair.mete")
+const peep := @import("peep.mete")
+const regs := @import("regs.mete")
+const rotate := @import("rotate.mete")
+const shrink := @import("shrink.mete")
+const std := @import("std")
+const tails := @import("tails.mete")
+const verify := @import("verify.mete")
+const MOp := m.MOp
+const Loc := regs.Loc
+
+/// Every function's registers chosen (`regs.allocate`) and frame made;
+/// with `check`, the mistakes the verifier finds after (khan's own).
+pub fn program(p: m.MProgram, check: bool) -> (m.MProgram, [..]str) {
+	let mut out := m.MProgram{fns: [], symbols: p.symbols.clone(), places: p.places.clone()}
+	let mut errs: [..]str
+	// Each function on its own, on the cores (as LLVM's build splits a module
+	// in units for its threads): what one reads of the others is the symbols,
+	// never changed here.
+	let syms := p.symbols[..]
+	out.fns = cores.map(p.fns[..], fn(f: m.MFunction) -> m.MFunction { framed(f, syms) }, at_once: 4)
+	for f in out.fns {
+		if f.base_of() == m.NONE {
+			errs.append("khan: fn {f.name}: its `asm`s name every register its frame could be found from")
+		}
+		if not check {
+			break
+		}
+		for e in verify.verify(out, f) {
+			errs.append("khan bug: {e}")
+		}
+	}
+	// The traps after panics' calls but the last: after the check, which takes
+	// a block without its last jump to go on into the next.
+	for k in 0..len(out.fns) {
+		peep.drop_traps(out.fns[k])
+	}
+	(out, errs)
+}
+
+/// How many times a function's frame region is found again with the
+/// blocks the registers chosen need it in (`framed`).
+const MAX_WRAP_TRIES: i64 = 3
+
+// One function's registers and frame (`program`), then the steps after
+// them.
+fn framed(f: m.MFunction, syms: []m.Symbol) -> m.MFunction {
+	// The frame made where it is needed, when the registers chosen let it. (At
+	// the entry in a function a debugger knows: it looks for the variables from
+	// `sp`, the same all through the body, and the frame's rows are told byte
+	// by byte, `encode.exact_cfi`.)
+	if f.at != 0 {
+		return finished(make_at(f, regs.allocate(f), shrink.Wrap{}), syms)
+	}
+	let mut g, w := shrink.prepare(f, [])
+	let mut a := regs.allocate(g)
+	let mut fits := shrink.fits(g, a, w)
+	// The blocks outside the region that the registers chosen need the
+	// frame in, taken in and the region found again (`shrink.mete`).
+	let mut more: [..]bool
+	let mut tries := 0
+	while not fits and w.at != 0 and tries < MAX_WRAP_TRIES {
+		tries += 1
+		let users := shrink.outside_users(g, a, w)
+		for b in 0..len(f.blocks) {
+			if b >= len(more) {
+				more.append(false)
+			}
+			more[b] = more[b] or users[b]
+		}
+		let g2, w2 := shrink.prepare(f, more[..])
+		g = g2
+		w = w2
+		a = regs.allocate(g)
+		fits = shrink.fits(g, a, w)
+	}
+	if not fits {
+		// The last region did not hold: the frame at the entry (its
+		// copies cost a move at most).
+		w = shrink.Wrap{}
+	}
+	finished(make_at(g, a, w), syms)
+}
+
+// The steps after a function's frame is made.
+fn finished(code: own m.MFunction, syms: []m.Symbol) -> m.MFunction {
+	let mut made := code
+	// Returning blocks of the same code one, before the jumps to them are taken
+	// out of the way.
+	ends.merge_same_returns(made)
+	// Jumps that are all of a block taken out of the way, then a loop's jump
+	// back to its test made the test.
+	rotate.thread_jumps(made)
+	rotate.rotate(made)
+	// Neighbouring loads and stores as pairs.
+	pair.pair(made)
+	// 32-bit moves to the same register that change nothing.
+	peep.drop_clear_moves(made)
+	// And those whose cleared upper half nothing reads.
+	peep.drop_unread_clears(made)
+	// A global loaded or stored at its symbol's page offset.
+	peep.fold_page_offsets(made, syms)
+	// Blocks that jump to one block after the same instructions share them, and
+	// the jumps that are then all of a block taken out of the way again.
+	tails.merge_tails(made)
+	rotate.thread_jumps(made)
+	// A compare the flags already hold.
+	peep.drop_same_compares(made)
+	peep.drop_repeated_compares(made)
+	// A `cset` tested by the next branch: the branch's condition.
+	peep.fold_cset_branches(made)
+	// The threading leaves a turn's last test a branch back and a jump to its
+	// panic or its exit (`b.vc head; b panic`): the head copied there too (a
+	// Collatz program 1.12 -> 1.00). After the compares the flags hold are
+	// gone: a head's compare of what the branch before it compared is gone from
+	// the copy too, and the head itself keeps the ways in that let it go (a
+	// word counter's loop was a `cmp` longer).
+	rotate.rotate_branches(made)
+	// A call just before a return's epilogue a jump after it, before the
+	// epilogues are shared (a jump to the shared one would stand between).
+	ends.tail_calls(made)
+	ends.drop_empty_frame(made)
+	// The returns' epilogues one block.
+	ends.share_epilogues(made)
+	made
+}
+
+/// A function's code over machine registers, its frame made.
+pub fn make(f: m.MFunction, a: regs.Allocation) -> m.MFunction {
+	make_at(f, a, shrink.Wrap{})
+}
+
+/// `make` with the frame made at the start of block `w.at`, its way back
+/// in the blocks of `w.inside` only (`shrink.mete`).
+pub fn make_at(f: m.MFunction, a: regs.Allocation, w: shrink.Wrap) -> m.MFunction {
+	let mut fr := Frame.new(f.clone(), a.clone())
+	fr.wrap_at = w.at
+	fr.wrap_inside = w.inside.clone()
+	fr.plan()
+	fr.write()
+	std.mem.take(fr.out)
+}
+
+// The frame being made.
+struct Frame {
+	f: m.MFunction
+	a: regs.Allocation
+	out: m.MFunction
+	// Whether there is a frame at all.
+	has: bool = false
+	// The kept registers saved, in pairs (`x20, x19`, ...).
+	saved: [..](u32, u32) = []
+	// From `sp`: where the spill slots and the slots start; the bytes
+	// below the kept registers.
+	spill_base: i64 = 0
+	slot_offs: [..]i64 = []
+	below: i64 = 0
+	// The widest alignment of a slot when over 16 (`mem.Aligned`): the prologue
+	// rounds `sp` down to it; else 0.
+	realign: i64 = 0
+	// Whether `x29` is set to the frame (`add x29, sp, #16n`): only when `sp`
+	// is not the frame's base all through it (an `sp` rounded down, `realign`)
+	// or an `@asm` may read it, or when a function of the program goes up the
+	// frames (`MFunction.chained`). Else the frame is found from `sp`, as
+	// LLVM's build finds it (one instruction fewer a call), and the unwinder by
+	// DWARF call frame information (`encode.cfi`).
+	fp: bool = false
+	// What the slots and the spill slots are found from: `sp`, or the kept
+	// register that has it as the prologue left it, in a function that
+	// moves it (`MFunction.base_of`).
+	base: u32 = m.SP
+	// The instructions being written.
+	code: [..]m.MInst = []
+	// The spill slot whose value each of `x15`, `x16`, `x17` holds now
+	// (-1: none): a read of it takes the register (or a `mov` from it)
+	// instead of a load. Known within a block only.
+	held: [3]i64 = [-1, -1, -1]
+	// Where the frame is made (`shrink.mete`), and the block being written.
+	wrap_at: u32 = 0
+	wrap_inside: [..]bool = []
+	cur: i64 = 0
+
+	fn new(f: own m.MFunction, a: own regs.Allocation) -> Frame {
+		let out := m.MFunction{name: f.name, symbol: f.symbol, blocks: f.blocks.clone(), insts: [], slots: f.slots.clone(), pairs: [], vreg_wide: [], out_args: f.out_args, calls: f.calls, asms: f.asms.clone(), naked: f.naked, local: f.local, strict: f.strict, at: f.at, twice: f.twice, chained: f.chained}
+		Frame{f: f, a: a, out: out}
+	}
+
+	// What the frame holds and where.
+	fn plan(mut self) {
+		// The kept registers the allocation uses, in pairs: an odd one
+		// out is saved with the next (saving one more costs nothing).
+		let mut used: [65]bool = [false; 65]
+		for l in self.a.locs {
+			match l {
+				Reg(r) => used[r as i64] = true
+				_ => {}
+			}
+		}
+		self.base = self.f.base_of()
+		if self.base != m.SP and self.base != m.NONE {
+			used[self.base as i64] = true
+		}
+		// The kept registers an `@asm` writes or changes.
+		for a in self.f.asms {
+			for r in a.writes {
+				used[r as i64] = true
+			}
+			for r in a.clobbers {
+				used[r as i64] = true
+			}
+		}
+		let mut r: u32 = 19
+		while r < 29 {
+			if used[r as i64] or used[(r + 1) as i64] {
+				self.saved.append((r + 1, r))
+			}
+			r += 2
+		}
+		// Then `d9, d8` .. `d15, d14`: the order compact unwind reads.
+		r = m.V0 + 8
+		while r < m.V0 + 16 {
+			if used[r as i64] or used[(r + 1) as i64] {
+				self.saved.append((r + 1, r))
+			}
+			r += 2
+		}
+		let mut uses_args_in := false
+		for i in self.f.insts {
+			if i.op == MOp.ArgIn {
+				uses_args_in = true
+			}
+		}
+		// From `sp` up: the outgoing area, the spill slots, the slots.
+		// 16-aligned: a vector's spill slot is.
+		let mut off := round_up(self.f.out_args, 16)
+		self.spill_base = off
+		off += 8 * self.a.spills as i64
+		for s in self.f.slots {
+			// A slot of 8 bytes or more 8-aligned at least (as LLVM's preferred
+			// alignment): its bytes zeroed or copied by words take the scaled
+			// form (`stores.mete`).
+			let given := if s.align > 0 { s.align } else { 1 }
+			let al := if s.size >= 8 and given < 8 { 8 } else if self.f.strict and s.size >= 4 and given < 4 { 4 } else if self.f.strict and s.size >= 2 and given < 2 { 2 } else { given }
+			if al > 16 and al > self.realign {
+				self.realign = al
+			}
+			off = round_up(off, al)
+			self.slot_offs.append(off)
+			off += s.size
+		}
+		self.below = round_up(off, 16)
+		// A naked function has none: its assembly is all of it.
+		if self.f.naked {
+			self.saved = []
+			return
+		}
+		self.has = self.f.calls or self.below > 0 or len(self.saved) > 0 or uses_args_in or self.realign > 0
+		self.fp = self.realign > 0 or self.f.has_asm() or self.f.chained and self.has
+	}
+
+	// The bytes from `sp` in the frame up to the caller's `sp`: the kept
+	// pairs, `x29` and `x30`, and what is below them.
+	fn size(self) -> i64 {
+		16 * (len(self.saved) as i64 + 1) + self.below
+	}
+
+	// Every block's code, the prologue in the first, the way back before
+	// each `ret`.
+	fn write(mut self) {
+		for b in 0..len(self.f.blocks) {
+			let first := len(self.code) as u32
+			self.cur = b
+			if b == self.wrap_at as i64 and self.has {
+				self.prologue()
+			}
+			// A block may be entered from elsewhere: nothing known.
+			self.forget()
+			for i in self.f.block_insts(b as u32).clone() {
+				let from := len(self.code)
+				self.inst(i)
+				// Its loads and stores of spill slots are of its place in the
+				// source.
+				for k in from..len(self.code) {
+					self.code[k].line = i.line
+				}
+			}
+			self.out.blocks[b].first = first
+			self.out.blocks[b].n = len(self.code) as u32 - first
+		}
+		self.out.insts = std.mem.take(self.code)
+		self.out.framed = self.has
+		self.out.slot_at = self.slot_offs.clone()
+		self.out.base = if self.base == m.SP { m.NONE } else { self.base }
+		if self.has {
+			self.out.kept = self.saved.clone()
+			if not self.fp {
+				self.out.cfa = self.size()
+			}
+		}
+	}
+
+	// The frame record (`x29`, `x30`) on top, the kept pairs below it, the
+	// first nearest (compact unwind's order). `sp` moves once, by the lowest
+	// pair's push, and the others are stored at offsets from it (as LLVM's
+	// prologue: a chain of pushes, each waiting for the last one's `sp`, cost a
+	// recursive function's every call, an expression evaluator).
+	//
+	//   stp p[n-1], [sp, #-16(n+1)]!
+	//   stp p[k], [sp, #16(n-1-k)]      (k = n-2 .. 0)
+	//   stp x29, x30, [sp, #16n]
+	//   add x29, sp, #16n
+	fn prologue(mut self) {
+		let n := len(self.saved) as i64
+		if n == 0 {
+			self.emit(m.MInst{op: MOp.StpPre, d: m.FP, n: m.LR, imm: -16})
+			if self.fp {
+				self.emit(m.MInst{op: MOp.AddI, d: m.FP, n: m.SP, imm: 0})
+			}
+		} else {
+			let last := self.saved[n - 1]
+			self.emit(m.MInst{op: MOp.StpPre, d: last.0, n: last.1, imm: -16 * (n + 1)})
+			let mut k := n - 2
+			while k >= 0 {
+				let p := self.saved[k]
+				self.emit(m.MInst{op: MOp.Stp, d: p.0, n: p.1, m: m.SP, imm: 16 * (n - 1 - k), aux: 8})
+				k -= 1
+			}
+			self.emit(m.MInst{op: MOp.Stp, d: m.FP, n: m.LR, m: m.SP, imm: 16 * n, aux: 8})
+			if self.fp {
+				self.emit(m.MInst{op: MOp.AddI, d: m.FP, n: m.SP, imm: 16 * n})
+			}
+		}
+		// The rest: one page at a time, each touched, when it is more than one
+		// page (from two pages only, a page and a part moved `sp` past a page
+		// untouched); then what is left, under a page from the last place
+		// touched.
+		let mut rest := self.below
+		let pages := rest / 4096
+		if rest > 4096 {
+			self.emit(m.MInst{op: MOp.Probe, imm: pages})
+			rest -= pages * 4096
+		}
+		if rest > 0 {
+			self.add_sp(m.SP, m.SP, -rest)
+		}
+		// A slot on a boundary wider than the stack's 16 (`mem.Aligned`): `sp`
+		// rounded down to it, through `x16`, as LLVM does (`and` takes `sp`
+		// only as its result). The slots are counted from `sp`; the way back
+		// restores `sp` from the frame pointer, and the arguments in come from
+		// `x29`, so neither moves.
+		if self.realign > 0 {
+			self.emit(m.MInst{op: MOp.AddI, d: 16, n: m.SP, imm: 0})
+			self.emit(m.MInst{op: MOp.AndI, d: m.SP, n: 16, imm: -self.realign})
+		}
+		if self.base != m.SP {
+			self.emit(m.MInst{op: MOp.AddI, d: self.base, n: m.SP, imm: 0})
+		}
+	}
+
+	fn epilogue(mut self) {
+		// No way back where no frame was made (a return before it).
+		if not self.has or (len(self.wrap_inside) > 0 and not self.wrap_inside[self.cur]) {
+			return
+		}
+		// `sp` back to the lowest kept pair, from the frame pointer (it
+		// is there already when the frame has nothing below the pairs).
+		let n := len(self.saved) as i64
+		if self.fp and (self.below > 0 or self.realign > 0 or self.base != m.SP) {
+			self.add_sp(m.SP, m.FP, -16 * n)
+		} else if self.below > 0 {
+			self.add_sp(m.SP, m.SP, self.below)
+		}
+		if n == 0 {
+			self.emit(m.MInst{op: MOp.LdpPost, d: m.FP, n: m.LR, imm: 16})
+			return
+		}
+		// The prologue's stores read back, `sp` moved once, by the last.
+		for k in 0..n - 1 {
+			let p := self.saved[k]
+			self.emit(m.MInst{op: MOp.Ldp, d: p.0, n: p.1, m: m.SP, imm: 16 * (n - 1 - k), aux: 8})
+		}
+		self.emit(m.MInst{op: MOp.Ldp, d: m.FP, n: m.LR, m: m.SP, imm: 16 * n, aux: 8})
+		let last := self.saved[n - 1]
+		self.emit(m.MInst{op: MOp.LdpPost, d: last.0, n: last.1, imm: 16 * (n + 1)})
+	}
+
+	// `d = n + k` where `n` may be `sp`: an `add` or `sub` of 12 bits,
+	// then of 12 bits shifted when it is larger (as many as it takes).
+	fn add_sp(mut self, d: u32, n: u32, k: i64) {
+		let neg := k < 0
+		let a := if neg { -k } else { k }
+		let op := if neg { MOp.SubI } else { MOp.AddI }
+		if a == 0 {
+			if d != n {
+				self.emit(m.MInst{op: MOp.AddI, d: d, n: n, imm: 0})
+			}
+			return
+		}
+		let mut hi := a >> 12
+		let lo := a & 0xFFF
+		let mut from := n
+		// Past 16 MiB (a frame of large slots): 16 MiB less a page at a
+		// time.
+		while hi > 0xFFF {
+			self.emit(m.MInst{op: op, d: d, n: from, imm: 0xFFF, aux: 12})
+			from = d
+			hi -= 0xFFF
+		}
+		if hi > 0 {
+			self.emit(m.MInst{op: op, d: d, n: from, imm: hi, aux: 12})
+			from = d
+		}
+		if lo > 0 {
+			self.emit(m.MInst{op: op, d: d, n: from, imm: lo})
+		}
+	}
+
+	fn emit(mut self, i: m.MInst) {
+		self.code.append(i)
+		self.track(i)
+	}
+
+	// --- What the scratch registers hold -------------------------------------
+
+	fn forget(mut self) {
+		self.held = [-1, -1, -1]
+	}
+
+	// The spill slot at `sp + off` (an 8-byte access), or -1.
+	fn spill_at(self, off: i64) -> i64 {
+		let d := off - self.spill_base
+		if d < 0 or d % 8 != 0 or d / 8 >= self.a.spills as i64 {
+			return -1
+		}
+		d / 8
+	}
+
+	// `held` after instruction `i`: a store to a spill slot makes the
+	// register stored hold it (and no other); a load of one, the register
+	// loaded; any other write of a scratch register, it holds none. A
+	// call or an `@asm` may change any.
+	fn track(mut self, i: m.MInst) {
+		if i.op == MOp.Bl or i.op == MOp.Blr or i.op == MOp.Asm {
+			self.forget()
+			return
+		}
+		let k := if (i.op == MOp.StrI or i.op == MOp.LdrI) and i.n == self.base and i.aux == 8 { self.spill_at(i.imm) } else { -1 }
+		if i.op == MOp.StrI {
+			if k >= 0 {
+				for j in 0..3 {
+					if self.held[j] == k {
+						self.held[j] = -1
+					}
+				}
+				if i.d >= regs.SCRATCH_A and i.d <= regs.SCRATCH_M {
+					self.held[(i.d - regs.SCRATCH_A) as i64] = k
+				}
+			}
+			return
+		}
+		for r in regs.writes(self.out, i) {
+			if r >= regs.SCRATCH_A and r <= regs.SCRATCH_M {
+				self.held[(r - regs.SCRATCH_A) as i64] = -1
+			}
+		}
+		if i.op == MOp.LdrI and k >= 0 and i.d >= regs.SCRATCH_A and i.d <= regs.SCRATCH_M {
+			self.held[(i.d - regs.SCRATCH_A) as i64] = k
+		}
+	}
+
+	// --- One instruction -----------------------------------------------------
+
+	fn inst(mut self, i: m.MInst) {
+		match i.op {
+			Copies => self.copies(i)
+			Ret => {
+				self.epilogue()
+				self.emit(i)
+			}
+			SlotAddr => {
+				// (Made again where it is read, when spilled.)
+				if self.remade(i.d) != m.NONE {
+					return
+				}
+				let d, after := self.def(i.d)
+				self.add_sp(d, self.base, self.slot_offs[i.aux as i64])
+				self.store_back(after)
+			}
+			// A place in a slot (`state.op`): `sp` and the slot's offset
+			// and the place's.
+			AddI => {
+				if m.is_slot(i.n) {
+					let d, after := self.def(i.d)
+					self.add_sp(d, self.base, self.slot_offs[(i.n - m.SLOT) as i64] + i.imm)
+					self.store_back(after)
+				} else {
+					self.plain(i)
+				}
+			}
+			ArgIn => {
+				// The caller's outgoing area starts at `x29 + 16`: the
+				// caller's `sp`, the whole frame above ours.
+				let d, after := self.def(i.d)
+				if i.aux == 0 {
+					// Its address: where a `va_list` starts.
+					if self.fp {
+						self.add_sp(d, m.FP, 16 + i.imm)
+					} else {
+						self.add_sp(d, m.SP, self.size() + i.imm)
+					}
+				} else if self.fp {
+					self.load_from(d, m.FP, 16 + i.imm, i.aux)
+				} else {
+					self.load_from(d, m.SP, self.size() + i.imm, i.aux)
+				}
+				self.store_back(after)
+			}
+			Asm => {
+				self.plain(i)
+				let a := self.f.asms[i.aux as i64].clone()
+				if a.over_args and self.f.out_args > 0 {
+					self.add_sp(a.writes[0], a.writes[0], round_up(self.f.out_args, 16))
+				}
+			}
+			_ => self.plain(i)
+		}
+	}
+
+	// An instruction whose registers are put in their places: reads of
+	// spilled values loaded first, a spilled result stored after, a slot
+	// turned into `sp` and an offset.
+	fn plain(mut self, src: m.MInst) {
+		// A constant made again where it is read: not here.
+		if self.remade(src.d) != m.NONE and (src.op == MOp.MovZ or src.op == MOp.MovN or src.op == MOp.MovK or src.op == MOp.FmovI or src.op == MOp.Adrp or src.op == MOp.AddLo) {
+			return
+		}
+		let mut i := src
+		let store := i.op == MOp.StrI or i.op == MOp.StrR or i.op == MOp.MovK or i.op == MOp.Stlr or i.op == MOp.Stlur or i.op == MOp.Cas
+		// Reads.
+		i.n = self.read(i.n, regs.SCRATCH_N)
+		i.m = self.read(i.m, regs.SCRATCH_M)
+		i.a = self.read(i.a, regs.SCRATCH_A)
+		let mut after := m.NONE
+		if store {
+			i.d = self.read(i.d, regs.SCRATCH_A)
+			if src.op == MOp.MovK or src.op == MOp.Cas {
+				after = if self.spilled(src.d) { src.d } else { m.NONE }
+			}
+		} else if m.is_vreg(i.d) {
+			let d, back := self.def(i.d)
+			i.d = d
+			after = back
+		}
+		// An atomic access has no offset, or a small one (`ldapur`, `stlur`): a
+		// slot's address, with the offset, is computed first, but for `ldapur`
+		// / `stlur` whose place is within their 9 signed bits of `sp` (their
+		// base may be `sp`, as LLVM's `ldapur w8, [sp, #72]`).
+		let atomic := i.op == MOp.Ldar or i.op == MOp.Stlr or i.op == MOp.Ldadd or i.op == MOp.Cas or i.op == MOp.Ldapur or i.op == MOp.Stlur
+		let unscaled := i.op == MOp.Ldapur or i.op == MOp.Stlur
+		if unscaled and m.is_slot(i.n) {
+			let off := self.slot_offs[(i.n - m.SLOT) as i64] + i.imm
+			if off >= -256 and off <= 255 {
+				i.n = self.base
+				i.imm = off
+			}
+		}
+		if atomic and m.is_slot(i.n) {
+			self.add_sp(regs.SCRATCH_N, self.base, self.slot_offs[(i.n - m.SLOT) as i64] + (if unscaled { i.imm } else { 0 }))
+			i.n = regs.SCRATCH_N
+			if unscaled {
+				i.imm = 0
+			}
+		}
+		// A slot as the base of a load or store with a register offset:
+		// `sp` itself when the slot is at `sp` (its encoding takes `sp`
+		// as the base), else its address in `x16` (the index is in its
+		// own register or `x17`, no operand was loaded into `x16`).
+		if (i.op == MOp.LdrR or i.op == MOp.StrR) and m.is_slot(i.n) {
+			let off := self.slot_offs[(i.n - m.SLOT) as i64]
+			if off == 0 {
+				i.n = self.base
+			} else {
+				self.add_sp(regs.SCRATCH_N, self.base, off)
+				i.n = regs.SCRATCH_N
+			}
+		}
+		// A slot as the base of a load or store.
+		if m.is_slot(i.n) {
+			let off := self.slot_offs[(i.n - m.SLOT) as i64] + i.imm
+			if imm.mem_offset(off, i.aux) {
+				i.n = self.base
+				i.imm = off
+			} else {
+				// Too far for the instruction: the address in `x16`
+				// (no operand `n` was loaded into it: `n` was the slot).
+				self.add_sp(regs.SCRATCH_N, self.base, off)
+				i.n = regs.SCRATCH_N
+				i.imm = 0
+			}
+		}
+		// A move of a register to itself does nothing (a 32-bit one clears
+		// the upper half: kept; no one reads a float's).
+		if i.op == MOp.Mov and (i.wide or m.is_v(i.d)) and i.d == i.n {
+			return
+		}
+		// A vector's copy to itself too (`fmla`'s accumulator).
+		if i.op == MOp.Vec and i.aux == m.VecOp.Mov as u32 and i.d == i.n {
+			return
+		}
+		self.emit(i)
+		self.store_back(after)
+	}
+
+	// The machine register of a read operand: its own, or `scratch` with
+	// the value loaded from its spill slot.
+	fn read(mut self, r: u32, scratch: u32) -> u32 {
+		if not m.is_vreg(r) {
+			return r
+		}
+		match self.a.locs[(r - m.VREG) as i64] {
+			Reg(x) => x
+			Spill(k) => {
+				let s := if self.f.is_float(r) { scratch + regs.SCRATCH_V } else { scratch }
+				// A constant: made in the scratch register again.
+				let c := self.remade(r)
+				if c != m.NONE {
+					self.remake(c, s)
+					return s
+				}
+				// An integer a scratch register holds already: no load.
+				if s == scratch {
+					for j in 0..3 {
+						if self.held[j] != k as i64 {
+							continue
+						}
+						let c := regs.SCRATCH_A + j as u32
+						if c != s {
+							self.emit(m.MInst{op: MOp.Mov, d: s, n: c, wide: true})
+						}
+						return s
+					}
+				}
+				self.load_from(s, self.base, self.spill_base + 8 * k as i64, self.spill_size(r))
+				s
+			}
+			Unused => panic("khan: a register read was never given a place")
+		}
+	}
+
+	// The machine register a result is written to, and the virtual one to
+	// store after (`NONE`: none).
+	fn def(self, r: u32) -> (u32, u32) {
+		if not m.is_vreg(r) {
+			return (r, m.NONE)
+		}
+		let scratch := self.scratch_a(r)
+		match self.a.locs[(r - m.VREG) as i64] {
+			Reg(x) => (x, m.NONE)
+			Spill(_) => (scratch, r)
+			// A result no instruction reads: written to the scratch.
+			Unused => (scratch, m.NONE)
+		}
+	}
+
+	// `x15`, or `v29` for a float.
+	fn scratch_a(self, r: u32) -> u32 {
+		if self.f.is_float(r) { regs.SCRATCH_A + regs.SCRATCH_V } else { regs.SCRATCH_A }
+	}
+
+	// Constant `insts[c]` made again in register `s`: a slot's address from
+	// `sp`, a symbol's by its `adrp` and the `add` after it, a `movz` or `movn`
+	// with the `movk`s after it.
+	fn remake(mut self, c: u32, s: u32) {
+		let mut i := self.f.insts[c as i64]
+		match i.op {
+			MovZ, MovN => {
+				let r := i.d
+				i.d = s
+				self.emit(i)
+				let mut j := c as i64 + 1
+				while j < len(self.f.insts) and self.f.insts[j].op == MOp.MovK and self.f.insts[j].d == r {
+					let mut k := self.f.insts[j]
+					k.d = s
+					self.emit(k)
+					j += 1
+				}
+			}
+			SlotAddr => self.add_sp(s, self.base, self.slot_offs[i.aux as i64])
+			Adrp => {
+				let mut lo := self.f.insts[c as i64 + 1]
+				i.d = s
+				lo.d = s
+				lo.n = s
+				self.emit(i)
+				self.emit(lo)
+			}
+			_ => {
+				i.d = s
+				self.emit(i)
+			}
+		}
+	}
+
+	// The instruction that makes constant `r` again where it is read, or
+	// `m.NONE`.
+	fn remade(self, r: u32) -> u32 {
+		if not m.is_vreg(r) {
+			return m.NONE
+		}
+		let k := (r - m.VREG) as i64
+		if k < len(self.a.remat) { self.a.remat[k] } else { m.NONE }
+	}
+
+	fn spilled(self, r: u32) -> bool {
+		if not m.is_vreg(r) {
+			return false
+		}
+		match self.a.locs[(r - m.VREG) as i64] {
+			Spill(_) => true
+			_ => false
+		}
+	}
+
+	// After an instruction that wrote a spilled value into `scratch_a`: the
+	// store to its slot.
+	fn store_back(mut self, v: u32) {
+		if v == m.NONE {
+			return
+		}
+		let k := match self.a.locs[(v - m.VREG) as i64] {
+			Spill(k) => k
+			_ => return
+		}
+		self.store_to(self.scratch_a(v), self.base, self.spill_base + 8 * k as i64, self.spill_size(v))
+	}
+
+	// The bytes of a spilled register's slot: a vector's 16.
+	fn spill_size(self, r: u32) -> u32 {
+		if self.f.is_vec(r) { 16 } else { 8 }
+	}
+
+	// `ldr d, [base, #off]` of `size` bytes, the address made in `d` (for a
+	// float in `x15`) when the offset is too far.
+	fn load_from(mut self, d: u32, base: u32, off: i64, size: u32) {
+		if imm.mem_offset(off, size) {
+			self.emit(m.MInst{op: MOp.LdrI, d: d, n: base, imm: off, aux: size})
+			return
+		}
+		let at := if m.is_v(d) { regs.SCRATCH_A } else { d }
+		self.add_sp(at, base, off)
+		self.emit(m.MInst{op: MOp.LdrI, d: d, n: at, imm: 0, aux: size})
+	}
+
+	// `str v, [base, #off]`, the address made in `x16` when the offset is
+	// too far (after the instruction, nothing else holds it).
+	fn store_to(mut self, v: u32, base: u32, off: i64, size: u32) {
+		if imm.mem_offset(off, size) {
+			self.emit(m.MInst{op: MOp.StrI, d: v, n: base, imm: off, aux: size})
+			return
+		}
+		self.add_sp(regs.SCRATCH_N, base, off)
+		self.emit(m.MInst{op: MOp.StrI, d: v, n: regs.SCRATCH_N, imm: 0, aux: size})
+	}
+
+	// --- The moves to block parameters ---------------------------------------
+
+	// `copies` as single moves in an order where none overwrites a value a
+	// later one reads (the parallel move of Leroy et al.).
+	fn copies(mut self, i: m.MInst) {
+		// (A vector's moves take 128 bits, the third says so.)
+		let mut moves: [..](Place, Place, bool)
+		for k in i.aux..i.aux + i.imm as u32 {
+			let pr := self.f.pairs[k as i64]
+			let to := self.place(pr.0)
+			let from := self.place(pr.1)
+			if to != from and to != Place.Nowhere {
+				moves.append((to, from, self.f.is_vec(pr.0)))
+			}
+		}
+		while len(moves) > 0 {
+			// A move whose destination no other move still reads.
+			let mut ready: ?i64 = none
+			for k, mv in moves {
+				let mut read := false
+				for j, other in moves {
+					if j != k and other.1 == mv.0 {
+						read = true
+						break
+					}
+				}
+				if not read {
+					ready = k
+					break
+				}
+			}
+			if let k := ready {
+				let mv := moves[k]
+				self.move(mv.0, mv.1, mv.2)
+				moves.remove(k)
+				continue
+			}
+			// Only cycles are left: the value of the first move's
+			// destination is kept in `x17` (a vector in `v31`: a cycle is
+			// of vectors alone or has none), and the moves that read it
+			// read that; that move can be made then.
+			let held := moves[0].0
+			let spare := Place.Reg(if moves[0].2 { regs.SCRATCH_M + regs.SCRATCH_V } else { regs.SCRATCH_M })
+			self.move(spare, held, moves[0].2)
+			for j in 0..len(moves) {
+				if moves[j].1 == held {
+					moves[j].1 = spare
+				}
+			}
+		}
+	}
+
+	// Where a value of a `copies` is.
+	fn place(self, r: u32) -> Place {
+		if not m.is_vreg(r) {
+			return Place.Reg(r)
+		}
+		match self.a.locs[(r - m.VREG) as i64] {
+			Reg(x) => Place.Reg(x)
+			Spill(k) => Place.Stack(self.spill_base + 8 * k as i64)
+			Unused => Place.Nowhere
+		}
+	}
+
+	// One move between registers and spill slots (memory to memory
+	// through `x16`, a vector's through `v30`).
+	fn move(mut self, to: Place, from: Place, vec: bool) {
+		let size: u32 = if vec { 16 } else { 8 }
+		let via := if vec { regs.SCRATCH_N + regs.SCRATCH_V } else { regs.SCRATCH_N }
+		match to {
+			Reg(d) => match from {
+				Reg(s) => if vec {
+					self.emit(m.MInst{op: MOp.Vec, d: d, n: s, aux: m.VecOp.Mov as u32, imm: m.vec_imm(8, 0)})
+				} else {
+					self.emit(m.MInst{op: MOp.Mov, d: d, n: s})
+				}
+				Stack(off) => self.load_from(d, self.base, off, size)
+				Nowhere => {}
+			}
+			Stack(off) => match from {
+				Reg(s) => self.store_to(s, self.base, off, size)
+				Stack(o2) => {
+					self.load_from(via, self.base, o2, size)
+					self.store_to(via, self.base, off, size)
+				}
+				Nowhere => {}
+			}
+			Nowhere => {}
+		}
+	}
+}
+
+// A value's place in a parallel move.
+enum Place {
+	Reg(r: u32)
+	Stack(off: i64)
+	Nowhere
+}
+
+fn round_up(x: i64, a: i64) -> i64 {
+	(x + a - 1) / a * a
+}

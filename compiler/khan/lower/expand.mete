@@ -1,0 +1,1472 @@
+// Mete's operations written in the machine's: after
+// this stage the low IR holds only operations a target selects one by one.
+//
+// Input: a verified low program (from SSA). Output: the expanded program,
+// or what cannot be expanded.
+//
+// What each operation becomes:
+//
+//   * `add.check.s a, b at L` (and `sub`, `mul`, signed or not): the
+//     operation with its overflow flag, `add.flag.s`, from one
+//     instruction; `flag` of it; a branch to a cold block that panics
+//     "integer overflow" at L;
+//   * `overflows.add.s a, b` (and `sub`, `mul`): `flag` of the operation
+//     with a flag; `overflows.div.s a, b`: `a == MIN and b == -1` (the one
+//     division that does not fit); `overflows.pow`, `pow`: a call of a
+//     helper function (exponentiation by squaring, made once per type,
+//     like `mete.ipow` in the compiler);
+//   * `index.check i, n at L`: the index as an `i64`, one unsigned compare
+//     with the length (a negative index is huge as unsigned), a branch to
+//     a cold block that ends in `panic.index` (the runtime's
+//     `mete_panic_index` names both numbers);
+//   * `char.bad a`: the value widened to 64 bits by its sign, above
+//     0x10FFFF or a surrogate (two unsigned compares, as the compiler);
+//   * `field.addr p, T, n`, `index.addr p, i, T`: `offset` by the field's
+//     offset, or by `i` times the item's size (the layouts of
+//     `layout.mete`);
+//   * `copy to, from, T` and `fill p, T`: loads and stores of the widest
+//     words the alignment allows when the value is at most 64 bytes, a
+//     call of C's `memcpy` / `memset` when larger;
+//   * `retain p, T`, `release p, T`, `clone p, T`: a string's are
+//     the runtime's call with its word 2; a value with one counted part is
+//     counted at that part; any other by a function made once a type
+//     (`counts.mete`); `release.if p, flag, T`: the same in a block of its
+//     own, reached only while the flag is set;
+//   * a `[..]T`'s: `retain` is the runtime's call with the header,
+//     `release` and `clone` a function a type; `retain.items p, n, T` (and
+//     `release`, `clone`) a function that counts `n` items in a loop;
+//   * `dyn.push p, T`: the free place after the last item taken inline when
+//     there is room, else a call of the prelude's `rt_dyn_push`;
+//     `pop.check n at L`: a panic when `n` is 0;
+//   * a shift of an 8- or 16-bit value: its amount masked to the width
+//     (Mete's shifts use the amount modulo the width; the machine's
+//     shifts of 32 and 64 bits do so themselves).
+//
+// `div.s`, `rem.s` keep their meaning at this level: `MIN / -1` is MIN and
+// `MIN % -1` is 0 (arm64's `sdiv` and `msub` give exactly that; a
+// division by zero was checked before, in the high IR).
+//
+// A block is cut after a check: the check's block ends in the branch,
+// the panic's block follows it, the rest of the block goes on in a new
+// one (`B.1`, `B.2` in the text). Value ids are kept: every value made
+// before the cut is still made before each use after it.
+
+const cores := @import("../cores.mete")
+const std := @import("std")
+const mem := std.mem
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const read := @import("../text/read.mete")
+const counts := @import("counts.mete")
+const fills := @import("fills.mete")
+const layout := @import("layout.mete")
+const link := @import("link.mete")
+const spread := @import("spread.mete")
+const ssa := @import("ssa.mete")
+const wide := @import("wide.mete")
+const LType := low.LType
+const Op := low.Op
+
+/// Values up to this size are copied and filled inline; larger ones call
+/// `memcpy` / `memset`.
+pub const INLINE_BYTES := 64
+
+/// The expanded program of `p`, and what cannot be expanded.
+pub fn expand(p: own low.LProgram) -> (low.LProgram, [..]str) {
+	let mut x := Expander{p: p, errors: [], layouts: layout.Layouts.new(), helpers: {}, f: low.LFunction.new("", LType.None), pieces: [], rep: [], head_of: [], cur: 0, failed: false}
+	// Helpers made on the way are appended and expanded in turn.
+	// (The type of a code address called with one argument, made first: a
+	// copy of the `Expander` makes no type.)
+	x.p.types.func([], types.UNIT, false)
+	let mut i := 0
+	while i < len(x.p.fns) {
+		let n := len(x.p.fns)
+		x.functions(i, n)
+		i = n
+	}
+	if len(x.errors) > 0 {
+		return (mem.take(x.p), mem.take(x.errors))
+	}
+	// 128-bit integers in words, then the calls of the runtime's entries made
+	// calls of its functions when they are in the program, the last steps.
+	let wp, errs := wide.widen(mem.take(x.p))
+	let mut out := wp
+	if len(errs) == 0 {
+		link.link(out)
+		// wasm32: the aggregates passed by value as their scalars.
+		spread.spread_aggregates(out)
+	}
+	(out, errs)
+}
+
+// A block being written: its parameters, its code, its end.
+struct Piece {
+	block: low.LBlock
+	params: [..]u32
+	code: [..]u32
+}
+
+// Fewer functions than this are expanded on one core.
+const APART: i64 = 64
+
+// Something made once for the program that a function asked for.
+enum Ask {
+	Text(s: str)
+	Extern(name: str, params: [..]LType, result: LType)
+	Header
+	Count(op: Op, ty: u32)
+	Items(op: Op, ty: u32)
+	Helper(name: str, src: str)
+}
+
+// Some of the program's functions being expanded on one core
+// (`Expander.functions`): each one, whether it is still to do, and what
+// they asked for that there was none of, in the order they asked.
+struct Some {
+	fns: [..]low.LFunction = []
+	late: [..]bool = []
+	asks: [..]Ask = []
+}
+
+struct Expander {
+	p: low.LProgram
+	errors: [..]str
+	layouts: layout.Layouts
+	// Helper functions by name (`khan.pow.i64`): their index in `p.fns`.
+	// The count functions are under their operation and type instead.
+	helpers: map[str]u32
+	n_counts: i64 = 0
+	// The texts and externs asked for, by their bytes and names: their
+	// indexes; the header of zeros in the data.
+	text_ids: map[str]u32 = {}
+	extern_ids: map[str]u32 = {}
+	header: ?u32 = none
+	// A copy on another core (`some`): it makes nothing but notes in
+	// `asks` what it has none of, once each (`asked`), and that the
+	// function is `late`.
+	apart: bool = false
+	asks: [..]Ask = []
+	asked: map[str]bool = {}
+	late: bool = false
+
+	// --- The function being expanded ------------------------------------
+	f: low.LFunction
+	pieces: [..]Piece
+	// A value's replacement (itself when it has none).
+	rep: [..]u32
+	// The piece each old block starts in.
+	head_of: [..]u32
+	cur: u32
+	failed: bool
+	// The parameters of pieces made here, and their pieces.
+	joins: [..](u32, u32) = []
+	// The old block's pad, an old block's number: every piece of the block
+	// lands there; renumbered when the pieces are known.
+	cur_pad: u32 = low.NO_PAD
+	// The profile's count of the block being expanded: its pieces ran as often.
+	cur_count: i64 = -1
+	// The place in the source of the operation being expanded.
+	line: u32 = 0
+
+	// In a copy: `a`, known as `key`, is asked for and there is none. Any
+	// number will do: the function is expanded again.
+	fn ask(mut self, key: str, a: own Ask) -> u32 {
+		if self.asked.get(key) == none {
+			self.asked[key] = true
+			self.asks.append(a)
+		}
+		self.late = true
+		0
+	}
+
+	fn text(mut self, s: str) -> u32 {
+		if let i := self.text_ids.get(s) {
+			return i
+		}
+		if self.apart {
+			return self.ask("text {s}", Ask.Text(s))
+		}
+		// The first of equal texts. (A few are ever asked for.)
+		let mut at := len(self.p.texts)
+		for i, t in self.p.texts {
+			if t == s {
+				at = i
+				break
+			}
+		}
+		if at == len(self.p.texts) {
+			self.p.texts.append(s)
+		}
+		self.text_ids[s] = at as u32
+		at as u32
+	}
+
+	// --- Making values -------------------------------------------------
+
+	fn new_value(mut self, i: low.Inst) -> u32 {
+		let id := len(self.f.insts) as u32
+		self.f.insts.append(i)
+		self.f.names.append("")
+		self.f.set_last_line(self.line)
+		self.rep.append(id)
+		id
+	}
+
+	// An instruction placed at the end of the current piece.
+	fn emit(mut self, op: Op, ty: LType, a: u32, b: u32, c: u32) -> u32 {
+		let id := self.new_value(low.Inst{op: op, ty: ty, a: a, b: b, c: c})
+		self.place(id)
+		id
+	}
+
+	fn place(mut self, v: u32) {
+		self.pieces[self.cur as i64].code.append(v)
+	}
+
+	fn konst(mut self, ty: LType, bits: u128) -> u32 {
+		let ci := len(self.f.consts) as u32
+		self.f.consts.append(bits)
+		self.new_value(low.Inst{op: Op.Const, ty: ty, a: ci})
+	}
+
+	fn ty(self, v: u32) -> LType {
+		self.f.insts[v as i64].ty
+	}
+
+	// --- Blocks ----------------------------------------------------------
+
+	fn new_piece(mut self, name: str) -> u32 {
+		self.pieces.append(Piece{block: low.LBlock{name: name, pad: self.cur_pad, count: self.cur_count}, params: [], code: []})
+		(len(self.pieces) - 1) as u32
+	}
+
+	// An edge to a piece (already in the new numbering).
+	fn edge_to(mut self, piece: u32) -> u32 {
+		self.f.edges.append(low.Edge{target: piece})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	// Ends the current piece in `if bad goto PANIC else REST`: the panic's
+	// piece (cold, ending in `panic`) follows it, the rest of the block
+	// goes on in a new piece, which becomes the current one.
+	fn cut(mut self, bad: u32, panic: low.LTerm) {
+		let name := self.pieces[self.cur as i64].block.name
+		let pp := self.new_piece("{name}.panic")
+		self.pieces[pp as i64].block.cold = true
+		self.pieces[pp as i64].block.term = panic
+		let rest := self.new_piece(name)
+		let ep := self.edge_to(pp)
+		let er := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.If(bad, ep, er)
+		self.pieces[self.cur as i64].block.line = self.line
+		self.pieces[pp as i64].block.line = self.line
+		self.cur = rest
+	}
+
+	// --- A function ------------------------------------------------------
+
+	// Functions `from .. to`, as one after another: what they ask for that is
+	// made once for the program has the number it has then. On the cores, by
+	// copies that make nothing; what those had none of is made in the
+	// functions' order, and the functions that asked are expanded again, on the
+	// cores too.
+	fn functions(mut self, from: i64, to: i64) {
+		if to - from < APART {
+			for k in from..to {
+				let mut f := mem.take(self.p.fns[k])
+				// A fill copied a fill, writes no one reads gone.
+				fills.forward(f)
+				self.function(f)
+				self.p.fns[k] = f
+			}
+			return
+		}
+		let grain := (to - from) / 32 + 1
+		let mut parts: [..]Some
+		for k in from..to {
+			if (k - from) % grain == 0 {
+				parts.append(Some{})
+			}
+			let p := len(parts) - 1
+			parts[p].fns.append(mem.take(self.p.fns[k]))
+			parts[p].late.append(true)
+		}
+		for pass in 0..2 {
+			let base := &self
+			cores.each(parts, fn(x: mut Some) { base.some(x, pass == 0) })
+			for p in 0..len(parts) {
+				for a in mem.take(parts[p].asks) {
+					self.make(a)
+				}
+			}
+		}
+		let mut k := from
+		for p in 0..len(parts) {
+			for x in 0..len(parts[p].fns) {
+				let mut f := mem.take(parts[p].fns[x])
+				// (A mistake: told here.)
+				if parts[p].late[x] {
+					self.function(f)
+				}
+				self.p.fns[k] = f
+				k += 1
+			}
+		}
+	}
+
+	// The functions of `x` still to do, by a copy of this one.
+	fn some(self, x: mut Some, first: bool) {
+		if not (true in x.late) {
+			return
+		}
+		let p := low.LProgram{arch: self.p.arch, half_bits: self.p.half_bits, no_fp: self.p.no_fp, no_heap: self.p.no_heap, strict: self.p.strict, aapcs: self.p.aapcs, windows: self.p.windows, lse: self.p.lse, cortex: self.p.cortex, mode: self.p.mode, whole: self.p.whole, types: self.p.types.clone(), texts: [], fns: [], externs: self.p.externs.clone()}
+		let mut e := Expander{p: p, errors: [], layouts: layout.Layouts.new(), helpers: self.helpers.clone(), text_ids: self.text_ids.clone(), extern_ids: self.extern_ids.clone(), header: self.header, apart: true, f: low.LFunction.new("", LType.None), pieces: [], rep: [], head_of: [], cur: 0, failed: false}
+		for k in 0..len(x.fns) {
+			if not x.late[k] {
+				continue
+			}
+			if first {
+				fills.forward(x.fns[k])
+			}
+			e.late = false
+			e.function(x.fns[k])
+			x.late[k] = e.late or e.failed
+		}
+		x.asks = mem.take(e.asks)
+	}
+
+	// What a copy asked for (`ask`).
+	fn make(mut self, a: Ask) {
+		let _ := match a {
+			Text(s) => self.text(s)
+			Extern(name, params, result) => self.extern_fn(name, params[..], result)
+			Header => self.header_data()
+			Count(op, ty) => self.count_fn(op, ty)
+			Items(op, ty) => self.items_fn(op, ty)
+			Helper(name, src) => self.helper_of(name, src)
+		}
+	}
+
+	// `old` expanded in its place; as it was when it cannot be, or when a
+	// copy had none of something it asks for.
+	fn function(mut self, old: mut low.LFunction) {
+		self.failed = false
+		self.f = old.clone()
+		self.pieces = []
+		self.rep = []
+		self.head_of = []
+		self.joins = []
+		for i in 0..len(old.insts) {
+			self.rep.append(i as u32)
+		}
+		let n_old_edges := len(old.edges)
+		for b in 0..len(old.blocks) {
+			let ob := old.blocks[b]
+			self.cur_pad = ob.pad
+			self.cur = self.new_piece(ob.name)
+			self.head_of.append(self.cur)
+			self.pieces[self.cur as i64].block.is_loop = ob.is_loop
+			self.pieces[self.cur as i64].block.cold = ob.cold
+			self.cur_count = ob.count
+			self.pieces[self.cur as i64].block.count = ob.count
+			// A pad that catches is its first piece, where calls land.
+			self.pieces[self.cur as i64].block.catches = ob.catches
+			for v in old.block_params(b as u32) {
+				self.pieces[self.cur as i64].params.append(v)
+			}
+			for v in old.block_code(b as u32) {
+				// What an operation becomes is of its place.
+				self.line = old.line_of(v)
+				self.inst(v)
+			}
+			// The end goes to the last piece of the block.
+			self.pieces[self.cur as i64].block.term = ob.term
+			self.pieces[self.cur as i64].block.line = ob.line
+		}
+		self.cur_pad = low.NO_PAD
+		if self.failed or self.late {
+			return
+		}
+		// Pads, jumps of the old blocks to the blocks' first pieces;
+		// parameters say their new block.
+		for k in 0..len(self.pieces) {
+			let pad := self.pieces[k].block.pad
+			if pad != low.NO_PAD {
+				self.pieces[k].block.pad = self.head_of[pad as i64]
+			}
+		}
+		for e in 0..n_old_edges {
+			self.f.edges[e].target = self.head_of[self.f.edges[e].target as i64]
+		}
+		for i in 0..len(self.f.insts) {
+			if self.f.insts[i].op == Op.Param {
+				self.f.insts[i].a = self.head_of[self.f.insts[i].a as i64]
+			}
+		}
+		for j in self.joins {
+			self.f.insts[j.0 as i64] = low.Inst{op: Op.Param, ty: self.ty(j.0), a: j.1, b: 0}
+		}
+		self.finish()
+		old = mem.take(self.f)
+	}
+
+	fn inst(mut self, v: u32) {
+		let i := self.f.insts[v as i64]
+		// Halves on x86-64 and wasm32 are calls of the runtime's conversions;
+		// x86-64's roundings too.
+		if self.p.arch != high.Arch.Arm64 and self.called_float(v, i) {
+			return
+		}
+		match i.op {
+			AddCheckS, AddCheckU, SubCheckS, SubCheckU, MulCheckS, MulCheckU => {
+				self.f.insts[v as i64].op = flag_op(i.op)
+				self.f.insts[v as i64].c = 0
+				self.place(v)
+				let bad := self.emit(Op.Flag, LType.Bool, v, 0, 0)
+				let msg := self.text("integer overflow")
+				self.cut(bad, low.LTerm.Panic(msg, i.c))
+			}
+			OverAddS, OverAddU, OverSubS, OverSubU, OverMulS, OverMulU => {
+				let w := self.emit(flag_op(i.op), self.ty(i.a), i.a, i.b, 0)
+				self.f.insts[v as i64] = low.Inst{op: Op.Flag, ty: LType.Bool, a: w}
+				self.place(v)
+			}
+			OverDivS => {
+				// Only MIN / -1 does not fit.
+				let t := self.ty(i.a)
+				let bits := low.bits_of(t)
+				let min := self.konst(t, 1 as u128 << (bits - 1) as u128)
+				let minus_one := self.konst(t, ones(bits))
+				let e1 := self.emit(Op.Eq, LType.Bool, i.a, min, 0)
+				let e2 := self.emit(Op.Eq, LType.Bool, i.b, minus_one, 0)
+				self.f.insts[v as i64] = low.Inst{op: Op.And, ty: LType.Bool, a: e1, b: e2}
+				self.place(v)
+			}
+			Pow, OverPowS, OverPowU => self.power(v, i)
+			CharBad => self.char_bad(v, i)
+			IndexCheckS, IndexCheckU => self.index_check(v, i)
+			SliceCheck => self.slice_check(v, i)
+			// `str.index.check i, n`: `i` (already an `i64`) under `n` as
+			// unsigned, as `index.check`, the panic the string's; the value is
+			// the index.
+			StrIndexCheck => {
+				let bad := self.emit(Op.GeU, LType.Bool, i.a, i.b, 0)
+				self.rep[v as i64] = i.a
+				self.cut(bad, low.LTerm.PanicIndex(i.a, i.b, i.c, true))
+			}
+			SliceStale => self.slice_stale(v, i)
+			// A float's `%` and `**`: libm's, the runtime's own.
+			RemF, PowF => {
+				// libm has none of a half's: `f32`'s between conversions, as
+				// `ssa.libm` does for the others.
+				if i.ty == LType.F16 {
+					let a := self.emit(Op.FloatWiden, LType.F32, i.a, 0, 0)
+					let b := self.emit(Op.FloatWiden, LType.F32, i.b, 0, 0)
+					let w := self.new_value(low.Inst{op: i.op, ty: LType.F32, a: a, b: b})
+					self.inst(w)
+					self.f.insts[v as i64] = low.Inst{op: Op.FloatNarrow, ty: LType.F16, a: w}
+					self.place(v)
+					return
+				}
+				let double := i.ty == LType.F64
+				let name := if i.op == Op.RemF { if double { "fmod" } else { "fmodf" } } else if double { "pow" } else { "powf" }
+				let ext := self.extern_fn(name, [i.ty, i.ty], i.ty)
+				let first := len(self.f.refs) as u32
+				self.f.refs.append(i.a)
+				self.f.refs.append(i.b)
+				self.f.insts[v as i64] = low.Inst{op: Op.CallExtern, ty: i.ty, a: ext, b: first, c: 2}
+				self.place(v)
+			}
+			FieldAddr => {
+				let off := self.layouts.offset(self.p.types, i.c, i.b)
+				self.move_address(v, i.a, off)
+			}
+			IndexAddr => {
+				let elem := self.p.types.elem(i.c)
+				let size := self.layouts.of(self.p.types, elem).size
+				if size == 0 {
+					self.rep[v as i64] = i.a
+					return
+				}
+				// A constant index: the offset is known now. (Out of any
+				// array in C code that never runs: it wraps, as `mul` does.)
+				let ib := self.f.insts[i.b as i64]
+				if ib.op == Op.Const {
+					self.move_address(v, i.a, std.math.wrapping_mul(self.f.consts[ib.a as i64] as i64, size))
+					return
+				}
+				let by := if size == 1 { i.b } else { self.emit(Op.Mul, LType.I64, i.b, self.konst(LType.I64, size as u128), 0) }
+				self.f.insts[v as i64] = low.Inst{op: Op.Offset, ty: LType.Ptr, a: i.a, b: by}
+				self.place(v)
+			}
+			Copy => self.copy(v, i.a, i.b, i.c)
+			Fill => self.fill(v, i.a, i.c)
+			Retain, Release, Clone, ReleaseIf, RetainItems, ReleaseItems, CloneItems => {
+				// Their calls never land in the block's pad.
+				let from := len(self.f.insts)
+				match i.op {
+					ReleaseIf => self.release_if(i.a, i.b, i.c)
+					RetainItems => self.call_fn(self.items_fn(Op.Retain, i.c), [i.a, i.b])
+					ReleaseItems => self.call_fn(self.items_fn(Op.Release, i.c), [i.a, i.b])
+					CloneItems => self.call_fn(self.items_fn(Op.Clone, i.c), [i.a, i.b])
+					_ => self.count(i.op, i.a, i.c)
+				}
+				for k in from..len(self.f.insts) {
+					let op := self.f.insts[k].op
+					if op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect {
+						self.f.quiet.append(k as u32)
+					}
+				}
+			}
+			DynPush => self.dyn_push(v, i.a, i.c)
+			PopCheck => {
+				let bad := self.emit(Op.LeS, LType.Bool, i.a, self.konst(LType.I64, 0), 0)
+				self.cut(bad, low.LTerm.Panic(self.text("pop from an empty array"), i.c))
+			}
+			Shl, ShrS, ShrU => {
+				let t := i.ty
+				if t == LType.I8 or t == LType.I16 {
+					// The amount modulo the width.
+					let bt := self.ty(i.b)
+					let mask := self.konst(bt, (low.bits_of(t) - 1) as u128)
+					let m := self.emit(Op.And, bt, i.b, mask, 0)
+					self.f.insts[v as i64].b = m
+				}
+				self.place(v)
+			}
+			_ => self.place(v)
+		}
+	}
+
+	// `v` becomes `p` moved by `off` bytes (`p` itself when 0).
+	fn move_address(mut self, v: u32, p: u32, off: i64) {
+		if off == 0 {
+			self.rep[v as i64] = p
+			return
+		}
+		let k := self.konst(LType.I64, off as u128)
+		self.f.insts[v as i64] = low.Inst{op: Op.Offset, ty: LType.Ptr, a: p, b: k}
+		self.place(v)
+	}
+
+	// An address `p` moved by `off` (no new value when 0).
+	fn at(mut self, p: u32, off: i64) -> u32 {
+		if off == 0 {
+			return p
+		}
+		self.emit(Op.Offset, LType.Ptr, p, self.konst(LType.I64, off as u128), 0)
+	}
+
+	fn copy(mut self, _v: u32, to: u32, from: u32, ty: u32) {
+		let l := self.layouts.of(self.p.types, ty)
+		if l.size == 0 {
+			return
+		}
+		// A vector is its lanes: the bytes its place is rounded up by are not
+		// read or written (C's `vst3_f32` writes 24 bytes).
+		let info := self.p.types.get(ty)
+		let size := if info.vector { info.count * self.layouts.of(self.p.types, info.elem).size } else { l.size }
+		if size > INLINE_BYTES {
+			let st := low.size_type(self.p.types.ptr_bits)
+			let ext := self.extern_fn("memcpy", [LType.Ptr, LType.Ptr, st], LType.Ptr)
+			self.call_extern(ext, [to, from, self.konst(st, size as u128)])
+			return
+		}
+		let mut w := word(l.align)
+		// A vector in its register, so `promote` may keep it there.
+		if self.f.lanes and self.p.types.all_vectors(ty) {
+			w = if size % 16 == 0 { LType.V2F64 } else if size == 8 { LType.F64 } else { w }
+		}
+		let mut step := low.bits_of(w) as i64 / 8
+		let mut off := 0
+		while off < size {
+			while step > size - off {
+				step /= 2
+				w = word(step)
+			}
+			let src := self.at(from, off)
+			let x := self.emit(Op.Load, w, src, 0, 0)
+			let dst := self.at(to, off)
+			self.emit(Op.Store, LType.None, dst, x, 0)
+			off += step
+		}
+	}
+
+	fn fill(mut self, _v: u32, p: u32, ty: u32) {
+		let l := self.layouts.of(self.p.types, ty)
+		if l.size == 0 {
+			return
+		}
+		if l.size > INLINE_BYTES {
+			let st := low.size_type(self.p.types.ptr_bits)
+			let ext := self.extern_fn("memset", [LType.Ptr, LType.I32, st], LType.Ptr)
+			self.call_extern(ext, [p, self.konst(LType.I32, 0), self.konst(st, l.size as u128)])
+			return
+		}
+		let mut w := word(l.align)
+		let mut zero := self.konst(w, 0)
+		// Vectors in their registers, as `copy`.
+		if self.f.lanes and self.p.types.all_vectors(ty) and l.size % 16 == 0 {
+			w = LType.V2F64
+			let none_set := self.konst(LType.F64, 0)
+			zero = self.emit(Op.Splat, w, none_set, 0, 0)
+		}
+		let step := low.bits_of(w) as i64 / 8
+		let mut off := 0
+		while off < l.size {
+			let dst := self.at(p, off)
+			self.emit(Op.Store, LType.None, dst, zero, 0)
+			off += step
+		}
+	}
+
+	// `op` (a retain, a release or a clone) of the value of type `ty` at `p`.
+	fn count(mut self, op: Op, p: u32, ty: u32) {
+		if not self.p.types.needs_drop(ty) {
+			return
+		}
+		if ty == types.STR {
+			// Word 2 is all the runtime needs (lib/std/rt/str.mete). A clone
+			// shares the bytes, which never change: one more reference.
+			let name := if op == Op.Release { "mete_str_release" } else { "mete_str_retain" }
+			let ext := self.extern_fn(name, [LType.I64], LType.None)
+			self.call_extern(ext, [self.str_word2(p)])
+			return
+		}
+		if self.p.types.kind(ty) == types.Kind.Fn {
+			self.count_fn_value(op, p)
+			return
+		}
+		if self.p.types.kind(ty) == types.Kind.BoxDyn {
+			self.count_box_dyn(op, p)
+			return
+		}
+		// A `?box[T]` is the box, null for `none`: the box's operations take
+		// null.
+		if self.p.types.kind(ty) == types.Kind.Optional and self.p.types.arity(ty) == 0 {
+			self.count(op, p, self.p.types.elem(ty))
+			return
+		}
+		// A handle's counts are the runtime's; a clone is one more reference to
+		// the same object.
+		if self.p.types.kind(ty) == types.Kind.Handle {
+			let name := if op == Op.Release { "mete_handle_release" } else { "mete_handle_retain" }
+			let ext := self.extern_fn(name, [LType.Ptr], LType.None)
+			self.call_extern(ext, [self.emit(Op.Load, LType.Ptr, p, 0, 0)])
+			return
+		}
+		// A box's retain is the runtime's; its release and its clone (a new box
+		// with a copy of the value) are a function a type. A shared box's clone
+		// is a retain (`task.Shared`).
+		let shared := self.p.types.get(ty).shared and op == Op.Clone
+		if self.p.types.kind(ty) == types.Kind.Box and (op == Op.Retain or shared) {
+			let ext := self.extern_fn("mete_box_retain", [LType.Ptr], LType.None)
+			self.call_extern(ext, [self.emit(Op.Load, LType.Ptr, p, 0, 0)])
+			return
+		}
+		// A map's retain is the runtime's; its release and clone walk the
+		// entries, in a function a type.
+		let is_map := self.p.types.kind(ty) == types.Kind.Map
+		if is_map and op == Op.Retain {
+			let ext := self.extern_fn("mete_map_retain", [LType.Ptr], LType.None)
+			self.call_extern(ext, [self.emit(Op.Load, LType.Ptr, p, 0, 0)])
+			return
+		}
+		let is_dyn := self.p.types.kind(ty) == types.Kind.Dyn
+		if is_dyn and op == Op.Retain {
+			let ext := self.extern_fn("mete_dyn_retain", [LType.Ptr], LType.None)
+			self.call_extern(ext, [self.emit(Op.Load, LType.Ptr, p, 0, 0)])
+			return
+		}
+		let is_box := self.p.types.kind(ty) == types.Kind.Box
+		if not is_dyn and not is_box and not is_map and counts.weight(self.p.types, ty) == 1 {
+			for i in 0..self.p.types.arity(ty) {
+				let part := self.p.types.part(ty, i)
+				if self.p.types.needs_drop(part) {
+					self.count(op, self.at(p, self.layouts.offset(self.p.types, ty, i)), part)
+				}
+			}
+			return
+		}
+		self.call_fn(self.count_fn(op, ty), [p])
+	}
+
+	// Word 2 (`buf`) of the `str` at `p` as the `u64` the runtime counts by. On
+	// wasm32 it is a pointer of 4 bytes, widened: no inline text there.
+	fn str_word2(mut self, p: u32) -> u32 {
+		if self.p.types.ptr_bits == 32 {
+			let buf := self.emit(Op.Load, LType.Ptr, self.at(p, 16), 0, 0)
+			return self.emit(Op.Bits, LType.I64, buf, 0, 0)
+		}
+		self.emit(Op.Load, LType.I64, self.at(p, 16), 0, 0)
+	}
+
+	// A function value `{code, env, drop}` at `p`: a retain (or a clone: the
+	// environment is shared) counts the environment in the runtime, which
+	// leaves one with no `drop` alone; a release calls `drop(env)` when there
+	// is one.
+	//
+	//   cur: drop != null ? release : rest;  release: drop(env), -> rest
+	fn count_fn_value(mut self, op: Op, p: u32) {
+		let w := self.p.types.ptr_bytes()
+		let env := self.emit(Op.Load, LType.Ptr, self.at(p, w), 0, 0)
+		let drop := self.emit(Op.Load, LType.Ptr, self.at(p, 2 * w), 0, 0)
+		if op != Op.Release {
+			// (No heap: no environment is kept.)
+			if self.p.no_heap {
+				return
+			}
+			let ext := self.extern_fn("mete_env_retain", [LType.Ptr, LType.Ptr], LType.None)
+			self.call_extern(ext, [env, drop])
+			return
+		}
+		let has := self.emit(Op.Ne, LType.Bool, drop, self.konst(LType.Ptr, 0), 0)
+		let name := self.pieces[self.cur as i64].block.name
+		let rp := self.new_piece("{name}.drop")
+		let rest := self.new_piece(name)
+		let yes := self.edge_to(rp)
+		let no := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.If(has, yes, no)
+		self.cur = rp
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all([drop, env])
+		self.emit(Op.CallIndirect, LType.None, self.p.types.func([], types.UNIT, false), first, 2)
+		let on := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.Goto(on)
+		self.cur = rest
+	}
+
+	// A `box[dyn I]` `{box, vtable}` at `p`: a retain is the box's; a release
+	// or a clone calls the vtable's `drop` or `clone` with the box's address,
+	// when there is a vtable (a moved-out box is zero).
+	//
+	//   cur: vtable != null ? call : rest;  call: entry(p), -> rest
+	fn count_box_dyn(mut self, op: Op, p: u32) {
+		if op == Op.Retain {
+			let ext := self.extern_fn("mete_box_retain", [LType.Ptr], LType.None)
+			self.call_extern(ext, [self.emit(Op.Load, LType.Ptr, p, 0, 0)])
+			return
+		}
+		let w := self.p.types.ptr_bytes()
+		let vt := self.emit(Op.Load, LType.Ptr, self.at(p, w), 0, 0)
+		let has := self.emit(Op.Ne, LType.Bool, vt, self.konst(LType.Ptr, 0), 0)
+		let name := self.pieces[self.cur as i64].block.name
+		let cp := self.new_piece("{name}.box")
+		let rest := self.new_piece(name)
+		let yes := self.edge_to(cp)
+		let no := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.If(has, yes, no)
+		self.cur = cp
+		// Entry 2 is the box's `drop`, 3 its `clone`.
+		let code := self.emit(Op.Load, LType.Ptr, self.at(vt, w * if op == Op.Release { 2 } else { 3 }), 0, 0)
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all([code, p])
+		self.emit(Op.CallIndirect, LType.None, self.p.types.func([], types.UNIT, false), first, 2)
+		let on := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.Goto(on)
+		self.cur = rest
+	}
+
+	// A call of function `fi`, which gives nothing.
+	fn call_fn(mut self, fi: u32, args: []u32) {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all(args)
+		self.emit(Op.Call, LType.None, fi, first, len(args) as u32)
+	}
+
+	// The function that does `op` on `n` items of the array type `ty`, one an
+	// item type.
+	fn items_fn(mut self, op: Op, ty: u32) -> u32 {
+		let key := "items {low.op_word(op)} {self.p.types.name(self.p.types.elem(ty))}"
+		if let fi := self.helpers.get(key) {
+			return fi
+		}
+		if self.apart {
+			return self.ask(key, Ask.Items(op, ty))
+		}
+		let fi := len(self.p.fns) as u32
+		let mut items := counts.items_function(self.p.types, op, ty, "khan.{low.op_word(op)}.items.{self.n_counts}")
+		items.ptr_bits = self.p.types.ptr_bits
+		self.p.fns.append(items)
+		self.n_counts += 1
+		self.helpers[key] = fi
+		fi
+	}
+
+	// `dyn.push p, T`: the place of a new last item. With room (`len < cap`, so
+	// the array is not null) it is taken here; a fill loop after `reserve` then
+	// has no call.
+	//
+	//   cur: len < cap ? push : grow
+	//   push: len += 1 (and `--dev`'s generation), -> rest(data + len * size)
+	//   grow: rt_dyn_push(p, size), -> rest(its result)
+	fn dyn_push(mut self, v: u32, p: u32, ty: u32) {
+		let size := self.layouts.of(self.p.types, self.p.types.elem(ty)).size
+		let name := self.pieces[self.cur as i64].block.name
+		let push := self.new_piece("{name}.push")
+		let grow := self.new_piece("{name}.grow")
+		let rest := self.new_piece(name)
+		self.pieces[grow as i64].block.cold = true
+		let one := self.konst(LType.I64, 1)
+		let h := self.emit(Op.Load, LType.Ptr, p, 0, 0)
+		// A null header reads as length 0 and capacity 0.
+		let null := self.emit(Op.Eq, LType.Bool, h, self.konst(LType.Ptr, 0), 0)
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all([null, self.empty_header(), h])
+		let some_h := self.emit(Op.Select, LType.Ptr, first, 0, 0)
+		let n := self.emit(Op.Load, LType.I64, self.at(some_h, 16), 0, 0)
+		let cap := self.emit(Op.Load, LType.I64, self.at(some_h, 24), 0, 0)
+		let room := self.emit(Op.LtS, LType.Bool, n, cap, 0)
+		let yes := self.edge_to(push)
+		let no := self.edge_to(grow)
+		self.pieces[self.cur as i64].block.term = low.LTerm.If(room, yes, no)
+
+		self.cur = push
+		self.emit(Op.Store, LType.None, self.at(h, 16), self.emit(Op.Add, LType.I64, n, one, 0), 0)
+		if self.p.mode == high.Mode.Dev {
+			let at := self.at(h, 8)
+			self.emit(Op.Store, LType.None, at, self.emit(Op.Add, LType.I64, self.emit(Op.Load, LType.I64, at, 0, 0), one, 0), 0)
+		}
+		let data := self.emit(Op.Load, LType.Ptr, self.at(h, 32), 0, 0)
+		let by := if size == 1 { n } else { self.emit(Op.Mul, LType.I64, n, self.konst(LType.I64, size as u128), 0) }
+		self.join(rest, self.emit(Op.Offset, LType.Ptr, data, by, 0))
+
+		self.cur = grow
+		let ext := self.extern_fn("mete.std.prelude.rt_dyn_push", [LType.Ptr, LType.I64], LType.Ptr)
+		let args := len(self.f.refs) as u32
+		self.f.refs.append_all([p, self.konst(LType.I64, size as u128)])
+		self.join(rest, self.emit(Op.CallExtern, LType.Ptr, ext, args, 2))
+
+		// The value is the rest's parameter.
+		self.pieces[rest as i64].params.append(v)
+		self.joins.append((v, rest))
+		self.cur = rest
+	}
+
+	// Ends the current piece going to `piece`, which takes `value`.
+	fn join(mut self, piece: u32, value: u32) {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append(value)
+		self.f.edges.append(low.Edge{target: piece, args_first: first, args_n: 1})
+		self.pieces[self.cur as i64].block.term = low.LTerm.Goto((len(self.f.edges) - 1) as u32)
+	}
+
+	// The address of the header of zeros that stands for a null one.
+	fn empty_header(mut self) -> u32 {
+		let d := self.header_data()
+		self.new_value(low.Inst{op: Op.Data, ty: LType.Ptr, a: d})
+	}
+
+	fn header_data(mut self) -> u32 {
+		if let d := self.header {
+			return d
+		}
+		if self.apart {
+			return self.ask("header", Ask.Header)
+		}
+		let bytes := ssa.empty_header()
+		let mut d := len(self.p.data) as u32
+		for i, have in self.p.data {
+			if have[..] == bytes[..] and not low.has_relocs(self.p, i as u32) {
+				d = i as u32
+			}
+		}
+		if d as i64 == len(self.p.data) {
+			self.p.data.append(bytes)
+		}
+		self.header = d
+		d
+	}
+
+	// The function that does `op` on every part of a `ty`, made the first
+	// time it is asked for.
+	fn count_fn(mut self, op: Op, ty: u32) -> u32 {
+		let key := "{low.op_word(op)} {self.p.types.name(ty)}"
+		if let fi := self.helpers.get(key) {
+			return fi
+		}
+		if self.apart {
+			return self.ask(key, Ask.Count(op, ty))
+		}
+		let name := "khan.{low.op_word(op)}.{self.n_counts}"
+		let mut made := low.LFunction.new(name, LType.None)
+		made.local = true
+		if self.p.types.kind(ty) == types.Kind.Dyn {
+			let fns := counts.DynFns{
+				release: self.extern_fn("mete_dyn_release", [LType.Ptr], LType.I32),
+				free: self.extern_fn("mete.std.prelude.rt_dyn_free", [LType.Ptr], LType.None),
+				copy: self.extern_fn("mete.std.prelude.rt_dyn_copy", [LType.Ptr, LType.I64], LType.Ptr),
+			}
+			let size := self.layouts.of(self.p.types, self.p.types.elem(ty)).size
+			made = counts.dyn_function(self.p.types, op, ty, size, name, fns)
+		} else if self.p.types.kind(ty) == types.Kind.Box {
+			let fns := counts.DynFns{
+				release: self.extern_fn("mete_box_release", [LType.Ptr], LType.I32),
+				free: self.extern_fn("mete_box_free", [LType.Ptr, LType.I64], LType.None),
+				copy: self.extern_fn("mete_box_copy", [LType.Ptr, LType.I64], LType.Ptr),
+			}
+			let size := self.layouts.of(self.p.types, self.p.types.elem(ty)).size
+			made = counts.box_function(self.p.types, op, ty, size, name, fns)
+		} else if self.p.types.kind(ty) == types.Kind.Map {
+			let next := [LType.Ptr, LType.I64, LType.I64, LType.I64]
+			let fns := counts.MapFns{
+				release: self.extern_fn("mete_map_release", [LType.Ptr], LType.I32),
+				free: self.extern_fn("mete.std.prelude.rt_map_free", [LType.Ptr], LType.None),
+				copy: self.extern_fn("mete.std.prelude.rt_map_copy", [LType.Ptr, LType.I64, LType.I64], LType.Ptr),
+				next: self.extern_fn("mete.std.prelude.rt_map_next", next, LType.I64),
+				key_at: self.extern_fn("mete.std.prelude.rt_map_key_at", next, LType.Ptr),
+				value_at: self.extern_fn("mete.std.prelude.rt_map_value_at", next, LType.Ptr),
+			}
+			let ks := self.layouts.of(self.p.types, self.p.types.part(ty, 0)).size
+			let vs := self.layouts.of(self.p.types, self.p.types.elem(ty)).size
+			made = counts.map_function(self.p.types, op, ty, ks, vs, name, fns)
+		} else if self.p.types.kind(ty) == types.Kind.Enum {
+			made = counts.enum_function(self.p.types, self.layouts, op, ty, name)
+		} else if self.p.types.kind(ty) == types.Kind.Optional {
+			made = counts.optional_function(self.p.types, self.layouts, op, ty, name)
+		} else if self.p.types.kind(ty) == types.Kind.Union {
+			made = counts.union_function(self.p.types, self.layouts, op, ty, name)
+		} else {
+			made = counts.function(self.p.types, op, ty, name)
+		}
+		let fi := len(self.p.fns) as u32
+		made.ptr_bits = self.p.types.ptr_bits
+		made.strict = self.p.strict
+		self.p.fns.append(made)
+		self.n_counts += 1
+		self.helpers[key] = fi
+		fi
+	}
+
+	// The release in a piece of its own, entered when `flag`; both ways go
+	// on in the rest of the block.
+	fn release_if(mut self, p: u32, flag: u32, ty: u32) {
+		let name := self.pieces[self.cur as i64].block.name
+		let rp := self.new_piece("{name}.release")
+		let rest := self.new_piece(name)
+		let yes := self.edge_to(rp)
+		let no := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.If(flag, yes, no)
+		self.cur = rp
+		self.count(Op.Release, p, ty)
+		let on := self.edge_to(rest)
+		self.pieces[self.cur as i64].block.term = low.LTerm.Goto(on)
+		self.cur = rest
+	}
+
+	// The index of the C function `name` (`memcpy` and `memset` are declared
+	// with no result: the pointer they give back is not used). x86-64's
+	// baseline has no instruction for a half but its moves, and none that
+	// rounds (SSE4.1 has): a half's operation is an `f32`'s between
+	// conversions, and those and the roundings are the runtime's functions, as
+	// LLVM makes them. Whether value `v` was one.
+	fn called_float(mut self, v: u32, i: low.Inst) -> bool {
+		let half := LType.F16
+		match i.op {
+			FloatWiden => {
+				if self.ty(i.a) != half {
+					return false
+				}
+				// To an `f64` through the `f32` a half widens to.
+				let w := self.widened(i.a)
+				if i.ty == LType.F32 {
+					self.rep[v as i64] = w
+				} else {
+					self.f.insts[v as i64].a = w
+					self.place(v)
+				}
+				return true
+			}
+			FloatNarrow => {
+				if i.ty != half {
+					return false
+				}
+				self.narrowed(v, i.a)
+				return true
+			}
+			EqF, NeF, LtF, LeF, GtF, GeF => {
+				if self.ty(i.a) != half {
+					return false
+				}
+				let a := self.widened(i.a)
+				self.f.insts[v as i64].a = a
+				self.f.insts[v as i64].b = if i.b == i.a { a } else { self.widened(i.b) }
+				self.place(v)
+				return true
+			}
+			ToIntSatS, ToIntSatU => {
+				if self.ty(i.a) != half {
+					return false
+				}
+				self.f.insts[v as i64].a = self.widened(i.a)
+				// An `i128` is made by a call of its own later (`wide.mete`).
+				self.place(v)
+				return true
+			}
+			ToFloatS, ToFloatU => {
+				if i.ty != half {
+					return false
+				}
+				// An integer an `f32` does not hold exactly is past the
+				// largest half anyway, so it is rounded once.
+				self.narrowed(v, self.emit(i.op, LType.F32, i.a, 0, 0))
+				return true
+			}
+			AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, DivF, RemF, PowF => {
+				if i.ty != half {
+					return false
+				}
+				let a := self.widened(i.a)
+				let b := if i.b == i.a { a } else { self.widened(i.b) }
+				// `f32` has more than twice a half's bits and two: the sum,
+				// product or quotient rounded twice is rounded right.
+				let first := len(self.pieces[self.cur as i64].code)
+				let w := self.new_value(low.Inst{op: i.op, ty: LType.F32, a: a, b: b})
+				self.inst(w)
+				assert(len(self.pieces[self.cur as i64].code) > first)
+				self.narrowed(v, w)
+				return true
+			}
+			Sqrt => {
+				if i.ty != half {
+					return false
+				}
+				self.narrowed(v, self.emit(i.op, LType.F32, self.widened(i.a), 0, 0))
+				return true
+			}
+			Floor, Ceil, RoundF, TruncF => {
+				// wasm32 has every rounding of its floats but `round.f`,
+				// which `wasm/code.mete` makes of `trunc`.
+				if self.p.arch == high.Arch.Wasm32 and i.ty != half {
+					return false
+				}
+				let t := if i.ty == half { LType.F32 } else { i.ty }
+				let a := if i.ty == half { self.widened(i.a) } else { i.a }
+				let name := link.rounding(i.op, i.ty)
+				if i.ty == half {
+					self.narrowed(v, self.call_value(name, [a], t))
+				} else {
+					self.becomes_call(v, name, a, i.ty)
+				}
+				return true
+			}
+			_ => return false
+		}
+	}
+
+	// Whether the machine itself goes between a half and an `f32`: the FPU of a
+	// Cortex-M4 does.
+	fn converts_halves(self) -> bool {
+		self.p.arch == high.Arch.Thumb and self.p.cortex.fpu
+	}
+
+	// Half `a` as an `f32`. Apple's compiler-rt on x86-64 takes the half's
+	// bits in an integer register (`half_bits`).
+	fn widened(mut self, a: u32) -> u32 {
+		if self.converts_halves() {
+			return self.emit(Op.FloatWiden, LType.F32, a, 0, 0)
+		}
+		if self.p.half_bits {
+			let bits := self.emit(Op.Bits, LType.I16, a, 0, 0)
+			return self.call_value("__extendhfsf2", [bits], LType.F32)
+		}
+		self.call_value("__extendhfsf2", [a], LType.F32)
+	}
+
+	// Value `v` made the half nearest to float `a`; from Apple's
+	// compiler-rt on x86-64, as its bits in an integer register
+	// (`half_bits`).
+	fn narrowed(mut self, v: u32, a: u32) {
+		if self.converts_halves() and self.ty(a) == LType.F32 {
+			self.f.insts[v as i64] = low.Inst{op: Op.FloatNarrow, ty: LType.F16, a: a}
+			self.place(v)
+			return
+		}
+		let name := if self.ty(a) == LType.F64 { "__truncdfhf2" } else { "__truncsfhf2" }
+		if self.p.half_bits {
+			let bits := self.call_value(name, [a], LType.I16)
+			self.f.insts[v as i64] = low.Inst{op: Op.Bits, ty: LType.F16, a: bits}
+			self.place(v)
+			return
+		}
+		self.becomes_call(v, name, a, LType.F16)
+	}
+
+	// A call of the runtime's `name` on `args`, as a new value.
+	fn call_value(mut self, name: str, args: []u32, result: LType) -> u32 {
+		let v := self.new_value(low.Inst{op: Op.CallExtern, ty: result})
+		self.becomes_call(v, name, args[0], result)
+		v
+	}
+
+	// Value `v` made a call of the runtime's `name` on float `a`.
+	fn becomes_call(mut self, v: u32, name: str, a: u32, result: LType) {
+		let ext := self.extern_fn(name, [self.ty(a)], result)
+		let first := len(self.f.refs) as u32
+		self.f.refs.append(a)
+		self.f.insts[v as i64] = low.Inst{op: Op.CallExtern, ty: result, a: ext, b: first, c: 1}
+		self.place(v)
+	}
+
+	fn extern_fn(mut self, name: str, params: []LType, result: LType) -> u32 {
+		if let i := self.extern_ids.get(name) {
+			return i
+		}
+		if self.apart {
+			return self.ask("extern {name}", Ask.Extern(name, params.clone(), result))
+		}
+		let mut at := len(self.p.externs)
+		for i, e in self.p.externs {
+			if e.name == name {
+				at = i
+				break
+			}
+		}
+		if at == len(self.p.externs) {
+			self.p.externs.append(low.LExtern{name: name, params: params.clone(), result: result})
+		}
+		self.extern_ids[name] = at as u32
+		at as u32
+	}
+
+	// A call of extern `ext` whose result, if any, is not used: the call gives
+	// what the extern is declared to (C's `memcpy` gives its destination), so
+	// it agrees with a program's own declaration.
+	fn call_extern(mut self, ext: u32, args: []u32) {
+		let first := len(self.f.refs) as u32
+		for a in args {
+			self.f.refs.append(a)
+		}
+		let result := if self.late { LType.None } else { self.p.externs[ext as i64].result }
+		self.emit(Op.CallExtern, result, ext, first, len(args) as u32)
+	}
+
+	fn index_check(mut self, v: u32, i: low.Inst) {
+		let from := self.ty(i.a)
+		// The index as an `i64` (by its sign: a negative one stays
+		// negative, and is huge as unsigned).
+		let mut idx := i.a
+		if from == LType.I128 {
+			idx = self.narrow(i.a, i.op == Op.IndexCheckS, 0xFFFF_FFFF_FFFF_FFFF)
+			self.rep[v as i64] = idx
+		} else if from != LType.I64 {
+			self.f.insts[v as i64] = low.Inst{op: if i.op == Op.IndexCheckS { Op.ExtS } else { Op.ExtU }, ty: LType.I64, a: i.a}
+			self.place(v)
+			idx = v
+		} else {
+			self.rep[v as i64] = i.a
+		}
+		let bad := self.emit(Op.GeU, LType.Bool, idx, i.b, 0)
+		self.cut(bad, low.LTerm.PanicIndex(idx, i.b, i.c, false))
+	}
+
+	// `slice.check start, end, n at L`: `0 <= start <= end <= n` as two
+	// unsigned compares(a negative `end` is huge as unsigned and fails `end <=
+	// n`; a negative `start` passes `start <= end` only with an equally huge
+	// `end`); else a cold block ending in `panic.slice` (the runtime's
+	// `mete_panic_slice`).
+	fn slice_check(mut self, v: u32, i: low.Inst) {
+		let start := self.f.refs[i.a as i64]
+		let end := self.f.refs[(i.a + 1) as i64]
+		let n := self.f.refs[(i.a + 2) as i64]
+		let b1 := self.emit(Op.GtU, LType.Bool, start, end, 0)
+		let b2 := self.emit(Op.GtU, LType.Bool, end, n, 0)
+		self.f.insts[v as i64] = low.Inst{op: Op.Or, ty: LType.Bool, a: b1, b: b2}
+		self.place(v)
+		self.cut(v, low.LTerm.PanicSlice(start, end, n, i.c))
+	}
+
+	// `slice.stale ctrl, generation`: a call of the helper that reads the
+	// dynamic array's generation when there is one (`rt_slice_stale` of
+	// the prelude: false for a fixed array's slice, `ctrl` null).
+	fn slice_stale(mut self, v: u32, i: low.Inst) {
+		let name := "khan.slice_stale"
+		let fi := self.helper_of(name, SLICE_STALE)
+		let first := len(self.f.refs) as u32
+		self.f.refs.append(i.a)
+		self.f.refs.append(i.b)
+		self.f.insts[v as i64] = low.Inst{op: Op.Call, ty: LType.Bool, a: fi, b: first, c: 2}
+		self.place(v)
+	}
+
+	// Above 0x10FFFF or a surrogate (0xD800 ..= 0xDFFF), on the value
+	// widened to 64 bits by its sign (`c` of `char.bad` is 1 for a signed
+	// operand): a negative value is huge as unsigned.
+	fn char_bad(mut self, v: u32, i: low.Inst) {
+		let from := self.ty(i.a)
+		let wide := if from == LType.I128 { self.narrow(i.a, i.c == 1, 0x110000) } else if from == LType.I64 { i.a } else { self.emit(if i.c == 1 { Op.ExtS } else { Op.ExtU }, LType.I64, i.a, 0, 0) }
+		let big := self.emit(Op.GtU, LType.Bool, wide, self.konst(LType.I64, 0x10FFFF), 0)
+		let d := self.emit(Op.Sub, LType.I64, wide, self.konst(LType.I64, 0xD800), 0)
+		let sur := self.emit(Op.LtU, LType.Bool, d, self.konst(LType.I64, 0x800), 0)
+		self.f.insts[v as i64] = low.Inst{op: Op.Or, ty: LType.Bool, a: big, b: sur}
+		self.place(v)
+	}
+
+	// A 128-bit integer as an `i64`: itself when it fits (by its sign or
+	// not, as `signed` says), else `outside` (a value the check fails on).
+	fn narrow(mut self, a: u32, signed: bool, outside: u128) -> u32 {
+		let t := self.emit(Op.Trunc, LType.I64, a, 0, 0)
+		let back := self.emit(if signed { Op.ExtS } else { Op.ExtU }, LType.I128, t, 0, 0)
+		let fits := self.emit(Op.Eq, LType.Bool, back, a, 0)
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all([fits, t, self.konst(LType.I64, outside)])
+		self.emit(Op.Select, LType.I64, first, 0, 0)
+	}
+
+	// `pow a, b` and `overflows.pow a, b`: a call of the helper for the
+	// type (made the first time it is needed).
+	fn power(mut self, v: u32, i: low.Inst) {
+		let t := self.ty(i.a)
+		let fi := self.helper(i.op, t) else return
+		let first := len(self.f.refs) as u32
+		self.f.refs.append(i.a)
+		self.f.refs.append(i.b)
+		self.f.insts[v as i64] = low.Inst{op: Op.Call, ty: i.ty, a: fi, b: first, c: 2}
+		self.place(v)
+	}
+
+	// The helper's function index: written in the high IR (POW below),
+	// lowered by SSA, appended to the program (and expanded when the loop
+	// in `expand` reaches it).
+	fn helper(mut self, op: Op, t: LType) -> ?u32 {
+		let bits := low.bits_of(t)
+		let s := if op == Op.OverPowU { "u" } else { "i" }
+		let name := if op == Op.Pow { "khan.pow.i{bits}" } else { "khan.pow_over.{s}{bits}" }
+		if let fi := self.helpers.get(name) {
+			return fi
+		}
+		let src := POW.replace("$NAME", name).replace("$RESULT", if op == Op.Pow { "{s}{bits}" } else { "bool" }).replace("$GIVE", if op == Op.Pow { "r" } else { "over" }).replace("$T", "{s}{bits}").replace("$U", "u{bits}")
+		self.helper_of(name, src)
+	}
+
+	// The function index of helper `name`, made of `src` the first time.
+	fn helper_of(mut self, name: str, src: str) -> u32 {
+		if let fi := self.helpers.get(name) {
+			return fi
+		}
+		if self.apart {
+			return self.ask(name, Ask.Helper(name, src))
+		}
+		self.add_helper(name, src)
+	}
+
+	// Helper `name` written in the high IR (`src`, a program of its one
+	// function): lowered by SSA, its types and texts made in this program
+	// (the ids of its own program differ), appended; its function index.
+	// The loop in `expand` expands it in turn.
+	fn add_helper(mut self, name: str, src: str) -> u32 {
+		let hp, diags := read.read(src)
+		if len(diags) > 0 {
+			panic("khan bug: helper `{name}` does not read: {diags[0].msg}")
+		}
+		let lp, errs := ssa.lower(hp)
+		if len(errs) > 0 {
+			panic("khan bug: helper `{name}` does not lower: {errs[0]}")
+		}
+		let mut f := lp.fns[0].clone()
+		for k in 0..len(f.slots) {
+			f.slots[k].ty = self.p.types.import(lp.types, f.slots[k].ty)
+		}
+		for k in 0..len(f.insts) {
+			let i := f.insts[k]
+			match i.op {
+				Copy, Fill, FieldAddr, IndexAddr => f.insts[k].c = self.p.types.import(lp.types, i.c)
+				CallIndirect => f.insts[k].a = self.p.types.import(lp.types, i.a)
+				_ => if low.is_check(i.op) {
+					f.insts[k].c = self.text(lp.texts[i.c as i64])
+				}
+			}
+		}
+		// What else names a type or a text: a helper has none of it.
+		let mut aggregate := f.result_type != low.NO_TYPE
+		for t in f.by_value {
+			aggregate = aggregate or t != low.NO_TYPE
+		}
+		if aggregate {
+			panic("khan bug: helper `{name}` passes an aggregate")
+		}
+		for k in 0..len(f.blocks) {
+			match f.blocks[k].term {
+				Panic(_, _), PanicIndex(_, _, _, _), PanicSlice(_, _, _, _) => panic("khan bug: helper `{name}` panics")
+				_ => {}
+			}
+		}
+		// Each object makes its own.
+		f.local = true
+		f.ptr_bits = self.p.types.ptr_bits
+		f.strict = self.p.strict
+		let fi := len(self.p.fns) as u32
+		self.p.fns.append(f)
+		self.helpers[name] = fi
+		fi
+	}
+
+	// --- The end ---------------------------------------------------------
+
+	fn find(self, v: u32) -> u32 {
+		let mut x := v
+		while self.rep[x as i64] != x {
+			x = self.rep[x as i64]
+		}
+		x
+	}
+
+	// Every operand through its replacement; the pieces become the
+	// function's blocks.
+	fn finish(mut self) {
+		for k in 0..len(self.f.insts) {
+			let i := self.f.insts[k]
+			match i.op {
+				Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => {}
+				Call, CallExtern, CallIndirect, Asm => {
+					for r in i.b..i.b + i.c {
+						self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+					}
+				}
+				Select, SliceCheck, AtomicCas, Simd3 => {
+					for r in i.a..i.a + 3 {
+						self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+					}
+				}
+				_ => {
+					self.f.insts[k].a = self.find(i.a)
+					if low.takes_b(i.op) {
+						self.f.insts[k].b = self.find(i.b)
+					}
+				}
+			}
+		}
+		for e in 0..len(self.f.edges) {
+			let ed := self.f.edges[e]
+			for r in ed.args_first..ed.args_first + ed.args_n {
+				self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+			}
+		}
+		self.f.blocks = []
+		self.f.params = []
+		self.f.order = []
+		for pc in self.pieces.clone() {
+			let mut b := pc.block
+			b.params_first = len(self.f.params) as u32
+			b.params_n = len(pc.params) as u32
+			for v in pc.params {
+				self.f.params.append(v)
+			}
+			b.first = len(self.f.order) as u32
+			b.n = len(pc.code) as u32
+			for v in pc.code {
+				self.f.order.append(v)
+			}
+			b.term = match b.term {
+				Return(v) => low.LTerm.Return(if let x := v { self.find(x) } else { none })
+				If(c, x, y) => low.LTerm.If(self.find(c), x, y)
+				Switch(v, f, n, o) => low.LTerm.Switch(self.find(v), f, n, o)
+				PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(self.find(i), self.find(n), at, bytes)
+				PanicSlice(s, e, n, at) => low.LTerm.PanicSlice(self.find(s), self.find(e), self.find(n), at)
+				_ => b.term
+			}
+			self.f.blocks.append(b)
+		}
+	}
+}
+
+// The operation with a flag that gives a check's or an ask's value.
+fn flag_op(op: Op) -> Op {
+	match op {
+		AddCheckS, OverAddS => Op.AddFlagS
+		AddCheckU, OverAddU => Op.AddFlagU
+		SubCheckS, OverSubS => Op.SubFlagS
+		SubCheckU, OverSubU => Op.SubFlagU
+		MulCheckS, OverMulS => Op.MulFlagS
+		_ => Op.MulFlagU
+	}
+}
+
+// `bits` ones.
+fn ones(bits: u32) -> u128 {
+	if bits >= 128 { ~(0 as u128) } else { (1 as u128 << bits as u128) - 1 }
+}
+
+// The widest word a copy of this alignment moves at once.
+fn word(align: i64) -> LType {
+	if align >= 8 {
+		return LType.I64
+	}
+	match align {
+		4 => LType.I32
+		2 => LType.I16
+		_ => LType.I8
+	}
+}
+
+// The power helpers (exponentiation by squaring, as `mete.ipow` of the
+// compiler): `r` the wrapped power, `over` whether a product that is a
+// factor of it overflowed (a square counts only when another bit
+// follows). The exponent is not negative (the high IR checked it), so it
+// is shifted as unsigned. `$NAME`, `$T`, `$U`, `$RESULT` and `$GIVE` are
+// filled in.
+// `rt_slice_stale(ctrl, generation)` of lib/std/prelude.mete: the
+// dynamic array's header is `{refs, generation, len, cap, data}`
+// (`DynHeader`), its generation the second word.
+const SLICE_STALE := """
+	khan 1
+	fn khan.slice_stale(ctrl: *(i64, i64), generation: i64) -> bool
+		temp null: *(i64, i64)
+		temp c: bool
+		temp g: i64
+	block start
+		null = zero
+		c = eq ctrl, null
+		if c goto fixed else dynamic
+	block fixed
+		c = false
+		return c
+	block dynamic
+		g = read ctrl.*.1
+		c = ne g, generation
+		return c
+	end
+	"""
+
+const POW := """
+	khan 1
+	fn $NAME(base: $T, exp: $T) -> $RESULT
+		mut r: $T
+		mut b: $T
+		mut e: $U
+		mut over: bool
+		temp t: $U
+		temp c: bool
+		temp f: bool
+	block start
+		r = 1
+		b = base
+		e = cast exp, $U
+		over = false
+		goto head
+	block head loop
+		c = ne e, 0
+		if c goto step else done
+	block step
+		t = and e, 1
+		c = ne t, 0
+		if c goto take else shift
+	block take
+		f = overflows.mul r, b
+		over = or over, f
+		r = mul.wrap r, b
+		goto shift
+	block shift
+		e = shr e, 1
+		c = ne e, 0
+		if c goto square else head
+	block square
+		f = overflows.mul b, b
+		over = or over, f
+		b = mul.wrap b, b
+		goto head
+	block done
+		return $GIVE
+	end
+	"""

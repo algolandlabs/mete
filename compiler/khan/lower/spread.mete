@@ -1,0 +1,225 @@
+// On wasm32 an aggregate passed by value made its scalars (before step h).
+//
+// The other machines keep such a parameter an address in the low IR and move
+// its leaves through registers when they choose instructions (`abi.mete`).
+// wasm's code has no such stage: it passed the address, and every call of the
+// callee copied the bytes into its own frame (`Expr.eval(self, k)` of an
+// expression evaluator: 16 bytes stored by the caller, copied and read back by
+// the callee, at each node of the tree). LLVM passes the scalars, and here they
+// are passed too: the callee stores them into a slot of its own in front of its
+// code (its copy: it may write it), each call loads them from the argument's
+// address. `promote` then makes values of the slot, in `--release`.
+//
+// Which parameters: those `by_value` names of at most `MAX_LEAVES` leaves.
+// The type alone decides, so a call through a function value and the
+// function it reaches agree without seeing each other. C's functions
+// (`LFunction.c`, an extern, a call through a `cfn`) keep the address:
+// that is C's convention on wasm32.
+//
+// Input: an expanded program; only one of 32-bit pointers is changed.
+// Output: the program, no `by_value` left but C's and the larger ones.
+
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const abi := @import("abi.mete")
+const inline := @import("inline.mete")
+const layouts := @import("layout.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+/// The most scalars an aggregate is passed as; one of more (`[16]u8`)
+/// stays the address of the caller's.
+pub const MAX_LEAVES: i64 = 4
+
+/// The aggregates `p` passes by value made their scalars, in its
+/// functions and at their calls (the head comment).
+pub fn spread_aggregates(p: mut low.LProgram) {
+	if p.types.ptr_bits != 32 {
+		return
+	}
+	let mut s := Spread{types: p.types.clone(), layouts: layouts.Layouts.new()}
+	// What each function takes, before any is changed.
+	let mut takes: [..][..]?[..]abi.Leaf
+	for f in p.fns {
+		takes.append(if f.c { [] } else { s.all(f.by_value[..]) })
+	}
+	for k in 0..len(p.fns) {
+		// A naked function's code reads its parameters itself.
+		if len(p.fns[k].blocks) == 0 or p.fns[k].naked {
+			continue
+		}
+		s.calls(p.fns[k], takes[..])
+		if any(takes[k][..]) {
+			params(p.fns[k], takes[k][..])
+		}
+	}
+}
+
+// The leaves of types, the layouts they need.
+struct Spread {
+	types: types.Types
+	layouts: layouts.Layouts
+
+	// The scalars an aggregate of type `ty` is passed as, `none` when it
+	// stays an address.
+	fn leaves(mut self, ty: u32) -> ?[..]abi.Leaf {
+		if ty == low.NO_TYPE {
+			return none
+		}
+		let lv := abi.leaves(self.types, self.layouts, ty) else return none
+		if len(lv) > MAX_LEAVES { none } else { lv }
+	}
+
+	// `leaves` of each of `tys`.
+	fn all(mut self, tys: []u32) -> [..]?[..]abi.Leaf {
+		let mut out: [..]?[..]abi.Leaf
+		for t in tys {
+			out.append(self.leaves(t))
+		}
+		out
+	}
+
+	// What a call through a value of type `ty` is given, by argument (the
+	// code's address and the environment first): as `ssa.value_sig` says
+	// for the function it reaches. None for a C function's.
+	fn value_takes(mut self, ty: u32) -> [..]?[..]abi.Leaf {
+		if self.types.kind(ty) != types.Kind.Fn {
+			return []
+		}
+		let mut out: [..]?[..]abi.Leaf = [none, none]
+		for k in 0..self.types.arity(ty) {
+			let pt := self.types.part(ty, k)
+			let whole := self.types.is_mut_param(ty, k) or not abi.by_value(self.types, self.layouts, pt)
+			out.append(if whole { none } else { self.leaves(pt) })
+		}
+		out
+	}
+
+	// Each call in `f` given the scalars in place of the address, loaded
+	// in front of it. `takes`: what each function of the program takes.
+	fn calls(mut self, f: mut low.LFunction, takes: [][..]?[..]abi.Leaf) {
+		let mut order: [..]u32
+		for b in 0..len(f.blocks) {
+			let at := len(order) as u32
+			for v in f.block_code(b as u32).clone() {
+				let i := f.insts[v as i64]
+				let want := match i.op {
+					Call => takes[i.a as i64].clone()
+					CallIndirect => self.value_takes(i.a)
+					_ => []
+				}
+				if any(want[..]) {
+					let mut list: [..]u32
+					for x, a in f.ref_list(i.b, i.c).clone() {
+						let lv := (if x < len(want) { want[x].clone() } else { none }) else {
+							list.append(a)
+							continue
+						}
+						for l in lv {
+							let place := leaf_place(f, a, l.off, order)
+							let got := add(f, low.Inst{op: Op.Load, ty: l.ty, a: place}, "")
+							order.append(got)
+							list.append(got)
+						}
+					}
+					let first := len(f.refs) as u32
+					f.refs.append_all(list[..])
+					f.insts[v as i64].b = first
+					f.insts[v as i64].c = len(list) as u32
+				}
+				order.append(v)
+			}
+			f.blocks[b].first = at
+			f.blocks[b].n = len(order) as u32 - at
+		}
+		f.order = order
+	}
+}
+
+// The parameters of `f` that `takes` gives leaves made those, stored into
+// a slot in front of the code; every use of the parameter the slot's.
+fn params(f: mut low.LFunction, takes: []?[..]abi.Leaf) {
+	let old := f.block_params(0).clone()
+	let first := len(f.params) as u32
+	let mut types: [..]LType
+	let mut by_value: [..]u32
+	let mut copied: [..]bool
+	let mut head: [..]u32
+	for x, q in old {
+		if x < len(takes) {
+			if let lv := takes[x] {
+				let name := if f.names[q as i64] != "" { f.names[q as i64].clone() } else { "p{x}" }
+				f.slots.append(low.Slot{name: name, ty: f.by_value[x]})
+				let slot := add(f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: (len(f.slots) - 1) as u32}, "")
+				inline.replace_uses(f, q, slot)
+				// No parameter any more: a copy of the function into its
+				// caller asks an argument for each `param` of the entry.
+				f.consts.append(0)
+				f.insts[q as i64] = low.Inst{op: Op.Const, ty: LType.Ptr, a: (len(f.consts) - 1) as u32}
+				for l in lv {
+					let v := add(f, low.Inst{op: Op.Param, ty: l.ty, a: 0, b: len(f.params) as u32 - first}, "{name}.{l.off}")
+					f.params.append(v)
+					types.append(l.ty)
+					by_value.append(low.NO_TYPE)
+					copied.append(false)
+					let place := leaf_place(f, slot, l.off, head)
+					head.append(add(f, low.Inst{op: Op.Store, ty: LType.None, a: place, b: v}, ""))
+				}
+				continue
+			}
+		}
+		f.insts[q as i64].b = len(f.params) as u32 - first
+		f.params.append(q)
+		types.append(f.param_types[x])
+		by_value.append(f.by_value_of(x))
+		copied.append(x < len(f.copied) and f.copied[x])
+	}
+	f.blocks[0].params_first = first
+	f.blocks[0].params_n = len(f.params) as u32 - first
+	f.param_types = types
+	f.by_value = by_value
+	f.copied = copied
+	// The stores first in block 0.
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		if b == 0 {
+			order.append_all(head[..])
+		}
+		order.append_all(f.block_code(b as u32))
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// Whether any parameter of `takes` is passed as leaves.
+fn any(takes: []?[..]abi.Leaf) -> bool {
+	for t in takes {
+		if t != none {
+			return true
+		}
+	}
+	false
+}
+
+// The address `off` bytes into what `a` points to: `a`, or an `offset`
+// added to `code`.
+fn leaf_place(f: mut low.LFunction, a: u32, off: i64, code: mut [..]u32) -> u32 {
+	if off == 0 {
+		return a
+	}
+	f.consts.append(off as u128)
+	let k := add(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32}, "")
+	let at := add(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: a, b: k}, "")
+	code.append(at)
+	at
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn add(f: mut low.LFunction, i: low.Inst, name: str) -> u32 {
+	f.insts.append(i)
+	f.names.append(name)
+	(len(f.insts) - 1) as u32
+}

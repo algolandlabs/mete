@@ -1,0 +1,258 @@
+// An extension made by the instruction that reads it (as LLVM's).
+//
+// C's indexes are `int`s: `a[i]` sign-extends `i`, and khan made the
+// extension an instruction of its own (7270 `sxtw`s in SQLite, LLVM's
+// 1246). An arm64 access takes a `w` register as its index and extends it
+// itself, an addition does too, a 64-bit product of two 32-bit values is
+// `smull` / `smaddl`, and a load extends what it read:
+//
+//     sxtw x9, w8; ldr x10, [x1, x9, lsl #3]   =>  ldr x10, [x1, w8, sxtw #3]
+//     sxtw x9, w8; mov x10, #56; madd x0, x9, x10, x1
+//                                              =>  mov x10, #56; smaddl x0, w8, w10, x1
+//     ldr w8, [x1]; sxtw x9, w8                =>  ldrsw x9, [x1]
+//
+// The same for a zero extension (`mov w9, w8`).
+//
+// An extension goes only when every instruction that reads it can make it
+// itself; the value it extends is then read there, so it must still be
+// the same: written once, or not again before each of those reads, all in
+// one block.
+//
+// Input, output: a function over virtual registers (before the registers
+// are chosen). The extensions no one reads are left for `dead.sweep`.
+
+const m := @import("machine.mete")
+const regs := @import("regs.mete")
+const MOp := m.MOp
+
+/// Every extension of `f` its readers can make themselves made by them.
+pub fn extend(f: mut m.MFunction) {
+	let mut e := Extender{writes: [], at: [], readers: []}
+	e.read(f)
+	e.signed_loads(f)
+	e.operands(f)
+}
+
+// What is known of each virtual register.
+struct Extender {
+	// How many instructions write it, and the last of them.
+	writes: [..]u32
+	at: [..]u32
+	// The instructions that read it (one that reads it twice, twice).
+	readers: [..][..]u32
+
+	fn read(mut self, f: m.MFunction) {
+		for _ in 0..len(f.vreg_wide) {
+			self.writes.append(0)
+			self.at.append(0)
+			self.readers.append([])
+		}
+		let mut rs: [..]u32
+		for k, i in f.insts {
+			regs.writes_into(f, i, rs)
+			for r in rs {
+				if m.is_vreg(r) {
+					let v := (r - m.VREG) as i64
+					self.writes[v] += 1
+					self.at[v] = k as u32
+				}
+			}
+			regs.reads_into(f, i, rs)
+			for r in rs {
+				if m.is_vreg(r) {
+					self.readers[(r - m.VREG) as i64].append(k as u32)
+				}
+			}
+		}
+	}
+
+	fn once(self, r: u32) -> bool {
+		m.is_vreg(r) and self.writes[(r - m.VREG) as i64] == 1
+	}
+
+	// A load whose one reader sign-extends all it loads extends it itself.
+	// (Not one of a stack slot: `slots.mete` and the frame know those by
+	// `LdrI`.)
+	fn signed_loads(mut self, f: mut m.MFunction) {
+		for k in 0..len(f.insts) {
+			let i := f.insts[k]
+			let size: u32 = match i.op {
+				Sxtb => 1
+				Sxth => 2
+				Sxtw => 4
+				_ => 0
+			}
+			if size == 0 or not self.once(i.n) or not self.once(i.d) or len(self.readers[(i.n - m.VREG) as i64]) != 1 {
+				continue
+			}
+			let at := self.at[(i.n - m.VREG) as i64]
+			let l := f.insts[at as i64]
+			if not (l.op == MOp.LdrI or l.op == MOp.LdrR) or l.aux != size or not (m.is_vreg(l.n) or m.is_mreg(l.n)) or f.is_float(l.d) {
+				continue
+			}
+			f.insts[at as i64].op = if l.op == MOp.LdrI { MOp.LdrsI } else { MOp.LdrsR }
+			f.insts[at as i64].d = i.d
+			f.insts[at as i64].wide = i.wide
+			// The extension: a move to itself, which reads and writes
+			// nothing new, taken out below.
+			f.insts[k] = m.MInst{op: MOp.Mov, d: m.NONE, n: m.NONE}
+			self.at[(i.d - m.VREG) as i64] = at
+			self.writes[(i.n - m.VREG) as i64] = 0
+		}
+		self.compact(f)
+	}
+
+	// The instructions taken out by `signed_loads` gone, each register's
+	// places counted again.
+	fn compact(mut self, f: mut m.MFunction) {
+		let mut insts: [..]m.MInst
+		for b in 0..len(f.blocks) {
+			let start := len(insts) as u32
+			for i in f.block_insts(b as u32) {
+				if i.op != MOp.Mov or i.d != m.NONE {
+					insts.append(i)
+				}
+			}
+			f.blocks[b].first = start
+			f.blocks[b].n = len(insts) as u32 - start
+		}
+		if len(insts) == len(f.insts) {
+			return
+		}
+		f.insts = insts
+		self.writes = []
+		self.at = []
+		self.readers = []
+		self.read(f)
+	}
+
+	// Each extension from 32 to 64 bits all of whose readers can make it.
+	fn operands(mut self, f: mut m.MFunction) {
+		for b in 0..len(f.blocks) {
+			let first := f.blocks[b].first as i64
+			for k in first..first + f.blocks[b].n as i64 {
+				let i := f.insts[k]
+				let ext := extension(f, i) else continue
+				if not self.once(i.d) or not m.is_vreg(i.n) {
+					continue
+				}
+				let readers := self.readers[(i.d - m.VREG) as i64].clone()
+				let mut all := len(readers) > 0 and (self.once(i.n) or self.unchanged(f, i.n, k, first + f.blocks[b].n as i64, readers[..]))
+				for r in readers {
+					if not all {
+						break
+					}
+					all = self.taken(f, f.insts[r as i64], i.d, i.n, ext) != none
+				}
+				if not all {
+					continue
+				}
+				for r in readers {
+					if let now := self.taken(f, f.insts[r as i64], i.d, i.n, ext) {
+						f.insts[r as i64] = now
+						self.readers[(i.n - m.VREG) as i64].append(r)
+					}
+				}
+				self.readers[(i.d - m.VREG) as i64] = []
+			}
+		}
+	}
+
+	// Whether `n`, read at `k` of the block that ends at `end`, still has
+	// its value at each of `readers`.
+	fn unchanged(self, f: m.MFunction, n: u32, k: i64, end: i64, readers: []u32) -> bool {
+		let mut last := k
+		for r in readers {
+			if (r as i64) <= k or (r as i64) >= end {
+				return false
+			}
+			last = if (r as i64) > last { r as i64 } else { last }
+		}
+		for j in k + 1..last {
+			if n in regs.writes(f, f.insts[j]) {
+				return false
+			}
+		}
+		true
+	}
+
+	// `i` reading `n` extended (`ext`) itself in the place of `d`, the
+	// extension's register; `none` when it cannot.
+	fn taken(self, f: m.MFunction, i: m.MInst, d: u32, n: u32, ext: u32) -> ?m.MInst {
+		let mut now := i
+		match i.op {
+			LdrR, LdrsR, StrR => {
+				if i.m != d or i.n == d or (i.op == MOp.StrR and i.d == d) or m.index_option(i.imm) != 3 {
+					return none
+				}
+				now.m = n
+				now.imm = i.imm | (if ext == m.SXTW { m.INDEX_SXTW } else { m.INDEX_UXTW })
+			}
+			AddR => {
+				let other := if i.n == d { i.m } else { i.n }
+				if not i.wide or i.n == i.m or not (m.is_vreg(other) or m.is_mreg(other)) {
+					return none
+				}
+				now = m.MInst{op: MOp.AddExt, d: i.d, n: other, m: n, aux: ext, line: i.line}
+			}
+			AddRs => {
+				if not i.wide or i.m != d or i.n == d or i.aux != m.LSL or i.imm > 4 or not (m.is_vreg(i.n) or m.is_mreg(i.n)) {
+					return none
+				}
+				now = m.MInst{op: MOp.AddExt, d: i.d, n: i.n, m: n, aux: ext, imm: i.imm, line: i.line}
+			}
+			SubsR => {
+				if not i.wide or i.m != d or i.n == d or i.d != m.ZR or not (m.is_vreg(i.n) or m.is_mreg(i.n)) {
+					return none
+				}
+				now = m.MInst{op: MOp.CmpExt, n: i.n, m: n, aux: ext, line: i.line}
+			}
+			Mul, Madd => {
+				if not i.wide or i.a == d {
+					return none
+				}
+				let other := if i.n == d { i.m } else { i.n }
+				let low := if other == d { n } else { self.low_half(f, other, ext) else return none }
+				let signed := ext == m.SXTW
+				now.op = if i.op == MOp.Mul {
+					if signed { MOp.Smull } else { MOp.Umull }
+				} else {
+					if signed { MOp.Smaddl } else { MOp.Umaddl }
+				}
+				now.n = n
+				now.m = low
+			}
+			_ => return none
+		}
+		now
+	}
+
+	// A register whose `w` half extended (`ext`) is the 64-bit `r`: that of
+	// a constant it keeps the value of, or what `r` is the extension of.
+	fn low_half(self, f: m.MFunction, r: u32, ext: u32) -> ?u32 {
+		if not self.once(r) {
+			return none
+		}
+		let i := f.insts[self.at[(r - m.VREG) as i64] as i64]
+		if i.op == MOp.MovZ and (i.aux == 0 or (i.aux == 16 and (ext == m.UXTW or i.imm < 0x8000))) {
+			return r
+		}
+		// (`movn`: -1 - imm.)
+		if i.op == MOp.MovN and i.wide and i.aux == 0 and ext == m.SXTW {
+			return r
+		}
+		if extension(f, i) == ext and self.once(i.n) { i.n } else { none }
+	}
+}
+
+// Which extension from 32 to 64 bits `i` is, if one.
+fn extension(f: m.MFunction, i: m.MInst) -> ?u32 {
+	if i.op == MOp.Sxtw and m.is_vreg(i.d) {
+		return m.SXTW
+	}
+	// `mov wD, wN` to a register read as 64 bits.
+	if i.op == MOp.Mov and not i.wide and m.is_vreg(i.d) and m.is_vreg(i.n) and f.vreg_wide[(i.d - m.VREG) as i64] and not f.is_float(i.d) and not f.is_float(i.n) {
+		return m.UXTW
+	}
+	none
+}

@@ -1,0 +1,523 @@
+// A function's registers chosen and its frame made: from the machine form as it
+// was chosen, the instructions the encoder writes.
+//
+//   0. `wide.mete`: two words copied are one copy of 16 bytes;
+//      `hoist.mete`: constants made before the loops that read them;
+//      `fold.mete`: values loaded for one operation read in place.
+//   1. `tied.mete`: operations that write a register they read.
+//   2. `spill.mete`: a register for every value, the ones without in
+//      slots of the frame.
+//   3. `copies.mete`: the moves to a block's parameters, in an order.
+//   4. The frame, here: at the entry, or where `shrink.mete` finds it
+//      is needed (the registers chosen for that, `wrapped`).
+//   5. `jumps.mete`, `dead.mete`, `peep.mete`: fewer jumps, copies read
+//      through and what nobody reads gone, shorter instructions.
+//
+// The frame, from the caller's stack pointer down:
+//
+//     [caller's outgoing area: our arguments past the registers]
+//     return address
+//     rbp, when the frame is found from it
+//     rbx, r12, ...             the registers a call keeps, the ones used
+//     slots (locals in memory, spilled values)
+//     outgoing area             <- rsp (a multiple of 16 at every call)
+//
+// `rsp` is the frame's base all through it and `rbp` a register like the
+// others (as LLVM's build); DWARF call frame information tells the
+// unwinder where the caller's is (`cfi`). Only a frame whose `rsp` is
+// rounded down, or that has an `@asm`, is found from `rbp`
+// (`regs.framed_by_rbp`).
+//
+// A function C may call on Windows also keeps `win64.KEPT`, in slots of its
+// own over the others: saved after the prologue, taken back before the
+// epilogue. The unwinder is told nothing of them: none of khan's callers
+// counts on them.
+//
+// A frame of more than a page is taken a page at a time, each touched
+// (`Probe`), so that the guard page under the stack is met in order.
+
+const cores := @import("../cores.mete")
+const alloc := @import("../mach/alloc.mete")
+const check := @import("../mach/check.mete")
+const conds := @import("conds.mete")
+const copies := @import("copies.mete")
+const dead := @import("dead.mete")
+const fold := @import("fold.mete")
+const forward := @import("forward.mete")
+const hoist := @import("hoist.mete")
+const jumps := @import("jumps.mete")
+const m := @import("machine.mete")
+const peep := @import("peep.mete")
+const regs := @import("regs.mete")
+const shrink := @import("shrink.mete")
+const slots := @import("slots.mete")
+const spill := @import("spill.mete")
+const std := @import("std")
+const tails := @import("tails.mete")
+const tied := @import("tied.mete")
+const uses := @import("uses.mete")
+const verify := @import("verify.mete")
+const wide := @import("wide.mete")
+const win64 := @import("win64.mete")
+const MOp := m.MOp
+const Form := m.Form
+
+const PAGE: i64 = 4096
+
+/// The bytes under `rsp` a function may use without moving it (System V,
+/// Linux and macOS alike).
+const RED_ZONE: i64 = 128
+
+// Whether `f` calls nobody and moves `rsp` itself nowhere: its slots may
+// be under `rsp`.
+fn leaf(f: m.MFunction) -> bool {
+	if f.calls or len(f.asms) > 0 {
+		return false
+	}
+	for i in f.insts {
+		if i.op in [MOp.Call, MOp.CallTo, MOp.JmpTo, MOp.Probe, MOp.Push, MOp.Pop, MOp.Asm] or i.d == m.RSP {
+			return false
+		}
+	}
+	true
+}
+
+/// Every function's registers chosen and frame made; with `checked`, the
+/// mistakes found in the choice and in the code after (khan's own).
+pub fn program(p: m.MProgram, checked: bool) -> (m.MProgram, [..]str) {
+	let mut out := m.MProgram{fns: [], symbols: p.symbols.clone(), places: p.places.clone()}
+	let syms := p.symbols[..]
+	// Each function on its own, on the cores: what one reads of the others
+	// is the symbols, never changed here.
+	let made := cores.map(p.fns[..], fn(f: m.MFunction) -> (m.MFunction, [..]str) { function(f, syms, checked) }, at_once: 4)
+	let mut errs: [..]str
+	for x in made {
+		out.fns.append(x.0.clone())
+		for e in x.1 {
+			errs.append("khan bug: fn {x.0.name}: {e}")
+		}
+	}
+	if checked and len(errs) == 0 {
+		for f in out.fns {
+			for e in verify.verify(out, f) {
+				errs.append("khan bug: {e}")
+			}
+		}
+	}
+	(out, errs)
+}
+
+/// One function's registers and frame, and the mistakes found in it.
+pub fn function(given: m.MFunction, syms: []m.Symbol, checked: bool) -> (m.MFunction, [..]str) {
+	let mut f := given.clone()
+	// A naked function is its assembly and nothing else.
+	if f.naked {
+		return (f, [])
+	}
+	if regs.base_of(f) == m.NONE {
+		return (f, ["its `asm`s name every register its frame could be found from"])
+	}
+	slots.forward(f)
+	wide.widen(f)
+	hoist.hoist(f, syms)
+	forward.forward(f)
+	fold.fold(f)
+	conds.fuse(f)
+	tied.tie(f)
+	let mut w := shrink.Wrap{}
+	let mut c := wrapped(f, syms, w) else return (given.clone(), ["no choice of registers"])
+	let mut code := regs.code(c.f, syms, c.pinned[..])
+	let mut errs: [..]str
+	if checked {
+		errs = check.check(code, c.a, regs.registers(true), m.RAX)
+	}
+	if not copies.lower(c.f, c.a, code, w.inside[..]) {
+		// A block without the frame needs a slot after all.
+		w = shrink.Wrap{}
+		c = spill.choose(f.clone(), syms) else return (given.clone(), ["no choice of registers"])
+		code = regs.code(c.f, syms, c.pinned[..])
+		if checked {
+			errs = check.check(code, c.a, regs.registers(true), m.RAX)
+		}
+		let _ := copies.lower(c.f, c.a, code, [])
+	}
+	if checked {
+		// Whatever was added since the registers were chosen.
+		for b, uses_it in shrink.outside_users(c.f, c.a, w) {
+			if uses_it {
+				errs.append("block {c.f.blocks[b].name} uses what only the frame saves, without the frame")
+			}
+		}
+	}
+	let mut fr := Frame{f: std.mem.take(c.f), a: c.a, code: [], wrap: w}
+	fr.plan()
+	fr.write()
+	let mut made := std.mem.take(fr.f)
+	// Then fewer jumps, calls as a last act jumps, and shorter
+	// instructions (step f).
+	jumps.shorten(made)
+	tails.tail_calls(made)
+	dead.clean(made)
+	peep.shorten(made)
+	(made, errs)
+}
+
+// The registers of `f` chosen, with its frame at the block `shrink.mete`
+// finds when it can be there. First the blocks that need the frame
+// whatever the registers (calls, slots) give the region, the values read
+// in it split at its start; else, when none does, what needs the frame is
+// known only once the registers are chosen (the kept ones a value got):
+// they are chosen first for the frame at the entry, and the blocks that
+// choice needs the frame in give the region. Either way the blocks
+// outside it that use a kept register or a slot once the registers are
+// chosen again are counted too, and the region found again, a few times;
+// then the frame is at the entry.
+fn wrapped(f: m.MFunction, syms: []m.Symbol, w: mut shrink.Wrap) -> ?spill.Chosen {
+	let mut more: [..]bool
+	for _ in f.blocks {
+		more.append(false)
+	}
+	// At the entry in a function a debugger knows: it looks for the variables
+	// from `rsp`, the same all through the body. So in one that keeps Windows'
+	// registers: they are saved there.
+	if f.at != 0 or f.foreign {
+		return spill.choose(f.clone(), syms)
+	}
+	let mut plain: ?spill.Chosen = none
+	if shrink.prepare(f, more[..]).1.at == 0 {
+		let c := spill.choose(f.clone(), syms) else return none
+		more = shrink.users(c.f, c.a)
+		plain = c
+	}
+	for _ in 0..4 {
+		let g, found := shrink.prepare(f, more[..])
+		if found.at == 0 {
+			break
+		}
+		let c := spill.choose(g, syms) else return none
+		let users := shrink.outside_users(c.f, c.a, found)
+		let mut again := false
+		for b in 0..len(more) {
+			if users[b] and not more[b] {
+				more[b] = true
+				again = true
+			}
+		}
+		if not again {
+			w = found
+			return c
+		}
+	}
+	w = shrink.Wrap{}
+	if let c := plain {
+		return c
+	}
+	spill.choose(f.clone(), syms)
+}
+
+// The frame being made.
+struct Frame {
+	f: m.MFunction
+	a: alloc.Allocation
+	code: [..]m.MInst
+	// Where the frame is made (`shrink.mete`).
+	wrap: shrink.Wrap
+	// The kept registers pushed, in order (`rbp` first when it is the
+	// frame's).
+	saved: [..]u32 = []
+	by_rbp: bool = false
+	// What the slots are found from: `rsp`, or the kept register that has
+	// it as the prologue left it, in a function that moves it
+	// (`regs.base_of`).
+	base: u32 = m.RSP
+	// The bytes under the pushed registers.
+	below: i64 = 0
+	// Where each slot starts, from `rsp`.
+	slot_offs: [..]i64 = []
+	// The widest boundary of a slot when over 16, else 0.
+	realign: i64 = 0
+	// Whether the slots are in the red zone: the 128 bytes under `rsp`
+	// that System V keeps for a function's own use (signals do not touch
+	// them), so that a function calling nobody moves no `rsp`.
+	red: bool = false
+	// The registers a function C on Windows calls keeps besides the pushed
+	// ones, those it changes, each with where it is saved, from `rsp`.
+	foreign: [..](u32, i64) = []
+
+	fn plan(mut self) {
+		self.by_rbp = regs.framed_by_rbp(self.f)
+		let mut used: [32]bool = [false; 32]
+		for l in self.a.locs {
+			match l {
+				Reg(r) => used[r as i64] = true
+				_ => {}
+			}
+		}
+		for x in self.f.asms {
+			for r in x.writes {
+				used[r as i64] = true
+			}
+			for r in x.clobbers {
+				used[r as i64] = true
+			}
+		}
+		self.base = regs.base_of(self.f)
+		if self.base != m.RSP and self.base != m.NONE {
+			used[self.base as i64] = true
+		}
+		if self.by_rbp {
+			self.saved.append(m.RBP)
+		}
+		for r in [m.RBP, 15, 14, 13, 12, m.RBX] {
+			if used[r as i64] and not (r in self.saved) {
+				self.saved.append(r)
+			}
+		}
+		// From `rsp` up: the outgoing area, the slots.
+		let mut off := self.outgoing()
+		for s in self.f.slots {
+			let given := if s.align > 0 { s.align } else { 1 }
+			// Words of a slot are written whole: 8-aligned when it has one.
+			let al := if s.size >= 8 and given < 8 { 8 } else { given }
+			if al > 16 and al > self.realign {
+				self.realign = al
+			}
+			off = round_up(off, al)
+			self.slot_offs.append(off)
+			off += s.size
+		}
+		if self.f.foreign {
+			off = round_up(off, 16)
+			for r in win64.KEPT {
+				if self.changes(r) {
+					self.foreign.append((r, off))
+					off += 16
+				}
+			}
+		}
+		// `rsp` is a multiple of 16 at calls, and where a slot asks it: the
+		// return address and the pushed registers count.
+		let above := 8 * (len(self.saved) as i64 + 1)
+		self.below = round_up(off, 8)
+		if self.below > 0 or self.f.calls {
+			self.below = round_up(self.below + above, 16) - above
+		}
+		// (Windows keeps no bytes under `rsp` for anyone.)
+		if not self.f.windows and self.below > 0 and self.below <= RED_ZONE and self.realign == 0 and not self.by_rbp and self.f.out_args == 0 and leaf(self.f) {
+			self.red = true
+			for k in 0..len(self.slot_offs) {
+				self.slot_offs[k] -= self.below
+			}
+		}
+	}
+
+	// Whether the function leaves another value in `r`, once its registers
+	// are chosen.
+	fn changes(self, r: u32) -> bool {
+		if self.f.calls {
+			return true
+		}
+		for l in self.a.locs {
+			match l {
+				Reg(x) => if x == r {
+					return true
+				}
+				_ => {}
+			}
+		}
+		for i in self.f.insts {
+			if r in uses.writes(self.f, i) or uses.clobbers(self.f, i, r) {
+				return true
+			}
+		}
+		false
+	}
+
+	// `win64.KEPT`'s saved (`store`) or taken back.
+	fn keep(mut self, store: bool) {
+		for k in self.foreign {
+			let x := m.is_xmm(k.0)
+			let bytes: u32 = if x { 16 } else { 8 }
+			if store {
+				self.code.append(m.MInst{op: if x { MOp.Fstore } else { MOp.Store }, form: Form.MR, bytes: bytes, n: k.0, base: self.base, disp: k.1})
+			} else {
+				self.code.append(m.MInst{op: if x { MOp.Fload } else { MOp.Load }, form: Form.M, bytes: bytes, d: k.0, base: self.base, disp: k.1})
+			}
+		}
+	}
+
+	// The bytes the calls' arguments take, at `rsp`: kept a multiple of
+	// 16 where `rsp` moves, so that what `alloca` gives is one too.
+	fn outgoing(self) -> i64 {
+		round_up(self.f.out_args, if self.base == m.RSP { 8 } else { 16 })
+	}
+
+	fn write(mut self) {
+		for b in 0..len(self.f.blocks) {
+			let first := len(self.code) as u32
+			if b as u32 == self.wrap.at {
+				self.prologue()
+				self.f.prologue = len(self.code) as i64 - first as i64
+				self.f.frame_block = self.wrap.at
+				self.keep(true)
+			}
+			// Outside the frame's region a return has no frame to take down.
+			let framed := self.wrap.at == 0 or self.wrap.inside[b]
+			for i in self.f.block_insts(b as u32).clone() {
+				let from := len(self.code)
+				self.inst(i, framed)
+				// What it became (the way back of a return) is of its place in
+				// the source.
+				for k in from..len(self.code) {
+					self.code[k].line = i.line
+				}
+			}
+			self.f.blocks[b].first = first
+			self.f.blocks[b].n = len(self.code) as u32 - first
+		}
+		self.f.insts = std.mem.take(self.code)
+		self.f.vreg_float = []
+		for k, s in self.f.slots {
+			if s.low >= 0 {
+				while len(self.f.slot_at) <= s.low {
+					self.f.slot_at.append(0)
+				}
+				self.f.slot_at[s.low] = self.slot_offs[k]
+			}
+		}
+		self.f.kept = self.saved.clone()
+		self.f.base = if self.base == m.RSP { m.NONE } else { self.base }
+		self.f.cfa = if self.by_rbp { 0 } else { self.size() }
+	}
+
+	// The bytes from `rsp` up to the caller's stack pointer.
+	fn size(self) -> i64 {
+		self.moved() + 8 * (len(self.saved) as i64 + 1)
+	}
+
+	// The bytes `rsp` moves under the pushed registers (none for slots in
+	// the red zone).
+	fn moved(self) -> i64 {
+		if self.red { 0 } else { self.below }
+	}
+
+	fn rsp(mut self, op: MOp, by: i64) {
+		self.code.append(m.MInst{op: op, form: Form.I, d: m.RSP, a: m.RSP, imm: by})
+	}
+
+	fn prologue(mut self) {
+		for k, r in self.saved {
+			self.code.append(m.MInst{op: MOp.Push, n: r})
+			if k == 0 and self.by_rbp {
+				self.code.append(m.MInst{op: MOp.Mov, d: m.RBP, n: m.RSP})
+			}
+		}
+		let mut rest := self.moved()
+		if rest > PAGE {
+			self.code.append(m.MInst{op: MOp.Probe, imm: rest / PAGE})
+			rest = rest % PAGE
+		}
+		if rest > 0 {
+			self.rsp(MOp.Sub, rest)
+		}
+		// (The arguments that came on the stack are read from `rbp`, so
+		// they do not move.)
+		if self.realign > 0 {
+			self.rsp(MOp.And, -self.realign)
+		}
+		if self.base != m.RSP {
+			self.code.append(m.MInst{op: MOp.Mov, d: self.base, n: m.RSP})
+		}
+	}
+
+	fn epilogue(mut self) {
+		self.keep(false)
+		let n := len(self.saved)
+		if self.by_rbp and (self.below > 0 or self.realign > 0 or self.base != m.RSP) {
+			self.code.append(m.MInst{op: MOp.Lea, form: Form.M, d: m.RSP, base: m.RBP, disp: -8 * (n as i64 - 1)})
+		} else if self.moved() > 0 {
+			self.rsp(MOp.Add, self.moved())
+		}
+		for k in 0..n {
+			self.code.append(m.MInst{op: MOp.Pop, d: self.saved[n - 1 - k]})
+		}
+	}
+
+	// Register operand `r` as the machine's.
+	fn reg(self, r: u32) -> u32 {
+		if not m.is_vreg(r) {
+			return r
+		}
+		match self.a.locs[(r - m.VREG) as i64] {
+			Reg(x) => x
+			// Written and read by nobody: any register nothing lives in
+			// would do, and the allocator gave every one it saw a place.
+			_ => panic("khan: a register was never given a place")
+		}
+	}
+
+	fn inst(mut self, src: m.MInst, framed: bool) {
+		let mut i := src
+		i.d = self.reg(i.d)
+		i.a = self.reg(i.a)
+		i.n = self.reg(i.n)
+		i.index = self.reg(i.index)
+		if m.is_slot(i.base) {
+			i.disp += self.slot_offs[(i.base - m.SLOT) as i64]
+			i.base = self.base
+		} else {
+			i.base = self.reg(i.base)
+		}
+		match i.op {
+			Mov, Fmov => if i.d == i.n {
+				return
+			}
+			Ret, JmpTo => if framed {
+				self.epilogue()
+			}
+			// The conversion keeps the rest of its register: waited for, if
+			// it were not set first.
+			IntToF => self.code.append(m.MInst{op: MOp.Fzero, d: i.d})
+			ArgIn => {
+				self.argument(i)
+				return
+			}
+			Asm => {
+				let a := self.f.asms[i.aux as i64].clone()
+				if a.over_args and self.outgoing() > 0 {
+					self.code.append(i)
+					self.code.append(m.MInst{op: MOp.Lea, form: Form.M, d: a.writes[0], base: a.writes[0], disp: self.outgoing()})
+					return
+				}
+			}
+			_ => {}
+		}
+		self.code.append(i)
+	}
+
+	// An argument from the caller's outgoing area, which starts over the
+	// return address.
+	fn argument(mut self, i: m.MInst) {
+		let mut j := m.MInst{op: MOp.Load, form: Form.M, bytes: i.bytes, d: i.d, base: m.RSP, disp: self.size() + i.imm}
+		if self.by_rbp {
+			j.base = m.RBP
+			j.disp = 16 + i.imm
+		}
+		if i.bytes == 0 {
+			// Its address: where a `va_list` goes on.
+			j.op = MOp.Lea
+			j.bytes = 8
+		} else if m.is_xmm(i.d) {
+			j.op = MOp.Fload
+		} else if i.bytes < 4 {
+			j.op = MOp.Movzx
+			j.from = i.bytes
+			j.bytes = 4
+		}
+		self.code.append(j)
+	}
+}
+
+fn round_up(x: i64, a: i64) -> i64 {
+	(x + a - 1) / a * a
+}

@@ -1,0 +1,520 @@
+// On wasm32 a loop of the program's `main` made a function of its own.
+//
+// A wasm engine compiles a function quickly first, and well once it has run
+// enough; only a call goes to the better code (V8 has no way from the middle of
+// one to the other for wasm). A program's work is often in loops of `main`,
+// which is called once: they run the quick code to the end, two or three times
+// as slow (a Mandelbrot program: 372 ms, 194 ms with the better code from the
+// start). LLVM leaves them so. Here such a loop is a function that runs `TURNS`
+// turns at most and gives back where it is; the caller calls it again until the
+// loop is done, and after a few calls it is the better code that runs.
+//
+//     main:                        main:
+//       while i < n {                while main.loop(i, s, n, out) {
+//           s = f(s, i)                  i, s = out
+//           i += 1                   }
+//       }                            s = out
+//       use(s)                       use(s)
+//
+//     main.loop(i, s, n, out):     the loop as it was, and:
+//       each way back:               turns += 1; if turns == 0 {
+//                                        out = i, s; return true }
+//       its way out:                 out = s; return false
+//
+// What is taken out is the loop's blocks and the panics only they reach.
+// Its parameters are the loop header's, then the values it reads from
+// outside (a slot's address too), then the address of the slot both
+// ways' values are written to: the header's parameters for the next
+// call, or at the end what the block the loop leaves to is given and
+// what is read later of the loop's values. A panic in it unwinds through
+// the call, which lands where the loop's blocks did.
+//
+// Which loops (`loops_out`): one inside no loop, with none in it, and one
+// directly inside an outermost one (its turns are called; the outer one
+// stays). Left as they are: a loop that leaves to two blocks or returns,
+// one with cleanups of its own, one that takes or gives an `i128` or more
+// values than `MAX_VALUES`.
+//
+// Input: an optimized whole program's function and its loops with
+// preheaders (`induction.Loop`). Output: the loop's function, the caller
+// changed (its loop's blocks no longer reached: for `compact`).
+
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const induction := @import("induction.mete")
+const inline := @import("inline.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+/// The most values a loop taken out reads from outside, and gives back.
+const MAX_VALUES: i64 = 16
+
+/// The turns of a loop taken out one call runs: enough that a call costs
+/// nothing beside them, few enough that the engine's better code, ready
+/// after some calls, is soon the one called.
+const TURNS: i64 = 4096
+
+/// The most blocks looked through for a way that only panics.
+const MAX_PANIC_BLOCKS: i64 = 32
+
+/// The loops of `loops` to take out (the head comment).
+pub fn loops_out(loops: []induction.Loop) -> [..]induction.Loop {
+	let mut out: [..]induction.Loop
+	for l in loops {
+		let mut around := 0
+		let mut within := 0
+		for o in loops {
+			if o.header != l.header {
+				if o.body[l.header as i64] {
+					around += 1
+				} else if l.body[o.header as i64] {
+					within += 1
+				}
+			}
+		}
+		if around == 1 or (around == 0 and within == 0) {
+			out.append(l.clone())
+		}
+	}
+	out
+}
+
+/// Loop `l` of `f` made a function, the `index`th of the program, named
+/// `name`, and `f` made to call it; `none` (and `f` as it was) when it
+/// stays.
+pub fn outline(f: mut low.LFunction, ts: mut types.Types, l: induction.Loop, index: u32, name: str) -> ?low.LFunction {
+	let p := l.preheader
+	let into := match f.blocks[p as i64].term {
+		Goto(e) => e
+		_ => return none
+	}
+	// The blocks taken: the loop's and its panics'; the one it leaves to.
+	// (Another loop taken out of `f` before added blocks, none of `l`'s.)
+	let mut body := l.body.clone()
+	while len(body) < len(f.blocks) {
+		body.append(false)
+	}
+	let mut taken := body.clone()
+	let mut leaves: ?u32 = none
+	for b in 0..len(f.blocks) {
+		if not body[b] {
+			continue
+		}
+		for e in f.term_edges(f.blocks[b].term) {
+			let t := f.edges[e as i64].target
+			if body[t as i64] {
+				continue
+			}
+			if let ways := only_panics(f, t, body[..]) {
+				for x in ways {
+					taken[x as i64] = true
+				}
+				continue
+			}
+			if let old := leaves {
+				if old != t {
+					return none
+				}
+			}
+			leaves = t
+		}
+	}
+	let to := leaves else return none
+	if taken[to as i64] or taken[p as i64] {
+		return none
+	}
+	// The one block its calls and panics land in: the call's too.
+	let mut pad := low.NO_PAD
+	for b, bl in f.blocks {
+		if taken[b] and bl.pad != low.NO_PAD {
+			if (pad != low.NO_PAD and bl.pad != pad) or taken[bl.pad as i64] {
+				return none
+			}
+			pad = bl.pad
+		}
+		if let Return(_) := bl.term {
+			if taken[b] {
+				return none
+			}
+		}
+	}
+	let state := f.block_params(l.header).clone()
+	let given := outside_values(f, taken[..]) else return none
+	if len(given) > MAX_VALUES or len(state) > MAX_VALUES {
+		return none
+	}
+
+	// The caller: the preheader calls, then goes where the loop left to.
+	let mut caller := f.clone()
+	caller.blocks[p as i64].term = low.LTerm.Unreachable
+	let mut results: [..]u32 = f.block_params(to).clone()
+	let n_params := len(results)
+	results.append_all(read_after(caller, to, taken[..])[..])
+	if len(results) > MAX_VALUES {
+		return none
+	}
+	// A cleanup that reads what the loop made stays with it.
+	if pad != low.NO_PAD and len(read_after(caller, pad, taken[..])) > 0 {
+		return none
+	}
+	for v in state {
+		if f.insts[v as i64].ty == LType.I128 {
+			return none
+		}
+	}
+	for v in results {
+		if f.insts[v as i64].ty == LType.I128 {
+			return none
+		}
+	}
+	let g := callee(f, taken[..], l.header, to, given[..], results[..], n_params, name)
+
+	// The caller: preheader -> again(state) -> more(again) or done(to).
+	let n := if len(state) > len(results) { len(state) } else { len(results) }
+	caller.slots.append(low.Slot{name: name, ty: ts.array(types.U64, if n > 0 { n } else { 1 })})
+	let place := add(caller, low.Inst{op: Op.Slot, ty: LType.Ptr, a: (len(caller.slots) - 1) as u32}, "")
+	let again := add_block(caller, "{name}.again", pad)
+	let more := add_block(caller, "{name}.more", low.NO_PAD)
+	let done := add_block(caller, "{name}.done", low.NO_PAD)
+	caller.blocks[again as i64].is_loop = true
+	let mut args := new_params(caller, again, f, state[..])
+	args.append_all(given[..])
+	args.append(place)
+	let first := len(caller.refs) as u32
+	caller.refs.append_all(args[..])
+	let call := add(caller, low.Inst{op: Op.Call, ty: LType.Bool, a: index, b: first, c: len(args) as u32}, "")
+	append_code(caller, again, [call])
+	let to_more := edge(caller, more, [])
+	let to_done := edge(caller, done, [])
+	caller.blocks[again as i64].term = low.LTerm.If(call, to_more, to_done)
+	let next := loads(caller, more, place, f, state[..])
+	caller.blocks[more as i64].term = low.LTerm.Goto(edge(caller, again, next[..]))
+	let got := loads(caller, done, place, f, results[..])
+	for k in n_params..len(results) {
+		inline.replace_uses(caller, results[k], got[k])
+	}
+	caller.blocks[done as i64].term = low.LTerm.Goto(edge(caller, to, got[..n_params]))
+	caller.edges[into as i64].target = again
+	caller.blocks[p as i64].term = low.LTerm.Goto(into)
+	f = caller
+	g
+}
+
+// A block added to `f`, empty.
+fn add_block(f: mut low.LFunction, name: str, pad: u32) -> u32 {
+	f.blocks.append(low.LBlock{name: name, pad: pad, term: low.LTerm.Unreachable})
+	(len(f.blocks) - 1) as u32
+}
+
+// An edge to block `to` with `args`, added to `f`.
+fn edge(f: mut low.LFunction, to: u32, args: []u32) -> u32 {
+	let at := len(f.refs) as u32
+	f.refs.append_all(args)
+	f.edges.append(low.Edge{target: to, args_first: at, args_n: len(args) as u32})
+	(len(f.edges) - 1) as u32
+}
+
+// Parameters of block `b` of `f`, of the types `like` has in `of`.
+fn new_params(f: mut low.LFunction, b: u32, of: low.LFunction, like: []u32) -> [..]u32 {
+	let mut out: [..]u32
+	for k, v in like {
+		out.append(add(f, low.Inst{op: Op.Param, ty: of.insts[v as i64].ty, a: b, b: k as u32}, of.names[v as i64].clone()))
+	}
+	f.blocks[b as i64].params_first = len(f.params) as u32
+	f.blocks[b as i64].params_n = len(out) as u32
+	f.params.append_all(out[..])
+	out
+}
+
+// Values of the types `like` has in `of`, loaded from `place` in block
+// `b` of `f`, one a word.
+fn loads(f: mut low.LFunction, b: u32, place: u32, of: low.LFunction, like: []u32) -> [..]u32 {
+	let mut code: [..]u32
+	let mut out: [..]u32
+	for k, v in like {
+		let from := place_at(f, place, k, code)
+		let x := add(f, low.Inst{op: Op.Load, ty: of.insts[v as i64].ty, a: from}, "")
+		code.append(x)
+		out.append(x)
+	}
+	append_code(f, b, code[..])
+	out
+}
+
+// Block `b` of `f` made the end that stores `values` at `place`, one a
+// word, and returns `more`.
+fn give_back(f: mut low.LFunction, b: u32, place: u32, values: []u32, more: bool) {
+	let mut code: [..]u32
+	for k, v in values {
+		let there := place_at(f, place, k, code)
+		code.append(add(f, low.Inst{op: Op.Store, ty: LType.None, a: there, b: v}, ""))
+	}
+	append_code(f, b, code[..])
+	f.blocks[b as i64].term = low.LTerm.Return(constant(f, LType.Bool, if more { 1 } else { 0 }))
+}
+
+fn constant(f: mut low.LFunction, t: LType, x: u128) -> u32 {
+	f.consts.append(x)
+	add(f, low.Inst{op: Op.Const, ty: t, a: (len(f.consts) - 1) as u32}, "")
+}
+
+// The blocks the ways from `t` go through when they all end in a panic
+// (and never come back to `body`), else `none`.
+fn only_panics(f: low.LFunction, t: u32, body: []bool) -> ?[..]u32 {
+	let mut seen: [..]u32 = [t]
+	let mut k := 0
+	while k < len(seen) {
+		let b := seen[k]
+		k += 1
+		match f.blocks[b as i64].term {
+			Return(_), Resume, Open => return none
+			_ => {}
+		}
+		for e in f.term_edges(f.blocks[b as i64].term) {
+			let to := f.edges[e as i64].target
+			if body[to as i64] {
+				return none
+			}
+			if not (to in seen) {
+				seen.append(to)
+			}
+		}
+		if len(seen) > MAX_PANIC_BLOCKS {
+			return none
+		}
+	}
+	seen
+}
+
+// The values blocks `taken` read that are made outside
+// them, each once; `none` for one that cannot be passed.
+fn outside_values(f: low.LFunction, taken: []bool) -> ?[..]u32 {
+	let mut inside: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		if taken[b] {
+			for v in f.block_params(b as u32) {
+				inside[v] = true
+			}
+			for v in f.block_code(b as u32) {
+				inside[v] = true
+			}
+		}
+	}
+	let mut seen: map[u32]bool = {}
+	let mut out: [..]u32
+	let mut reads: [..]u32
+	for b in 0..len(f.blocks) {
+		if not taken[b] {
+			continue
+		}
+		for v in f.block_code(b as u32) {
+			// `flag x` reads `x`'s operands again: they stay together.
+			let i := f.insts[v as i64]
+			if (i.op == Op.Flag or i.op == Op.Asm) and (i.op == Op.Asm or inside.get(i.a) == none) {
+				return none
+			}
+			reads.append_all(low.operands(f, v)[..])
+		}
+		reads.append_all(end_reads(f, b as u32)[..])
+	}
+	for v in reads {
+		let i := f.insts[v as i64]
+		// A slot is the caller's: its address is passed.
+		if inside.get(v) == true or seen.get(v) == true or (low.is_free(i.op) and i.op != Op.Slot) {
+			continue
+		}
+		if i.ty == LType.I128 {
+			return none
+		}
+		seen[v] = true
+		out.append(v)
+	}
+	out
+}
+
+// What block `b`'s end reads: its values and its edges' arguments.
+fn end_reads(f: low.LFunction, b: u32) -> [..]u32 {
+	let t := f.blocks[b as i64].term
+	let mut out := low.term_values(t)
+	for e in f.term_edges(t) {
+		out.append_all(f.edge_args(e))
+	}
+	out
+}
+
+// The values made in blocks `taken` that the blocks reached from `to`
+// read, each once.
+fn read_after(f: low.LFunction, to: u32, taken: []bool) -> [..]u32 {
+	let mut inside: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		if taken[b] {
+			for v in f.block_params(b as u32) {
+				inside[v] = true
+			}
+			for v in f.block_code(b as u32) {
+				inside[v] = true
+			}
+		}
+	}
+	let mut out: [..]u32
+	let mut seen: map[u32]bool = {to: true}
+	let mut work: [..]u32 = [to]
+	while len(work) > 0 {
+		let b := work.pop()
+		let mut reads := end_reads(f, b)
+		for v in f.block_code(b) {
+			reads.append_all(low.operands(f, v)[..])
+			let i := f.insts[v as i64]
+			if i.op == Op.Flag {
+				reads.append_all(low.operands(f, i.a)[..])
+			}
+		}
+		for v in reads {
+			if inside.get(v) == true and not (v in out) {
+				out.append(v)
+			}
+		}
+		let mut next: [..]u32
+		for e in f.term_edges(f.blocks[b as i64].term) {
+			next.append(f.edges[e as i64].target)
+		}
+		if f.blocks[b as i64].pad != low.NO_PAD {
+			next.append(f.blocks[b as i64].pad)
+		}
+		for t in next {
+			// (The way round the outer loop comes to the preheader, which
+			// goes nowhere now.)
+			if seen.get(t) != true {
+				seen[t] = true
+				work.append(t)
+			}
+		}
+	}
+	out
+}
+
+// The loop's function (the head comment): `f` with block 0 the way into
+// loop `h`, and the way out to `to` a block that gives `results` (the
+// first `n_params` are `to`'s parameters) back. Its other blocks are not
+// reached any more (`compact`).
+fn callee(f: low.LFunction, taken: []bool, h: u32, to: u32, given: []u32, results: []u32, n_params: i64, name: str) -> low.LFunction {
+	let mut g := f.clone()
+	g.name = name
+	g.entry = false
+	g.root = false
+	g.local = true
+	g.symbol = ""
+	g.inline = high.InlineMark.Never
+	g.by_value = []
+	g.copied = []
+	g.result = LType.Bool
+	g.result_type = low.NO_TYPE
+	g.result_x8 = false
+	g.widen = low.Widen.Keep
+	g.c = false
+	let state := f.block_params(h).clone()
+	// The ways back go through `next(state, turns)`, the way out to `out`.
+	let next := add_block(g, "{name}.next", low.NO_PAD)
+	let out := add_block(g, "{name}.out", low.NO_PAD)
+	let pause := add_block(g, "{name}.pause", low.NO_PAD)
+	// The turns left, counted up to 0: a parameter of the header too.
+	let turns := add(g, low.Inst{op: Op.Param, ty: LType.I32, a: h, b: len(state) as u32}, "turns")
+	let at := len(g.params) as u32
+	g.params.append_all(state[..])
+	g.params.append(turns)
+	g.blocks[h as i64].params_first = at
+	g.blocks[h as i64].params_n = len(state) as u32 + 1
+	for b in 0..len(f.blocks) {
+		if not taken[b] {
+			continue
+		}
+		g.blocks[b].pad = low.NO_PAD
+		for e in f.term_edges(f.blocks[b].term) {
+			if f.edges[e as i64].target == to {
+				g.edges[e as i64].target = out
+			} else if f.edges[e as i64].target == h {
+				g.edges[e as i64].target = next
+			}
+		}
+	}
+	let now := new_params(g, next, f, state[..])
+	let left := add(g, low.Inst{op: Op.Add, ty: LType.I32, a: turns, b: constant(g, LType.I32, 1)}, "")
+	let over := add(g, low.Inst{op: Op.Eq, ty: LType.Bool, a: left, b: constant(g, LType.I32, 0)}, "")
+	append_code(g, next, [left, over])
+	let mut on := now.clone()
+	on.append(left)
+	let stop := edge(g, pause, [])
+	let go := edge(g, h, on[..])
+	g.blocks[next as i64].term = low.LTerm.If(over, stop, go)
+	let mut giving := new_params(g, out, f, results[..n_params])
+	giving.append_all(results[n_params..])
+	// The entry: the state, what is read from outside, the place.
+	let start := add_block(g, "start", low.NO_PAD)
+	let mut like := state.clone()
+	like.append_all(given)
+	let mut params := new_params(g, start, f, like[..])
+	let place := add(g, low.Inst{op: Op.Param, ty: LType.Ptr, a: 0, b: len(params) as u32}, "out")
+	g.params.append(place)
+	params.append(place)
+	g.param_types = []
+	for v in params {
+		g.insts[v as i64].a = 0
+		g.param_types.append(g.insts[v as i64].ty)
+	}
+	for k, v in given {
+		inline.replace_uses(g, v, params[len(state) + k])
+	}
+	let mut first := params[..len(state)].clone()
+	first.append(constant(g, LType.I32, (-TURNS) as u128))
+	let into := edge(g, h, first[..])
+	g.blocks[0] = g.blocks[start as i64].clone()
+	g.blocks[0].params_n = len(params) as u32
+	g.blocks[0].term = low.LTerm.Goto(into)
+	give_back(g, out, place, giving[..], false)
+	give_back(g, pause, place, now[..], true)
+	// The caller's slots are passed: none is the loop's own.
+	for v in 0..len(g.insts) {
+		if g.insts[v].op == Op.Slot {
+			g.consts.append(0)
+			g.insts[v] = low.Inst{op: Op.Const, ty: LType.Ptr, a: (len(g.consts) - 1) as u32}
+		}
+	}
+	g.slots = []
+	g
+}
+
+// The address of the `k`th value of the results at `place`.
+fn place_at(f: mut low.LFunction, place: u32, k: i64, code: mut [..]u32) -> u32 {
+	if k == 0 {
+		return place
+	}
+	f.consts.append((k * 8) as u128)
+	let c := add(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32}, "")
+	let a := add(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: place, b: c}, "")
+	code.append(a)
+	a
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn add(f: mut low.LFunction, i: low.Inst, name: str) -> u32 {
+	f.insts.append(i)
+	f.names.append(name)
+	(len(f.insts) - 1) as u32
+}
+
+// `more` made at the end of block `b`.
+fn append_code(f: mut low.LFunction, b: u32, more: []u32) {
+	let mut order: [..]u32
+	for k in 0..len(f.blocks) {
+		let at := len(order) as u32
+		order.append_all(f.block_code(k as u32))
+		if k as u32 == b {
+			order.append_all(more)
+		}
+		f.blocks[k].first = at
+		f.blocks[k].n = len(order) as u32 - at
+	}
+	f.order = order
+}

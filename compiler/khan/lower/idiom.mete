@@ -1,0 +1,742 @@
+// A loop that stores one byte everywhere made one `memset`, and a copy of what
+// a `memset` just wrote made that `memset` of its destination (as LLVM's
+// LoopIdiomRecognize and MemCpyOpt).
+//
+// `let mut sieve: [N]bool = [true; N]` builds its value in a slot of its
+// own: a `memset` of zeros, a loop that stores `true` in each item, a
+// `memcpy` into `sieve` (for a large array it is written three times,
+// LLVM's one `memset` of ones).
+//
+//     header(i): c = lt.s i, n; if c goto body else exit
+//     body:      a = offset base, i; store a, K; goto header(add i, 1)
+//  => preheader: memset(offset base, first, K, max(n - first, 0)); goto exit
+//
+// when the loop is those two blocks, `i` its only parameter, `base` and
+// `n` made before it, `K` a constant of one byte (or of more whose bytes
+// are all the same, the item's index `shl i, log2 size`), and the exit's
+// arguments made before the loop too. Then, in one block,
+//
+//     memset(s, K, n)               memset(s, K, n)
+//     memcpy(d, s, n)          =>   memset(d, K, n)
+//
+// when nothing between writes memory or calls (`s` keeps its bytes); a
+// slot then only written (its address only a `memset`'s or `memcpy`'s
+// destination) loses those calls.
+//
+// A loop that copies each item from one place to another the same way,
+//
+//     body:      a = offset src, i; x = load a; d = offset dst, i
+//                store d, x; goto header(add i, 1)
+//  => preheader: memcpy(offset dst, first, offset src, first,
+//                       max(n - first, 0)); goto exit
+//
+// is one `memcpy` too, when the two places cannot overlap: two slots, or
+// a slot whose address goes nowhere but to loads, stores and these calls
+// and a place not made of it (the unwinder's `regs.*.r[i] = next[i]` of
+// 97 registers: a loop the vectorizer made 200 instructions of, LLVM's
+// one call). Only when the program has a `memcpy` of its own.
+//
+// Input and output: an optimized function, expanded (its `fill`s and
+// `copy`s are calls of C's `memset` and `memcpy`), with its loops.
+
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const grow := @import("grow.mete")
+const induction := @import("induction.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+/// The C library's functions the passes make and look for: `memset`'s
+/// call, `memcpy`'s extern (none: the program calls none).
+pub struct Externs {
+	pub memset: grow.Callee
+	pub memcpy: ?u32
+	/// How the program calls its `memcpy` (none: it has none, no copy
+	/// loop is made one).
+	pub copy: ?grow.Callee = none
+}
+
+/// A callee no call has: the `memset` of `Externs` when the program has
+/// none and no loop is made one.
+pub const NO_CALLEE: u32 = 0xFFFFFFFF
+
+/// Each loop that stores one byte value in every item from `first` to
+/// `n` replaced by a `memset` in front of it. Whether any was.
+pub fn set_loops(f: mut low.LFunction, loops: []induction.Loop, x: Externs) -> bool {
+	let mut changed := false
+	for l in loops {
+		if let s := setting(f, l) {
+			put_memset(f, l, s, x)
+			changed = true
+		} else if let c := copying(f, l, x) {
+			put_memcpy(f, l, c, x)
+			changed = true
+		}
+	}
+	changed
+}
+
+/// Whether `f` may have a loop `set_loops` changes, looked at cheaply
+/// before its loops are found (they are found one function at a time):
+/// a block that stores a constant or a loaded value and jumps back to a
+/// block whose code is one signed compare.
+pub fn may_set(f: low.LFunction) -> bool {
+	for b in 0..len(f.blocks) {
+		let e := match f.blocks[b].term {
+			Goto(e) => e
+			_ => continue
+		}
+		let h := f.edges[e as i64].target
+		if h as i64 >= b as i64 or len(f.block_params(h)) != 1 {
+			continue
+		}
+		let mut stores := false
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Store and (f.insts[i.b as i64].op == Op.Const or f.insts[i.b as i64].op == Op.Load) {
+				stores = true
+			}
+		}
+		if not stores {
+			continue
+		}
+		for v in f.block_code(h) {
+			if f.insts[v as i64].op == Op.LtS {
+				return true
+			}
+		}
+	}
+	false
+}
+
+/// Whether one of `loops` stores one byte value everywhere (`set_loops`
+/// would change it).
+pub fn has_setting(f: low.LFunction, loops: []induction.Loop) -> bool {
+	for l in loops {
+		if setting(f, l) != none {
+			return true
+		}
+	}
+	false
+}
+
+/// Whether one of `loops` copies items `set_loops` makes a `memcpy` of.
+pub fn has_copying(f: low.LFunction, loops: []induction.Loop, x: Externs) -> bool {
+	for l in loops {
+		if copying(f, l, x) != none {
+			return true
+		}
+	}
+	false
+}
+
+// A loop found storing one value everywhere: the base address, the
+// start, the bound, the byte, the log2 of the item's size, the exit
+// edge.
+struct Setting {
+	base: u32
+	first: u32
+	bound: u32
+	byte: u128
+	shift: u32
+	exit: u32
+}
+
+// A loop of two blocks counting `i` up by one from `first` to `bound`:
+// its body block, its exit edge, the value the body gives `i` next.
+struct Shape {
+	i: u32
+	first: u32
+	bound: u32
+	body: u32
+	exit: u32
+	next: u32
+}
+
+// The loop `l` as a `Shape`, if it is one (none: not).
+fn shape(f: low.LFunction, l: induction.Loop) -> ?Shape {
+	let h := l.header
+	let pre := pre_edge(f, l) else return none
+	if f.edges[pre as i64].target != h or len(f.block_params(h)) != 1 or f.blocks[h as i64].pad != low.NO_PAD {
+		return none
+	}
+	let mut blocks := 0
+	for b in 0..len(l.body) {
+		if l.body[b] {
+			blocks += 1
+		}
+	}
+	if blocks != 2 {
+		return none
+	}
+	let i := f.block_params(h)[0]
+	// The header: only the test of `i` against a bound made before.
+	let mut hc: [..]u32
+	for v in f.block_code(h) {
+		if f.insts[v as i64].op != Op.Const {
+			hc.append(v)
+		}
+	}
+	if len(hc) != 1 {
+		return none
+	}
+	let c := f.insts[hc[0] as i64]
+	if c.op != Op.LtS or c.a != i or c.ty != LType.Bool or not outside(f, l, c.b) {
+		return none
+	}
+	let body, exit := match f.blocks[h as i64].term {
+		If(v, yes, no) => {
+			if v != hc[0] {
+				return none
+			}
+			(f.edges[yes as i64].target, no)
+		}
+		_ => return none
+	}
+	if not in_body(l, body) or in_body(l, f.edges[exit as i64].target) or f.blocks[body as i64].pad != low.NO_PAD {
+		return none
+	}
+	for a in f.edge_args(exit) {
+		if not outside(f, l, a) {
+			return none
+		}
+	}
+	// The body: the address, the store, the step, back to the header.
+	let back := match f.blocks[body as i64].term {
+		Goto(e) => e
+		_ => return none
+	}
+	if f.edges[back as i64].target != h {
+		return none
+	}
+	Shape{i: i, first: f.edge_args(pre)[0], bound: c.b, body: body, exit: exit, next: f.edge_args(back)[0]}
+}
+
+// The loop `l` as a `Setting`, if it is one (none: not).
+fn setting(f: low.LFunction, l: induction.Loop) -> ?Setting {
+	let sh := shape(f, l) else return none
+	let i := sh.i
+	let next := sh.next
+	let code := f.block_code(sh.body)
+	let mut addr: u32 = 0xFFFFFFFF
+	let mut stored: u32 = 0xFFFFFFFF
+	let mut step_ok := false
+	let mut shifted: u32 = 0xFFFFFFFF
+	let mut made := 0
+	for v in code {
+		let x := f.insts[v as i64]
+		if x.op != Op.Const {
+			made += 1
+		}
+		match x.op {
+			Const => {}
+			Offset => addr = v
+			Shl => shifted = v
+			Store => stored = v
+			Add => step_ok = v == next and x.a == i and is_const(f, x.b, 1)
+			_ => return none
+		}
+	}
+	if addr == 0xFFFFFFFF or stored == 0xFFFFFFFF or not step_ok or made != (if shifted == 0xFFFFFFFF { 3 } else { 4 }) {
+		return none
+	}
+	let a := f.insts[addr as i64]
+	let st := f.insts[stored as i64]
+	if st.a != addr or st.c != 0 or not outside(f, l, a.a) {
+		return none
+	}
+	// The index: `i` itself (bytes), or `shl i, k` (items of 2^k bytes).
+	let mut shift: u32 = 0
+	if shifted == 0xFFFFFFFF {
+		if a.b != i {
+			return none
+		}
+	} else {
+		let sh := f.insts[shifted as i64]
+		if a.b != shifted or sh.a != i {
+			return none
+		}
+		let k := const_value(f, sh.b) else return none
+		if k < 0 or k > 3 {
+			return none
+		}
+		shift = k as u32
+	}
+	// The value: a constant of `2^shift` bytes, each the same.
+	let k := f.insts[st.b as i64]
+	// (A `bool` is stored as a byte.)
+	let bits := if k.ty == LType.Bool { 8 } else { low.bits_of(k.ty) }
+	if k.op != Op.Const or low.is_float(k.ty) or bits != 8 << shift {
+		return none
+	}
+	let value := f.consts[k.a as i64] & egraph.mask(k.ty)
+	let byte := value & 0xFF
+	let mut rest := value
+	for _ in 0..(1 << shift) {
+		if rest & 0xFF != byte {
+			return none
+		}
+		rest = rest >> 8
+	}
+	Setting{base: a.a, first: sh.first, bound: sh.bound, byte: byte, shift: shift, exit: sh.exit}
+}
+
+// A loop found copying each item from `src` to `dst`: the bases, the
+// start, the bound, the log2 of the item's size, the exit edge.
+struct Copying {
+	dst: u32
+	src: u32
+	first: u32
+	bound: u32
+	shift: u32
+	exit: u32
+}
+
+// The loop `l` as a `Copying`, if it is one (none: not).
+fn copying(f: low.LFunction, l: induction.Loop, x: Externs) -> ?Copying {
+	if x.copy == none {
+		return none
+	}
+	let sh := shape(f, l) else return none
+	let mut offsets: [..]u32
+	let mut load: u32 = 0xFFFFFFFF
+	let mut store: u32 = 0xFFFFFFFF
+	let mut step_ok := false
+	let mut made := 0
+	for v in f.block_code(sh.body) {
+		let k := f.insts[v as i64]
+		if k.op != Op.Const {
+			made += 1
+		}
+		match k.op {
+			Const, Shl => {}
+			Offset => offsets.append(v)
+			Load => load = v
+			Store => store = v
+			Add => step_ok = v == sh.next and k.a == sh.i and is_const(f, k.b, 1)
+			_ => return none
+		}
+	}
+	// (A `shl` for each place's index, or one for both.)
+	if load == 0xFFFFFFFF or store == 0xFFFFFFFF or not step_ok or len(offsets) != 2 or made > 7 {
+		return none
+	}
+	let st := f.insts[store as i64]
+	let ld := f.insts[load as i64]
+	if st.b != load or st.c != 0 or ld.c != 0 or st.a == ld.a {
+		return none
+	}
+	let d := f.insts[st.a as i64]
+	let s := f.insts[ld.a as i64]
+	if d.op != Op.Offset or s.op != Op.Offset or not outside(f, l, d.a) or not outside(f, l, s.a) {
+		return none
+	}
+	let ks := index_shift(f, s.b, sh.i) else return none
+	let kd := index_shift(f, d.b, sh.i) else return none
+	let bits := if ld.ty == LType.Bool { 8 } else { low.bits_of(ld.ty) }
+	if ks != kd or bits != 8 << ks {
+		return none
+	}
+	if not apart(f, d.a, s.a, x) {
+		return none
+	}
+	Copying{dst: d.a, src: s.a, first: sh.first, bound: sh.bound, shift: ks, exit: sh.exit}
+}
+
+// The log2 of the item's size an index of `i` is of: `i` itself (bytes)
+// or `shl i, k` (items of 2^k bytes, k at most 3).
+fn index_shift(f: low.LFunction, idx: u32, i: u32) -> ?u32 {
+	if idx == i {
+		return 0
+	}
+	let x := f.insts[idx as i64]
+	if x.op != Op.Shl or x.a != i {
+		return none
+	}
+	let k := const_value(f, x.b) else return none
+	if k < 0 or k > 3 { none } else { k as u32 }
+}
+
+// Whether the places from `a` on and from `b` on cannot overlap: two
+// slots, or a slot only loaded, stored and given to `memset` and
+// `memcpy` (`kept`) and a place not made of it.
+fn apart(f: low.LFunction, a: u32, b: u32, x: Externs) -> bool {
+	let ra := root(f, a)
+	let rb := root(f, b)
+	let sa := f.insts[ra as i64]
+	let sb := f.insts[rb as i64]
+	if sa.op == Op.Slot and sb.op == Op.Slot {
+		return sa.a != sb.a
+	}
+	if sa.op == Op.Slot {
+		return kept(f, sa.a, x)
+	}
+	if sb.op == Op.Slot {
+		return kept(f, sb.a, x)
+	}
+	false
+}
+
+// What `v` is an offset of (through offsets), itself if none.
+fn root(f: low.LFunction, v: u32) -> u32 {
+	let mut r := v
+	while f.insts[r as i64].op == Op.Offset {
+		r = f.insts[r as i64].a
+	}
+	r
+}
+
+// Whether slot `s`'s address goes nowhere but to loads and stores (as
+// their address) and calls of `memset` and `memcpy`: no other place is
+// made of it.
+fn kept(f: low.LFunction, s: u32, x: Externs) -> bool {
+	let of_s := fn(v: u32) -> bool {
+		let r := root(f, v)
+		f.insts[r as i64].op == Op.Slot and f.insts[r as i64].a == s
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			for k in 0..low.operand_n(f, v) {
+				if not of_s(low.operand_at(f, v, k)) {
+					continue
+				}
+				let ok := match i.op {
+					Offset, Load => k == 0
+					Store => k == 0
+					Call, CallExtern => is_callee(i, x.memset) or (if let c := x.copy { is_callee(i, c) } else { false })
+					_ => false
+				}
+				if not ok {
+					return false
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		for v in low.term_values(t) {
+			if of_s(v) {
+				return false
+			}
+		}
+		for k in 0..f.edge_n(t) {
+			for v in f.edge_args(f.edge_at(t, k)) {
+				if of_s(v) {
+					return false
+				}
+			}
+		}
+	}
+	true
+}
+
+fn is_callee(i: low.Inst, c: grow.Callee) -> bool {
+	i.op == c.op and i.a == c.a
+}
+
+// The preheader of `l` given the `memcpy` and sent to the loop's exit,
+// as `put_memset`.
+fn put_memcpy(f: mut low.LFunction, l: induction.Loop, c: Copying, x: Externs) {
+	let copy := x.copy else return
+	let pre := l.preheader
+	let mut code := f.block_code(pre).clone()
+	let s := Setting{base: c.dst, first: c.first, bound: c.bound, byte: 0, shift: c.shift, exit: c.exit}
+	let bytes := item_bytes(f, code, s)
+	let dst := start_of(f, code, c.dst, s)
+	let src := start_of(f, code, c.src, s)
+	let n := c_size(f, code, bytes)
+	let args := len(f.refs) as u32
+	f.refs.append_all([dst, src, n])
+	let _ := value(f, code, low.Inst{op: copy.op, ty: LType.Ptr, a: copy.a, b: args, c: 3})
+	let pe := pre_edge(f, l) else return
+	f.edges[pe as i64] = f.edges[c.exit as i64]
+	set_code(f, pre, code[..])
+}
+
+// The count `bytes` (an `i64`) as C's `size_t` (cut to `i32` on wasm32).
+fn c_size(f: mut low.LFunction, code: mut [..]u32, bytes: u32) -> u32 {
+	if f.ptr_bits == 32 {
+		return value(f, code, low.Inst{op: Op.Trunc, ty: LType.I32, a: bytes})
+	}
+	bytes
+}
+
+// The preheader of `l` given the `memset` and sent to the loop's exit:
+// the loop is reached no more (`compact` takes it out).
+//
+//   preheader: count = sub n, first; some = lt.s first, n
+//              bytes = shl (select some, count, 0), shift
+//              memset(offset base, shl first, shift, K, bytes); goto exit
+fn put_memset(f: mut low.LFunction, l: induction.Loop, s: Setting, x: Externs) {
+	let pre := l.preheader
+	let mut code := f.block_code(pre).clone()
+	let bytes := item_bytes(f, code, s)
+	let start := start_of(f, code, s.base, s)
+	let byte := konst(f, LType.I32, s.byte)
+	let n := c_size(f, code, bytes)
+	let args := len(f.refs) as u32
+	f.refs.append_all([start, byte, n])
+	let _ := value(f, code, low.Inst{op: x.memset.op, ty: LType.Ptr, a: x.memset.a, b: args, c: 3})
+	// The preheader's jump goes where the loop's exit went.
+	let pe := pre_edge(f, l) else return
+	f.edges[pe as i64] = f.edges[s.exit as i64]
+	set_code(f, pre, code[..])
+}
+
+// The bytes of the items from `s.first` to `s.bound`, at the end of
+// `code` (a constant when both ends are).
+fn item_bytes(f: mut low.LFunction, code: mut [..]u32, s: Setting) -> u32 {
+	let first_c := const_value(f, s.first)
+	let bound_c := const_value(f, s.bound)
+	let count := if let a := first_c {
+		if let b := bound_c {
+			konst(f, LType.I64, if b > a { (b - a) as u128 } else { 0 })
+		} else {
+			counted(f, code, s)
+		}
+	} else {
+		counted(f, code, s)
+	}
+	if s.shift == 0 { count } else { value(f, code, low.Inst{op: Op.Shl, ty: LType.I64, a: count, b: konst(f, LType.I64, s.shift as u128)}) }
+}
+
+// The place of item `s.first` from `base`, at the end of `code`.
+fn start_of(f: mut low.LFunction, code: mut [..]u32, base: u32, s: Setting) -> u32 {
+	if const_value(f, s.first) == 0 {
+		return base
+	}
+	let off := if s.shift == 0 { s.first } else { value(f, code, low.Inst{op: Op.Shl, ty: LType.I64, a: s.first, b: konst(f, LType.I64, s.shift as u128)}) }
+	value(f, code, low.Inst{op: Op.Offset, ty: LType.Ptr, a: base, b: off})
+}
+
+// `max(n - first, 0)` at the end of `code`.
+fn counted(f: mut low.LFunction, code: mut [..]u32, s: Setting) -> u32 {
+	let d := value(f, code, low.Inst{op: Op.Sub, ty: LType.I64, a: s.bound, b: s.first})
+	let some := value(f, code, low.Inst{op: Op.LtS, ty: LType.Bool, a: s.first, b: s.bound})
+	let zero := konst(f, LType.I64, 0)
+	let refs := len(f.refs) as u32
+	f.refs.append_all([some, d, zero])
+	value(f, code, low.Inst{op: Op.Select, ty: LType.I64, a: refs})
+}
+
+/// In each block, a `memcpy` of what a `memset` before it wrote made a
+/// `memset` of its destination; then the calls that only write slots
+/// nothing reads taken out. Whether anything changed.
+pub fn forward_sets(f: mut low.LFunction, x: Externs) -> bool {
+	let copy := x.memcpy else return false
+	if x.memset.op != Op.CallExtern {
+		return false
+	}
+	let mut changed := false
+	for b in 0..len(f.blocks) {
+		let code := f.block_code(b as u32).clone()
+		for k, v in code {
+			let c := f.insts[v as i64]
+			if c.op != Op.CallExtern or c.a != copy or c.c != 3 {
+				continue
+			}
+			let d := f.refs[c.b as i64]
+			let s := f.refs[c.b as i64 + 1]
+			let n := f.refs[c.b as i64 + 2]
+			let set := last_set(f, code[..], k, s, n, x.memset.a) else continue
+			// The copy is the `memset` of its destination: its value and
+			// its count the set's (the count the copy's, no more).
+			let first := len(f.refs) as u32
+			f.refs.append_all([d, f.refs[f.insts[set as i64].b as i64 + 1], n])
+			f.insts[v as i64].a = x.memset.a
+			f.insts[v as i64].b = first
+			changed = true
+		}
+	}
+	if drop_unread_sets(f, copy, x.memset.a) {
+		changed = true
+	}
+	changed
+}
+
+// The `memset(s, K, m)` before position `k` of `code`, with `m` at least
+// `n` (the same value or two constants), and nothing between it and `k`
+// writing memory (none: none such).
+fn last_set(f: low.LFunction, code: []u32, k: i64, s: u32, n: u32, set: u32) -> ?u32 {
+	let mut j := k - 1
+	while j >= 0 {
+		let v := code[j]
+		let i := f.insts[v as i64]
+		if i.op == Op.CallExtern and i.a == set and i.c == 3 and f.refs[i.b as i64] == s {
+			let m := f.refs[i.b as i64 + 2]
+			if m == n {
+				return v
+			}
+			let mc := const_value(f, m) else return none
+			let nc := const_value(f, n) else return none
+			return if mc >= nc { v } else { none }
+		}
+		let quiet := match i.op {
+			Const, Slot, Symbol, Text, Data, Param, Offset, Load, Bits => true
+			_ => (low.is_binary(i.op) and not low.is_check(i.op)) or low.is_compare(i.op) or i.op == Op.Select
+		}
+		if not quiet {
+			return none
+		}
+		j -= 1
+	}
+	none
+}
+
+// The `memset`s and `memcpy`s into a slot whose address nothing else
+// reads taken out (their results unread). Whether any was.
+fn drop_unread_sets(f: mut low.LFunction, copy: u32, set: u32) -> bool {
+	let mut read: [..]bool
+	for _ in f.slots {
+		read.append(false)
+	}
+	let mut written := false
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			let call := i.op == Op.CallExtern and (i.a == set or i.a == copy) and i.c == 3
+			for k in 0..low.operand_n(f, v) {
+				let a := low.operand_at(f, v, k)
+				let ai := f.insts[a as i64]
+				if ai.op != Op.Slot {
+					continue
+				}
+				if call and k == 0 {
+					written = true
+				} else {
+					read[ai.a as i64] = true
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			mark(f, read, a)
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				mark(f, read, a)
+			}
+		}
+	}
+	if not written {
+		return false
+	}
+	// The calls' results read anywhere keep them.
+	let mut used: map[u32]bool
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			for k in 0..low.operand_n(f, v) {
+				used[low.operand_at(f, v, k)] = true
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			used[a] = true
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				used[a] = true
+			}
+		}
+	}
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.CallExtern and (i.a == set or i.a == copy) and i.c == 3 and used.get(v) != true {
+				let d := f.insts[f.refs[i.b as i64] as i64]
+				if d.op == Op.Slot and not read[d.a as i64] {
+					changed = true
+					continue
+				}
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	// (The blocks' places are in the new order even when no call went: the code
+	// joined blocks left may not be in the blocks' order.)
+	f.order = order
+	changed
+}
+
+fn mark(f: low.LFunction, read: mut [..]bool, v: u32) {
+	let i := f.insts[v as i64]
+	if i.op == Op.Slot {
+		read[i.a as i64] = true
+	}
+}
+
+// --- Small helpers ---------------------------------------------------------
+
+fn pre_edge(f: low.LFunction, l: induction.Loop) -> ?u32 {
+	match f.blocks[l.preheader as i64].term {
+		Goto(e) => e
+		_ => none
+	}
+}
+
+fn in_body(l: induction.Loop, b: u32) -> bool {
+	(b as i64) < len(l.body) and l.body[b as i64]
+}
+
+// Whether `v` is made outside the loop (or is free: a constant, a slot).
+fn outside(f: low.LFunction, l: induction.Loop, v: u32) -> bool {
+	if low.is_free(f.insts[v as i64].op) {
+		return true
+	}
+	for b in 0..len(l.body) {
+		if l.body[b] and (v in f.block_code(b as u32) or v in f.block_params(b as u32)) {
+			return false
+		}
+	}
+	true
+}
+
+// The value of integer constant `v` (none: not a constant).
+fn const_value(f: low.LFunction, v: u32) -> ?i128 {
+	let i := f.insts[v as i64]
+	if i.op != Op.Const or low.is_float(i.ty) {
+		return none
+	}
+	egraph.signed(f.consts[i.a as i64] & egraph.mask(i.ty), low.bits_of(i.ty))
+}
+
+fn is_const(f: low.LFunction, v: u32, x: i128) -> bool {
+	const_value(f, v) == x
+}
+
+fn konst(f: mut low.LFunction, ty: LType, x: u128) -> u32 {
+	f.consts.append(x)
+	f.insts.append(low.Inst{op: Op.Const, ty: ty, a: (len(f.consts) - 1) as u32})
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+// A new value at the end of `code`.
+fn value(f: mut low.LFunction, code: mut [..]u32, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	let v := (len(f.insts) - 1) as u32
+	code.append(v)
+	v
+}
+
+// Block `b`'s code made `code` (the others' kept).
+fn set_code(f: mut low.LFunction, b: u32, code: []u32) {
+	let mut order: [..]u32
+	for x in 0..len(f.blocks) {
+		let at := len(order) as u32
+		if x as u32 == b {
+			order.append_all(code)
+		} else {
+			order.append_all(f.block_code(x as u32))
+		}
+		f.blocks[x].first = at
+		f.blocks[x].n = len(order) as u32 - at
+	}
+	f.order = order
+}

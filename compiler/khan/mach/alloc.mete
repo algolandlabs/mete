@@ -1,0 +1,1262 @@
+// Where each virtual register of a function lives, for any machine (shared by
+// arm64 and x86-64): a machine register or a slot of the frame.
+//
+// A machine gives its code as `Code`: what each instruction reads, writes
+// and leaves changed, the moves, where the blocks go; and its registers
+// as `Regs`: the ones to give in the order it prefers them. Nothing here
+// knows an instruction.
+//
+// The allocator takes the values in the order they start and gives each a
+// register free over all its live ranges, LLVM's basic greedy allocator:
+//
+//   * Each instruction has two positions in the blocks' order: `2i` where
+//     it reads, `2i + 1` where it writes, so a value read for the last
+//     time and the value written may share a register.
+//   * A virtual register lives over ranges: from a write (or the start of
+//     a block it is live into) to its last read (or the end of a block it
+//     is live out of), with holes where it holds nothing. Which registers
+//     are live into a block is found by the usual backward data flow.
+//   * The machine registers the code names (a call's arguments and
+//     result, a return's value) are busy from where they are written to
+//     where they are read; a call makes every register it may change busy
+//     at its position. A virtual register is never given one busy inside
+//     its ranges: one live across a call gets a register the call keeps
+//     or a slot.
+//   * A value moved from or to a register takes that one first, when free
+//     (the move then does nothing); else the first free one (one a call
+//     changes first: those need no saving).
+//   * When none is free, the values holding the register over its ranges
+//     whose loads and stores would cost least (`spill_costs`: each use
+//     weighted by its loops, little in a cold block) go to slots, when
+//     they cost less than this one; else this one does.
+//
+// Floats are a second class with registers of its own: only another float's
+// register can be taken from one.
+
+const m := @import("../arm64/machine.mete")
+const std := @import("std")
+const math := std.math
+
+/// Where a virtual register lives.
+pub enum Loc {
+	/// Not used at all.
+	Unused
+	/// A machine register.
+	Reg(r: u32)
+	/// A slot of the frame for spilled values (8 bytes each).
+	Spill(k: u32)
+}
+
+/// The answer of the allocator.
+pub struct Allocation {
+	/// Each virtual register's place.
+	pub locs: [..]Loc
+	/// The spill slots used.
+	pub spills: u32 = 0
+	/// For a value in a slot that is a constant (`Code.consts`): the
+	/// instruction that makes it, made again where the value is read instead of
+	/// a load (rematerialized); `m.NONE` else. Empty: none.
+	pub remat: [..]u32 = []
+}
+
+/// A machine's registers.
+pub struct Regs {
+	/// How many there are, the first `n_int` of them not floats'.
+	pub n: i64
+	pub n_int: i64
+	/// The ones to give, in the order they are preferred.
+	pub ints: [..]u32
+	pub floats: [..]u32
+	/// The ones that may hold something when the function is entered.
+	pub args: [..]u32
+	/// Whether a call may change each.
+	pub call_clobbers: [..]bool
+}
+
+/// What a move is for the allocator.
+pub enum MoveKind {
+	/// The whole value: both may be one value in two names.
+	Whole
+	/// One of a block's parallel copies.
+	Copy
+	/// Worth the same register, but not one value (a vector's copy that
+	/// is added to, a 32-bit move that clears the rest).
+	Hint
+}
+
+/// A move of register `n` to `d` by instruction `at`, in the block that ends
+/// before instruction `end`.
+pub struct Move {
+	pub at: u32
+	pub end: u32
+	pub d: u32
+	pub n: u32
+	pub kind: MoveKind
+}
+
+/// An instruction: where its registers start in `Code.regs` (read,
+/// written, left changed; the next one's start ends them).
+pub struct Inst {
+	pub reads: u32
+	pub writes: u32
+	pub clobbers: u32
+	pub call: bool = false
+}
+
+/// A function's code as the allocator reads it.
+pub struct Code {
+	pub blocks: [..]m.MBlock
+	/// The blocks each block may go to next, its pad too.
+	pub succ: [..][..]u32
+	pub insts: [..]Inst = []
+	pub regs: [..]u32 = []
+	/// The moves, in the code's order.
+	pub moves: [..]Move = []
+	/// Each virtual register: whether a float's, a vector of 16 bytes,
+	/// moved whole by a `Whole` move.
+	pub float: [..]bool = []
+	pub vec: [..]bool = []
+	pub wide: [..]bool = []
+	/// Each virtual register whose slot, if it gets one, has 16 bytes;
+	/// empty: the vectors' (x86-64's 16-byte values are floats' to the
+	/// allocator, `x86/spill.vectors` finds them).
+	pub slot16: [..]bool = []
+	/// Each virtual register that is a constant: the instruction that
+	/// makes it, cheap to make again; `m.NONE` for the others.
+	pub consts: [..]u32 = []
+	/// A virtual register for each write that only finishes the write
+	/// before it (an address made by two instructions).
+	pub same_write: [..]u32 = []
+	/// The virtual registers that must not go to a slot (made to hold a
+	/// slot's value for one instruction); the ones past its end may.
+	pub pinned: [..]bool = []
+	/// The calls that land in their block's pad when they panic
+	/// (instructions; for `check.mete`).
+	pub landing: [..]u32 = []
+
+	/// Adds an instruction: what it reads, writes and leaves changed.
+	/// Registers only: no slot, no zero register.
+	pub fn add(mut self, reads: []u32, writes: []u32, clobbers: []u32, call: bool) {
+		let mut i := Inst{reads: len(self.regs) as u32, writes: 0, clobbers: 0, call: call}
+		for r in reads {
+			self.regs.append(r)
+		}
+		i.writes = len(self.regs) as u32
+		for r in writes {
+			self.regs.append(r)
+		}
+		i.clobbers = len(self.regs) as u32
+		for r in clobbers {
+			self.regs.append(r)
+		}
+		self.insts.append(i)
+	}
+
+	/// Whether virtual register `v` must not go to a slot. Such a one is
+	/// joined with no other: the group could go to one, and it with it.
+	pub fn is_pinned(self, v: i64) -> bool {
+		v < len(self.pinned) and self.pinned[v]
+	}
+
+	/// The registers instruction `k` reads.
+	pub fn reads(self, k: i64) -> []u32 {
+		let i := self.insts[k]
+		self.regs[i.reads as i64..i.writes as i64]
+	}
+
+	/// The registers it writes.
+	pub fn writes(self, k: i64) -> []u32 {
+		let i := self.insts[k]
+		self.regs[i.writes as i64..i.clobbers as i64]
+	}
+
+	/// The registers it leaves changed besides (a call: `Regs` says).
+	pub fn clobbers(self, k: i64) -> []u32 {
+		let end := if k + 1 < len(self.insts) { self.insts[k + 1].reads as i64 } else { len(self.regs) }
+		self.regs[self.insts[k].clobbers as i64..end]
+	}
+	/// Values that a choice before this one put in a slot and that live
+	/// long (empty: none): joined with their like only, as the ones no
+	/// register can hold (`slot_bound`).
+	pub long: [..]bool = []
+}
+
+/// What a value that must have a register costs in a slot: more than all
+/// the others of a function together.
+const PINNED: i64 = 1 << 50
+
+/// The blocks each block may be reached from.
+pub fn predecessors(succ: [][..]u32) -> [..][..]u32 {
+	let mut out: [..][..]u32
+	for _ in succ {
+		out.append([])
+	}
+	for b, ss in succ {
+		for s in ss {
+			out[s as i64].append(b as u32)
+		}
+	}
+	out
+}
+
+// --- Liveness ------------------------------------------------------------
+
+/// Each virtual register's live ranges: the positions it holds a value
+/// that is read later, in the code's order, with the holes between them
+/// (a value dead over a block laid out in the middle does not hold its
+/// register there).
+pub fn live_ranges(c: Code) -> [..][..](i64, i64) {
+	let nv := len(c.float)
+	let nb := len(c.blocks)
+	let preds := predecessors(c.succ[..])
+	// Each register's reads and writes in the code's order (position,
+	// written), the blocks that read it before writing it, that write it.
+	let mut refs: [..][..](i64, bool)
+	let mut exposed: [..][..]u32
+	let mut written: [..][..]u32
+	let mut wrote_in: [..]i64
+	let mut read_in: [..]i64
+	for _ in 0..nv {
+		refs.append([])
+		exposed.append([])
+		written.append([])
+		wrote_in.append(-1)
+		read_in.append(-1)
+	}
+	// The blocks in the order of their code.
+	let mut by_first: [..]u32
+	for b in 0..nb {
+		by_first.append(b as u32)
+	}
+	by_first.sort_by(fn(a: u32, b: u32) -> Order { a.cmp(b) })
+	for b in 0..nb {
+		let bl := c.blocks[b]
+		for k in 0..bl.n {
+			let at := (bl.first + k) as i64
+			for r in c.reads(at) {
+				if m.is_vreg(r) {
+					let v := (r - m.VREG) as i64
+					refs[v].append((2 * at, false))
+					if wrote_in[v] != b and read_in[v] != b {
+						exposed[v].append(b as u32)
+						read_in[v] = b
+					}
+				}
+			}
+			for r in c.writes(at) {
+				if m.is_vreg(r) {
+					let v := (r - m.VREG) as i64
+					refs[v].append((2 * at + 1, true))
+					if wrote_in[v] != b {
+						written[v].append(b as u32)
+						wrote_in[v] = b
+					}
+				}
+			}
+		}
+	}
+	// Live into a block: backward from the blocks that read first, to the
+	// blocks that write (per register).
+	let mut seen: [..]i64
+	let mut writes_here: [..]i64
+	let mut live_in: [..]i64
+	let mut live_out: [..]i64
+	let mut block_of: [..]i64
+	for _ in 0..nb {
+		seen.append(-1)
+		writes_here.append(-1)
+		live_in.append(-1)
+		live_out.append(-1)
+	}
+	for b in 0..nb {
+		let bl := c.blocks[b]
+		for _ in 0..bl.n {
+			block_of.append(0)
+		}
+	}
+	while len(block_of) < len(c.insts) {
+		block_of.append(0)
+	}
+	for b in 0..nb {
+		let bl := c.blocks[b]
+		for k in 0..bl.n {
+			block_of[(bl.first + k) as i64] = b
+		}
+	}
+	let mut out: [..][..](i64, i64)
+	let mut work: [..]u32
+	for v in 0..nv {
+		let mut touched: [..]u32
+		for b in written[v] {
+			writes_here[b as i64] = v
+		}
+		work.clear()
+		for b in exposed[v] {
+			work.append(b)
+		}
+		while len(work) > 0 {
+			let b := work.pop()
+			if seen[b as i64] == v {
+				continue
+			}
+			seen[b as i64] = v
+			live_in[b as i64] = v
+			touched.append(b)
+			for q in preds[b as i64] {
+				if live_out[q as i64] != v {
+					live_out[q as i64] = v
+					touched.append(q)
+				}
+				if writes_here[q as i64] != v {
+					work.append(q)
+				}
+			}
+		}
+		for x in refs[v] {
+			touched.append(block_of[x.0 / 2] as u32)
+		}
+		// The ranges, block by block in the code's order.
+		touched.sort_by(fn(a: u32, b: u32) -> Order { c.blocks[a as i64].first.cmp(c.blocks[b as i64].first) })
+		let mut ranges: [..](i64, i64)
+		let mut ri: i64 = 0
+		let mut last: i64 = -1
+		for b32 in touched {
+			let b := b32 as i64
+			if b == last {
+				continue
+			}
+			last = b
+			let bl := c.blocks[b]
+			let start := 2 * bl.first as i64
+			let end := if bl.n > 0 { 2 * (bl.first + bl.n) as i64 - 1 } else { start }
+			let mut cur_s: i64 = if live_in[b] == v { start } else { -1 }
+			let mut cur_e := cur_s
+			// The block's reads and writes (refs are in the code's order;
+			// skip those before this block).
+			while ri < len(refs[v]) and refs[v][ri].0 < start {
+				ri += 1
+			}
+			while ri < len(refs[v]) and refs[v][ri].0 <= end {
+				let pos, w := refs[v][ri]
+				ri += 1
+				if w {
+					// A new value: the old one ended at its last read.
+					if cur_s >= 0 and cur_e < pos - 1 {
+						push_range(ranges, cur_s, cur_e)
+						cur_s = pos
+					} else if cur_s < 0 {
+						cur_s = pos
+					}
+					cur_e = pos
+				} else {
+					if cur_s < 0 {
+						cur_s = pos
+					}
+					cur_e = pos
+				}
+			}
+			if live_out[b] == v {
+				if cur_s < 0 {
+					cur_s = start
+				}
+				cur_e = end
+			}
+			if cur_s >= 0 {
+				push_range(ranges, cur_s, cur_e)
+			}
+		}
+		out.append(ranges)
+	}
+	out
+}
+
+// A range appended, joined to the last one when they meet.
+fn push_range(ranges: mut [..](i64, i64), s: i64, e: i64) {
+	let n := len(ranges)
+	if n > 0 and ranges[n - 1].1 + 1 >= s {
+		if e > ranges[n - 1].1 {
+			ranges[n - 1].1 = e
+		}
+		return
+	}
+	ranges.append((s, e))
+}
+
+// --- Machine registers the code names ------------------------------------
+
+/// The ranges of positions where each machine register is busy: written
+/// by the code to be read later (an argument, a result), or changed by a
+/// call.
+pub fn busy(c: Code, regs: Regs) -> [..][..](i64, i64) {
+	let mut out: [..][..](i64, i64)
+	// Without a float value no float register is asked about: a call's
+	// ranges are kept for the others only.
+	let n_regs := if true in c.float { regs.n } else { regs.n_int }
+	for _ in 0..n_regs {
+		out.append([])
+	}
+	for b in 0..len(c.blocks) {
+		let bl := c.blocks[b]
+		// Where each register was last written in this block (-1: not yet;
+		// the arguments of the first block are written before it).
+		let mut open: [..]i64
+		for r in 0..n_regs {
+			open.append(if b == 0 and r as u32 in regs.args { 2 * bl.first as i64 } else { -1 })
+		}
+		for k in 0..bl.n {
+			let at := (bl.first + k) as i64
+			for r in c.reads(at) {
+				if not m.is_vreg(r) and r as i64 < n_regs and open[r as i64] >= 0 {
+					let from := open[r as i64]
+					let n := len(out[r as i64])
+					if n > 0 and out[r as i64][n - 1].0 == from {
+						out[r as i64][n - 1].1 = 2 * at
+					} else {
+						out[r as i64].append((from, 2 * at))
+					}
+				}
+			}
+			if c.insts[at].call {
+				for r in 0..n_regs {
+					if regs.call_clobbers[r] {
+						out[r].append((2 * at + 1, 2 * at + 1))
+					}
+				}
+			}
+			// What an `@asm` changes besides its output, a division besides its
+			// quotient: no value lives there across it.
+			for r in c.clobbers(at) {
+				if (r as i64) < n_regs {
+					out[r as i64].append((2 * at + 1, 2 * at + 1))
+				}
+			}
+			for r in c.writes(at) {
+				if not m.is_vreg(r) and r as i64 < n_regs {
+					// Written though nobody reads it (an `@asm`'s output not
+					// used): no value lives there across it either.
+					if not c.insts[at].call {
+						out[r as i64].append((2 * at + 1, 2 * at + 1))
+					}
+					open[r as i64] = 2 * at + 1
+				}
+			}
+		}
+	}
+	out
+}
+
+// Whether any of `ranges` (in the order of the code: their starts and
+// ends only grow) meets `start .. end`: the first range that ends at or
+// after `start`, found by halving, starts at or before `end`.
+fn overlaps(ranges: [](i64, i64), start: i64, end: i64) -> bool {
+	let mut lo: i64 = 0
+	let mut hi := len(ranges)
+	while lo < hi {
+		let mid := (lo + hi) / 2
+		if ranges[mid].1 < start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	lo < len(ranges) and ranges[lo].0 <= end
+}
+
+// --- Hints ------------------------------------------------------------------
+
+/// The registers each virtual register is moved from or to (`Code.moves`).
+/// Given the same register, the move is gone (the frame's stage drops a move to
+/// itself).
+pub fn hints(c: Code) -> [..][..]u32 {
+	let mut out: [..][..]u32
+	for _ in c.float {
+		out.append([])
+	}
+	for mv in c.moves {
+		hint(out, mv.d, mv.n)
+	}
+	out
+}
+
+// Notes that registers `a` and `b` are moved one to the other.
+fn hint(out: mut [..][..]u32, a: u32, b: u32) {
+	if a == b {
+		return
+	}
+	if m.is_vreg(a) {
+		out[(a - m.VREG) as i64].append(b)
+	}
+	if m.is_vreg(b) {
+		out[(b - m.VREG) as i64].append(a)
+	}
+}
+
+// --- What a slot costs ------------------------------------------------------
+
+/// How often each block runs, roughly: 1 in a cold block (or one that
+/// leads only to cold ones: a panic's way), else 16 times 8 for each loop
+/// around it. A loop is a jump back in the blocks' order: the blocks from
+/// its target to its source are in it.
+pub fn block_weights(c: Code) -> [..]i64 {
+	let nb := len(c.blocks)
+	let succ := c.succ[..]
+	let mut depth: [..]i64
+	let mut cold: [..]bool
+	for b in 0..nb {
+		depth.append(0)
+		cold.append(c.blocks[b].cold)
+	}
+	for b in 0..nb {
+		for t in succ[b] {
+			if (t as i64) <= b {
+				for k in (t as i64)..(b + 1) {
+					depth[k] += 1
+				}
+			}
+		}
+	}
+	// A block whose every way on is cold is cold (backward, to a fixed
+	// point; a block with no way on (a return) is not).
+	let mut changed := true
+	while changed {
+		changed = false
+		for b in 0..nb {
+			if cold[b] or len(succ[b]) == 0 {
+				continue
+			}
+			let mut all := true
+			for t in succ[b] {
+				if not cold[t as i64] {
+					all = false
+				}
+			}
+			if all {
+				cold[b] = true
+				changed = true
+			}
+		}
+	}
+	// With a profile the counts say it, not the loops: the block run most
+	// weighs as six loops deep, the others their part of it.
+	let mut top: i64 = 0
+	for b in 0..nb {
+		if c.blocks[b].count > top {
+			top = c.blocks[b].count
+		}
+	}
+	let mut out: [..]i64
+	for b in 0..nb {
+		if cold[b] {
+			out.append(1)
+		} else if top > 0 and c.blocks[b].count >= 0 {
+			let part := ((c.blocks[b].count as f64) / (top as f64) * ((16 << 18) as f64)) as i64
+			// (Above a cold block's 1: what ran, however seldom, is not a
+			// panic's way. A floor of 16, a block's weight on no loop without a
+			// profile, measured worse: a string builder program 0.77 of the
+			// plain build's cycles, 0.74 with 2.)
+			out.append(math.max(part, 2))
+		} else {
+			out.append(16 << (3 * math.min(depth[b], 6)))
+		}
+	}
+	out
+}
+
+/// What each virtual register costs in a slot: the weights of the blocks
+/// of its reads and writes (each one a load or a store then).
+pub fn spill_costs(c: Code) -> [..]i64 {
+	let w := block_weights(c)
+	let mut out: [..]i64
+	for _ in 0..len(c.float) {
+		out.append(0)
+	}
+	for b, bl in c.blocks {
+		for k in 0..bl.n {
+			let at := (bl.first + k) as i64
+			for r in c.reads(at) {
+				if m.is_vreg(r) {
+					out[(r - m.VREG) as i64] += w[b]
+				}
+			}
+			for r in c.writes(at) {
+				if m.is_vreg(r) {
+					out[(r - m.VREG) as i64] += w[b]
+				}
+			}
+		}
+	}
+	out
+}
+
+// --- The choice -------------------------------------------------------------
+
+/// Each virtual register's place. The registers are taken in the order their
+/// values start; each gets a register free over all its ranges (a register it
+/// is moved from or to first). When none is, the values that hold one over its
+/// ranges are pushed out to slots if they cost less there than it does
+/// (`spill_costs`): of the registers, the one whose values cost least; else it
+/// goes to a slot itself (the greedy allocator with eviction, LLVM's
+/// `RABasic`).
+pub fn allocate(c: Code, regs: Regs) -> Allocation {
+	let own_ranges := live_ranges(c)
+	let fixed := busy(c, regs)
+	let own_hints := hints(c)
+	// Values one copies from the other, each written once: one value in
+	// two names, never in each other's way. They are joined and given one
+	// place (the copy is then a move to itself, left out).
+	let apart := slot_bound(c, own_ranges[..], regs)
+	let group := join_apart(c, join_copies(c, apart[..]), own_ranges[..], apart[..])
+	let nv := len(own_ranges)
+	let mut members: [..][..]u32
+	for _ in 0..nv {
+		members.append([])
+	}
+	for v in 0..nv {
+		members[group[v] as i64].append(v as u32)
+	}
+	let mut ranges: [..][..](i64, i64)
+	let mut hinted: [..][..]u32
+	for v in 0..nv {
+		if group[v] != v as u32 {
+			ranges.append([])
+			hinted.append([])
+			continue
+		}
+		let mut all: [..](i64, i64)
+		let mut hs: [..]u32
+		for w in members[v] {
+			all.append_all(own_ranges[w as i64][..])
+			for h in own_hints[w as i64] {
+				// A value hinted is its group, which alone gets a place.
+				if m.is_vreg(h) {
+					let g := group[(h - m.VREG) as i64]
+					if g != v as u32 {
+						hs.append(m.VREG + g)
+					}
+				} else {
+					hs.append(h)
+				}
+			}
+		}
+		all.sort_by(fn(a: (i64, i64), b: (i64, i64)) -> Order { a.0.cmp(b.0) })
+		let mut merged: [..](i64, i64)
+		for x in all {
+			push_range(merged, x.0, x.1)
+		}
+		ranges.append(merged)
+		hinted.append(hs)
+	}
+	// What a value costs in a slot for the room it holds (LLVM's
+	// `normalizeSpillWeight`): its uses' weights over its length, so a
+	// short value (a constant read at once) keeps its register and a long
+	// one read seldom goes.
+	let own_uses := spill_costs(c)
+	let mut uses: [..]i64
+	for _ in 0..nv {
+		uses.append(0)
+	}
+	for v in 0..nv {
+		uses[group[v] as i64] += own_uses[v]
+	}
+	// A constant (alone in its group) is made again where it is read
+	// rather than loaded: a quarter of the cost in a slot.
+	let mut remat: [..]u32
+	for v in 0..nv {
+		remat.append(if len(members[group[v] as i64]) == 1 { c.consts[v] } else { m.NONE })
+	}
+	let mut cost: [..]i64
+	for v, rs in ranges {
+		let mut size: i64 = 0
+		for x in rs {
+			size += x.1 - x.0 + 1
+		}
+		let per := uses[v] * 1024 / (size + 50)
+		cost.append(if v < len(c.pinned) and c.pinned[v] {
+			PINNED
+		} else if remat[v] != m.NONE {
+			per / 4
+		} else {
+			per
+		})
+	}
+	let mut out := Allocation{locs: []}
+	for _ in ranges {
+		out.locs.append(Loc.Unused)
+	}
+	let mut order: [..]u32
+	for v, rs in ranges {
+		if len(rs) > 0 {
+			order.append(v as u32)
+		}
+	}
+	order.sort_by(fn(a: u32, b: u32) -> Order { ranges[a as i64][0].0.cmp(ranges[b as i64][0].0) })
+	// What each register holds: ranges in the code's order, their owners.
+	let mut held: [..][..](i64, i64, u32)
+	for _ in 0..regs.n {
+		held.append([])
+	}
+	// The values not yet placed that want each register (a hint of it, or of a
+	// value placed there), and those that hint each value: a value with no hint
+	// of its own leaves such a register to them when another is free
+	// (mandelbrot's `2.0 * zr` took `zr`'s register, which the next `zr`
+	// wanted: one `fmov` a turn).
+	let mut wanted: [..][..]u32
+	for _ in 0..regs.n {
+		wanted.append([])
+	}
+	let mut hinted_by: [..][..]u32
+	for _ in 0..nv {
+		hinted_by.append([])
+	}
+	for v in 0..nv {
+		for h in hinted[v] {
+			if not m.is_vreg(h) {
+				wanted[h as i64].append(v as u32)
+			} else {
+				hinted_by[group[(h - m.VREG) as i64] as i64].append(v as u32)
+			}
+		}
+	}
+	// The calls, looked for when there are vectors.
+	let mut vec_calls: [..]i64
+	if true in c.vec {
+		for k, i in c.insts {
+			if i.call {
+				vec_calls.append(2 * k as i64)
+			}
+		}
+	}
+	for cur in order {
+		let rs := ranges[cur as i64][..]
+		let is_float := c.float[cur as i64]
+		let class := if is_float { regs.floats[..] } else { regs.ints[..] }
+		// A vector over a call: AAPCS64 keeps the lower half of `v8` .. `v15`
+		// only, so no register keeps one.
+		if c.vec[cur as i64] and across_call(rs, vec_calls[..]) {
+			out.locs[cur as i64] = Loc.Spill(out.spills)
+			out.spills += 1
+			continue
+		}
+		let mut chosen: ?u32 = none
+		for h in hinted[cur as i64] {
+			let r := if not m.is_vreg(h) {
+				h
+			} else {
+				match out.locs[(h - m.VREG) as i64] {
+					Reg(x) => x
+					_ => continue
+				}
+			}
+			if r in class and free(fixed[..], held[r as i64][..], r, rs) {
+				chosen = r
+				break
+			}
+		}
+		if chosen == none {
+			let mut first_free: ?u32 = none
+			for r in class {
+				if free(fixed[..], held[r as i64][..], r, rs) {
+					if first_free == none {
+						first_free = r
+					}
+					if not wanted_over(wanted[r as i64][..], cur, rs, ranges[..], out.locs[..]) {
+						chosen = r
+						break
+					}
+				}
+			}
+			if chosen == none {
+				chosen = first_free
+			}
+		}
+		if chosen == none {
+			// The register whose values cost least in slots, when less
+			// than this one.
+			let mut best: ?u32 = none
+			let mut best_cost: i64 = 0
+			for r in class {
+				if (r as i64) < len(fixed) and any_overlap(fixed[r as i64][..], rs) {
+					continue
+				}
+				let mut sum: i64 = 0
+				for o in owners(held[r as i64][..], rs) {
+					sum += cost[o as i64]
+				}
+				if best == none or sum < best_cost {
+					best = r
+					best_cost = sum
+				}
+			}
+			if let r := best {
+				if best_cost < cost[cur as i64] {
+					for o in owners(held[r as i64][..], rs) {
+						out.locs[o as i64] = Loc.Spill(out.spills)
+						out.spills += 1
+						let mut kept: [..](i64, i64, u32)
+						for x in held[r as i64] {
+							if x.2 != o {
+								kept.append(x)
+							}
+						}
+						held[r as i64] = kept
+					}
+					chosen = r
+				}
+			}
+		}
+		if let r := chosen {
+			out.locs[cur as i64] = Loc.Reg(r)
+			wanted[r as i64].append_all(hinted_by[cur as i64][..])
+			for x in rs {
+				take(held[r as i64], x.0, x.1, cur)
+			}
+			continue
+		}
+		out.locs[cur as i64] = Loc.Spill(out.spills)
+		out.spills += 1
+	}
+	// The values in slots, the costliest first, given a register free over
+	// their ranges after all (as LLVM's greedy allocator puts an evicted value
+	// back in its queue): a value placed before one that was evicted later did
+	// not see the register it left. Only a register a call changes or one kept
+	// already (its saving paid): a hash map program's `find_slot` kept `slots`,
+	// `tag` and `e` of its wide loop in slots, loaded each turn, with `x19`,
+	// `x21` and `x22` free there.
+	let mut again: [..]u32
+	for cur in order {
+		match out.locs[cur as i64] {
+			Spill(_) => again.append(cur)
+			_ => {}
+		}
+	}
+	again.sort_by(fn(a: u32, b: u32) -> Order { cost[b as i64].cmp(cost[a as i64]) })
+	for cur in again {
+		if c.vec[cur as i64] {
+			continue
+		}
+		let rs := ranges[cur as i64][..]
+		let class := if c.float[cur as i64] { regs.floats[..] } else { regs.ints[..] }
+		for r in class {
+			let paid := regs.call_clobbers[r as i64] or len(held[r as i64]) > 0
+			if paid and free(fixed[..], held[r as i64][..], r, rs) {
+				out.locs[cur as i64] = Loc.Reg(r)
+				for x in rs {
+					take(held[r as i64], x.0, x.1, cur)
+				}
+				break
+			}
+		}
+	}
+	// Each joined value where its group is.
+	for v in 0..nv {
+		if group[v] != v as u32 {
+			out.locs[v] = out.locs[group[v] as i64]
+		}
+	}
+	// The constants in slots: made again where read, needing no slot.
+	// The others' slots numbered again, shared: a value takes the first
+	// slot that no value it meets holds (as registers are given; LLVM's
+	// stack slot coloring), so a frame is as large as the most values in
+	// slots at once, not all of them.
+	let mut slot_of: [..]i64
+	for _ in 0..nv {
+		slot_of.append(-1)
+	}
+	// What each slot holds, as `held` for a register (in order).
+	let mut holds: [..][..](i64, i64, u32)
+	let mut wide: [..]bool
+	for g in order {
+		let spilled := match out.locs[g as i64] {
+			Spill(_) => true
+			_ => false
+		}
+		if not spilled or remat[g as i64] != m.NONE {
+			continue
+		}
+		// Each range one position longer: a value read by a block's parameter
+		// moves and one they write (both at once) never share, or the moves
+		// would be a cycle through one slot.
+		let mut rs: [..](i64, i64)
+		for x in ranges[g as i64] {
+			rs.append((x.0, x.1 + 1))
+		}
+		// Slots of 16 bytes are shared only among their like.
+		let mut vec := false
+		for x in members[g as i64] {
+			vec = vec or (if len(c.slot16) > 0 { c.slot16[x as i64] } else { c.vec[x as i64] })
+		}
+		// arm64's vector slot is 16 bytes, 16-aligned: two of 8, the first even
+		// (the frame aligns their base). x86-64's slots are each of its own
+		// size (`x86/spill.mete`): one number.
+		let step: i64 = if vec and len(c.slot16) == 0 { 2 } else { 1 }
+		let mut s: i64 = 0
+		while s < len(holds) {
+			let fits := wide[s] == vec and free([], holds[s][..], 0, rs[..]) and (step == 1 or (s + 1 < len(holds) and free([], holds[s + 1][..], 0, rs[..])))
+			if fits {
+				break
+			}
+			s += step
+		}
+		while s + step > len(holds) {
+			holds.append([])
+			wide.append(vec)
+		}
+		for j in s..s + step {
+			for x in rs {
+				take(holds[j], x.0, x.1, g)
+			}
+		}
+		slot_of[g as i64] = s
+	}
+	for v in 0..nv {
+		let r := match out.locs[v] {
+			Spill(_) => remat[v]
+			_ => m.NONE
+		}
+		out.remat.append(r)
+		match out.locs[v] {
+			Spill(_) => out.locs[v] = Loc.Spill(if r == m.NONE { slot_of[group[v] as i64] as u32 } else { 0 })
+			_ => {}
+		}
+	}
+	let n_slots := len(holds) as u32
+	out.spills = n_slots
+	out
+}
+
+/// Each virtual register's group (the lowest number of it): a 64-bit `mov` of
+/// one register to another of the same class joins them when each is written
+/// once (that `mov` the copy's one write), so both hold the same value wherever
+/// either lives. Or when the copy, written once, is read only after the `mov`
+/// in its block, before the source is written again (a block parameter's copy
+/// compared at once, a binary trees program's `mete_heap_put`, `mov x9, x23;
+/// cmp x22, x9`).
+pub fn join_copies(c: Code, apart: []bool) -> [..]u32 {
+	let nv := len(c.float)
+	let mut writes_n: [..]i64
+	let mut reads_n: [..]i64
+	let mut parent: [..]u32
+	for v in 0..nv {
+		writes_n.append(0)
+		reads_n.append(0)
+		parent.append(v as u32)
+	}
+	for k in 0..len(c.insts) {
+		for r in c.writes(k) {
+			if m.is_vreg(r) {
+				writes_n[(r - m.VREG) as i64] += 1
+			}
+		}
+		for r in c.reads(k) {
+			if m.is_vreg(r) {
+				reads_n[(r - m.VREG) as i64] += 1
+			}
+		}
+	}
+	for r in c.same_write {
+		writes_n[(r - m.VREG) as i64] -= 1
+	}
+	for mv in c.moves {
+		if mv.kind != MoveKind.Whole or not m.is_vreg(mv.d) or not m.is_vreg(mv.n) {
+			continue
+		}
+		let d := (mv.d - m.VREG) as i64
+		let n := (mv.n - m.VREG) as i64
+		if writes_n[d] != 1 or c.float[d] != c.float[n] or not c.wide[d] or not c.wide[n] or apart[d] != apart[n] or c.is_pinned(d) or c.is_pinned(n) {
+			continue
+		}
+		if writes_n[n] != 1 and not read_before_write(c, mv.at as i64 + 1, mv.end as i64, mv.d, mv.n, reads_n[d]) {
+			continue
+		}
+		let x := root(parent, d as u32)
+		let y := root(parent, n as u32)
+		if x < y {
+			parent[y as i64] = x
+		} else if y < x {
+			parent[x as i64] = y
+		}
+	}
+	let mut out: [..]u32
+	for v in 0..nv {
+		out.append(root(parent, v as u32))
+	}
+	out
+}
+
+/// `group` with the values a move joins whose groups live apart: no range
+// of one meets a range of the other, so one register holds both (as LLVM's
+// register coalescer: a loop's first value loaded, `ldr x9, [x19, #0xd0]; mov
+// x23, x9`, a channel's watchers, the loop's value written twice and so not
+// joined by `join_copies`). A move's source read last where its copy is written
+// meets it not (a read is at `2i`, a write at `2i + 1`). Not a value living
+// across no call that starts before the first call with one living across one,
+// where no other value holds a kept register: it would hold one there, where
+// the frame need not be made yet (a tree rewriting program's `sum`: its test of
+// null before the frame, a `ldr x19` there made the frame first).
+pub fn join_apart(c: Code, group: [..]u32, own_ranges: [][..](i64, i64), apart: []bool) -> [..]u32 {
+	let nv := len(group)
+	let mut parent := group.clone()
+	// The positions of the calls, in the code's order.
+	let mut calls: [..]i64
+	for k, i in c.insts {
+		if i.call {
+			calls.append(2 * k as i64)
+		}
+	}
+	let first_call: i64 = if len(calls) > 0 { calls[0] } else { -1 }
+	let mut crossing: [..]bool
+	for v in 0..nv {
+		crossing.append(across_call(own_ranges[v][..], calls[..]))
+	}
+	let mut ranges: [..][..](i64, i64)
+	for _ in 0..nv {
+		ranges.append([])
+	}
+	for v in 0..nv {
+		ranges[group[v] as i64].append_all(own_ranges[v][..])
+	}
+	for v in 0..nv {
+		if group[v] == v as u32 {
+			ranges[v] = merged(ranges[v][..])
+		}
+	}
+	for mv in c.moves {
+		let d, n := (mv.d, mv.n)
+		if mv.kind == MoveKind.Hint or not m.is_vreg(d) or not m.is_vreg(n) {
+			continue
+		}
+		let dk := (d - m.VREG) as i64
+		let nk := (n - m.VREG) as i64
+		// (A block's copies move whole registers, a 32-bit value's too.)
+		let whole := mv.kind == MoveKind.Copy or (c.wide[dk] and c.wide[nk])
+		if c.vec[dk] != c.vec[nk] or c.float[dk] != c.float[nk] or not whole or apart[dk] != apart[nk] or c.is_pinned(dk) or c.is_pinned(nk) {
+			continue
+		}
+		let x := root(parent, d - m.VREG)
+		let y := root(parent, n - m.VREG)
+		if x == y or any_overlap(ranges[x as i64][..], ranges[y as i64][..]) {
+			continue
+		}
+		let cx := across_call(ranges[x as i64][..], calls[..])
+		let cy := across_call(ranges[y as i64][..], calls[..])
+		if cx != cy {
+			let plain := if cx { ranges[y as i64][..] } else { ranges[x as i64][..] }
+			if first_call >= 0 and len(plain) > 0 and plain[0].0 < first_call and not kept_live(own_ranges, crossing[..], x, y, parent, plain[0].0) {
+				continue
+			}
+		}
+		// The group is named by its lowest number.
+		let lo := if x < y { x } else { y }
+		let hi := if x < y { y } else { x }
+		parent[hi as i64] = lo
+		let mut both := ranges[lo as i64].clone()
+		both.append_all(ranges[hi as i64][..])
+		ranges[lo as i64] = merged(both[..])
+		ranges[hi as i64] = []
+	}
+	let mut out: [..]u32
+	for v in 0..nv {
+		out.append(root(parent, v as u32))
+	}
+	out
+}
+
+// Whether a value across a call, of neither group `x` nor `y`, lives at
+// position `at`: a kept register is held there already, the frame made.
+fn kept_live(own_ranges: [][..](i64, i64), crossing: []bool, x: u32, y: u32, parent: mut [..]u32, at: i64) -> bool {
+	for v in 0..len(own_ranges) {
+		if not crossing[v] {
+			continue
+		}
+		let g := root(parent, v as u32)
+		if g != x and g != y and overlaps(own_ranges[v][..], at, at) {
+			return true
+		}
+	}
+	false
+}
+
+// Whether ranges `rs` hold a value across one of the calls at `calls`
+// (read after the call, written before it).
+fn across_call(rs: [](i64, i64), calls: []i64) -> bool {
+	for p in calls {
+		if overlaps(rs, p, p + 1) {
+			for x in rs {
+				if x.0 < p and x.1 > p + 1 {
+					return true
+				}
+			}
+		}
+	}
+	false
+}
+
+// The virtual registers no register can hold: the ones live across a
+// call, of a class of which a call keeps none (x86-64's floats). Each is
+// joined with its like only (`join_copies`, `join_apart`): a sum begun
+// after the call and joined with a value before it would be in the slot
+// too, loaded and stored at every step.
+fn slot_bound(c: Code, own_ranges: [][..](i64, i64), regs: Regs) -> [..]bool {
+	let mut out: [..]bool
+	for _ in own_ranges {
+		out.append(false)
+	}
+	for float in [false, true] {
+		let mut keeps := false
+		for r in if float { regs.floats[..] } else { regs.ints[..] } {
+			keeps = keeps or not regs.call_clobbers[r as i64]
+		}
+		if keeps {
+			continue
+		}
+		let mut calls: [..]i64
+		for k, i in c.insts {
+			if i.call {
+				calls.append(2 * k as i64)
+			}
+		}
+		for v, rs in own_ranges {
+			if c.float[v] == float {
+				out[v] = across_call(rs[..], calls[..])
+			}
+		}
+	}
+	for v, long in c.long {
+		out[v] = out[v] or long
+	}
+	out
+}
+
+// Ranges sorted and joined where they meet.
+fn merged(rs: [](i64, i64)) -> [..](i64, i64) {
+	let mut all := rs.clone()
+	all.sort_by(fn(a: (i64, i64), b: (i64, i64)) -> Order { a.0.cmp(b.0) })
+	let mut out: [..](i64, i64)
+	for x in all {
+		push_range(out, x.0, x.1)
+	}
+	out
+}
+
+// Whether all `count` reads of `d` are among instructions `from` ..
+// `end` of one block, before any writes `n` (or `d`).
+fn read_before_write(c: Code, from: i64, end: i64, d: u32, n: u32, count: i64) -> bool {
+	let mut seen: i64 = 0
+	for k in from..end {
+		if seen == count {
+			return true
+		}
+		for r in c.reads(k) {
+			if r == d {
+				seen += 1
+			}
+		}
+		if seen == count {
+			return true
+		}
+		let ws := c.writes(k)
+		if n in ws or d in ws {
+			return false
+		}
+	}
+	seen == count
+}
+
+fn root(parent: mut [..]u32, v: u32) -> u32 {
+	let mut x := v
+	while parent[x as i64] != x {
+		parent[x as i64] = parent[parent[x as i64] as i64]
+		x = parent[x as i64]
+	}
+	x
+}
+
+// Whether register `r` is free over every range of `rs`: not busy by the
+// code, held by no value there.
+// Whether a value not placed yet (not `cur`) of `want` is live over
+// `rs`: it would want the register `cur` takes.
+fn wanted_over(want: []u32, cur: u32, rs: [](i64, i64), ranges: [][..](i64, i64), locs: []Loc) -> bool {
+	for w in want {
+		if w == cur {
+			continue
+		}
+		match locs[w as i64] {
+			Unused => {}
+			_ => continue
+		}
+		if any_overlap(ranges[w as i64][..], rs) {
+			return true
+		}
+	}
+	false
+}
+
+fn free(fixed: [][..](i64, i64), held: [](i64, i64, u32), r: u32, rs: [](i64, i64)) -> bool {
+	if (r as i64) < len(fixed) and any_overlap(fixed[r as i64][..], rs) {
+		return false
+	}
+	for x in rs {
+		if held_at(held, x.0, x.1) >= 0 {
+			return false
+		}
+	}
+	true
+}
+
+fn any_overlap(ranges: [](i64, i64), rs: [](i64, i64)) -> bool {
+	for x in rs {
+		if overlaps(ranges, x.0, x.1) {
+			return true
+		}
+	}
+	false
+}
+
+// The index in `held` (in the code's order, none meeting another) of the
+// first range meeting `start .. end`, or -1.
+fn held_at(held: [](i64, i64, u32), start: i64, end: i64) -> i64 {
+	let mut lo: i64 = 0
+	let mut hi := len(held)
+	while lo < hi {
+		let mid := (lo + hi) / 2
+		if held[mid].1 < start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(held) and held[lo].0 <= end { lo } else { -1 }
+}
+
+// The values holding a register over any of `rs`, each once.
+fn owners(held: [](i64, i64, u32), rs: [](i64, i64)) -> [..]u32 {
+	let mut out: [..]u32
+	for x in rs {
+		let mut k := held_at(held, x.0, x.1)
+		if k < 0 {
+			continue
+		}
+		while k < len(held) and held[k].0 <= x.1 {
+			if not (held[k].2 in out) {
+				out.append(held[k].2)
+			}
+			k += 1
+		}
+	}
+	out
+}
+
+// Range `s .. e` of value `v` put in its place among `held`.
+fn take(held: mut [..](i64, i64, u32), s: i64, e: i64, v: u32) {
+	let mut lo: i64 = 0
+	let mut hi := len(held)
+	while lo < hi {
+		let mid := (lo + hi) / 2
+		if held[mid].0 < s {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	held.insert(lo, (s, e, v))
+}

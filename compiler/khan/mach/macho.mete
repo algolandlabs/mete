@@ -1,0 +1,931 @@
+// The encoded functions of a program as a Mach-O object for macOS (for any
+// machine), for `ld` or the system linker. `arm64/object.mete` and
+// `x86/macho.mete` give it their functions' bytes and relocations.
+//
+// The object, as `clang -c` writes one:
+//
+//   header        MH_OBJECT, MH_SUBSECTIONS_VIA_SYMBOLS (each symbol
+//                 starts an atom the linker may drop or move)
+//   LC_SEGMENT_64 one unnamed segment with the sections:
+//                   __TEXT,__text            the functions, one after another,
+//                                            each at the machine's boundary
+//                   SEG,SECT                 the functions C puts in a section
+//                                            of its own, each only
+//                                            when it has any
+//                   the data sections, each only when it has data:
+//                   __TEXT,__const           the program's bytes (panic texts),
+//                                            each 8-aligned
+//                   __DATA,__const           data with addresses in it (a
+//                                            vtable, a global)
+//                   __DATA,__data            the globals that may change
+//                   SEG,SECT                 a global's own `@section`
+//                   __DATA,__thread_data     what each thread's own start
+//                                            as (`_Thread_local`)
+//                   __DATA,__thread_vars     their descriptors
+//                   __TEXT,__gcc_except_tab  the LSDA of each function with
+//                                            landing pads (none: no
+//                                            section)
+//                   __TEXT,__eh_frame        the DWARF call frame information
+//                                            of the functions that have it
+// : a CIE (`zR`; `zPLR`
+//                                            with Mete's personality for
+//                                            those with an LSDA), an FDE each
+//                   __LD,__compact_unwind    on a machine whose functions
+//                                            have compact encodings (arm64):
+//                                            one 32-byte entry a function,
+//                                            Mete's personality and the LSDA
+//                                            where it has one (in its FDE
+//                                            instead when it has one)
+//                   __DATA,__bss             the globals that may change and
+//                   __DATA,__thread_bss      the threads' that are zero:
+//                                            sizes alone, no bytes
+//   LC_BUILD_VERSION  macOS 13.0
+//   LC_SYMTAB, LC_DYSYMTAB
+//   the sections' bytes, their relocations, the symbols, their names
+//
+// The symbols, in the order LC_DYSYMTAB wants: the local ones (the
+// program's bytes, `_khan.text.N`), the defined global ones (khan's
+// functions: `_mete.NAME`, as the compiler names Mete functions, so the
+// C `main` finds `mete.main`), the undefined ones (functions from
+// elsewhere: `_NAME`; only those the code names).
+
+const bytes := @import("../../objfile/bytes.mete")
+const mo := @import("../../objfile/macho.mete")
+const m := @import("../arm64/machine.mete")
+const low := @import("../ir/low.mete")
+const debug_info := @import("debug.mete")
+const dwarf := @import("dwarf.mete")
+const elf := @import("elf.mete")
+const pads := @import("pads.mete")
+
+/// A symbol's name in the object: C's have a `_` before them, but for one C's
+/// `__asm("x")` names without it, which starts with `\u{1}` (as LLVM's do).
+pub fn symbol_name(s: m.Symbol) -> str {
+	if let raw := s.name.strip_prefix("\u{1}") {
+		return raw
+	}
+	match s.kind {
+		Code => if s.exported { "_{s.name}" } else { "_mete.{s.name}" }
+		_ => "_{s.name}"
+	}
+}
+
+/// A relocation of a function's code: the field at byte `at` (its
+/// `1 << length` bytes, relative to itself when `pcrel`) is filled by
+/// the linker with `symbol` as Mach-O's type `kind` of the machine says;
+/// what the machine keeps in place (x86-64's addend) is in the bytes.
+pub struct Reloc {
+	pub at: i64
+	pub symbol: u32
+	pub kind: u32
+	pub pcrel: bool
+	pub length: u32 = 2
+}
+
+/// A function encoded, for any machine.
+pub struct Function {
+	/// Its symbol (an index into the program's).
+	pub symbol: u32
+	/// Its symbol is its object's own.
+	pub local: bool = false
+	/// Only its assembly: no call frame information, no unwind entry.
+	pub naked: bool = false
+	pub bytes: [..]u8
+	pub relocs: [..]Reloc = []
+	/// The DWARF call frame instructions of its frame (an FDE); empty:
+	/// none on a machine with compact unwind, the CIE's row all through
+	/// it on one without (`Machine.fde_all`).
+	pub cfi: [..]u8 = []
+	/// Its landing pads (`pads.call_sites`).
+	pub sites: [..](i64, i64, i64, bool) = []
+	/// Its compact unwind encoding (`Machine.compact`).
+	pub unwind: u32 = 0
+	/// The boundary its assembly asks for, when wider than the machine's,
+	/// and the symbols that are places in it (`elf.Function`).
+	pub align: i64 = 0
+	pub labels: [..](u32, i64) = []
+}
+
+/// What the object says of its machine.
+pub struct Machine {
+	/// Mach-O's numbers of it (`CPU_TYPE_`, `CPU_SUBTYPE_`).
+	pub cpu: u32
+	pub subtype: u32
+	/// The boundary a function starts at, and the byte between two.
+	pub align: i64
+	pub fill: u8 = 0
+	/// The relocation of an address of 64 bits (in data and unwind
+	/// entries), and of the first symbol of a difference.
+	pub unsigned: u32
+	pub subtractor: u32
+	/// How `__eh_frame` names a function and an LSDA from an FDE: by a
+	/// difference of symbols the linker computes (`SUBTRACTOR` pairs, as
+	/// clang for arm64), or (false) by the distance written in place,
+	/// both in this object (as clang for x86-64).
+	pub eh_pairs: bool
+	/// The relocation of the CIE's pointer to the personality's GOT slot,
+	/// 4 bytes from the field, and what is in place.
+	pub personality: u32
+	pub personality_addend: u32 = 0
+	/// DWARF's number of the return address, and the call frame
+	/// instructions of a function's entry (the CIE's).
+	pub return_address: u8
+	pub entry_row: [..]u8
+	/// Whether every function has a compact unwind entry (`__compact_unwind`,
+	/// arm64): those with an FDE in DWARF mode. Otherwise there is no
+	/// such section, and every function but a naked one has an FDE (as
+	/// clang for x86-64, whose frames are described by DWARF).
+	pub compact: bool
+}
+
+// One entry of the symbol table before it is written.
+struct Sym {
+	name: str
+	n_type: u8
+	n_sect: u8
+	value: u64
+	desc: u32 = 0
+}
+
+// A section of code: `__text`, or one C names; where it lies in the text's
+// bytes, which are every one's.
+struct CodeSect {
+	seg: str
+	name: str
+	flags: u32
+	addr: i64 = 0
+	size: i64 = 0
+	align: i64
+	relocs: [..]u8 = []
+	reloff: i64 = 0
+}
+
+// What a defined symbol with `a` is besides.
+fn desc_of(a: low.Asked) -> u32 {
+	(if a.weak { mo.N_WEAK_DEF } else { 0 }) | (if a.keep or a.retain { mo.N_NO_DEAD_STRIP } else { 0 })
+}
+
+// The type of a defined symbol other objects see: with `a.hidden`, the objects
+// of its link only (a private external one).
+fn seen_type(a: low.Asked) -> u8 {
+	mo.N_SECT | mo.N_EXT | (if a.hidden { mo.N_PEXT } else { 0 as u8 })
+}
+
+// Whether function `f` has an FDE.
+fn has_fde(machine: Machine, f: Function) -> bool {
+	not f.naked and (len(f.cfi) > 0 or not machine.compact)
+}
+
+/// The object file of the functions `fns` of a program whose symbols are
+/// `symbols`, for `machine`, with its debug information's sections (none:
+/// `[]`), which `ld` takes out into the `.dSYM`.
+pub fn write(machine: Machine, fns: []Function, symbols: []m.Symbol, debug: []debug_info.Section) -> [..]u8 {
+	// --- The sections' contents and addresses --------------------------
+	let mut text: [..]u8
+	let mut fn_at: [..]i64
+	let mut fn_sect: [..]i64
+	let mut code: [..]CodeSect = [CodeSect{seg: "__TEXT", name: "__text", flags: CODE, align: machine.align}]
+	for f in fns {
+		let want := symbols[f.symbol as i64].asked.section
+		let mut si: i64 = 0
+		if want != "" {
+			let seg, name, flags := named_section(want)
+			si = -1
+			for k, c in code {
+				if c.seg == seg and c.name == name {
+					si = k
+				}
+			}
+			if si < 0 {
+				si = len(code)
+				code.append(CodeSect{seg: seg, name: name, flags: flags | CODE, align: machine.align})
+			}
+		}
+		fn_sect.append(si)
+		fn_at.append(0)
+	}
+	// Each function at the machine's boundary or its own, the gap filled: on
+	// arm64 where the one before ends, every instruction being 4 bytes (16 took
+	// 239 nops in a hello world; 4, 16, 32, 64 and 128 bytes measured alike). A
+	// section at its widest function's.
+	let mut boundary: [..]i64
+	for fi, f in fns {
+		let asked := symbols[f.symbol as i64].asked.align
+		boundary.append(max(machine.align, max(f.align, asked)))
+		code[fn_sect[fi]].align = max(code[fn_sect[fi]].align, boundary[fi])
+	}
+	for ci in 0..len(code) {
+		while len(text) % code[ci].align != 0 {
+			text.append(machine.fill)
+		}
+		code[ci].addr = len(text)
+		for fi, f in fns {
+			if fn_sect[fi] != ci {
+				continue
+			}
+			while len(text) % boundary[fi] != 0 {
+				text.append(machine.fill)
+			}
+			fn_at[fi] = len(text)
+			text.append_all(f.bytes[..])
+		}
+		code[ci].size = len(text) - code[ci].addr
+	}
+	// Each data symbol's section (`data_section`), the sections in the
+	// order of their first symbol after the fixed ones; each symbol at its
+	// alignment in its section.
+	let mut sects: [..]DataSect = [DataSect{seg: "__TEXT", name: "__const"}, DataSect{seg: "__DATA", name: "__const"}, DataSect{seg: "__DATA", name: "__data"}]
+	let mut data_at: [..]i64
+	let mut sect_of: [..]i64
+	for s in symbols {
+		if s.kind != m.SymKind.Data {
+			data_at.append(0)
+			sect_of.append(-1)
+			continue
+		}
+		let seg, name := data_section(s)
+		let mut si := -1
+		for k, d in sects {
+			if d.seg == seg and d.name == name {
+				si = k
+			}
+		}
+		if si < 0 {
+			si = len(sects)
+			let flags := if s.section != "" { named_section(s.section).2 } else { 0 }
+			sects.append(DataSect{seg: seg, name: name, flags: flags})
+		}
+		if s.align > sects[si].align {
+			sects[si].align = s.align
+		}
+		sect_of.append(si)
+		if is_zero(sects[si]) {
+			// (no bytes, its size alone.)
+			data_at.append(align(sects[si].size, s.align))
+			sects[si].size = data_at[len(data_at) - 1] + len(s.data)
+			continue
+		}
+		bytes.pad_to(sects[si].bytes, s.align)
+		data_at.append(len(sects[si].bytes))
+		sects[si].bytes.append_all(s.data[..])
+		sects[si].size = len(sects[si].bytes)
+	}
+	// The sections with data, after `__text`: their numbers and addresses.
+	// (Those with no bytes in the file come after everything else.)
+	let mut at := len(text)
+	let n_code := len(code)
+	let mut n_data_sects: i64 = 0
+	for k in 0..len(sects) {
+		if sects[k].size == 0 or is_zero(sects[k]) {
+			continue
+		}
+		at = align(at, sects[k].align)
+		sects[k].addr = at
+		sects[k].index = 1 + n_code + n_data_sects
+		n_data_sects += 1
+		at += len(sects[k].bytes)
+	}
+	// The LSDAs, each 4-aligned, and where each function's starts.
+	let mut lsda: [..]u8
+	let mut lsda_at: [..]i64
+	for f in fns {
+		lsda_at.append(if len(f.sites) > 0 { len(lsda) } else { -1 })
+		if len(f.sites) > 0 {
+			lsda.append_all(pads.lsda_bytes(f.sites[..])[..])
+			bytes.pad_to(lsda, 4)
+		}
+	}
+	let has_lsda := len(lsda) > 0
+	let lsda_addr := align(at, 4)
+	let lsda_sect: u32 = (1 + n_code + n_data_sects) as u32
+	// The call frame information: its bytes, and its relocations by what they
+	// name, made into symbols' numbers below.
+	let eh_addr := align(lsda_addr + len(lsda), 8)
+	let mut eh := eh_frame(machine, fns, lsda_at[..])
+	if not machine.eh_pairs {
+		resolve(eh, eh_addr, fn_at[..], lsda_addr, lsda_at[..])
+	}
+	let has_eh := len(eh.bytes) > 0
+	let unwind_addr := align(eh_addr + len(eh.bytes), 8)
+	let n_sections: i64 = n_code + n_data_sects + (if has_lsda { 1 } else { 0 }) + (if has_eh { 1 } else { 0 }) + (if machine.compact { 1 } else { 0 }) + len(debug)
+	let eh_sect := 1 + n_code + n_data_sects + (if has_lsda { 1 } else { 0 })
+	// The zeros, past the last byte of the file's.
+	let mut n_zero: i64 = 0
+	let mut zero_at := unwind_addr + (if machine.compact { 32 * len(fns) } else { 0 })
+	for d in debug {
+		zero_at = align(zero_at, 8) + len(d.bytes)
+	}
+	for k in 0..len(sects) {
+		if sects[k].size > 0 and is_zero(sects[k]) {
+			n_zero += 1
+			sects[k].index = n_sections + n_zero
+			zero_at = align(zero_at, sects[k].align)
+			sects[k].addr = zero_at
+			zero_at += sects[k].size
+		}
+	}
+
+	// --- The symbols ---------------------------------------------------
+	// Which functions from elsewhere the code names.
+	let mut named: [..]bool
+	for _ in symbols {
+		named.append(false)
+	}
+	for f in fns {
+		for r in f.relocs {
+			named[r.symbol as i64] = true
+		}
+	}
+	for s in symbols {
+		for r in s.relocs {
+			named[r.1 as i64] = true
+		}
+	}
+	let mut syms: [..]Sym
+	let mut index_of: [..]u32
+	for _ in symbols {
+		index_of.append(NOT_YET)
+	}
+	// Locals, then defined globals, then undefined: three passes.
+	for k, s in symbols {
+		if s.kind == m.SymKind.Data and not s.exported {
+			let si := sect_of[k]
+			index_of[k] = len(syms) as u32
+			syms.append(Sym{name: symbol_name(s), n_type: mo.N_SECT, n_sect: sects[si].index as u8, value: (sects[si].addr + data_at[k]) as u64, desc: desc_of(s.asked)})
+		}
+	}
+	// The start of the call frame information (with `eh_pairs`: an FDE's
+	// addresses are each a difference of two symbols) and each LSDA an FDE
+	// names, as the assembler names them. The LSDAs' symbols are needed either
+	// way: the linker cuts `__gcc_except_tab` at symbols, and an LSDA with none
+	// is taken for the section's first.
+	let mut eh_sym: u32 = 0
+	let mut lsda_sym: [..]u32
+	for _ in fns {
+		lsda_sym.append(0)
+	}
+	if has_eh {
+		if machine.eh_pairs {
+			eh_sym = len(syms) as u32
+			syms.append(Sym{name: "ltmp.eh_frame", n_type: mo.N_SECT, n_sect: eh_sect as u8, value: eh_addr as u64})
+		}
+		for fi, f in fns {
+			if has_fde(machine, f) and lsda_at[fi] >= 0 {
+				lsda_sym[fi] = len(syms) as u32
+				syms.append(Sym{name: "GCC_except_table{fi}", n_type: mo.N_SECT, n_sect: lsda_sect as u8, value: (lsda_addr + lsda_at[fi]) as u64})
+			}
+		}
+	}
+	// A local function is listed with the other local symbols: Mach-O wants
+	// them before the external ones.
+	for fi, f in fns {
+		if f.local {
+			index_of[f.symbol as i64] = len(syms) as u32
+			syms.append(Sym{name: symbol_name(symbols[f.symbol as i64]), n_type: mo.N_SECT, n_sect: (1 + fn_sect[fi]) as u8, value: fn_at[fi] as u64, desc: desc_of(symbols[f.symbol as i64].asked)})
+		}
+	}
+	push_labels(syms, index_of, fns, symbols, fn_at[..], fn_sect[..], true)
+	let n_local := len(syms)
+	for fi, f in fns {
+		if f.local {
+			continue
+		}
+		index_of[f.symbol as i64] = len(syms) as u32
+		syms.append(Sym{name: symbol_name(symbols[f.symbol as i64]), n_type: seen_type(symbols[f.symbol as i64].asked), n_sect: (1 + fn_sect[fi]) as u8, value: fn_at[fi] as u64, desc: desc_of(symbols[f.symbol as i64].asked)})
+	}
+	push_labels(syms, index_of, fns, symbols, fn_at[..], fn_sect[..], false)
+	// An exported global under its own name.
+	for k, s in symbols {
+		if s.kind == m.SymKind.Data and s.exported {
+			let si := sect_of[k]
+			index_of[k] = len(syms) as u32
+			syms.append(Sym{name: symbol_name(s), n_type: seen_type(s.asked), n_sect: sects[si].index as u8, value: (sects[si].addr + data_at[k]) as u64, desc: desc_of(s.asked)})
+		}
+	}
+	let n_global := len(syms) - n_local
+	for k, s in symbols {
+		if s.kind == m.SymKind.Extern and named[k] and index_of[k] == NOT_YET {
+			index_of[k] = len(syms) as u32
+			syms.append(Sym{name: symbol_name(s), n_type: mo.N_UNDF | mo.N_EXT, n_sect: 0, value: 0, desc: if s.asked.weak { mo.N_WEAK_REF } else { 0 }})
+		}
+	}
+	// Mete's personality routine, which the unwinder asks of a frame with
+	// landing pads (the runtime's; `mete_eh_personality`).
+	let mut personality: u32 = 0
+	if has_lsda {
+		let mut found := false
+		for k, s in symbols {
+			if s.kind == m.SymKind.Extern and named[k] and s.name == "mete_eh_personality" {
+				personality = index_of[k]
+				found = true
+			}
+		}
+		if not found {
+			personality = len(syms) as u32
+			syms.append(Sym{name: "_mete_eh_personality", n_type: mo.N_UNDF | mo.N_EXT, n_sect: 0, value: 0})
+		}
+	}
+	let n_undef := len(syms) - n_local - n_global
+
+	// --- Relocations ---------------------------------------------------
+	// The text's, last first (as the system assembler writes them).
+	for fi in 0..len(fns) {
+		let c := len(fns) - 1 - fi
+		let cs := fn_sect[c]
+		for ri in 0..len(fns[c].relocs) {
+			let r := fns[c].relocs[len(fns[c].relocs) - 1 - ri]
+			push_reloc(code[cs].relocs, fn_at[c] - code[cs].addr + r.at, index_of[r.symbol as i64], r.pcrel, r.length, r.kind)
+		}
+	}
+	// Each compact unwind entry's function: an 8-byte address.
+	let mut unwind: [..]u8
+	let mut unwind_relocs: [..]u8
+	for fi, f in fns {
+		// A naked function has no entry: it keeps no frame to unwind, so the
+		// unwinder stops at it, as at LLVM's.
+		if f.naked or not machine.compact {
+			continue
+		}
+		push_reloc(unwind_relocs, len(unwind), index_of[f.symbol as i64], false, 3, machine.unsigned)
+		bytes.push64(unwind, 0)
+		bytes.push32(unwind, len(f.bytes) as u32)
+		bytes.push32(unwind, f.unwind)
+		if lsda_at[fi] < 0 or len(f.cfi) > 0 {
+			// No personality, no LSDA: nothing to clean up in the frame
+			// (or they are in its FDE).
+			bytes.push64(unwind, 0)
+			bytes.push64(unwind, 0)
+			continue
+		}
+		// The personality by its symbol; the LSDA by its section, the
+		// address written in place.
+		push_reloc(unwind_relocs, len(unwind), personality, false, 3, machine.unsigned)
+		bytes.push64(unwind, 0)
+		push_section_reloc(unwind_relocs, len(unwind), lsda_sect, 3, machine.unsigned)
+		bytes.push64(unwind, (lsda_addr + lsda_at[fi]) as u64)
+	}
+
+	// The call frame information's: each pair of a difference, the
+	// subtracted symbol first, and the personality's GOT slot; the last
+	// first, as the assembler writes them.
+	let mut eh_relocs: [..]u8
+	for ri in 0..len(eh.relocs) {
+		let r := eh.relocs[len(eh.relocs) - 1 - ri]
+		match r.kind {
+			FnSince => {
+				push_reloc(eh_relocs, r.at, eh_sym, false, 3, machine.subtractor)
+				push_reloc(eh_relocs, r.at, index_of[fns[r.of as i64].symbol as i64], false, 3, machine.unsigned)
+			}
+			LsdaSince => {
+				push_reloc(eh_relocs, r.at, eh_sym, false, 3, machine.subtractor)
+				push_reloc(eh_relocs, r.at, lsda_sym[r.of as i64], false, 3, machine.unsigned)
+			}
+			Personality => push_reloc(eh_relocs, r.at, personality, true, 2, machine.personality)
+		}
+	}
+
+	// Each address in the data: 8 bytes, by symbol, in its section's
+	// relocations.
+	for k, s in symbols {
+		if s.kind == m.SymKind.Data {
+			for r in s.relocs {
+				push_reloc(sects[sect_of[k]].relocs, data_at[k] + r.0, index_of[r.1 as i64], false, 3, machine.unsigned)
+			}
+		}
+	}
+
+	// The debug sections, after everything else: each address by symbol,
+	// what is added to it in place.
+	let mut dbg: [..]DataSect
+	let mut debug_at := unwind_addr + len(unwind)
+	for d in debug {
+		debug_at = align(debug_at, 8)
+		let mut s := DataSect{seg: "__DWARF", name: "__{d.name}", bytes: d.bytes.clone(), addr: debug_at}
+		for r in d.relocs {
+			push_reloc(s.relocs, r.at, index_of[r.symbol as i64], false, 3, machine.unsigned)
+			bytes.put64(s.bytes[..], r.at, r.add as u64)
+		}
+		debug_at += len(s.bytes)
+		dbg.append(s)
+	}
+
+	// --- The file's layout ---------------------------------------------
+	let cmds := mo.SEGMENT + (n_sections + n_zero) * mo.SECTION + mo.BUILD_VERSION_COMMAND + mo.SYMTAB_COMMAND + mo.DYSYMTAB_COMMAND
+	let data_off := align(mo.HEADER + cmds, 8)
+	let data_size := debug_at
+	let text_reloff := align(data_off + data_size, 8)
+	let mut unwind_reloff := text_reloff
+	for k in 0..n_code {
+		code[k].reloff = unwind_reloff
+		unwind_reloff += len(code[k].relocs)
+	}
+	let eh_reloff := unwind_reloff + len(unwind_relocs)
+	let mut reloff := eh_reloff + len(eh_relocs)
+	for k in 0..len(sects) {
+		sects[k].reloff = reloff
+		reloff += len(sects[k].relocs)
+	}
+	for k in 0..len(dbg) {
+		dbg[k].reloff = reloff
+		reloff += len(dbg[k].relocs)
+	}
+	let symoff := align(reloff, 8)
+	let mut strtab: [..]u8
+	strtab.append(0)
+	let mut nlist: [..]u8
+	for s in syms {
+		bytes.push32(nlist, len(strtab) as u32)
+		nlist.append(s.n_type)
+		nlist.append(s.n_sect)
+		bytes.push16(nlist, s.desc)
+		bytes.push64(nlist, s.value)
+		strtab.append_all(s.name.bytes())
+		strtab.append(0)
+	}
+	bytes.pad_to(strtab, 8)
+	let stroff := symoff + len(nlist)
+
+	// --- Header and load commands --------------------------------------
+	let mut out: [..]u8
+	bytes.push32(out, mo.MH_MAGIC_64)
+	bytes.push32(out, machine.cpu)
+	bytes.push32(out, machine.subtype)
+	bytes.push32(out, mo.MH_OBJECT)
+	bytes.push32(out, 4)
+	bytes.push32(out, cmds as u32)
+	bytes.push32(out, mo.MH_SUBSECTIONS_VIA_SYMBOLS)
+	bytes.push32(out, 0)
+	// The segment: every section, read-write-execute as objects have it.
+	bytes.push32(out, mo.LC_SEGMENT_64)
+	bytes.push32(out, (mo.SEGMENT + (n_sections + n_zero) * mo.SECTION) as u32)
+	bytes.push_name16(out, "")
+	bytes.push64(out, 0)
+	bytes.push64(out, (if n_zero > 0 { zero_at } else { data_size }) as u64)
+	bytes.push64(out, data_off as u64)
+	bytes.push64(out, data_size as u64)
+	bytes.push32(out, 7)
+	bytes.push32(out, 7)
+	bytes.push32(out, (n_sections + n_zero) as u32)
+	bytes.push32(out, 0)
+	for c in code {
+		push_section(out, c.name, c.seg, c.addr, c.size, data_off + c.addr, log2(c.align) as u32, c.reloff, len(c.relocs) / 8, c.flags)
+	}
+	for d in sects {
+		if len(d.bytes) > 0 {
+			let nrel := len(d.relocs) / 8
+			push_section(out, d.name, d.seg, d.addr, len(d.bytes), data_off + d.addr, log2(d.align) as u32, if nrel > 0 { d.reloff } else { 0 }, nrel, kind_of(d))
+		}
+	}
+	if has_lsda {
+		push_section(out, "__gcc_except_tab", "__TEXT", lsda_addr, len(lsda), data_off + lsda_addr, 2, 0, 0, mo.S_REGULAR)
+	}
+	if has_eh {
+		push_section(out, "__eh_frame", "__TEXT", eh_addr, len(eh.bytes), data_off + eh_addr, 3, eh_reloff, len(eh_relocs) / 8, mo.EH_FRAME_FLAGS)
+	}
+	if machine.compact {
+		push_section(out, "__compact_unwind", "__LD", unwind_addr, len(unwind), data_off + unwind_addr, 3, unwind_reloff, len(unwind_relocs) / 8, mo.S_ATTR_DEBUG)
+	}
+	for d in dbg {
+		push_section(out, d.name, d.seg, d.addr, len(d.bytes), data_off + d.addr, 0, if len(d.relocs) > 0 { d.reloff } else { 0 }, len(d.relocs) / 8, mo.S_ATTR_DEBUG)
+	}
+	for d in sects {
+		if d.size > 0 and is_zero(d) {
+			push_section(out, d.name, d.seg, d.addr, d.size, 0, log2(d.align) as u32, 0, 0, kind_of(d))
+		}
+	}
+	// macOS 13.0, no SDK named, no tools.
+	bytes.push32(out, mo.LC_BUILD_VERSION)
+	bytes.push32(out, mo.BUILD_VERSION_COMMAND as u32)
+	bytes.push32(out, mo.PLATFORM_MACOS)
+	bytes.push32(out, 13 << 16)
+	bytes.push32(out, 0)
+	bytes.push32(out, 0)
+	bytes.push32(out, mo.LC_SYMTAB)
+	bytes.push32(out, mo.SYMTAB_COMMAND as u32)
+	bytes.push32(out, symoff as u32)
+	bytes.push32(out, len(syms) as u32)
+	bytes.push32(out, stroff as u32)
+	bytes.push32(out, len(strtab) as u32)
+	bytes.push32(out, mo.LC_DYSYMTAB)
+	bytes.push32(out, mo.DYSYMTAB_COMMAND as u32)
+	for v in [0, n_local, n_local, n_global, n_local + n_global, n_undef] {
+		bytes.push32(out, v as u32)
+	}
+	// No table of contents, modules, external references, indirect
+	// symbols or relocations by symbol of the dynamic linker.
+	for _ in 0..12 {
+		bytes.push32(out, 0)
+	}
+
+	// --- The bytes -----------------------------------------------------
+	pad_until(out, data_off)
+	out.append_all(text[..])
+	for d in sects {
+		if len(d.bytes) > 0 {
+			pad_until(out, data_off + d.addr)
+			out.append_all(d.bytes[..])
+		}
+	}
+	if has_lsda {
+		pad_until(out, data_off + lsda_addr)
+		out.append_all(lsda[..])
+	}
+	if has_eh {
+		pad_until(out, data_off + eh_addr)
+		out.append_all(eh.bytes[..])
+	}
+	pad_until(out, data_off + unwind_addr)
+	out.append_all(unwind[..])
+	for d in dbg {
+		pad_until(out, data_off + d.addr)
+		out.append_all(d.bytes[..])
+	}
+	pad_until(out, text_reloff)
+	for c in code {
+		out.append_all(c.relocs[..])
+	}
+	out.append_all(unwind_relocs[..])
+	out.append_all(eh_relocs[..])
+	for d in sects {
+		out.append_all(d.relocs[..])
+	}
+	for d in dbg {
+		out.append_all(d.relocs[..])
+	}
+	pad_until(out, symoff)
+	out.append_all(nlist[..])
+	out.append_all(strtab[..])
+	out
+}
+
+// The flags of a section of code.
+const CODE: u32 = mo.S_ATTR_PURE_INSTRUCTIONS | mo.S_ATTR_SOME_INSTRUCTIONS
+// A symbol with no entry in the table yet.
+const NOT_YET: u32 = 0xFFFFFFFF
+
+// The labels of assembly that are symbols: the object's own when `local`, else
+// the ones others see.
+fn push_labels(syms: mut [..]Sym, index_of: mut [..]u32, fns: []Function, symbols: []m.Symbol, fn_at: []i64, fn_sect: []i64, local: bool) {
+	for fi, f in fns {
+		for l in f.labels {
+			let s := symbols[l.0 as i64].clone()
+			if s.local != local {
+				continue
+			}
+			index_of[l.0 as i64] = len(syms) as u32
+			syms.append(Sym{name: symbol_name(s), n_type: if local { mo.N_SECT } else { mo.N_SECT | mo.N_EXT }, n_sect: (1 + fn_sect[fi]) as u8, value: (fn_at[fi] + l.1) as u64, desc: desc_of(s.asked)})
+		}
+	}
+}
+
+// What C's or Mete's `section` says: `SEG,SECT`, then maybe its type and its
+// attributes joined by `+` (a name alone is a `__DATA` section). A type khan
+// does not write is as a regular section's.
+fn named_section(text: str) -> (str, str, u32) {
+	let parts := text.split(",")
+	if len(parts) == 1 {
+		return ("__DATA", text, 0)
+	}
+	let mut flags: u32 = 0
+	if len(parts) > 2 and parts[2].trim() in ["mod_init_funcs", "mod_init_func_pointers"] {
+		flags = mo.S_MOD_INIT_FUNC_POINTERS
+	}
+	if len(parts) > 3 and parts[3].contains("no_dead_strip") {
+		flags = flags | mo.S_ATTR_NO_DEAD_STRIP
+	}
+	(parts[0].trim(), parts[1].trim(), flags)
+}
+
+// The call frame information of the object: its bytes and the places in them
+// the linker fills.
+struct EhFrame {
+	bytes: [..]u8 = []
+	relocs: [..]EhReloc = []
+}
+
+// What a place in `__eh_frame` holds: the distance from it to function
+// `of`'s start, or to its LSDA (8 bytes, a difference of symbols), or to
+// the personality's GOT slot (4 bytes).
+enum EhKind {
+	FnSince
+	LsdaSince
+	Personality
+}
+
+struct EhReloc {
+	at: i64
+	kind: EhKind
+	of: u32 = 0
+}
+
+// `__eh_frame` for the functions with call frame instructions
+// (`Code.cfi`), as `clang -c` writes it: a CIE `zR` for those without an
+// LSDA, a CIE `zPLR` (the personality through its GOT slot, the LSDA's
+// and the function's addresses relative) for those with one, and an FDE
+// a function. Each record is padded to 4 bytes with `DW_CFA_nop`s.
+fn eh_frame(machine: Machine, fns: []Function, lsda_at: []i64) -> EhFrame {
+	let mut e := EhFrame{}
+	let mut plain: i64 = -1
+	let mut with_lsda: i64 = -1
+	for fi, c in fns {
+		if not has_fde(machine, c) {
+			continue
+		}
+		let has := lsda_at[fi] >= 0
+		if has and with_lsda < 0 {
+			with_lsda = cie(e, machine, true)
+		} else if not has and plain < 0 {
+			plain = cie(e, machine, false)
+		}
+		let start := len(e.bytes)
+		bytes.push32(e.bytes, 0)
+		bytes.push32(e.bytes, (start + 4 - (if has { with_lsda } else { plain })) as u32)
+		// The function's start: in place, minus this place's offset (the
+		// difference is from the section's start).
+		e.relocs.append(EhReloc{at: len(e.bytes), kind: EhKind.FnSince, of: fi as u32})
+		bytes.push64(e.bytes, (-len(e.bytes)) as u64)
+		bytes.push64(e.bytes, len(c.bytes) as u64)
+		if has {
+			e.bytes.append(8)
+			e.relocs.append(EhReloc{at: len(e.bytes), kind: EhKind.LsdaSince, of: fi as u32})
+			bytes.push64(e.bytes, (-len(e.bytes)) as u64)
+		} else {
+			e.bytes.append(0)
+		}
+		e.bytes.append_all(c.cfi[..])
+		dwarf.end_record(e.bytes, start)
+	}
+	e
+}
+
+// A CIE, and its offset: the code factor 1, the data factor -8, the
+// machine's return address and the row at the entry; with `lsda`, Mete's
+// personality and the LSDA's encoding.
+fn cie(e: mut EhFrame, machine: Machine, lsda: bool) -> i64 {
+	let start := len(e.bytes)
+	bytes.push32(e.bytes, 0)
+	bytes.push32(e.bytes, 0)
+	e.bytes.append(1)
+	for ch in (if lsda { "zPLR" } else { "zR" }).bytes() {
+		e.bytes.append(ch)
+	}
+	e.bytes.append(0)
+	e.bytes.append(1)
+	e.bytes.append(0x78)
+	e.bytes.append(machine.return_address)
+	if lsda {
+		// The personality: indirect, relative, 4 bytes signed (0x9b);
+		// the LSDA's and the functions' addresses: relative, 8 bytes.
+		e.bytes.append(7)
+		e.bytes.append(0x9b)
+		e.relocs.append(EhReloc{at: len(e.bytes), kind: EhKind.Personality})
+		bytes.push32(e.bytes, machine.personality_addend)
+		e.bytes.append(0x10)
+		e.bytes.append(0x10)
+	} else {
+		e.bytes.append(1)
+		e.bytes.append(0x10)
+	}
+	e.bytes.append_all(machine.entry_row[..])
+	dwarf.end_record(e.bytes, start)
+	start
+}
+
+// The distances an FDE holds written in place, its relocations of them
+// dropped (`Machine.eh_pairs` false): to its function and to its LSDA,
+// both in this object, from the field (the section at `eh_addr`).
+fn resolve(e: mut EhFrame, eh_addr: i64, fn_at: []i64, lsda_addr: i64, lsda_at: []i64) {
+	let mut kept: [..]EhReloc
+	for r in e.relocs {
+		let target := match r.kind {
+			FnSince => fn_at[r.of as i64]
+			LsdaSince => lsda_addr + lsda_at[r.of as i64]
+			Personality => {
+				kept.append(r)
+				continue
+			}
+		}
+		let v := (target - (eh_addr + r.at)) as u64
+		for k in 0..8 {
+			e.bytes[r.at + k] = ((v >> (8 * k as u64)) & 0xFF) as u8
+		}
+	}
+	e.relocs = kept
+}
+
+// A data section of the object: its symbols' bytes, their relocations,
+// its number and address once laid out.
+struct DataSect {
+	seg: str
+	name: str
+	bytes: [..]u8 = []
+	relocs: [..]u8 = []
+	align: i64 = 8
+	addr: i64 = 0
+	index: i64 = 0
+	reloff: i64 = 0
+	// Its bytes in memory: `bytes`' for one that has them.
+	size: i64 = 0
+	// What its name's words say (`named_section`).
+	flags: u32 = 0
+}
+
+// The type of section `d`, which its name says.
+fn kind_of(d: DataSect) -> u32 {
+	if d.flags != 0 {
+		return d.flags
+	}
+	if d.seg != "__DATA" {
+		return mo.S_REGULAR
+	}
+	match d.name {
+		"__mod_init_func" => mo.S_MOD_INIT_FUNC_POINTERS
+		"__bss" => mo.S_ZEROFILL
+		"__thread_bss" => mo.S_THREAD_LOCAL_ZEROFILL
+		"__thread_data" => mo.S_THREAD_LOCAL_REGULAR
+		"__thread_vars" => mo.S_THREAD_LOCAL_VARIABLES
+		_ => mo.S_REGULAR
+	}
+}
+
+// Whether section `d` is zeros alone, which take no room in the file.
+fn is_zero(d: DataSect) -> bool {
+	kind_of(d) in [mo.S_ZEROFILL, mo.S_THREAD_LOCAL_ZEROFILL]
+}
+
+// The segment and section of data symbol `s`: its own `@section`
+// (`SEG,SECT`; a name alone is a `__DATA` section), else by what it holds:
+// the globals that may change in `__DATA,__data` (`__DATA,__bss` when they
+// are zero), what a thread's own start as in the sections for it, data with addresses in
+// `__DATA,__const` (the loader writes them), the rest in `__TEXT,__const`,
+// as LLVM places them.
+fn data_section(s: m.Symbol) -> (str, str) {
+	if s.section != "" {
+		let seg, name, _ := named_section(s.section)
+		return (seg, name)
+	}
+	let zero := len(s.relocs) == 0 and elf.all_zero(s.data[..])
+	if s.thread {
+		return ("__DATA", if zero { "__thread_bss" } else { "__thread_data" })
+	}
+	if s.writable {
+		return ("__DATA", if zero { "__bss" } else { "__data" })
+	}
+	if len(s.relocs) > 0 {
+		return ("__DATA", "__const")
+	}
+	("__TEXT", "__const")
+}
+
+fn max(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}
+
+fn log2(n: i64) -> i64 {
+	let mut k := 0
+	while (1 << k) < n {
+		k += 1
+	}
+	k
+}
+
+fn align(v: i64, to: i64) -> i64 {
+	(v + to - 1) / to * to
+}
+
+fn pad_until(b: mut [..]u8, at: i64) {
+	while len(b) < at {
+		b.append(0)
+	}
+}
+
+// A relocation entry: the address, then symbol (24 bits), pc-relative,
+// length (log2 of the bytes), extern (always: by symbol), type.
+fn push_reloc(b: mut [..]u8, at: i64, symbol: u32, pcrel: bool, length: u32, kind: u32) {
+	bytes.push32(b, at as u32)
+	let p: u32 = if pcrel { 1 } else { 0 }
+	bytes.push32(b, (symbol & 0xFFFFFF) | p << 24 | length << 25 | 1 << 27 | kind << 28)
+}
+
+// A relocation by section (`r_extern` 0): `sect` is the section's
+// number from 1, and the address in place is the target's.
+fn push_section_reloc(b: mut [..]u8, at: i64, sect: u32, length: u32, kind: u32) {
+	bytes.push32(b, at as u32)
+	bytes.push32(b, (sect & 0xFFFFFF) | length << 25 | kind << 28)
+}
+
+// A section header (`section_64`).
+fn push_section(b: mut [..]u8, name: str, segment: str, addr: i64, size: i64, offset: i64, align_log2: u32, reloff: i64, nreloc: i64, flags: u32) {
+	bytes.push_name16(b, name)
+	bytes.push_name16(b, segment)
+	bytes.push64(b, addr as u64)
+	bytes.push64(b, size as u64)
+	bytes.push32(b, offset as u32)
+	bytes.push32(b, align_log2)
+	bytes.push32(b, if nreloc > 0 { reloff as u32 } else { 0 })
+	bytes.push32(b, nreloc as u32)
+	bytes.push32(b, flags)
+	bytes.push32(b, 0)
+	bytes.push32(b, 0)
+	bytes.push32(b, 0)
+}

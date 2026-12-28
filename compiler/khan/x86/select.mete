@@ -1,0 +1,1961 @@
+// X86-64 instructions chosen from the expanded low IR: low IR in, the machine
+// form (`machine.mete`) out, over virtual registers step d allocates.
+//
+// All by hand, without a rules file as arm64 has: what varies here is
+// not the pattern but the operand (an immediate, a memory operand, a
+// register some instruction fixes), and `state.mete` chooses that for
+// every operation alike.
+//
+//   * arithmetic: two operands, the first one written (`d = a op n`);
+//     products and quotients of `rdx:rax`, shifts by `cl`: the values are
+//     moved into those registers and out, as a call's are;
+//   * compares: in the value's own size, folded into the branch or the
+//     `select` that is their only use. A float's `==` and `!=` ask two
+//     flags (a NaN), so a condition here is one or two (`Test`);
+//   * checked operations: the instruction's own overflow or carry flag,
+//     in the value's own size;
+//   * conversions, counts of bits: the sequences LLVM makes for a
+//     processor with SSE2 alone, without a branch;
+//   * calls by `args.mete`; block ends.
+//
+// A block is chosen from its end to its start (`state.mete`).
+
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const verify := @import("../ir/verify.mete")
+const abi := @import("../lower/abi.mete")
+const layouts := @import("../lower/layout.mete")
+const twice := @import("../lower/twice.mete")
+const plan := @import("../mach/plan.mete")
+const symbols := @import("../mach/symbols.mete")
+const args := @import("args.mete")
+const assembler := @import("asm.mete")
+const bits := @import("bits.mete")
+const emit := @import("emit.mete")
+const lanes := @import("lanes.mete")
+const m := @import("machine.mete")
+const state := @import("state.mete")
+const std := @import("std")
+const uses := @import("uses.mete")
+const vector := @import("vector.mete")
+const win64 := @import("win64.mete")
+const Addr := state.Addr
+const Cond := m.Cond
+const Form := m.Form
+const LType := low.LType
+const MOp := m.MOp
+const Op := low.Op
+
+/// The runtime's panics, as `arm64/select.mete` calls them.
+const PANIC := "mete_panic"
+const PANIC_INDEX := "mete_panic_index"
+const PANIC_SLICE := "mete_panic_slice"
+const PANIC_STR_INDEX := "mete_panic_str_index"
+
+/// The machine form of `p`, and what could not be chosen.
+pub fn select(p: low.LProgram) -> (m.MProgram, [..]str) {
+	let mut s := Program{out: m.MProgram{fns: [], symbols: [], places: if len(p.sources) > 0 { p.texts.clone() } else { [] }}, syms: symbols.Symbols.new(p), errors: [], outside: []}
+	let outside, errs := win64.outside(p)
+	s.outside = outside
+	s.errors = errs
+	// (In order: a function makes the symbols of what it names.)
+	for k in 0..len(p.fns) {
+		s.function(k)
+	}
+	s.syms.exported_data()
+	s.out.symbols = std.mem.take(s.syms.list)
+	(std.mem.take(s.out), std.mem.take(s.errors))
+}
+
+// The program being chosen.
+struct Program {
+	out: m.MProgram
+	syms: symbols.Symbols
+	errors: [..]str
+	// Per function: whether it is called by Windows' convention.
+	outside: [..]bool
+
+	// The `@asm`s of `f` assembled; one that does not assemble is a
+	// mistake of the program.
+	fn assemble(mut self, f: low.LFunction) -> [..]m.MAsm {
+		let mut out: [..]m.MAsm
+		for a in f.asms {
+			let r := assembler.assemble(a.code)
+			for e in r.errors {
+				self.errors.append("khan: fn {f.name}: `@asm` {e}")
+			}
+			let mut relocs: [..](i64, u32, u32, i64)
+			for x in r.relocs {
+				relocs.append((x.at, x.kind as u32, self.asm_symbol(x.symbol), x.addend))
+			}
+			let mut globals: [..](u32, i64)
+			for w in r.weak {
+				self.syms.list[self.asm_symbol(w) as i64].asked.weak = true
+			}
+			for l in r.globals {
+				globals.append((self.asm_symbol(l.0), l.1))
+			}
+			if a.file {
+				for l in r.locals {
+					let k := self.asm_symbol(l.0)
+					self.syms.list[k as i64].local = true
+					globals.append((k, l.1))
+				}
+			}
+			out.append(m.MAsm{align: r.align, globals: globals, code: a.code, bytes: r.bytes.clone(), relocs: relocs, moves_sp: a.moves_sp, over_args: a.over_args, made: a.plain})
+		}
+		out
+	}
+
+	// The symbol an `@asm` names, as arm64's `asm_symbol`: on Apple's
+	// systems without the `_` before C's names.
+	fn asm_symbol(mut self, name: str) -> u32 {
+		let plain := if name.starts_with("_") and not self.syms.p.aapcs { name[1..] } else { name }
+		self.syms.symbol(plain, m.SymKind.Extern)
+	}
+
+	fn function(mut self, k: i64) {
+		let f := self.syms.p.fns[k].clone()
+		let asms2 := self.assemble(f)
+		let mut mf := m.MFunction{name: f.name, symbol: self.syms.fns[k], blocks: [], insts: [], asms: asms2, naked: f.naked, local: f.local, at: f.at, twice: f.twice, chained: self.syms.p.chained, windows: self.syms.p.windows}
+		let far := k < len(self.outside) and self.outside[k]
+		mf.foreign = far and win64.foreign(f)
+		// A naked function is its `asm`s, one after another, and nothing
+		// else: no parameters taken, no frame, no return.
+		if f.naked {
+			for b in 0..len(f.blocks) {
+				for v in f.block_code(b as u32) {
+					if f.insts[v as i64].op == Op.Asm {
+						mf.insts.append(m.MInst{op: MOp.Asm, aux: f.insts[v as i64].a})
+					}
+				}
+			}
+			mf.blocks.append(m.MBlock{name: "naked", first: 0, n: len(mf.insts) as u32})
+			self.out.fns.append(mf)
+			return
+		}
+		let mut fs := Fn{s: state.Sel.new(f, mf, self.syms.fns.clone(), self.syms.externs.clone()), plan: plan.Plan.new(), errors: [], ls: layouts.Layouts.new(), far: far, outside: self.outside.clone()}
+		for q in fs.s.f.quiet.clone() {
+			fs.quiet[q] = true
+		}
+		self.name_data(fs)
+		fs.prepare(self.syms.p)
+		fs.blocks(self.syms.p)
+		// The vectors the lanes' operations read (`Sel.late`).
+		for k in 0..len(fs.s.out.insts) {
+			let i := fs.s.out.insts[k]
+			if i.sym != m.NONE and i.sym >= state.LATE {
+				fs.s.out.insts[k].sym = self.syms.float(fs.s.late[(i.sym - state.LATE) as i64], 128)
+			}
+		}
+		renumber(fs.s.out)
+		for e in fs.errors {
+			self.errors.append("khan: not yet: {e} (fn {fs.s.f.name})")
+		}
+		if fs.s.f.twice {
+			let mut syms: [..]u32
+			for k2, e in self.syms.p.externs {
+				if e.returns_twice {
+					syms.append(self.syms.externs[k2])
+				}
+			}
+			self.errors.append_all(over_twice(fs.s.out, syms[..])[..])
+		}
+		self.out.fns.append(std.mem.take(fs.s.out))
+	}
+
+	// The symbols of the data function `fs` names, before any of its
+	// blocks is chosen: texts, constants, the runtime's panics.
+	fn name_data(mut self, fs: mut Fn) {
+		for bl in fs.s.f.blocks.clone() {
+			match bl.term {
+				Panic(msg, at) => {
+					fs.s.text_syms[msg] = self.syms.text(msg)
+					fs.s.text_syms[at] = self.syms.text(at)
+					fs.panic = self.syms.symbol(PANIC, m.SymKind.Extern)
+				}
+				PanicIndex(_, _, at, bytes) => {
+					fs.s.text_syms[at] = self.syms.text(at)
+					if bytes {
+						fs.panic_str_index = self.syms.symbol(PANIC_STR_INDEX, m.SymKind.Extern)
+					} else {
+						fs.panic_index = self.syms.symbol(PANIC_INDEX, m.SymKind.Extern)
+					}
+				}
+				PanicSlice(_, _, _, at) => {
+					fs.s.text_syms[at] = self.syms.text(at)
+					fs.panic_slice = self.syms.symbol(PANIC_SLICE, m.SymKind.Extern)
+				}
+				_ => {}
+			}
+		}
+		for i in fs.s.f.insts.clone() {
+			match i.op {
+				Text => fs.s.text_syms[i.a] = self.syms.text(i.a)
+				Data => fs.s.data_syms[i.a] = self.syms.data(i.a)
+				ThreadAddr => {
+					fs.s.thread_syms[i.a] = self.syms.thread(fs.s.f.insts[i.a as i64])
+					if self.syms.p.windows {
+						fs.tls_index = self.syms.symbol("_tls_index", m.SymKind.Extern)
+					}
+				}
+				Const => if low.is_float(i.ty) {
+					self.float(fs, fs.s.f.consts[i.a as i64], i.ty)
+				}
+				// The constants `bits.mete`'s sequences read.
+				_ => {
+					for c in bits.constants(fs.s.f, i) {
+						self.float(fs, c.0, c.1)
+					}
+				}
+			}
+		}
+	}
+
+	// The data symbol of float constant `c` of type `t`, when it is read
+	// from memory.
+	fn float(mut self, fs: mut Fn, c: u128, t: LType) {
+		let key := state.float_key(c, t)
+		if c != 0 and t != LType.F16 and fs.s.float_syms.get(key) == none {
+			fs.s.float_syms[key] = self.syms.float(c, low.bits_of(t))
+		}
+	}
+}
+
+// What the flags say of a compare: `c`, and with `second` that one too
+// (`all`: both must hold, else one of them).
+struct Test {
+	c: Cond
+	second: ?Cond = none
+	all: bool = false
+}
+
+// Of a variadic C function: the registers of each class its named
+// arguments took (the address of a result among them), the bytes of them
+// on the stack, and the slot the other argument registers are saved in:
+// six integers, then eight floats of 16 bytes, each at its place whether
+// saved or not.
+struct Va {
+	ints: i64 = 0
+	floats: i64 = 0
+	stack: i64 = 0
+	slot: u32 = 0
+}
+
+// The bytes of `Va.slot`: its integers, the whole.
+const VA_INTS: i64 = 48
+const VA_REGS: i64 = 176
+
+// One function being chosen.
+struct Fn {
+	s: state.Sel
+	// The symbols of the runtime's panics its blocks call.
+	panic: u32 = 0
+	panic_index: u32 = 0
+	panic_str_index: u32 = 0
+	panic_slice: u32 = 0
+	/// `_tls_index`, on Windows, when it names a thread-local.
+	tls_index: u32 = 0
+	// The machine blocks: what each is made of, where the jumps go.
+	plan: plan.Plan
+	// The calls that land in no pad (`LFunction.quiet`).
+	quiet: map[u32]bool = {}
+	// The condition that holds when an operation with a flag overflowed,
+	// once it is chosen.
+	flags: map[u32]Cond = {}
+	errors: [..]str
+	ls: layouts.Layouts
+	// How the function's result comes back, and for one in registers the
+	// slot it is written to first (`lower/abi.mete`).
+	result_way: abi.Way = abi.Way.Plain
+	result_slot: u32 = 0
+	// Whether it is called by Windows' convention, and each function of
+	// the program (`win64.outside`; empty: none).
+	far: bool = false
+	outside: [..]bool = []
+	// What the named arguments of a variadic function left free.
+	va: Va = Va{}
+
+	// --- Before choosing ---------------------------------------------------
+
+	fn prepare(mut self, p: low.LProgram) {
+		let mut ls := layouts.Layouts.new()
+		for k, sl in self.s.f.slots.clone() {
+			let l := ls.of(p.types, sl.ty)
+			self.s.out.slots.append(m.MSlot{name: sl.name, size: l.size, align: l.align, shown: sl.shown, low: k})
+		}
+		let rt := self.s.f.result_type
+		if rt != low.NO_TYPE {
+			self.result_way = if self.s.f.result_x8 { abi.Way.X8 } else { abi.way(high.Arch.X86_64, p.types, self.ls, rt) }
+			if self.result_way == abi.Way.Regs {
+				self.result_slot = self.new_slot("result", p, rt)
+			}
+		}
+		plan.count_uses(self.s.f, self.s.uses, self.s.home)
+		// C's caller finds the address of a result in memory in `rax`:
+		// every return reads it.
+		if self.s.f.result_x8 {
+			let params := self.s.f.block_params(0)
+			self.s.uses[params[len(params) - 1] as i64] += 1
+		}
+		self.plan = plan.Plan.of(self.s.f)
+		self.s.out.blocks = std.mem.take(self.plan.blocks)
+	}
+
+	// A slot of the frame for a value of high type `ty`.
+	fn new_slot(mut self, name: str, p: low.LProgram, ty: u32) -> u32 {
+		let l := self.ls.of(p.types, ty)
+		self.s.out.slots.append(m.MSlot{name: name, size: l.size, align: l.align})
+		(len(self.s.out.slots) - 1) as u32
+	}
+
+	// --- Blocks ------------------------------------------------------------
+
+	fn blocks(mut self, p: low.LProgram) {
+		if len(self.s.f.blocks) > 0 {
+			self.param_slots(p)
+			if self.s.f.variadic {
+				self.named(p)
+			}
+		}
+		for k, piece in self.plan.layout.clone() {
+			let first := len(self.s.out.insts) as u32
+			self.s.seq = []
+			let mut code: [..]m.MInst
+			match piece {
+				Block(b) => code = self.block(p, b)
+				Edge(e) => {
+					// (Of the place of the code before it.)
+					self.s.line = 0
+					self.copies(e)
+					self.jump(self.plan.block_index(self.s.f.edges[e as i64].target))
+					code = std.mem.take(self.s.seq)
+				}
+				Tail(msg, _) => {
+					self.s.line = low.NO_PLACE
+					self.text(p, msg, m.INT_ARGS[0], m.INT_ARGS[1])
+					self.stop(self.panic, 4)
+					code = std.mem.take(self.s.seq)
+				}
+			}
+			fall_through(code, (k + 1) as u32)
+			for i in code {
+				self.s.out.insts.append(i)
+			}
+			self.s.out.blocks[k].first = first
+			self.s.out.blocks[k].n = len(self.s.out.insts) as u32 - first
+		}
+	}
+
+	// One low block: its end first, then its values from the last.
+	fn block(mut self, p: low.LProgram, b: u32) -> [..]m.MInst {
+		let code := self.s.f.block_code(b).clone()
+		self.s.cur = b
+		self.s.seq = []
+		self.s.line = self.s.f.blocks[b as i64].line
+		self.term(p, b, code[..])
+		let term := std.mem.take(self.s.seq)
+		let mut seqs: [..][..]m.MInst
+		let mut k := len(code)
+		while k > 0 {
+			k -= 1
+			let v := code[k]
+			self.s.seq = []
+			self.s.line = self.s.f.line_of(v)
+			if not self.skipped(v) {
+				self.value(p, v, code[..], k)
+			} else if not low.is_free(self.s.f.insts[v as i64].op) and not self.s.covered[v as i64] {
+				// A value nothing reads: what only it read may be left out
+				// too. (One folded into another is read by that one.)
+				for a in low.operands(self.s.f, v) {
+					self.s.uses[a as i64] -= 1
+				}
+			}
+			seqs.append(std.mem.take(self.s.seq))
+		}
+		self.s.line = 0
+		let mut out: [..]m.MInst
+		if b == 0 {
+			self.s.seq = []
+			self.arguments(p)
+			out.append_all(std.mem.take(self.s.seq)[..])
+		}
+		let mut j := len(seqs)
+		while j > 0 {
+			j -= 1
+			out.append_all(seqs[j][..])
+		}
+		out.append_all(term[..])
+		// The condition of a flag is known only now, its operation chosen
+		// after what reads it (`await_flag`).
+		for j in 0..len(out) {
+			if (out[j].op == MOp.Setcc or out[j].op == MOp.Jcc) and out[j].imm != 0 {
+				out[j].cond = self.flags.get((out[j].imm - 1) as u32) else panic("khan bug: the flag of no operation")
+				out[j].imm = 0
+			}
+		}
+		out
+	}
+
+	// `i`, a `setcc` or a jump on the flag of operation `v`, whose
+	// condition `block` fills in.
+	fn await_flag(mut self, i: m.MInst, v: u32) {
+		let mut x := i
+		x.imm = v as i64 + 1
+		self.s.emit(x)
+	}
+
+	// Whether value `v` needs no instructions where it stands: a free value
+	// (made at each use), or a pure one nothing reads any more.
+	fn skipped(self, v: u32) -> bool {
+		let i := self.s.f.insts[v as i64]
+		if low.is_free(i.op) {
+			return true
+		}
+		match i.op {
+			Store, Call, CallExtern, CallIndirect, Breakpoint, Asm => false
+			AtomicLoad, AtomicStore, AtomicAdd, AtomicCas, Fence => false
+			// A volatile load is never removed.
+			Load => i.c == 0 and self.s.uses[v as i64] <= 0
+			_ => self.s.uses[v as i64] <= 0
+		}
+	}
+
+	// --- Arguments and results ---------------------------------------------
+
+	// The slot of each aggregate parameter passed by value that is read:
+	// every use reads the parameter as the slot itself (`state.address`).
+	fn param_slots(mut self, p: low.LProgram) {
+		let params := self.s.f.block_params(0).clone()
+		for k, v in params {
+			let bv := self.s.f.by_value_of(k)
+			if bv != low.NO_TYPE and self.s.uses[v as i64] > 0 {
+				self.s.param_slots[v] = self.new_slot(self.s.f.names[v as i64], p, bv)
+			}
+		}
+	}
+
+	// The function's arguments into its parameters (`args.mete`): an
+	// aggregate passed by value is stored in its slot, leaf by leaf; the
+	// address of a result is the caller's, or the slot of one returned in
+	// registers.
+	fn arguments(mut self, p: low.LProgram) {
+		let mut params := self.s.f.block_params(0).clone()
+		let hidden := self.result_way == abi.Way.X8
+		let mut result := m.NONE
+		if hidden or self.result_way == abi.Way.Regs {
+			result = params.pop()
+			if not hidden and self.s.uses[result as i64] > 0 {
+				self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, d: self.s.def(result), base: m.SLOT + self.result_slot})
+			}
+		}
+		let mut tys: [..]LType
+		for v in params {
+			tys.append(self.s.ty(v))
+		}
+		let parts := args.parts_of(p.types, self.ls, tys[..], self.s.f.by_value[..], hidden, windows: self.far) else {
+			self.errors.append("an `i128` inside an aggregate passed by value")
+			return
+		}
+		let places, _ := if self.far { win64.places(parts[..]) } else { args.places(parts[..]) }
+		// Every register first, then what goes to memory: nothing is made
+		// in an argument's register while another still holds one.
+		let mut stores: [..](u32, i64)
+		// The addresses of `i128`s (Windows).
+		let mut copies: [..](u32, u32)
+		for j, pt in parts {
+			let v := if pt.arg == args.HIDDEN { result } else { params[pt.arg] }
+			// An argument nothing reads is not moved.
+			if self.s.uses[v as i64] == 0 {
+				continue
+			}
+			let d := if pt.leaf or pt.copy { self.s.new_for(pt.ty) } else if pt.half > 0 { self.s.half(v, pt.half - 1) } else { self.s.def(v) }
+			let pl := places[j]
+			if pl.reg != m.NONE {
+				self.s.move(d, pl.reg, pt.ty)
+			} else {
+				self.s.emit(m.MInst{op: MOp.ArgIn, bytes: state.size_of(pt.ty) as u32, d: d, imm: pl.off})
+			}
+			if pt.leaf {
+				stores.append((d, j))
+			}
+			if pt.copy {
+				copies.append((d, v))
+			}
+		}
+		for st in stores {
+			let pt := parts[st.1]
+			let slot := self.s.param_slots[params[pt.arg]]
+			self.s.store(st.0, pt.ty, Addr{base: m.SLOT + slot, disp: pt.off})
+		}
+		if self.s.f.variadic {
+			self.save_registers()
+		}
+		for c in copies {
+			for k in 0..2 {
+				self.s.load(self.s.half(c.1, k), LType.I64, Addr{base: c.0, disp: 8 * k})
+			}
+		}
+	}
+
+	// What a variadic function's named arguments took (`Va`), known before
+	// a `va.word` is chosen; and the slot of its saved registers.
+	fn named(mut self, p: low.LProgram) {
+		let mut tys := self.s.f.param_types.clone()
+		let hidden := self.result_way == abi.Way.X8
+		if hidden or self.result_way == abi.Way.Regs {
+			tys.pop()
+		}
+		let parts := args.parts_of(p.types, self.ls, tys[..], self.s.f.by_value[..], hidden, windows: self.far) else return
+		if self.far {
+			// Windows: the places the named ones took; the others' begin
+			// after them, in the caller's area.
+			self.va.ints = len(parts)
+			self.va.stack = 8 * len(parts)
+			return
+		}
+		let places, stack := args.places(parts[..])
+		for pl in places {
+			if pl.reg == m.NONE {
+				continue
+			}
+			if m.is_xmm(pl.reg) {
+				self.va.floats += 1
+			} else {
+				self.va.ints += 1
+			}
+		}
+		self.va.stack = stack
+		self.s.out.slots.append(m.MSlot{name: "va.regs", size: VA_REGS, align: 16})
+		self.va.slot = (len(self.s.out.slots) - 1) as u32
+	}
+
+	// The argument registers the named arguments left, into their slot.
+	// (The floats whatever `al` counts: a store costs less than the jump
+	// over it.)
+	fn save_registers(mut self) {
+		let mut held: [..](u32, i64)
+		if self.far {
+			// Windows: each at its place in the 32 bytes the caller left,
+			// right under the stack's. (A float is in the general register
+			// too: every caller of a variadic function sees to it.)
+			for k in self.va.ints..len(win64.INT_ARGS) {
+				let r := self.s.new_for(LType.I64)
+				self.s.move(r, win64.INT_ARGS[k], LType.I64)
+				held.append((r, k * 8))
+			}
+			let at := self.s.new_for(LType.Ptr)
+			self.s.emit(m.MInst{op: MOp.ArgIn, bytes: 0, d: at, imm: 0})
+			for h in held {
+				self.s.store(h.0, LType.I64, Addr{base: at, disp: h.1})
+			}
+			return
+		}
+		for k in self.va.ints..len(m.INT_ARGS) {
+			let r := self.s.new_for(LType.I64)
+			self.s.move(r, m.INT_ARGS[k], LType.I64)
+			held.append((r, k * 8))
+		}
+		let ints := len(held)
+		for k in self.va.floats..m.FLOAT_ARGS {
+			let r := self.s.new_for(LType.V2F64)
+			self.s.move(r, m.X0 + k as u32, LType.V2F64)
+			held.append((r, VA_INTS + k * 16))
+		}
+		for j, h in held {
+			let op := if j < ints { MOp.Store } else { MOp.Fstore }
+			self.s.emit(m.MInst{op: op, form: Form.MR, bytes: if j < ints { 8 } else { 16 }, n: h.0, base: m.SLOT + self.va.slot, disp: h.1})
+		}
+	}
+
+	// Word `i.a` of the `va_list` (System V's `__va_list_tag`): where in the
+	// saved registers the next integer and the next float are, the next
+	// argument on the stack, the saved registers.
+	fn va_word(mut self, v: u32) {
+		let d := self.s.def(v)
+		if self.far {
+			self.s.emit(m.MInst{op: MOp.ArgIn, bytes: 0, d: d, imm: self.va.stack})
+			return
+		}
+		match self.s.f.insts[v as i64].a {
+			0 => self.s.emit(m.MInst{op: MOp.MovI, bytes: 4, d: d, imm: self.va.ints * 8})
+			1 => self.s.emit(m.MInst{op: MOp.MovI, bytes: 4, d: d, imm: VA_INTS + self.va.floats * 16})
+			2 => self.s.emit(m.MInst{op: MOp.ArgIn, bytes: 0, d: d, imm: self.va.stack})
+			3 => self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, d: d, base: m.SLOT + self.va.slot})
+			_ => self.errors.append("a `va_list` of more words than the machine's")
+		}
+	}
+
+	// A call by its callee's convention: the arguments' values first, then
+	// the stack's stored, then the registers' moved; its result out of its
+	// registers, an aggregate's leaves stored to the address the low call
+	// gives last.
+	fn call(mut self, p: low.LProgram, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let mut given := self.s.f.ref_list(i.b, i.c).clone()
+		let mut target := m.NONE
+		let mut by_value: [..]u32
+		let mut result_type := low.NO_TYPE
+		// A C struct result in memory, whatever its size.
+		let mut in_memory := false
+		let mut variadic := false
+		// How C takes the narrow ones.
+		let mut widen: [..]low.Widen
+		// By Windows' convention: any but a function of khan's own.
+		let far := p.windows and (i.op != Op.Call or self.outside[i.a as i64])
+		match i.op {
+			Call => {
+				let callee := p.fns[i.a as i64].clone()
+				by_value = callee.by_value.clone()
+				result_type = callee.result_type
+				in_memory = callee.result_x8
+			}
+			CallExtern => {
+				let e := p.externs[i.a as i64].clone()
+				by_value = e.by_value.clone()
+				result_type = e.result_type
+				in_memory = e.result_x8
+				variadic = e.variadic
+				widen = e.widen.clone()
+			}
+			_ => {
+				// The code's address, then the environment (a C function's
+				// address has none) and what the value's type says.
+				target = self.s.use(given[0])
+				given.remove(0)
+				let c := p.types.kind(i.a) == types.Kind.CFn
+				if not c {
+					by_value.append(low.NO_TYPE)
+				}
+				for k in 0..p.types.arity(i.a) {
+					let pt := p.types.part(i.a, k)
+					// SSA made a C function's struct the type its words
+					// travel as (`abi.c_pass`); a `mut` parameter is the
+					// caller's place.
+					let leaves := if c { abi.is_words(p.types, pt) } else { not p.types.is_mut_param(i.a, k) and abi.by_value(p.types, self.ls, pt) }
+					by_value.append(if leaves { pt } else { low.NO_TYPE })
+					if c {
+						widen.append(abi.widen(p.types, pt))
+					}
+				}
+				variadic = p.types.get(i.a).variadic
+				let ret := p.types.elem(i.a)
+				if ret != types.UNIT and not abi.is_scalar(p.types, ret) {
+					result_type = ret
+					in_memory = c and not abi.is_words(p.types, ret)
+				}
+			}
+		}
+		let way := if result_type == low.NO_TYPE { abi.Way.Plain } else if in_memory { abi.Way.X8 } else { abi.way(high.Arch.X86_64, p.types, self.ls, result_type) }
+		let hidden := way == abi.Way.X8
+		let mut result_addr := m.NONE
+		if hidden or way == abi.Way.Regs {
+			result_addr = given.pop()
+		}
+		let mut tys: [..]LType
+		for a in given {
+			tys.append(self.s.ty(a))
+		}
+		let parts := args.parts_of(p.types, self.ls, tys[..], by_value[..], hidden, windows: far) else {
+			self.errors.append("an `i128` inside an aggregate passed by value")
+			return
+		}
+		let places, area := if far { win64.places(parts[..]) } else { args.places(parts[..]) }
+		if area > self.s.out.out_args {
+			self.s.out.out_args = area
+		}
+		// The values.
+		let mut regs: [..]u32
+		let mut from := Addr{}
+		for pt in parts {
+			if pt.arg == args.HIDDEN {
+				regs.append(self.s.use(result_addr))
+			} else if pt.copy {
+				let slot := Addr{base: m.SLOT + self.wide_slot()}
+				for k in 0..2 {
+					self.s.store(self.s.half(given[pt.arg], k), LType.I64, slot.past(8 * k))
+				}
+				let at := self.s.new_for(LType.Ptr)
+				self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, d: at, base: slot.base})
+				regs.append(at)
+			} else if pt.half > 0 {
+				regs.append(self.s.half(given[pt.arg], pt.half - 1))
+			} else if not pt.leaf {
+				let x := given[pt.arg]
+				regs.append(self.widened(x, if pt.arg < len(widen) { widen[pt.arg] } else { low.Widen.Keep }))
+			} else {
+				if pt.parts > 0 {
+					from = self.s.address(given[pt.arg])
+				}
+				let r := self.s.new_for(pt.ty)
+				self.s.load(r, pt.ty, from.past(pt.off))
+				regs.append(r)
+			}
+		}
+		// The stack's, each in its own size; then the registers'.
+		for j, pt in parts {
+			if places[j].reg == m.NONE {
+				self.s.store(regs[j], pt.ty, Addr{base: m.RSP, disp: places[j].off})
+			}
+		}
+		let mut reads: u32 = 0
+		let mut floats: i64 = 0
+		for j, pt in parts {
+			let r := places[j].reg
+			if r == m.NONE {
+				continue
+			}
+			self.s.move(r, regs[j], pt.ty)
+			if m.is_xmm(r) and far {
+				floats = floats | 1 << j
+				if variadic {
+					// The callee looks in the general one.
+					self.s.emit(m.MInst{op: MOp.XToGp, d: win64.INT_ARGS[j], n: regs[j]})
+					reads = reads | 1 << win64.INT_ARGS[j]
+				}
+			} else if m.is_xmm(r) {
+				floats += 1
+			} else {
+				reads = reads | 1 << r
+			}
+		}
+		if variadic and not far {
+			// How many float registers hold arguments, for a callee that
+			// saves them.
+			self.s.emit(m.MInst{op: MOp.MovI, d: m.RAX, imm: floats})
+			reads = reads | 1 << m.RAX
+		}
+		// The result's registers.
+		let wide := far and i.ty == LType.I128
+		let leaves: [..]abi.Leaf = if wide { [abi.Leaf{off: 0, ty: LType.V2F64}] } else if way == abi.Way.Regs { abi.leaves(p.types, self.ls, result_type) else [] } else if i.ty == LType.None { [] } else if i.ty == LType.I128 { [abi.Leaf{off: 0, ty: LType.I64}, abi.Leaf{off: 8, ty: LType.I64}] } else { [abi.Leaf{off: 0, ty: i.ty}] }
+		let results := result_registers(leaves[..])
+		let int_results := count_class(leaves[..], false)
+		let float_results := count_class(leaves[..], true)
+		let imm := if far { m.windows_call_imm(reads, floats as u32, int_results, float_results) } else { m.call_imm(reads, floats, int_results, float_results) }
+		// A retain's or a release's call lands in no pad.
+		let aux := if v in self.quiet { m.CALL_QUIET } else { 0 }
+		match i.op {
+			Call => self.s.emit(m.MInst{op: MOp.Call, sym: self.s.fn_symbols[i.a as i64], imm: imm, aux: aux})
+			CallExtern => self.s.emit(m.MInst{op: MOp.Call, sym: self.s.extern_symbols[i.a as i64], imm: imm, aux: aux})
+			_ => self.s.emit(m.MInst{op: MOp.CallTo, n: target, imm: imm, aux: aux})
+		}
+		self.s.out.calls = true
+		if way == abi.Way.Regs {
+			let mut held: [..]u32
+			for k, l in leaves {
+				let r := self.s.new_for(l.ty)
+				self.s.move(r, results[k], l.ty)
+				held.append(r)
+			}
+			let to := self.s.address(result_addr)
+			for k, l in leaves {
+				self.s.store(held[k], l.ty, to.past(l.off))
+			}
+		} else if wide {
+			// An `i128` of Windows' is in `xmm0`.
+			if self.s.uses[v as i64] > 0 {
+				let slot := Addr{base: m.SLOT + self.wide_slot()}
+				let r := self.s.new_for(LType.V2F64)
+				self.s.move(r, m.X0, LType.V2F64)
+				self.s.store(r, LType.V2F64, slot)
+				for k in 0..2 {
+					self.s.load(self.s.half(v, k), LType.I64, slot.past(8 * k))
+				}
+			}
+		} else if len(leaves) > 0 and self.s.uses[v as i64] > 0 {
+			// (A result nobody reads stays in its register.)
+			for k, l in leaves {
+				let d := if i.ty == LType.I128 { self.s.half(v, k) } else { self.s.def(v) }
+				self.s.move(d, results[k], l.ty)
+			}
+		}
+	}
+
+	// A slot of 16 aligned bytes, for an `i128` in memory.
+	fn wide_slot(mut self) -> u32 {
+		self.s.out.slots.append(m.MSlot{name: "i128", size: 16, align: 16})
+		(len(self.s.out.slots) - 1) as u32
+	}
+
+	// The register of value `x` as it goes to C: a narrow one extended to
+	// 32 bits (`low.Widen`).
+	fn widened(mut self, x: u32, how: low.Widen) -> u32 {
+		let r := self.s.use(x)
+		// A constant is made with zeros above its 32 bits, which its sign
+		// fills: right as it is, but for an unsigned one that looks
+		// negative.
+		if how == low.Widen.Keep or (self.s.is_const(x) and (how == low.Widen.Sign or self.s.value(x) >= 0)) {
+			return r
+		}
+		let w := self.s.temp()
+		self.s.emit(m.MInst{op: if how == low.Widen.Sign { MOp.Movsx } else { MOp.Movzx }, bytes: 4, from: state.size_of(self.s.ty(x)) as u32, d: w, n: r})
+		w
+	}
+
+	// --- Values --------------------------------------------------------------
+
+	// The instructions of value `v` (at `k` of its block's `code`).
+	fn value(mut self, p: low.LProgram, v: u32, code: []u32, k: i64) {
+		let i := self.s.f.insts[v as i64]
+		let about := if i.op == Op.Store { self.s.ty(i.b) } else if i.op == Op.Lane or i.op == Op.SumLanes { self.s.ty(i.a) } else { i.ty }
+		if i.op == Op.Simd or i.op == Op.Simd3 {
+			if not lanes.choose(self.s, v) {
+				self.errors.append("`{lanes.shown(i)}` on x86-64")
+			}
+			return
+		}
+		// (An `asm`'s vectors are only moved.)
+		if low.is_vector(about) and i.op != Op.Asm and i.op != Op.AsmOut {
+			if not vector.choose(self.s, v) {
+				self.errors.append("`{low.op_word(i.op)}` of `{low.type_name(about)}` on x86-64")
+			}
+			return
+		}
+		if low.is_compare(i.op) {
+			let t := self.compare(v)
+			self.set(self.s.def(v), t)
+			return
+		}
+		match i.op {
+			Add, Offset => self.add(v)
+			Sub => self.sub(v)
+			And, Or, Xor => self.logic(v)
+			Mul => self.mul(v)
+			MulHiU, MulHiS => {
+				let x := self.s.use(i.a)
+				let y := self.s.use(i.b)
+				self.s.emit(m.MInst{op: MOp.Mov, d: m.RAX, n: x})
+				self.s.emit(m.MInst{op: if i.op == Op.MulHiU { MOp.MulWide } else { MOp.ImulWide }, n: y})
+				self.s.emit(m.MInst{op: MOp.Mov, d: self.s.def(v), n: m.RDX})
+			}
+			DivS, DivU, RemS, RemU => self.divide(v)
+			Neg => self.one(MOp.Neg, v)
+			Not => {
+				if i.ty == LType.Bool {
+					let x := self.s.use(i.a)
+					self.s.emit(m.MInst{op: MOp.Xor, form: Form.I, bytes: 4, d: self.s.def(v), a: x, imm: 1})
+				} else {
+					self.one(MOp.Not, v)
+				}
+			}
+			Shl, ShrS, ShrU => self.shift(v)
+			AddFlagS, AddFlagU, SubFlagS, SubFlagU => self.checked(v)
+			MulFlagS, MulFlagU => self.checked_mul(v)
+			Flag => {
+				// The flags must be the operation's: it is right before.
+				if k == 0 or code[k - 1] != i.a {
+					self.errors.append("`flag` apart from its operation")
+					return
+				}
+				self.await_flag(m.MInst{op: MOp.Setcc, bytes: 1, d: self.s.def(v)}, i.a)
+			}
+			Trunc, ExtS, ExtU => self.resize(v)
+			Select => self.select_value(v)
+			Load => {
+				let d := self.s.def(v)
+				let a := self.s.address(i.a)
+				self.s.load(d, i.ty, a)
+				if i.c != 0 {
+					self.stay()
+				}
+			}
+			Store => {
+				let a := self.s.address(i.a)
+				self.s.store_value(i.b, a)
+			}
+			AddFuse, AddExact => self.float_two(MOp.Fadd, v)
+			SubFuse, SubExact => self.float_two(MOp.Fsub, v)
+			// (No fused multiply-add before FMA3: a product and a sum.)
+			MulFuse, MulExact => self.float_two(MOp.Fmul, v)
+			DivF => self.float_two(MOp.Fdiv, v)
+			NegF, Sqrt, ToFloatS, ToFloatU, ToIntSatS, ToIntSatU, ToIntLow, FloatWiden, FloatNarrow, Bits => {
+				if not bits.convert(self.s, v) {
+					self.errors.append("`{low.op_word(i.op)}` of `{low.type_name(self.s.ty(i.a))}` to `{low.type_name(i.ty)}`")
+				}
+			}
+			Popcount, Clz, Ctz, Bswap => bits.count(self.s, v)
+			// An `i128`'s words: `pair` is read where it is used.
+			Pair => {}
+			Lo, Hi => {
+				let h := self.s.half(i.a, if i.op == Op.Lo { 0 } else { 1 })
+				self.s.move(self.s.def(v), h, LType.I64)
+			}
+			AtomicLoad, AtomicStore, AtomicAdd, AtomicCas, Fence => self.atomic(v)
+			Call, CallExtern, CallIndirect => self.call(p, v)
+			Asm => self.asm(v)
+			// The one a debugger takes as its own and goes on after.
+			Breakpoint => self.s.emit(m.MInst{op: MOp.Int3})
+			// The exception the unwinder hands a landing block
+			// (lib/std/rt/unwind/raise_unix.mete: DWARF's register 0).
+			VaWord => self.va_word(v)
+			ThreadAddr => if p.windows { self.thread_addr_windows(v) } else { self.thread_addr(v, p.aapcs) }
+			// (Moved where its `Asm` is.)
+			AsmOut => {}
+			Landing => self.s.move(self.s.def(v), m.RAX, LType.Ptr)
+			_ => self.errors.append("`{low.op_word(i.op)}` of `{low.type_name(i.ty)}` on x86-64")
+		}
+	}
+
+	// The load just chosen, an atomic or a volatile one, stays where it is
+	// (`fold.mete`).
+	fn stay(mut self) {
+		for k in 0..len(self.s.seq) {
+			if self.s.seq[k].op in [MOp.Load, MOp.Fload, MOp.Movzx] {
+				self.s.seq[k].fixed = true
+			}
+		}
+	}
+
+	// `d = op a`, for an operation of one operand.
+	fn one(mut self, op: MOp, v: u32) {
+		let x := self.s.use(self.s.f.insts[v as i64].a)
+		self.s.emit(m.MInst{op: op, bytes: self.s.work(v), d: self.s.def(v), a: x})
+	}
+
+	// `d = a op b`, `b` as an immediate where it fits, in `bytes` bytes.
+	fn two(mut self, op: MOp, v: u32, a: u32, b: u32, bytes: u32) {
+		let x := self.s.use(a)
+		if let k := self.s.immediate(b, bytes as i64) {
+			self.s.emit(m.MInst{op: op, form: Form.I, bytes: bytes, d: self.s.def(v), a: x, imm: k})
+			return
+		}
+		let y := self.s.use(b)
+		self.s.emit(m.MInst{op: op, bytes: bytes, d: self.s.def(v), a: x, n: y})
+	}
+
+	// The operands of a commutative operation, a constant second.
+	fn ordered(self, i: low.Inst) -> (u32, u32) {
+		if self.s.is_const(i.a) and not self.s.is_const(i.b) { (i.b, i.a) } else { (i.a, i.b) }
+	}
+
+	// A sum, of numbers or of an address and bytes: `lea` where an operand
+	// is itself a sum or scaled (and for an address always, which keeps
+	// the old one), else `add`.
+	fn add(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		if i.op == Op.Offset {
+			let mut a := Addr{}
+			let k := self.s.immediate(i.b, 8)
+			if let by := k {
+				a = self.s.address(i.a).past(by)
+			} else {
+				// The address as an access would read it: `v` itself is
+				// being made, so its parts are folded here.
+				a = self.s.sum(i.a, i.b)
+			}
+			self.s.emit(state.with(m.MInst{op: MOp.Lea, form: Form.M, d: self.s.def(v)}, a))
+			return
+		}
+		let a, b := self.ordered(i)
+		// `x + y * 2^k`: one instruction, either side.
+		for pair in [(a, b), (b, a)] {
+			if let sc := self.s.scaled(pair.1) {
+				self.s.cover(pair.1)
+				let base := self.s.use(pair.0)
+				let index := self.s.use(sc.0)
+				self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, bytes: self.s.work(v), d: self.s.def(v), base: base, index: index, scale: sc.1})
+				return
+			}
+		}
+		self.two(MOp.Add, v, a, b, self.s.work(v))
+	}
+
+	fn sub(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		if self.s.is_const(i.a) and self.s.value(i.a) == 0 {
+			let x := self.s.use(i.b)
+			self.s.emit(m.MInst{op: MOp.Neg, bytes: self.s.work(v), d: self.s.def(v), a: x})
+			return
+		}
+		self.two(MOp.Sub, v, i.a, i.b, self.s.work(v))
+	}
+
+	fn logic(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let a, b := self.ordered(i)
+		if i.op == Op.And and self.s.is_const(b) {
+			// The low 8, 16 or 32 bits: a `movzx`, which takes no mask in a
+			// register and does not write over its operand.
+			let k := self.s.value(b)
+			let from: u32 = if k == 0xFF { 1 } else if k == 0xFFFF { 2 } else if k == 0xFFFF_FFFF { 4 } else { 0 }
+			if from > 0 {
+				let x := self.s.use(a)
+				self.s.emit(m.MInst{op: MOp.Movzx, bytes: 4, from: from, d: self.s.def(v), n: x})
+				return
+			}
+		}
+		let op := match i.op {
+			And => MOp.And
+			Or => MOp.Or
+			_ => MOp.Xor
+		}
+		// A `bool`'s byte alone is its value (the rest of its register is
+		// anything), so its flags are the byte's: a test of it needs no
+		// compare of its own (`peep.mete`).
+		let bytes: u32 = if self.s.ty(v) == LType.Bool { 1 } else { self.s.work(v) }
+		self.two(op, v, a, b, bytes)
+	}
+
+	fn mul(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let a, b := self.ordered(i)
+		let bytes := self.s.work(v)
+		let k := self.s.immediate(b, bytes as i64) else {
+			self.two(MOp.Imul, v, a, b, bytes)
+			return
+		}
+		let x := self.s.use(a)
+		let d := self.s.def(v)
+		let e := state.exponent(k)
+		if e >= 0 {
+			self.s.emit(m.MInst{op: MOp.Shl, form: Form.I, bytes: bytes, d: d, a: x, imm: e})
+		} else if k == 3 or k == 5 or k == 9 {
+			// `x + x * 2^k`.
+			self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, bytes: bytes, d: d, base: x, index: x, scale: state.exponent(k - 1) as u32})
+		} else {
+			self.s.emit(m.MInst{op: MOp.ImulI, form: Form.I, bytes: bytes, d: d, n: x, imm: k})
+		}
+	}
+
+	// A quotient or a remainder: of `rdx:rax`, in `rax` and `rdx`. Values of
+	// 8 and 16 bits are extended to 32.
+	//
+	// The low IR's `MIN / -1` is MIN and `MIN % -1` is 0 (`expand.mete`),
+	// where `idiv` stops the program: a divisor of -1 becomes 1, and for a
+	// quotient the dividend its negative, without a branch.
+	fn divide(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let signed := i.op == Op.DivS or i.op == Op.RemS
+		let rem := i.op == Op.RemS or i.op == Op.RemU
+		let bytes := self.s.work(v)
+		let size := state.size_of(i.ty) as u32
+		let mut x := self.s.use(i.a)
+		let mut y := self.s.use(i.b)
+		if size < 4 {
+			let op := if signed { MOp.Movsx } else { MOp.Movzx }
+			let wx := self.s.temp()
+			let wy := self.s.temp()
+			self.s.emit(m.MInst{op: op, bytes: 4, from: size, d: wx, n: x})
+			self.s.emit(m.MInst{op: op, bytes: 4, from: size, d: wy, n: y})
+			x = wx
+			y = wy
+		} else if signed and (not self.s.is_const(i.b) or self.s.value(i.b) == -1) {
+			let neg := self.s.temp()
+			if not rem {
+				self.s.emit(m.MInst{op: MOp.Neg, bytes: bytes, d: neg, a: x})
+			}
+			let one := self.s.temp()
+			self.s.emit(m.MInst{op: MOp.MovI, d: one, imm: 1})
+			self.s.emit(m.MInst{op: MOp.Cmp, form: Form.I, bytes: bytes, a: y, imm: -1})
+			let by := self.s.temp()
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: Cond.E, d: by, a: y, n: one})
+			y = by
+			if not rem {
+				let of := self.s.temp()
+				self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: Cond.E, d: of, a: x, n: neg})
+				x = of
+			}
+		}
+		self.s.emit(m.MInst{op: MOp.Mov, bytes: bytes, d: m.RAX, n: x})
+		if signed {
+			self.s.emit(m.MInst{op: MOp.SignRdx, bytes: bytes})
+		} else {
+			self.s.emit(m.MInst{op: MOp.MovI, d: m.RDX, imm: 0})
+		}
+		self.s.emit(m.MInst{op: if signed { MOp.Idiv } else { MOp.Div }, bytes: bytes, n: y})
+		self.s.emit(m.MInst{op: MOp.Mov, bytes: bytes, d: self.s.def(v), n: if rem { m.RDX } else { m.RAX }})
+	}
+
+	// A shift by a constant, or by `cl`. The amount counts modulo 32 or 64,
+	// as the low IR's does; a narrow value's is below its width
+	// (`expand.mete`), and it is extended before it moves right.
+	fn shift(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let bytes := self.s.work(v)
+		let size := state.size_of(i.ty) as u32
+		let op := match i.op {
+			Shl => MOp.Shl
+			ShrS => MOp.Sar
+			_ => MOp.Shr
+		}
+		let mut x := self.s.use(i.a)
+		if size < 4 and i.op != Op.Shl {
+			let w := self.s.temp()
+			self.s.emit(m.MInst{op: if i.op == Op.ShrS { MOp.Movsx } else { MOp.Movzx }, bytes: 4, from: size, d: w, n: x})
+			x = w
+		}
+		if self.s.is_const(i.b) {
+			let by := self.s.value(i.b) & (bytes as i64 * 8 - 1)
+			self.s.emit(m.MInst{op: op, form: Form.I, bytes: bytes, d: self.s.def(v), a: x, imm: by})
+			return
+		}
+		let y := self.s.use(i.b)
+		self.s.emit(m.MInst{op: MOp.Mov, bytes: 4, d: m.RCX, n: y})
+		self.s.emit(m.MInst{op: op, bytes: bytes, d: self.s.def(v), a: x, n: m.RCX})
+	}
+
+	// A sum or difference whose flag is asked: in the value's own size,
+	// the overflow flag for a signed one and the carry for an unsigned.
+	fn checked(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let bytes := state.size_of(i.ty) as u32
+		self.flags[v] = if i.op == Op.AddFlagS or i.op == Op.SubFlagS { Cond.O } else { Cond.B }
+		if i.op == Op.AddFlagS or i.op == Op.AddFlagU {
+			let a, b := self.ordered(i)
+			self.two(MOp.Add, v, a, b, bytes)
+			return
+		}
+		if self.s.is_const(i.a) and self.s.value(i.a) == 0 {
+			// `0 - x`: the carry is set for any `x` but 0, the overflow for
+			// MIN.
+			let x := self.s.use(i.b)
+			self.s.emit(m.MInst{op: MOp.Neg, bytes: bytes, d: self.s.def(v), a: x})
+			return
+		}
+		self.two(MOp.Sub, v, i.a, i.b, bytes)
+	}
+
+	// A product whose flag is asked. A signed one sets the overflow flag
+	// itself; an unsigned one is `rdx:rax`, the flag `rdx` not 0. One of 8
+	// bits (and an unsigned one of 16) is made in 32, where it fits, and
+	// compared with what its low part reads as.
+	fn checked_mul(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let signed := i.op == Op.MulFlagS
+		let size := state.size_of(i.ty) as u32
+		let a, b := self.ordered(i)
+		if size == 1 or (size == 2 and not signed) {
+			let op := if signed { MOp.Movsx } else { MOp.Movzx }
+			let x := self.s.use(a)
+			let y := self.s.use(b)
+			let wx := self.s.temp()
+			let wy := self.s.temp()
+			self.s.emit(m.MInst{op: op, bytes: 4, from: size, d: wx, n: x})
+			self.s.emit(m.MInst{op: op, bytes: 4, from: size, d: wy, n: y})
+			let d := self.s.def(v)
+			self.s.emit(m.MInst{op: MOp.Imul, bytes: 4, d: d, a: wx, n: wy})
+			if signed {
+				let back := self.s.temp()
+				self.s.emit(m.MInst{op: MOp.Movsx, bytes: 4, from: 1, d: back, n: d})
+				self.s.emit(m.MInst{op: MOp.Cmp, bytes: 4, a: back, n: d})
+				self.flags[v] = Cond.Ne
+			} else {
+				self.s.emit(m.MInst{op: MOp.Cmp, form: Form.I, bytes: 4, a: d, imm: if size == 1 { 0xFF } else { 0xFFFF }})
+				self.flags[v] = Cond.A
+			}
+			return
+		}
+		self.flags[v] = Cond.O
+		if signed {
+			if let k := self.s.immediate(b, size as i64) {
+				let x := self.s.use(a)
+				self.s.emit(m.MInst{op: MOp.ImulI, form: Form.I, bytes: size, d: self.s.def(v), n: x, imm: k})
+			} else {
+				self.two(MOp.Imul, v, a, b, size)
+			}
+			return
+		}
+		let x := self.s.use(a)
+		let y := self.s.use(b)
+		self.s.emit(m.MInst{op: MOp.Mov, bytes: size, d: m.RAX, n: x})
+		self.s.emit(m.MInst{op: MOp.MulWide, bytes: size, n: y})
+		// (A move leaves the flags.)
+		self.s.emit(m.MInst{op: MOp.Mov, bytes: size, d: self.s.def(v), n: m.RAX})
+	}
+
+	// `trunc`, `ext.s`, `ext.u`.
+	fn resize(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let x := self.s.use(i.a)
+		let d := self.s.def(v)
+		let from := state.size_of(self.s.ty(i.a)) as u32
+		if i.op == Op.Trunc {
+			if i.ty == LType.Bool {
+				self.s.emit(m.MInst{op: MOp.And, form: Form.I, bytes: 4, d: d, a: x, imm: 1})
+			} else {
+				// The bits above are undefined anyway.
+				self.s.emit(m.MInst{op: MOp.Mov, bytes: 4, d: d, n: x})
+			}
+		} else if i.op == Op.ExtU {
+			// A load wrote zeros above its bytes already.
+			let loaded := self.s.f.insts[i.a as i64].op == Op.Load
+			self.s.emit(if loaded { m.MInst{op: MOp.Mov, bytes: 4, d: d, n: x} } else { m.MInst{op: MOp.Movzx, bytes: 4, from: from, d: d, n: x} })
+		} else if self.s.ty(i.a) == LType.Bool {
+			// Its one bit is the sign: 0 or -1.
+			let w := self.s.temp()
+			self.s.emit(m.MInst{op: MOp.Movzx, bytes: 4, from: 1, d: w, n: x})
+			self.s.emit(m.MInst{op: MOp.Neg, bytes: self.s.work(v), d: d, a: w})
+		} else {
+			self.s.emit(m.MInst{op: MOp.Movsx, bytes: self.s.work(v), from: from, d: d, n: x})
+		}
+	}
+
+	// `d = a op b` of floats, a constant `b` read in place from memory.
+	fn float_two(mut self, op: MOp, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let x := self.s.use(i.a)
+		let d := self.s.def(v)
+		self.float_src(m.MInst{op: op, bytes: state.size_of(i.ty) as u32, d: d, a: x}, i.b)
+	}
+
+	// `i` with float value `b` as its source.
+	fn float_src(mut self, i: m.MInst, b: u32) {
+		let mut x := i
+		let y := self.s.f.insts[b as i64]
+		if y.op == Op.Const and y.ty != LType.F16 and self.s.f.consts[y.a as i64] != 0 {
+			x.form = Form.M
+			x.sym = self.s.float_syms[state.float_key(self.s.f.consts[y.a as i64], y.ty)]
+		} else {
+			x.n = self.s.use(b)
+		}
+		self.s.emit(x)
+	}
+
+	// An atomic, as x86-64 orders memory: every load is an acquire, every
+	// store a release; a store of sequential consistency is an exchange,
+	// and only a fence of it is an instruction.
+	fn atomic(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		// `atomic.Order`'s number of sequential consistency.
+		let seq_cst: u32 = 4
+		match i.op {
+			AtomicLoad => {
+				let d := self.s.def(v)
+				let a := self.s.address(i.a)
+				self.s.load(d, i.ty, a)
+				self.stay()
+			}
+			AtomicStore => {
+				let a := self.s.address(i.a)
+				if i.c != seq_cst {
+					self.s.store_value(i.b, a)
+					return
+				}
+				let x := self.s.use(i.b)
+				self.s.emit(state.with(m.MInst{op: MOp.Xchg, bytes: state.size_of(self.s.ty(i.b)) as u32, d: self.s.temp(), a: x}, a))
+			}
+			AtomicAdd => {
+				let rmw := low.rmw_of(i.c)
+				let bytes := state.size_of(i.ty) as u32
+				if rmw != low.RMW_ADD and rmw != low.RMW_SWAP {
+					self.rmw_loop(v, rmw, bytes as i64)
+					return
+				}
+				let a := self.s.address(i.a)
+				let x := self.s.use(i.b)
+				// (An exchange with memory locks by itself.)
+				if rmw == low.RMW_SWAP {
+					self.s.emit(state.with(m.MInst{op: MOp.Xchg, bytes: bytes, d: self.s.def(v), a: x}, a))
+					return
+				}
+				self.s.emit(state.with(m.MInst{op: MOp.Xadd, bytes: state.size_of(i.ty) as u32, d: self.s.def(v), a: x, lock: true}, a))
+			}
+			AtomicCas => {
+				let refs := self.s.f.ref_list(i.a, 3).clone()
+				let a := self.s.address(refs[0])
+				let old := self.s.use(refs[1])
+				let new := self.s.use(refs[2])
+				let t := self.s.ty(refs[1])
+				self.s.move(m.RAX, old, t)
+				self.s.emit(state.with(m.MInst{op: MOp.Cmpxchg, bytes: state.size_of(t) as u32, n: new, lock: true}, a))
+				// C's: the value found is the answer.
+				if i.b & low.CAS_OLD != 0 {
+					self.s.move(self.s.def(v), m.RAX, t)
+					return
+				}
+				self.s.emit(m.MInst{op: MOp.Setcc, bytes: 1, cond: Cond.E, d: self.s.def(v)})
+			}
+			_ => if i.c == seq_cst {
+				self.s.emit(m.MInst{op: MOp.Mfence})
+			}
+		}
+	}
+
+	// `and`, `or`, `xor` and `nand` at an address, the old value wanted: no
+	// instruction gives it, so a loop of `cmpxchg`, as LLVM writes one. Nobody
+	// reading the old value, the first three are one locked instruction.
+	//
+	// The loop is one piece of assembly on fixed registers: the allocator
+	// does not see it.
+	fn rmw_loop(mut self, v: u32, rmw: u32, size: i64) {
+		let i := self.s.f.insts[v as i64]
+		if self.s.uses[v as i64] <= 0 and rmw != low.RMW_NAND {
+			let op := match rmw {
+				low.RMW_AND => MOp.And
+				low.RMW_OR => MOp.Or
+				_ => MOp.Xor
+			}
+			let a := self.s.address(i.a)
+			let x := self.s.use(i.b)
+			self.s.emit(state.with(m.MInst{op: op, form: Form.MR, bytes: size as u32, n: x, lock: true}, a))
+			return
+		}
+		let p := self.s.use(i.a)
+		let x := self.s.use(i.b)
+		self.s.move(m.RCX, p, LType.Ptr)
+		self.s.move(m.RDX, x, i.ty)
+		let old, new, with := match size {
+			1 => ("al", "r8b", "dl")
+			2 => ("ax", "r8w", "dx")
+			4 => ("eax", "r8d", "edx")
+			_ => ("rax", "r8", "rdx")
+		}
+		let does := match rmw {
+			low.RMW_AND => "and {new}, {with}"
+			low.RMW_OR => "or {new}, {with}"
+			low.RMW_XOR => "xor {new}, {with}"
+			_ => "and {new}, {with}\nnot {new}"
+		}
+		let code := "mov {old}, [rcx]\n1: mov {new}, {old}\n{does}\nlock cmpxchg [rcx], {new}\njne 1b"
+		let made := assembler.assemble(code)
+		for e in made.errors {
+			self.errors.append("khan bug: an atomic's code: {e}")
+		}
+		let at := len(self.s.out.asms) as u32
+		self.s.out.asms.append(m.MAsm{code: code, bytes: made.bytes.clone(), reads: [m.RCX, m.RDX], writes: [m.RAX], clobbers: [8], made: true})
+		self.s.emit(m.MInst{op: MOp.Asm, aux: at})
+		if self.s.uses[v as i64] > 0 {
+			self.s.move(self.s.def(v), m.RAX, i.ty)
+		}
+	}
+
+	// The running thread's copy of a thread-local, as arm64's
+	// (`arm64/select.mete`). Mach-O: the function its descriptor holds is
+	// called with the descriptor in `rdi` and changes `rax` alone. ELF: `fs:0`
+	// is the thread pointer.
+	fn thread_addr(mut self, v: u32, elf: bool) {
+		let sym, ours := self.s.thread_syms[self.s.f.insts[v as i64].a]
+		let mut code := ""
+		let mut b: [..]u8
+		let mut reloc: (i64, u32, u32, i64) = (3, emit.RelocKind.Tlv as u32, sym, -4)
+		let mut clobbers: [..]u32
+		if not elf {
+			code = "mov rdi, [rip + v@TLVP]\ncall [rdi]"
+			b = [0x48, 0x8B, 0x3D, 0, 0, 0, 0, 0xFF, 0x17]
+			clobbers = [m.RDI]
+			self.s.out.calls = true
+		} else if ours {
+			code = "mov rax, fs:[0]\nlea rax, [rax + v@tpoff]"
+			b = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x8D, 0x80, 0, 0, 0, 0]
+			reloc = (12, emit.RelocKind.TpOff32 as u32, sym, 0)
+		} else {
+			code = "mov rax, [rip + v@gottpoff]\nadd rax, fs:[0]"
+			b = [0x48, 0x8B, 0x05, 0, 0, 0, 0, 0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0]
+			reloc = (3, emit.RelocKind.TpGotPcRel as u32, sym, -4)
+		}
+		let at := len(self.s.out.asms) as u32
+		self.s.out.asms.append(m.MAsm{code: code, bytes: b, relocs: [reloc], writes: [m.RAX], clobbers: clobbers, made: true})
+		self.s.emit(m.MInst{op: MOp.Asm, aux: at})
+		self.s.move(self.s.def(v), m.RAX, LType.Ptr)
+	}
+
+	// The same on Windows: the thread's block (`gs:0`) has at 0x58 the table of
+	// the modules' copies; the program's is the one at `_tls_index`, which the
+	// loader fills. (Another DLL's thread-local cannot be named: COFF has no
+	// relocation for it.)
+	fn thread_addr_windows(mut self, v: u32) {
+		let sym, _ := self.s.thread_syms[self.s.f.insts[v as i64].a]
+		let code := "mov eax, [rip + _tls_index]\nmov rcx, gs:[0x58]\nmov rax, [rcx + 8*rax]\nlea rax, [rax + v@secrel]"
+		let b: [..]u8 = [0x8B, 0x05, 0, 0, 0, 0, 0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0, 0x48, 0x8B, 0x04, 0xC1, 0x48, 0x8D, 0x80, 0, 0, 0, 0]
+		let at := len(self.s.out.asms) as u32
+		self.s.out.asms.append(m.MAsm{code: code, bytes: b, relocs: [(2, emit.RelocKind.Pc32 as u32, self.tls_index, -4), (22, emit.RelocKind.SecRel32 as u32, sym, 0)], writes: [m.RAX], clobbers: [m.RCX], made: true})
+		self.s.emit(m.MInst{op: MOp.Asm, aux: at})
+		self.s.move(self.s.def(v), m.RAX, LType.Ptr)
+	}
+
+	// An `@asm`: its inputs moved into their registers, its bytes, its
+	// output moved out of its register.
+	fn asm(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let a := self.s.f.asms[i.a as i64].clone()
+		let given := self.s.f.ref_list(i.b, i.c).clone()
+		let mut held: [..]u32
+		for x in given {
+			held.append(self.s.use(x))
+		}
+		let mut reads: [..]u32
+		for k, x in given {
+			let r := asm_reg(a.inputs[k])
+			self.s.move(r, held[k], self.s.ty(x))
+			reads.append(r)
+		}
+		let mut clobbers: [..]u32
+		for c in a.clobbers {
+			if not (c in verify.ASM_NO_VALUE_X86) {
+				clobbers.append(asm_reg(c))
+			}
+		}
+		self.s.out.asms[i.a as i64].reads = reads
+		let mut writes: [..]u32
+		if a.output != "" {
+			writes.append(asm_reg(a.output))
+		}
+		for r in a.more {
+			writes.append(asm_reg(r))
+		}
+		self.s.out.asms[i.a as i64].writes = writes.clone()
+		self.s.out.asms[i.a as i64].clobbers = clobbers
+		self.s.emit(m.MInst{op: MOp.Asm, aux: i.a})
+		if a.output != "" and self.s.uses[v as i64] > 0 {
+			self.s.move(self.s.def(v), asm_reg(a.output), i.ty)
+		}
+		// Its other outputs (`AsmOut`) right here too, wherever they are
+		// asked for: the registers hold them now.
+		if len(a.more) > 0 {
+			for x in 0..len(self.s.f.insts) {
+				let o := self.s.f.insts[x]
+				if o.op == Op.AsmOut and o.a == v and self.s.uses[x] > 0 {
+					self.s.move(self.s.def(x as u32), writes[o.b as i64], o.ty)
+				}
+			}
+		}
+	}
+
+	// --- Compares ------------------------------------------------------------
+
+	// The flags of compare `v`'s operands; what they say when it is true.
+	fn compare(mut self, v: u32) -> Test {
+		let i := self.s.f.insts[v as i64]
+		if low.is_float_compare(i.op) {
+			return self.float_compare(i)
+		}
+		let mut x := i.a
+		let mut y := i.b
+		let mut c := match i.op {
+			Eq => Cond.E
+			Ne => Cond.Ne
+			LtS => Cond.L
+			LtU => Cond.B
+			LeS => Cond.Le
+			LeU => Cond.Be
+			GtS => Cond.G
+			GtU => Cond.A
+			GeS => Cond.Ge
+			_ => Cond.Ae
+		}
+		if self.s.is_const(x) and not self.s.is_const(y) {
+			x = i.b
+			y = i.a
+			c = m.mirror(c)
+		}
+		// In the value's own size: nothing is extended.
+		let bytes := state.size_of(self.s.ty(x)) as u32
+		let k := self.s.immediate(y, bytes as i64) else {
+			let xr := self.s.use(x)
+			let yr := self.s.use(y)
+			self.s.emit(m.MInst{op: MOp.Cmp, bytes: bytes, a: xr, n: yr})
+			return Test{c: c}
+		}
+		if k != 0 {
+			let xr := self.s.use(x)
+			self.s.emit(m.MInst{op: MOp.Cmp, form: Form.I, bytes: bytes, a: xr, imm: k})
+			return Test{c: c}
+		}
+		// With 0: `test`, of the operands of an `and` nothing else reads.
+		let a := self.s.f.insts[x as i64]
+		if a.op == Op.And and self.s.foldable(x) and (c == Cond.E or c == Cond.Ne) {
+			self.s.cover(x)
+			let p, q := self.ordered(a)
+			let pr := self.s.use(p)
+			if let mask := self.s.immediate(q, bytes as i64) {
+				self.s.emit(m.MInst{op: MOp.Test, form: Form.I, bytes: bytes, a: pr, imm: mask})
+			} else {
+				let qr := self.s.use(q)
+				self.s.emit(m.MInst{op: MOp.Test, bytes: bytes, a: pr, n: qr})
+			}
+			return Test{c: c}
+		}
+		let xr := self.s.use(x)
+		self.s.emit(m.MInst{op: MOp.Test, bytes: bytes, a: xr, n: xr})
+		Test{c: c}
+	}
+
+	// `ucomiss` / `ucomisd`: for a NaN all of zero, parity and carry are
+	// set, so "above" is false then and `<` is asked as `>` of the
+	// operands swapped; `==` and `!=` need the parity too.
+	fn float_compare(mut self, i: low.Inst) -> Test {
+		let swap := i.op == Op.LtF or i.op == Op.LeF
+		let x := self.s.use(if swap { i.b } else { i.a })
+		self.float_src(m.MInst{op: MOp.Fcmp, bytes: state.size_of(self.s.ty(i.a)) as u32, a: x}, if swap { i.a } else { i.b })
+		match i.op {
+			EqF => Test{c: Cond.E, second: Cond.Np, all: true}
+			NeF => Test{c: Cond.Ne, second: Cond.P}
+			LtF, GtF => Test{c: Cond.A}
+			_ => Test{c: Cond.Ae}
+		}
+	}
+
+	// What `t` says as a `bool` in `d`.
+	fn set(mut self, d: u32, t: Test) {
+		let second := t.second else {
+			self.s.emit(m.MInst{op: MOp.Setcc, bytes: 1, cond: t.c, d: d})
+			return
+		}
+		let one := self.s.temp()
+		let two := self.s.temp()
+		self.s.emit(m.MInst{op: MOp.Setcc, bytes: 1, cond: t.c, d: one})
+		self.s.emit(m.MInst{op: MOp.Setcc, bytes: 1, cond: second, d: two})
+		self.s.emit(m.MInst{op: if t.all { MOp.And } else { MOp.Or }, bytes: 4, d: d, a: one, n: two})
+	}
+
+	// The flags that say whether `bool` value `c` is true: those of the
+	// compare it is, when nothing else reads it.
+	fn condition(mut self, c: u32) -> Test {
+		if low.is_compare(self.s.f.insts[c as i64].op) and self.s.foldable(c) {
+			self.s.cover(c)
+			return self.compare(c)
+		}
+		let r := self.s.use(c)
+		self.s.emit(m.MInst{op: MOp.Test, bytes: 1, a: r, n: r})
+		Test{c: Cond.Ne}
+	}
+
+	// `select c, a, b`.
+	fn select_value(mut self, v: u32) {
+		let i := self.s.f.insts[v as i64]
+		let refs := self.s.f.ref_list(i.a, 3).clone()
+		// Both values before the flags are set.
+		let a := self.s.use(refs[1])
+		let b := self.s.use(refs[2])
+		let d := self.s.def(v)
+		if not low.is_float(i.ty) {
+			let t := self.condition(refs[0])
+			self.choose(d, t, a, b, self.s.work(v))
+			return
+		}
+		let c := self.s.f.insts[refs[0] as i64]
+		if low.is_float_compare(c.op) and self.s.ty(c.a) == i.ty and self.s.foldable(refs[0]) {
+			// The compare as a mask over the float's bits: `(mask & a) |
+			// (~mask & b)`, all in the float registers.
+			self.s.cover(refs[0])
+			let swap := c.op == Op.GtF or c.op == Op.GeF
+			let predicate := match c.op {
+				EqF => 0
+				LtF, GtF => 1
+				LeF, GeF => 2
+				_ => 4
+			}
+			let x := self.s.use(if swap { c.b } else { c.a })
+			let mask := self.s.new_for(i.ty)
+			let bytes := state.size_of(i.ty) as u32
+			self.float_src(m.MInst{op: MOp.Fmask, bytes: bytes, d: mask, a: x, imm: predicate}, if swap { c.a } else { c.b })
+			let yes := self.s.new_for(i.ty)
+			let no := self.s.new_for(i.ty)
+			self.s.emit(m.MInst{op: MOp.Fand, bytes: bytes, d: yes, a: a, n: mask})
+			self.s.emit(m.MInst{op: MOp.Fandn, bytes: bytes, d: no, a: mask, n: b})
+			self.s.emit(m.MInst{op: MOp.For, bytes: bytes, d: d, a: yes, n: no})
+			return
+		}
+		// The bits through general registers: no move of a float asks a
+		// flag.
+		let bytes := state.work_of(i.ty)
+		let ga := self.s.temp()
+		let gb := self.s.temp()
+		self.s.emit(m.MInst{op: MOp.XToGp, bytes: bytes, d: ga, n: a})
+		self.s.emit(m.MInst{op: MOp.XToGp, bytes: bytes, d: gb, n: b})
+		let t := self.condition(refs[0])
+		let r := self.s.temp()
+		self.choose(r, t, ga, gb, bytes)
+		self.s.emit(m.MInst{op: MOp.GpToX, bytes: bytes, d: d, n: r})
+	}
+
+	// `d = t ? a : b` of general registers.
+	fn choose(mut self, d: u32, t: Test, a: u32, b: u32, bytes: u32) {
+		let second := t.second else {
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: t.c, d: d, a: b, n: a})
+			return
+		}
+		let half := self.s.temp()
+		if t.all {
+			// `a`, unless one of the two does not hold.
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: m.invert(t.c), d: half, a: a, n: b})
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: m.invert(second), d: d, a: half, n: b})
+		} else {
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: t.c, d: half, a: b, n: a})
+			self.s.emit(m.MInst{op: MOp.Cmov, bytes: bytes, cond: second, d: d, a: half, n: a})
+		}
+	}
+
+	// --- Block ends ------------------------------------------------------------
+
+	fn term(mut self, p: low.LProgram, b: u32, code: []u32) {
+		let t := self.s.f.blocks[b as i64].term
+		match t {
+			Return(v) => self.give_back(p, v)
+			Goto(e) => {
+				self.copies(e)
+				self.jump(self.plan.block_index(self.s.f.edges[e as i64].target))
+			}
+			If(c, then, els) => self.branch(c, code, then, els)
+			Switch(v, first, n, otherwise) => self.switch(v, first, n, otherwise)
+			Panic(msg, at) => {
+				// Its place, then the shared end when there is one.
+				self.text(p, at, m.INT_ARGS[2], m.INT_ARGS[3])
+				if let tail := self.plan.tails.get(plan.tail_key(msg, self.s.f.blocks[b as i64].pad)) {
+					self.s.out.calls = true
+					self.jump(tail)
+					return
+				}
+				self.text(p, msg, m.INT_ARGS[0], m.INT_ARGS[1])
+				self.stop(self.panic, 4)
+			}
+			PanicIndex(index, n, at, bytes) => {
+				self.pass([index, n])
+				self.text(p, at, m.INT_ARGS[2], m.INT_ARGS[3])
+				self.stop(if bytes { self.panic_str_index } else { self.panic_index }, 4)
+			}
+			PanicSlice(start, end, n, at) => {
+				self.pass([start, end, n])
+				self.text(p, at, m.INT_ARGS[3], m.INT_ARGS[4])
+				self.stop(self.panic_slice, 5)
+			}
+			Unreachable => self.s.emit(m.MInst{op: MOp.Ud2})
+			Resume => self.errors.append("unwinding (`resume`)")
+			Open => panic("khan: a verified function has no open block")
+		}
+	}
+
+	// The return: the result in its registers.
+	fn give_back(mut self, p: low.LProgram, v: ?u32) {
+		let mut leaves: [..]abi.Leaf
+		if self.result_way == abi.Way.Regs {
+			// From the slot the low function wrote it to.
+			leaves = abi.leaves(p.types, self.ls, self.s.f.result_type) else []
+			for k, r in result_registers(leaves[..]) {
+				self.s.load(r, leaves[k].ty, Addr{base: m.SLOT + self.result_slot, disp: leaves[k].off})
+			}
+		} else if self.s.f.result_x8 {
+			let params := self.s.f.block_params(0)
+			let at := self.s.def(params[len(params) - 1])
+			self.s.move(m.RAX, at, LType.Ptr)
+			leaves.append(abi.Leaf{off: 0, ty: LType.Ptr})
+		} else if let x := v {
+			let t := self.s.ty(x)
+			if t == LType.I128 and self.far {
+				// Windows: in `xmm0`.
+				let slot := Addr{base: m.SLOT + self.wide_slot()}
+				for k in 0..2 {
+					self.s.store(self.s.half(x, k), LType.I64, slot.past(8 * k))
+				}
+				self.s.load(m.X0, LType.V2F64, slot)
+				leaves.append(abi.Leaf{off: 0, ty: LType.V2F64})
+			} else if t == LType.I128 {
+				let words := [self.s.half(x, 0), self.s.half(x, 1)]
+				for k in 0..2 {
+					self.s.move(m.INT_RESULTS[k], words[k], LType.I64)
+					leaves.append(abi.Leaf{off: 8 * k, ty: LType.I64})
+				}
+			} else {
+				let r := self.widened(x, self.s.f.widen)
+				self.s.move(if low.is_float(t) { m.X0 } else { m.RAX }, r, t)
+				leaves.append(abi.Leaf{off: 0, ty: t})
+			}
+		}
+		self.s.emit(m.MInst{op: MOp.Ret, imm: m.ret_imm(count_class(leaves[..], false), count_class(leaves[..], true))})
+	}
+
+	fn jump(mut self, to: u32) {
+		self.s.emit(m.MInst{op: MOp.Jmp, aux: to})
+	}
+
+	// Text `t`'s address and length in two registers.
+	fn text(mut self, p: low.LProgram, t: u32, at: u32, length: u32) {
+		self.s.emit(m.MInst{op: MOp.Lea, form: Form.M, d: at, sym: self.s.text_syms[t]})
+		self.s.emit(m.MInst{op: MOp.MovI, d: length, imm: len(p.texts[t as i64])})
+	}
+
+	// `values` as the first arguments of a panic.
+	fn pass(mut self, values: []u32) {
+		let mut regs: [..]u32
+		for v in values {
+			regs.append(self.s.use(v))
+		}
+		for k, r in regs {
+			self.s.move(m.INT_ARGS[k], r, LType.I64)
+		}
+	}
+
+	// The call of panic `sym`, its first `n` arguments set: it does not
+	// return.
+	fn stop(mut self, sym: u32, n: i64) {
+		let mut reads: u32 = 0
+		for r in m.INT_ARGS[..n] {
+			reads = reads | 1 << r
+		}
+		self.s.emit(m.MInst{op: MOp.Call, sym: sym, imm: m.call_imm(reads, 0, 0, 0)})
+		self.s.out.calls = true
+		self.s.emit(m.MInst{op: MOp.Ud2})
+	}
+
+	// A two-way branch on `c`: the compare or the flag folded in when
+	// nothing else reads `c`.
+	fn branch(mut self, c: u32, code: []u32, then: u32, els: u32) {
+		let ci := self.s.f.insts[c as i64]
+		let tb := self.plan.edge_target(self.s.f, then)
+		let eb := self.plan.edge_target(self.s.f, els)
+		let n := len(code)
+		if ci.op == Op.Flag and self.s.uses[c as i64] == 1 and n >= 2 and code[n - 1] == c and code[n - 2] == ci.a {
+			// The flags of the operation right before.
+			self.s.cover(c)
+			self.await_flag(m.MInst{op: MOp.Jcc, aux: tb}, ci.a)
+			self.jump(eb)
+			return
+		}
+		let t := self.condition(c)
+		if let second := t.second {
+			if t.all {
+				self.s.emit(m.MInst{op: MOp.Jcc, cond: m.invert(t.c), aux: eb})
+				self.s.emit(m.MInst{op: MOp.Jcc, cond: m.invert(second), aux: eb})
+				self.jump(tb)
+				return
+			}
+			self.s.emit(m.MInst{op: MOp.Jcc, cond: t.c, aux: tb})
+			self.s.emit(m.MInst{op: MOp.Jcc, cond: second, aux: tb})
+		} else {
+			self.s.emit(m.MInst{op: MOp.Jcc, cond: t.c, aux: tb})
+		}
+		self.jump(eb)
+	}
+
+	// A switch: a compare and a branch per case, or a table of its blocks
+	// for a run of them (`low.jump_window`).
+	fn switch(mut self, v: u32, first: u32, n: u32, otherwise: u32) {
+		let t := self.s.ty(v)
+		let size := state.size_of(t) as u32
+		let bytes := self.s.work(v)
+		let mut r := self.s.use(v)
+		if size < 4 {
+			let w := self.s.temp()
+			self.s.emit(m.MInst{op: MOp.Movzx, bytes: 4, from: size, d: w, n: r})
+			r = w
+		}
+		let mask: u128 = if bytes == 8 { 0xFFFF_FFFF_FFFF_FFFF } else { 0xFFFF_FFFF }
+		let mut cases: [..](u64, u32)
+		for cs in self.s.f.cases[first as i64..(first + n) as i64] {
+			cases.append(((cs.value & mask) as u64, cs.edge))
+		}
+		let rest := self.plan.edge_target(self.s.f, otherwise)
+		let mut window: ?(i64, i64) = none
+		let mut sorted: [..]u64
+		if n as i64 >= low.JUMP_TABLE_MIN {
+			for c in cases {
+				sorted.append(c.0)
+			}
+			sorted.sort()
+			window = low.jump_window(sorted[..])
+		}
+		let w := window else {
+			for c in cases {
+				self.case(r, bytes, c.0, self.plan.edge_target(self.s.f, c.1))
+			}
+			self.jump(rest)
+			return
+		}
+		let lo := sorted[w.0]
+		let hi := sorted[w.1]
+		for c in cases {
+			if c.0 < lo or c.0 > hi {
+				self.case(r, bytes, c.0, self.plan.edge_target(self.s.f, c.1))
+			}
+		}
+		// The value less the run's smallest is the entry; one compare sends
+		// what is past the run (and, wrapped, below it) to the rest.
+		if lo != 0 {
+			let x := self.s.temp()
+			let k := self.case_imm(lo, bytes)
+			if let imm := k {
+				self.s.emit(m.MInst{op: MOp.Sub, form: Form.I, bytes: bytes, d: x, a: r, imm: imm})
+			} else {
+				let big := self.s.temp()
+				self.s.emit(m.MInst{op: MOp.MovI, d: big, imm: @bitCast[i64](lo)})
+				self.s.emit(m.MInst{op: MOp.Sub, bytes: bytes, d: x, a: r, n: big})
+			}
+			r = x
+		}
+		let span := (hi - lo) as i64
+		self.s.emit(m.MInst{op: MOp.Cmp, form: Form.I, bytes: bytes, a: r, imm: span})
+		self.s.emit(m.MInst{op: MOp.Jcc, cond: Cond.A, aux: rest})
+		// All 64 bits index the table.
+		let entry := self.s.temp()
+		self.s.emit(if bytes == 8 { m.MInst{op: MOp.Mov, d: entry, n: r} } else { m.MInst{op: MOp.Movzx, bytes: 4, from: 4, d: entry, n: r} })
+		self.s.emit(m.MInst{op: MOp.JumpTable, d: self.s.temp(), a: self.s.temp(), n: entry, imm: span + 1})
+		let mut entries: [..]u32
+		for _ in 0..span + 1 {
+			entries.append(rest)
+		}
+		// Backwards: a value tested twice goes where its first test says.
+		let mut k := len(cases)
+		while k > 0 {
+			k -= 1
+			let c := cases[k]
+			if c.0 >= lo and c.0 <= hi {
+				entries[(c.0 - lo) as i64] = self.plan.edge_target(self.s.f, c.1)
+			}
+		}
+		for e in entries {
+			self.s.emit(m.MInst{op: MOp.JumpCase, aux: e})
+		}
+	}
+
+	// A compare of `r` with `value` and a branch to block `to` when equal.
+	fn case(mut self, r: u32, bytes: u32, value: u64, to: u32) {
+		if value == 0 {
+			self.s.emit(m.MInst{op: MOp.Test, bytes: bytes, a: r, n: r})
+		} else if let k := self.case_imm(value, bytes) {
+			self.s.emit(m.MInst{op: MOp.Cmp, form: Form.I, bytes: bytes, a: r, imm: k})
+		} else {
+			let c := self.s.temp()
+			self.s.emit(m.MInst{op: MOp.MovI, d: c, imm: @bitCast[i64](value)})
+			self.s.emit(m.MInst{op: MOp.Cmp, bytes: bytes, a: r, n: c})
+		}
+		self.s.emit(m.MInst{op: MOp.Jcc, cond: Cond.E, aux: to})
+	}
+
+	// A case's value as an immediate of `bytes` bytes, when one holds it.
+	fn case_imm(self, value: u64, bytes: u32) -> ?i64 {
+		if bytes == 4 {
+			return @bitCast[i32](value as u32) as i64
+		}
+		let k := @bitCast[i64](value)
+		if k >= -0x8000_0000 and k <= 0x7FFF_FFFF { k } else { none }
+	}
+
+	// The moves of an edge's values to its target's parameters, at once;
+	// then the constants, which read nothing, made in theirs.
+	fn copies(mut self, e: u32) {
+		let ed := self.s.f.edges[e as i64]
+		let params := self.s.f.block_params(ed.target).clone()
+		let given := self.s.f.edge_args(e).clone()
+		let first := len(self.s.out.pairs) as u32
+		for k, a in given {
+			if not self.s.is_const(a) {
+				let from := self.s.use(a)
+				self.s.out.pairs.append((self.s.def(params[k]), from))
+			}
+		}
+		let n := len(self.s.out.pairs) as u32 - first
+		if n > 0 {
+			self.s.emit(m.MInst{op: MOp.Copies, aux: first, imm: n as i64})
+		}
+		for k, a in given {
+			if self.s.is_const(a) {
+				self.s.make(self.s.def(params[k]), a)
+			}
+		}
+	}
+}
+
+// The register each leaf of a result comes back in: the next of
+// `INT_RESULTS`, a float's the next of `xmm0` ...
+fn result_registers(leaves: []abi.Leaf) -> [..]u32 {
+	let mut out: [..]u32
+	let mut ints: i64 = 0
+	let mut floats: u32 = 0
+	for l in leaves {
+		if abi.in_float(l.ty) {
+			out.append(m.X0 + floats)
+			floats += 1
+		} else {
+			out.append(m.INT_RESULTS[ints])
+			ints += 1
+		}
+	}
+	out
+}
+
+// How many of `leaves` are floats, or are not.
+fn count_class(leaves: []abi.Leaf, float: bool) -> i64 {
+	let mut n: i64 = 0
+	for l in leaves {
+		n += if abi.in_float(l.ty) == float { 1 } else { 0 }
+	}
+	n
+}
+
+// The machine register an `@asm` names (`verify.mete` checked it).
+fn asm_reg(name: str) -> u32 {
+	let k := verify.asm_register_x86(name) else panic("khan: a verified `asm` names `{name}`")
+	if k >= 32 { m.X0 + k - 32 } else { k }
+}
+
+// The jump to block `next`, the one written right after, taken out of
+// the end of `code`; a conditional jump over it to `next` is turned (`jl
+// next; jmp other` is `jge other`).
+fn fall_through(code: mut [..]m.MInst, next: u32) {
+	let n := len(code)
+	if n >= 2 and code[n - 1].op == MOp.Jmp and code[n - 2].op == MOp.Jcc and code[n - 2].aux == next {
+		let last := code.pop()
+		code[n - 2].cond = m.invert(code[n - 2].cond)
+		code[n - 2].aux = last.aux
+	}
+	if len(code) > 0 {
+		let last := code[len(code) - 1]
+		if last.op == MOp.Jmp and last.aux == next {
+			code.pop()
+		}
+	}
+}
+
+// The virtual registers numbered in the order the code first names them:
+// a block is chosen from its end, so they were made from the end.
+fn renumber(f: mut m.MFunction) {
+	let mut r := Numbers{new: [], float: [], old_float: std.mem.take(f.vreg_float)}
+	for _ in r.old_float {
+		r.new.append(m.NONE)
+	}
+	for k in 0..len(f.insts) {
+		let i := f.insts[k]
+		if i.op == MOp.Copies {
+			for j in i.aux as i64..i.aux as i64 + i.imm {
+				let pr := f.pairs[j]
+				let from := r.of(pr.1)
+				f.pairs[j] = (r.of(pr.0), from)
+			}
+		}
+		f.insts[k].a = r.of(i.a)
+		f.insts[k].n = r.of(i.n)
+		f.insts[k].base = r.of(i.base)
+		f.insts[k].index = r.of(i.index)
+		f.insts[k].d = r.of(i.d)
+	}
+	f.vreg_float = std.mem.take(r.float)
+}
+
+struct Numbers {
+	new: [..]u32
+	float: [..]bool
+	old_float: [..]bool
+
+	// The new number of register `x` (a virtual one gets the next).
+	fn of(mut self, x: u32) -> u32 {
+		if not m.is_vreg(x) {
+			return x
+		}
+		let k := (x - m.VREG) as i64
+		if self.new[k] == m.NONE {
+			self.new[k] = m.VREG + len(self.float) as u32
+			self.float.append(self.old_float[k])
+		}
+		self.new[k]
+	}
+}
+
+// What lives in a register over a call that returns twice: none does after
+// `twice.keep`, and one that did might be gone when it returns again.
+fn over_twice(f: m.MFunction, syms: []u32) -> [..]str {
+	let mut blocks: [..][..]twice.Step
+	for b in 0..len(f.blocks) {
+		let mut steps: [..]twice.Step
+		for i in f.block_insts(b as u32) {
+			steps.append(twice.Step{reads: uses.reads(f, i), writes: uses.writes(f, i), call: i.op == MOp.Call and i.sym in syms})
+		}
+		blocks.append(steps)
+	}
+	let succ := uses.successors(f)
+	let mut out: [..]str
+	for r in twice.registers_over(blocks[..], succ[..], m.VREG) {
+		out.append("khan bug: fn {f.name}: v{r - m.VREG} lives over a call that returns twice")
+	}
+	out
+}

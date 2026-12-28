@@ -1,0 +1,549 @@
+// The encoded functions of a program as a COFF object for Windows, for
+// `ld` or any linker of Windows'. `x86/coff.mete` gives it the
+// functions' bytes and relocations.
+//
+// The object:
+//
+//   the header (the big one past 65 279 sections)
+//   the section headers
+//   each section's bytes, then its relocations
+//   the symbols, then the string table (the names past 8 bytes)
+//
+// Every function and every piece of data is a section of its own, as
+// `clang -ffunction-sections -fdata-sections` makes them: a linker of
+// Windows' drops whole sections and never looks inside one. They are
+// COMDAT, the kind that may be dropped; what the program asks to keep is
+// not. The sections have the plain names (`.text`, `.rdata`, `.data`,
+// `.bss`, `.tls$`): a name of its own after a `$` would make the linker
+// put the functions in the order of their names.
+//
+// Beside them, one each: `.gcc_except_table` (the LSDAs), `.eh_frame`
+// (the call frame information, `mach/elf.mete`'s: Mete's unwinder reads
+// the same tables on every system) and the `.debug_*`.
+//
+// What is added to a relocation's symbol is in the field it fills.
+//
+// There is no table of addresses as ELF's GOT: the address of a function
+// from elsewhere is read from a slot of the object's own, `.refptr.NAME`,
+// of which the linker keeps one (`x86/coff.mete` makes them; MinGW's way).
+//
+// COFF has no weak definition. A weak `f` is an ordinary definition
+// under another name (`.weak.f.default.X`, X the name of something only
+// this object defines) and `f` a weak external that falls back to it:
+// LLVM's way.
+
+const bytes := @import("../../objfile/bytes.mete")
+const coff := @import("../../objfile/coff.mete")
+const m := @import("../arm64/machine.mete")
+const debug_info := @import("debug.mete")
+const shared := @import("elf.mete")
+const pads := @import("pads.mete")
+const mem := @import("std").mem
+
+const symbol_name := shared.symbol_name
+const Rel := shared.Rel
+const RelTo := shared.RelTo
+
+const CODE: u32 = coff.SCN_CNT_CODE | coff.SCN_MEM_EXECUTE | coff.SCN_MEM_READ
+const READ: u32 = coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_MEM_READ
+const WRITE: u32 = READ | coff.SCN_MEM_WRITE
+const ZEROS: u32 = coff.SCN_CNT_UNINITIALIZED_DATA | coff.SCN_MEM_READ | coff.SCN_MEM_WRITE
+
+/// The start of the name of a slot with another symbol's address.
+pub const REFPTR: str = ".refptr."
+
+// One section before it is written.
+struct Sect {
+	name: str
+	flags: u32
+	bytes: [..]u8 = []
+	align: i64 = 1
+	relocs: [..]Rel = []
+	// The program's symbol at its start (its COMDAT's), and how the linker
+	// takes several of the name; 0: not a COMDAT.
+	of: ?u32 = none
+	selection: u8 = 0
+	// Whether other objects see that symbol.
+	seen: bool = true
+}
+
+// One entry of the symbol table; `aux` is the 18 bytes of the record
+// after it, or empty.
+struct Sym {
+	name: str
+	value: u32 = 0
+	section: i32 = coff.SYM_UNDEFINED
+	kind: u32 = 0
+	class: u8 = coff.CLASS_EXTERNAL
+	aux: [..]u8 = []
+}
+
+// The symbol table being made. An entry's number counts the auxiliary
+// records before it.
+struct Table {
+	syms: [..]Sym = []
+	next: u32 = 0
+
+	// Adds `s`; its number.
+	fn add(mut self, s: own Sym) -> u32 {
+		let at := self.next
+		self.next += if len(s.aux) > 0 { 2 } else { 1 }
+		self.syms.append(s)
+		at
+	}
+
+	// Adds `name`, which is entry `default` unless another object defines
+	// it; its number.
+	fn weak(mut self, name: str, default: u32) -> u32 {
+		let mut aux: [..]u8
+		bytes.push32(aux, default)
+		bytes.push32(aux, coff.WEAK_SEARCH_ALIAS)
+		pad(aux, coff.SYM)
+		self.add(Sym{name: name, class: coff.CLASS_WEAK_EXTERNAL, aux: aux})
+	}
+}
+
+// The string table being made, its own size not yet in its first 4 bytes.
+struct Strings {
+	bytes: [..]u8 = [0, 0, 0, 0]
+	at: map[str]u32 = {}
+
+	fn place(mut self, name: str) -> u32 {
+		if let k := self.at.get(name) {
+			return k
+		}
+		let k := len(self.bytes) as u32
+		self.bytes.append_all(name.bytes())
+		self.bytes.append(0)
+		self.at[name] = k
+		k
+	}
+}
+
+/// The COFF object of functions `fns` (their relocations COFF's, what is
+/// added in the field) of a program whose symbols are `symbols`, with its
+/// debug information's sections `debug`; what COFF cannot say is told in
+/// the second result.
+pub fn write(mc: shared.Machine, fns: []shared.Function, symbols: []m.Symbol, debug: []debug_info.Section = []) -> ([..]u8, [..]str) {
+	let mut errs: [..]str
+	let mut sects: [..]Sect
+
+	// --- The sections --------------------------------------------------
+	// The symbols an `@asm` defines: the section, the byte.
+	let mut defined: map[u32](i64, i64) = {}
+	for f in fns {
+		let s := symbols[f.symbol as i64].clone()
+		let si := len(sects)
+		let mut align := if f.align > mc.align { f.align } else { mc.align }
+		if s.asked.align > align {
+			align = s.asked.align
+		}
+		let mut sc := Sect{name: if s.asked.section != "" { own_name(s.asked.section) } else { ".text" }, flags: CODE, bytes: f.bytes.clone(), align: align, of: f.symbol, selection: selection(s), seen: not f.local}
+		for r in f.relocs {
+			sc.relocs.append(Rel{at: r.at, kind: r.kind, to: RelTo.Symbol, of: r.symbol})
+		}
+		sects.append(sc)
+		for l in f.labels {
+			defined[l.0] = (si, l.1)
+		}
+		for q in f.pieces {
+			let mut piece := Sect{name: q.section, flags: flags_of(q.flags), bytes: q.bytes.clone(), align: q.align}
+			for r in q.relocs {
+				piece.relocs.append(Rel{at: r.at, kind: r.kind, to: RelTo.Symbol, of: r.symbol})
+			}
+			for l in q.labels {
+				defined[l.0] = (len(sects), l.1)
+			}
+			sects.append(piece)
+		}
+	}
+	for k, s in symbols {
+		if s.kind != m.SymKind.Data {
+			continue
+		}
+		let want := data_section(s)
+		let mut sc := Sect{name: want.0, flags: want.1, bytes: s.data.clone(), align: s.align, of: k as u32, selection: selection(s), seen: s.exported}
+		for r in s.relocs {
+			// (What is added is in the data already.)
+			sc.relocs.append(Rel{at: r.0, kind: mc.abs64, to: RelTo.Symbol, of: r.1})
+		}
+		sects.append(sc)
+	}
+	// The landing pads' tables, the personality's slot, the call frame
+	// information.
+	let mut lsda_at: [..]i64
+	let mut lsda: [..]u8
+	for f in fns {
+		lsda_at.append(if len(f.sites) > 0 { len(lsda) } else { -1 })
+		if len(f.sites) > 0 {
+			lsda.append_all(pads.lsda_bytes(f.sites[..])[..])
+			bytes.pad_to(lsda, 4)
+		}
+	}
+	let mut except: i64 = -1
+	let mut slot: i64 = -1
+	if len(lsda) > 0 {
+		except = len(sects)
+		sects.append(Sect{name: ".gcc_except_table", flags: READ, bytes: lsda, align: 4})
+		slot = len(sects)
+		sects.append(Sect{name: ".rdata", flags: READ, bytes: [0, 0, 0, 0, 0, 0, 0, 0], align: 8})
+	}
+	let mut eh := shared.eh_frame(mc, fns, lsda_at[..], except >= 0)
+	let mut frames: i64 = -1
+	if len(eh.bytes) > 0 {
+		frames = len(sects)
+		// These count from the field's start, `REL32` from its end.
+		for r in eh.relocs {
+			bytes.put32(eh.bytes[..], r.at, (r.addend + 4) as u32)
+		}
+		sects.append(Sect{name: ".eh_frame", flags: READ, bytes: mem.take(eh.bytes), align: 8, relocs: mem.take(eh.relocs)})
+	}
+	for d in debug {
+		let mut sc := Sect{name: ".{d.name}", flags: READ | coff.SCN_MEM_DISCARDABLE, bytes: d.bytes.clone()}
+		for r in d.relocs {
+			bytes.put64(sc.bytes[..], r.at, r.add as u64)
+			sc.relocs.append(Rel{at: r.at, kind: mc.abs64, to: RelTo.Symbol, of: r.symbol})
+		}
+		sects.append(sc)
+	}
+	for sc in sects {
+		if sc.align > coff.MAX_ALIGN {
+			let who := if let of := sc.of { symbol_name(symbols[of as i64]) } else { sc.name }
+			errs.append("khan: `{who}` asks for a boundary of {sc.align} bytes: a COFF object has none past {coff.MAX_ALIGN}")
+		}
+	}
+	if len(errs) > 0 {
+		return ([], errs)
+	}
+
+	// --- The symbols ---------------------------------------------------
+	let mut named: [..]bool
+	// The number of each symbol's entry (`NONE`: not there), and of the
+	// object's own definition where that is another (a weak one's).
+	let mut index_of: [..]u32
+	let mut own_of: [..]u32
+	for _ in symbols {
+		named.append(false)
+		index_of.append(NONE)
+		own_of.append(NONE)
+	}
+	for sc in sects {
+		for r in sc.relocs {
+			if r.to == RelTo.Symbol {
+				named[r.of as i64] = true
+			}
+		}
+	}
+	let unique := unique_name(symbols)
+	let mut t := Table{}
+	let mut except_sym: u32 = 0
+	let mut slot_sym: u32 = 0
+	for k, sc in sects {
+		let number := (k + 1) as i32
+		// The section's own symbol says how its COMDAT is taken; the first
+		// other symbol in the section is the COMDAT's name.
+		let mut aux: [..]u8
+		bytes.push32(aux, len(sc.bytes) as u32)
+		bytes.push16(aux, if len(sc.relocs) > 0xFFFF { 0xFFFF } else { len(sc.relocs) as u32 })
+		bytes.push16(aux, 0)
+		bytes.push32(aux, 0)
+		bytes.push16(aux, 0)
+		aux.append(sc.selection)
+		pad(aux, coff.SYM)
+		let its := t.add(Sym{name: sc.name, section: number, class: coff.CLASS_STATIC, aux: aux})
+		if k == except {
+			except_sym = its
+		}
+		if k == slot {
+			slot_sym = its
+		}
+		let of := sc.of else continue
+		let s := symbols[of as i64].clone()
+		let kind: u32 = if s.kind == m.SymKind.Code { coff.TYPE_FUNCTION } else { 0 }
+		if s.asked.weak {
+			own_of[of as i64] = t.add(Sym{name: default_name(s, unique), section: number, kind: kind})
+			index_of[of as i64] = t.weak(symbol_name(s), own_of[of as i64])
+			continue
+		}
+		index_of[of as i64] = t.add(Sym{name: symbol_name(s), section: number, kind: kind, class: if sc.seen { coff.CLASS_EXTERNAL } else { coff.CLASS_STATIC }})
+		own_of[of as i64] = index_of[of as i64]
+	}
+	for k, s in symbols {
+		if let d := defined.get(k as u32) {
+			let place := Sym{name: if s.asked.weak { default_name(s, unique) } else { symbol_name(s) }, value: d.1 as u32, section: (d.0 + 1) as i32, class: if s.local { coff.CLASS_STATIC } else { coff.CLASS_EXTERNAL }}
+			own_of[k] = t.add(place)
+			index_of[k] = if s.asked.weak { t.weak(symbol_name(s), own_of[k]) } else { own_of[k] }
+		}
+	}
+	// The aliases: another name of the same place (what an alias is of is
+	// at the start of its section).
+	for k, s in symbols {
+		let to := s.alias else continue
+		if s.asked.weak {
+			index_of[k] = t.weak(symbol_name(s), own_of[to as i64])
+			continue
+		}
+		let mut number := coff.SYM_UNDEFINED
+		for n, sc in sects {
+			if sc.of == to {
+				number = (n + 1) as i32
+			}
+		}
+		let kind: u32 = if symbols[to as i64].kind == m.SymKind.Code { coff.TYPE_FUNCTION } else { 0 }
+		index_of[k] = t.add(Sym{name: symbol_name(s), section: number, kind: kind, class: if s.local { coff.CLASS_STATIC } else { coff.CLASS_EXTERNAL }})
+	}
+	// What the code names and is not here.
+	for k, s in symbols {
+		if index_of[k] != NONE or not named[k] {
+			continue
+		}
+		if s.asked.weak {
+			// Address 0 when no other object has it.
+			let zero := t.add(Sym{name: default_name(s, unique), section: coff.SYM_ABSOLUTE})
+			index_of[k] = t.weak(symbol_name(s), zero)
+			continue
+		}
+		index_of[k] = t.add(Sym{name: symbol_name(s)})
+	}
+	if slot >= 0 {
+		let mut pers := NONE
+		for k, s in symbols {
+			if s.name == "mete_eh_personality" and index_of[k] != NONE {
+				pers = index_of[k]
+			}
+		}
+		if pers == NONE {
+			pers = t.add(Sym{name: "mete_eh_personality"})
+		}
+		sects[slot].relocs.append(Rel{at: 0, kind: mc.abs64, to: RelTo.Entry, of: pers})
+	}
+
+	// --- The file ------------------------------------------------------
+	let big := len(sects) > coff.MAX_SECTIONS
+	let mut strings := Strings{}
+	let mut headers: [..]u8
+	let mut body: [..]u8
+	let start := (if big { coff.HEADER_BIG } else { coff.HEADER }) + coff.SECTION * len(sects)
+	for k, sc in sects {
+		let zeros := sc.flags & coff.SCN_CNT_UNINITIALIZED_DATA != 0
+		let at := if zeros or len(sc.bytes) == 0 { 0 } else { start + len(body) }
+		if not zeros {
+			body.append_all(sc.bytes[..])
+		}
+		let n := len(sc.relocs)
+		// The field for their number has 16 bits: past it the first
+		// relocation says how many there are, itself counted.
+		let over := n >= 0xFFFF
+		let rel_at := if n == 0 { 0 } else { start + len(body) }
+		if over {
+			push_reloc(body, (n + 1) as u32, 0, coff.REL_AMD64_ABSOLUTE)
+		}
+		for r in sc.relocs {
+			let sym := match r.to {
+				// (Call frame information is of this object's own function,
+				// though another's may win its name.)
+				Symbol => if k == frames { own_of[r.of as i64] } else { index_of[r.of as i64] }
+				Entry => r.of
+				ExceptTable => except_sym
+				PersonalitySlot => slot_sym
+			}
+			push_reloc(body, r.at as u32, sym, r.kind)
+		}
+		push_section_name(headers, strings, sc.name)
+		bytes.push32(headers, 0)
+		bytes.push32(headers, 0)
+		bytes.push32(headers, len(sc.bytes) as u32)
+		bytes.push32(headers, at as u32)
+		bytes.push32(headers, rel_at as u32)
+		bytes.push32(headers, 0)
+		bytes.push16(headers, if over { 0xFFFF } else { n as u32 })
+		bytes.push16(headers, 0)
+		let mut flags := sc.flags | align_flag(sc.align)
+		if sc.selection != 0 {
+			flags = flags | coff.SCN_LNK_COMDAT
+		}
+		if over {
+			flags = flags | coff.SCN_LNK_NRELOC_OVFL
+		}
+		bytes.push32(headers, flags)
+	}
+	let mut out: [..]u8
+	let symtab_at := (start + len(body)) as u32
+	if big {
+		bytes.push16(out, 0)
+		bytes.push16(out, coff.BIG_SIG2)
+		bytes.push16(out, coff.BIG_VERSION)
+		bytes.push16(out, mc.number)
+		bytes.push32(out, 0)
+		out.append_all(coff.BIG_CLASS[..])
+		for _ in 0..4 {
+			bytes.push32(out, 0)
+		}
+		bytes.push32(out, len(sects) as u32)
+		bytes.push32(out, symtab_at)
+		bytes.push32(out, t.next)
+	} else {
+		bytes.push16(out, mc.number)
+		bytes.push16(out, len(sects) as u32)
+		// No time: the same program is the same bytes.
+		bytes.push32(out, 0)
+		bytes.push32(out, symtab_at)
+		bytes.push32(out, t.next)
+		bytes.push16(out, 0)
+		bytes.push16(out, 0)
+	}
+	out.append_all(headers[..])
+	out.append_all(body[..])
+	for s in t.syms {
+		push_name(out, strings, s.name)
+		bytes.push32(out, s.value)
+		if big {
+			bytes.push32(out, s.section as u32)
+		} else {
+			bytes.push16(out, s.section as u32)
+		}
+		bytes.push16(out, s.kind)
+		out.append(s.class)
+		out.append(if len(s.aux) > 0 { 1 } else { 0 })
+		if len(s.aux) > 0 {
+			out.append_all(s.aux[..])
+			if big {
+				bytes.push16(out, 0)
+			}
+		}
+	}
+	let size := len(strings.bytes) as u32
+	bytes.put32(strings.bytes[..], 0, size)
+	out.append_all(strings.bytes[..])
+	(out, errs)
+}
+
+const NONE: u32 = 0xFFFFFFFF
+
+// How the linker takes the section of `s`: droppable, unless a C file
+// asks to keep it or names its section (the linker does not know who
+// reads a section by its name).
+fn selection(s: m.Symbol) -> u8 {
+	if s.name.starts_with(REFPTR) {
+		return coff.COMDAT_ANY
+	}
+	if s.asked.keep or s.asked.retain or s.asked.section != "" or s.section != "" {
+		return 0
+	}
+	coff.COMDAT_NODUPLICATES
+}
+
+/// The section of data symbol `s` and its flags: its own `@section` (the
+/// part after a comma of a Mach-O `SEG,SECT`), else by what it holds. The
+/// loader writes the addresses in `.rdata` before it is read-only, so data
+/// with addresses needs no section of its own.
+pub fn data_section(s: m.Symbol) -> (str, u32) {
+	// What each thread's own starts as: the linker puts `.tls$` between
+	// the ends the program's TLS directory names.
+	if s.thread {
+		return (".tls$", WRITE)
+	}
+	if s.section != "" {
+		return (own_name(s.section), if s.writable { WRITE } else { READ })
+	}
+	if s.writable {
+		return if len(s.relocs) == 0 and shared.all_zero(s.data[..]) { (".bss", ZEROS) } else { (".data", WRITE) }
+	}
+	(".rdata", READ)
+}
+
+// A section's name as the source gives it, without a Mach-O segment.
+fn own_name(name: str) -> str {
+	if let comma := name.find(",") { name[comma + 1..] } else { name }
+}
+
+// The flags of `.section`'s letters.
+fn flags_of(letters: str) -> u32 {
+	if letters.contains("x") {
+		return CODE
+	}
+	if letters.contains("w") { WRITE } else { READ }
+}
+
+// The name of something only this object defines, for the names of its
+// weak definitions; "" when it has nothing.
+fn unique_name(symbols: []m.Symbol) -> str {
+	for s in symbols {
+		if s.kind == m.SymKind.Data and not s.exported or s.asked.weak or s.local or s.name.starts_with(REFPTR) {
+			continue
+		}
+		if s.kind != m.SymKind.Extern {
+			return symbol_name(s)
+		}
+	}
+	""
+}
+
+fn default_name(s: m.Symbol, unique: str) -> str {
+	".weak.{symbol_name(s)}.default.{unique}"
+}
+
+// The bits of a section's flags that say its alignment.
+fn align_flag(align: i64) -> u32 {
+	let mut power: u32 = 0
+	while (1 as i64) << power as i64 < align {
+		power += 1
+	}
+	(power + 1) << coff.SCN_ALIGN_SHIFT
+}
+
+fn push_reloc(b: mut [..]u8, at: u32, sym: u32, kind: u32) {
+	bytes.push32(b, at)
+	bytes.push32(b, sym)
+	bytes.push16(b, kind)
+}
+
+// Zeros up to `n` bytes.
+fn pad(b: mut [..]u8, n: i64) {
+	while len(b) < n {
+		b.append(0)
+	}
+}
+
+// A symbol's name: in place up to 8 bytes, else 4 zeros and where it is in
+// the string table.
+fn push_name(b: mut [..]u8, strings: mut Strings, name: str) {
+	if len(name) <= 8 {
+		push_text(b, name)
+		return
+	}
+	bytes.push32(b, 0)
+	bytes.push32(b, strings.place(name))
+}
+
+// A section's name: in place up to 8 bytes, else `/` and the decimal
+// place in the string table, `//` and six digits of base 64 past seven
+// decimal ones.
+fn push_section_name(b: mut [..]u8, strings: mut Strings, name: str) {
+	if len(name) <= 8 {
+		push_text(b, name)
+		return
+	}
+	push_text(b, place_text(strings.place(name)))
+}
+
+fn place_text(at: u32) -> str {
+	if at <= 9999999 {
+		return "/{at}"
+	}
+	let digits := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	let mut out := "//"
+	for k in 0..6 {
+		let d := ((at as u64 >> (6 * (5 - k)) as u64) & 63) as i64
+		out = "{out}{digits[d..d + 1]}"
+	}
+	out
+}
+
+// `text` in 8 bytes, filled with zeros.
+fn push_text(b: mut [..]u8, text: str) {
+	let t := text.bytes()
+	for k in 0..8 {
+		b.append(if k < len(t) { t[k] } else { 0 })
+	}
+}

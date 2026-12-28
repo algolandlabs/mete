@@ -1,0 +1,642 @@
+// Stores of zeros side by side made the fewest wide stores (as LLVM's merging
+// of consecutive stores in its DAG combiner).
+//
+// A fill of a type aligned to its bytes is a store of each byte
+// (`xs = zero` of a `[8]u8`: eight `strb wzr`, LLVM's one `str xzr`). In
+// a block, stores of a constant zero to one address plus constant
+// offsets, nothing between them but the offsets' own instructions (no
+// access of memory, no call), are the same bytes zeroed by stores of 8,
+// 4, 2 or 1 byte, each at an offset of its size (the machine's scaled
+// form), fewest first:
+//
+//     store slot xs, 0_i8              store slot xs, 0_i64
+//     v1 = offset slot xs, 1_i64   =>
+//     store v1, 0_i8                   (and so on, to the 8th byte)
+//
+// And a call of the C library's `memset` of at most `MAX_SET` bytes, or
+// `memcpy` of at most `MAX_COPY`, a constant many, is its stores (and loads),
+// as LLVM's: as short as the call's four instructions once the stores are
+// paired, without the call (a word counter called them 68 times, LLVM 29).
+//
+// And a `memcpy` from a slot only ever set by `memset`s and copied from
+// is a `memset` of its destination (as LLVM's MemCpyOpt: `let tags:
+// [128]*any = [@ptr(0); 128]` set a temporary's 1 KiB, then copied it),
+// the temporary's `memset`s gone once nothing copies from it.
+//
+// Input and output: a function in SSA form, optimized.
+
+/// The most bytes of a `memset` made stores: four `stp`s of zeros.
+pub const MAX_SET: i64 = 64
+
+/// The most bytes of a `memcpy` made loads and stores: two `ldp`s and
+/// two `stp`s.
+pub const MAX_COPY: i64 = 32
+
+/// What a function or extern of symbol `symbol` is (`inline_mem_calls`):
+/// 1 `memset`, 2 `memcpy`, 3 `memmove`, else 0.
+pub fn mem_kind(symbol: str) -> u8 {
+	match symbol {
+		"memset" => 1
+		"memcpy" => 2
+		"memmove" => 3
+		_ => 0
+	}
+}
+
+/// Macs' headers make C's `memcpy(d, s, n)` a call of `__memcpy_chk(d, s, n,
+/// room)`, which ends the program when `n` is more than the `room` bytes at
+/// `d`. This is whether the test says nothing for certain: the room is not
+/// known (all ones), or is enough for a constant `n`. The call is the plain
+/// function's then, as LLVM's FortifiedLibCallSimplifier has it.
+pub fn always_fits(f: low.LFunction, n: u32, room: u32) -> bool {
+	let k := f.insts[room as i64]
+	if k.op != Op.Const {
+		return false
+	}
+	let bits := low.bits_of(k.ty)
+	let all := ((1 as u128) << bits as u32) - 1
+	let have := f.consts[k.a as i64] & all
+	if have == all {
+		return true
+	}
+	let want := f.insts[n as i64]
+	want.op == Op.Const and f.consts[want.a as i64] & all <= have
+}
+
+/// Memory written right before it is given back (`memset(p, 0, n); free(p)`, as
+/// LLVM's dead store elimination: a decompressor cleared its 64 MB so): the
+/// calls of `memset`, `memcpy` and `memmove` into `p` and the stores at it with
+/// nothing but code that touches no memory between them and the `free` taken
+/// out. `frees`: the externs that are C's `free`. Whether any was.
+pub fn drop_before_free(f: mut low.LFunction, fns: []u8, externs: []u8, frees: []bool) -> bool {
+	let mut gone: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		let code := f.block_code(b as u32).clone()
+		// The pointer given back by the next `free`, going up.
+		let mut freed: ?u32 = none
+		let mut k := len(code)
+		while k > 0 {
+			k -= 1
+			let v := code[k]
+			let i := f.insts[v as i64]
+			if i.op == Op.CallExtern and (i.a as i64) < len(frees) and frees[i.a as i64] and i.c == 1 {
+				freed = f.ref_list(i.b, i.c)[0]
+				continue
+			}
+			let p := freed else continue
+			let kind := if i.op == Op.Call and (i.a as i64) < len(fns) { fns[i.a as i64] } else if i.op == Op.CallExtern and (i.a as i64) < len(externs) { externs[i.a as i64] } else { 0 }
+			if kind != 0 and i.c == 3 and f.ref_list(i.b, i.c)[0] == p {
+				inline.replace_uses(f, v, p)
+				gone[v] = true
+			} else if i.op == Op.Store and i.c == 0 and i.a == p {
+				gone[v] = true
+			} else if not quiet(i.op) {
+				freed = none
+			}
+		}
+	}
+	if len(gone) == 0 {
+		return false
+	}
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			if not (v in gone) {
+				order.append(v)
+			}
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+	true
+}
+
+// Whether an operation neither reads nor writes memory nor leaves the
+// block: the few that stand between a write and a `free`.
+fn quiet(op: Op) -> bool {
+	op in [Op.Const, Op.Slot, Op.Offset, Op.Bits, Op.Add, Op.Sub, Op.Mul, Op.Shl, Op.ExtS, Op.ExtU, Op.Trunc, Op.Symbol, Op.Text, Op.Data]
+}
+
+/// Each call in `f` of `memset`, `memcpy` or `memmove` (`fns` and `externs`, by
+/// `mem_kind`) of a constant size small enough its stores and loads.
+/// Whether any was.
+pub fn inline_mem_calls(f: mut low.LFunction, fns: []u8, externs: []u8) -> bool {
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			let i := f.insts[v as i64]
+			let kind := if i.op == Op.Call and (i.a as i64) < len(fns) { fns[i.a as i64] } else if i.op == Op.CallExtern and (i.a as i64) < len(externs) { externs[i.a as i64] } else { 0 }
+			if kind != 0 and i.c == 3 {
+				let args := f.ref_list(i.b, i.c).clone()
+				let aligned := not f.strict or (word_aligned(f, args[0]) and (kind == 1 or word_aligned(f, args[1])))
+				if let n := if aligned { constant(f, args[2]) } else { none } {
+					if kind == 1 and n > 0 and n <= MAX_SET {
+						if let c := constant(f, args[1]) {
+							set_bytes(f, order, args[0], n, c & 0xFF)
+							inline.replace_uses(f, v, args[0])
+							changed = true
+							continue
+						}
+					}
+					if kind >= 2 and n > 0 and n <= MAX_COPY {
+						copy_bytes(f, order, args[0], args[1], n, kind == 3)
+						inline.replace_uses(f, v, args[0])
+						changed = true
+						continue
+					}
+				}
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+	changed
+}
+
+// Whether address `v` is a multiple of 8 whatever the caller gave (a `strict`
+// function's stores): a slot's, plus a multiple of 8. (A slot of 8 bytes or
+// more lies at one, `frame.mete`.)
+fn word_aligned(f: low.LFunction, v: u32) -> bool {
+	let r, off := alias.root_of(f, v)
+	let o := off else return false
+	f.insts[r as i64].op == Op.Slot and o & 7 == 0
+}
+
+// The value of constant `v` of `f`, or `none`.
+fn constant(f: low.LFunction, v: u32) -> ?i64 {
+	let i := f.insts[v as i64]
+	if i.op != Op.Const {
+		return none
+	}
+	(f.consts[i.a as i64] & 0xFFFFFFFFFFFFFFFF) as i64
+}
+
+// The `n` bytes at `dst` set to byte `c` by stores (in `order`).
+fn set_bytes(f: mut low.LFunction, order: mut [..]u32, dst: u32, n: i64, c: i64) {
+	for p in widths(0, n, 8) {
+		let off, size := p
+		let mut bits: u128 = 0
+		for _ in 0..size {
+			bits = bits << 8 | c as u128
+		}
+		f.consts.append(bits)
+		let x := new_value(f, low.Inst{op: Op.Const, ty: word_type(size), a: (len(f.consts) - 1) as u32})
+		let a := address(f, order, dst, off)
+		order.append(new_value(f, low.Inst{op: Op.Store, ty: LType.None, a: a, b: x}))
+	}
+}
+
+// The `n` bytes at `src` copied to `dst` by loads and stores (in
+// `order`); `overlap`: the two may share bytes (a `memmove`), so every
+// load is before the first store.
+fn copy_bytes(f: mut low.LFunction, order: mut [..]u32, dst: u32, src: u32, n: i64, overlap: bool) {
+	let mut late: [..]u32
+	for p in widths(0, n, 8) {
+		let off, size := p
+		let from := address(f, order, src, off)
+		let x := new_value(f, low.Inst{op: Op.Load, ty: word_type(size), a: from})
+		order.append(x)
+		if overlap {
+			let to := address(f, late, dst, off)
+			late.append(new_value(f, low.Inst{op: Op.Store, ty: LType.None, a: to, b: x}))
+		} else {
+			let to := address(f, order, dst, off)
+			order.append(new_value(f, low.Inst{op: Op.Store, ty: LType.None, a: to, b: x}))
+		}
+	}
+	order.append_all(late[..])
+}
+
+// Address `base` plus `off` (its `offset` in `order` when not 0).
+fn address(f: mut low.LFunction, order: mut [..]u32, base: u32, off: i64) -> u32 {
+	if off == 0 {
+		return base
+	}
+	f.consts.append(off as u128)
+	let c := new_value(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+	let a := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: base, b: c})
+	order.append(a)
+	a
+}
+
+// The integer type of `size` bytes (1, 2, 4 or 8).
+fn word_type(size: i64) -> LType {
+	match size {
+		1 => LType.I8
+		2 => LType.I16
+		4 => LType.I32
+		_ => LType.I64
+	}
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn new_value(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+const low := @import("../ir/low.mete")
+const alias := @import("alias.mete")
+const inline := @import("inline.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+// A store of zeros in a run (`merge_zero_stores`): its place in the
+// block's code, its offset from the run's address, its bytes, its
+// memory (`Inst.kind`).
+struct Zeroed {
+	at: i64
+	off: i64
+	size: i64
+	kind: u8
+}
+
+/// The stores of zeros side by side in each block of `f` made the fewest
+/// wide ones. Whether any were.
+pub fn merge_zero_stores(f: mut low.LFunction) -> bool {
+	let mut uses := use_counts(f)
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let code := f.block_code(b as u32).clone()
+		let at := len(order) as u32
+		let mut out: [..]u32
+		let mut run: [..]Zeroed
+		let mut root: u32 = 0xFFFFFFFF
+		for v in code {
+			let i := f.insts[v as i64]
+			if let z := zero_store(f, v) {
+				let r, off := z
+				if r != root {
+					changed = flush(f, out, run, root, uses) or changed
+					root = r
+				}
+				run.append(Zeroed{at: len(out), off: off, size: store_size(f, v), kind: i.kind})
+				out.append(v)
+				continue
+			}
+			// An address's own instructions: no memory between.
+			if not (i.op == Op.Offset or i.op == Op.Const) {
+				changed = flush(f, out, run, root, uses) or changed
+				root = 0xFFFFFFFF
+			}
+			out.append(v)
+		}
+		changed = flush(f, out, run, root, uses) or changed
+		order.append_all(out[..])
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+	changed
+}
+
+// The address and offset of store `v` of `f` when it stores a constant
+// zero of 1, 2, 4 or 8 bytes at a constant offset of an address.
+fn zero_store(f: low.LFunction, v: u32) -> ?(u32, i64) {
+	let i := f.insts[v as i64]
+	// A volatile store (`c` 1) stays.
+	if i.op != Op.Store or i.c != 0 {
+		return none
+	}
+	let x := f.insts[i.b as i64]
+	if x.op != Op.Const or f.consts[x.a as i64] != 0 or store_size(f, v) == 0 {
+		return none
+	}
+	let r, off := alias.root_of(f, i.a)
+	let o := off else return none
+	if o < 0 or o > 0xFFFF {
+		return none
+	}
+	(r, o as i64)
+}
+
+// The bytes store `v` of `f` writes, if a whole integer register's
+// part (0 for any other).
+fn store_size(f: low.LFunction, v: u32) -> i64 {
+	match f.insts[f.insts[v as i64].b as i64].ty {
+		Bool, I8 => 1
+		I16 => 2
+		I32, F32 => 4
+		I64, F64 => 8
+		// 4 bytes on wasm32.
+		Ptr => low.mem_bytes(LType.Ptr, f.ptr_bits)
+		_ => 0
+	}
+}
+
+// The stores of `run` (in `out`, of address `root`) made the fewest
+// wide ones when fewer: each stretch of bytes they zero whole, from its
+// start, stores of the largest size that fits and that the offset is a
+// multiple of; at the place of its last store. `run` emptied.
+fn flush(f: mut low.LFunction, out: mut [..]u32, run: mut [..]Zeroed, root: u32, uses: mut [..]i64) -> bool {
+	if len(run) < 2 {
+		run = []
+		return false
+	}
+	let mut sorted := run.clone()
+	sorted.sort_by(fn(x: Zeroed, y: Zeroed) -> Order { x.off.cmp(y.off) })
+	let mut changed := false
+	let mut drop: map[u32]bool = {}
+	let mut put: map[i64][..]u32 = {}
+	let mut s: i64 = 0
+	while s < len(sorted) {
+		// A stretch: stores whose bytes touch or overlap the ones before.
+		let mut e := s + 1
+		let mut end := sorted[s].off + sorted[s].size
+		while e < len(sorted) and sorted[e].off <= end {
+			if sorted[e].off + sorted[e].size > end {
+				end = sorted[e].off + sorted[e].size
+			}
+			e += 1
+		}
+		let plan := widths(sorted[s].off, end, if f.strict { aligned_to(f, root, run[..]) } else { 8 })
+		if e - s >= 2 and len(plan) < e - s {
+			replace(f, out[..], sorted[s..e], plan[..], root, uses, drop, put)
+			changed = true
+		}
+		s = e
+	}
+	run = []
+	if not changed {
+		return false
+	}
+	// The old stores out (and the offsets only they read), the new ones
+	// at the last one's place.
+	let mut kept: [..]u32
+	for k, v in out {
+		if let made := put.get(k as i64) {
+			kept.append_all(made[..])
+		}
+		if drop.get(v) != true {
+			kept.append(v)
+		}
+	}
+	out = kept
+	true
+}
+
+// What the address `root` of the stores of `run` is a multiple of, 8 at most: a
+// slot's of 8; else the widest store's that is at a multiple of its size from
+// `root`, as every store of the program lies at a multiple of its own.
+fn aligned_to(f: low.LFunction, root: u32, run: []Zeroed) -> i64 {
+	if f.insts[root as i64].op == Op.Slot {
+		return 8
+	}
+	let mut most: i64 = 1
+	for z in run {
+		if z.size > most and z.off % z.size == 0 {
+			most = z.size
+		}
+	}
+	most
+}
+
+// The stores that zero bytes `from` to `to`: (offset, size), each of the
+// largest size that fits and that its offset is a multiple of, `most` at
+// most.
+fn widths(from: i64, to: i64, most: i64) -> [..](i64, i64) {
+	let mut out: [..](i64, i64)
+	let mut o := from
+	while o < to {
+		let mut size := most
+		while size > 1 and (o % size != 0 or o + size > to) {
+			size /= 2
+		}
+		out.append((o, size))
+		o += size
+	}
+	out
+}
+
+// Stores `gone` (in `out`) made stores `plan` of zeros at `root`, to be
+// placed where the last of `gone` was (`put`); they and the offsets only
+// they read to be taken out (`drop`).
+fn replace(f: mut low.LFunction, out: []u32, gone: []Zeroed, plan: [](i64, i64), root: u32, uses: mut [..]i64, drop: mut map[u32]bool, put: mut map[i64][..]u32) {
+	let mut kind := gone[0].kind
+	let mut last: i64 = 0
+	for z in gone {
+		if z.kind != kind {
+			kind = low.MEM_ANY
+		}
+		if z.at > last {
+			last = z.at
+		}
+	}
+	let mut made: [..]u32
+	for p in plan {
+		let off, size := p
+		let mut addr := root
+		if off != 0 {
+			f.consts.append(off as u128)
+			let c := add(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32}, uses)
+			addr = add(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: root, b: c}, uses)
+			uses[root as i64] += 1
+			made.append(addr)
+		}
+		let t := word_type(size)
+		f.consts.append(0)
+		let zero := add(f, low.Inst{op: Op.Const, ty: t, a: (len(f.consts) - 1) as u32}, uses)
+		made.append(add(f, low.Inst{op: Op.Store, ty: LType.None, kind: kind, a: addr, b: zero}, uses))
+		uses[addr as i64] += 1
+	}
+	for z in gone {
+		let v := out[z.at]
+		drop[v] = true
+		let a := f.insts[v as i64].a
+		uses[a as i64] -= 1
+		forget_offset(f, a, uses, drop)
+	}
+	put[last] = made
+}
+
+// Offset `a` of `f`, read no more: taken out (`drop`), and the offset it
+// is of in turn.
+fn forget_offset(f: low.LFunction, a: u32, uses: mut [..]i64, drop: mut map[u32]bool) {
+	let mut x := a
+	while f.insts[x as i64].op == Op.Offset and uses[x as i64] == 0 and drop.get(x) != true {
+		drop[x] = true
+		let base := f.insts[x as i64].a
+		uses[base as i64] -= 1
+		x = base
+	}
+}
+
+// How many times each value of `f` is read: by the blocks' code, ends
+// and edges.
+/// Each `memcpy(d, s, m)` of `f` (`fns` and `externs` by `mem_kind`) from
+/// a slot `s` whose address goes only to `memset`s (as the destination)
+/// and `memcpy`s (as the source), after a `memset(s, c, n)` of a constant
+/// `n` at least `m` in the same block with no other `memset` of `s`
+/// between: `memset(d, c, m)`. The `memset`s of a slot no `memcpy` reads
+/// any more are taken out. Whether anything changed.
+pub fn memset_copies(f: mut low.LFunction, fns: []u8, externs: []u8) -> bool {
+	let only_set := set_and_copied_slots(f, fns, externs)
+	let mut changed := false
+	for b in 0..len(f.blocks) {
+		// Per slot, its last `memset` in the block so far.
+		let mut set: map[u32]u32 = {}
+		for v in f.block_code(b as u32).clone() {
+			let kind := mem_call_kind(f, v, fns, externs)
+			if kind == 0 {
+				continue
+			}
+			let i := f.insts[v as i64]
+			let args := f.ref_list(i.b, i.c).clone()
+			if kind == 1 {
+				if let s := slot_of(f, args[0]) {
+					set[s] = v
+				}
+				continue
+			}
+			let s := slot_of(f, args[1]) else continue
+			if not only_set[s as i64] {
+				continue
+			}
+			let at := set.get(s) else continue
+			let m := constant(f, args[2]) else continue
+			let si := f.insts[at as i64]
+			let sargs := f.ref_list(si.b, si.c).clone()
+			let n := constant(f, sargs[2]) else continue
+			if m > n {
+				continue
+			}
+			// The copy made the `memset`: its callee, the byte it sets.
+			let first := len(f.refs) as u32
+			f.refs.append_all([args[0], sargs[1], args[2]])
+			f.insts[v as i64] = low.Inst{op: si.op, ty: i.ty, a: si.a, b: first, c: 3}
+			changed = true
+		}
+	}
+	if changed {
+		drop_unread_sets(f, fns, externs, only_set[..])
+	}
+	changed
+}
+
+// Which slots of `f` have their address go only to `memset`s as the
+// destination and `memcpy`s as the source.
+fn set_and_copied_slots(f: low.LFunction, fns: []u8, externs: []u8) -> [..]bool {
+	let mut ok: [..]bool
+	for _ in f.slots {
+		ok.append(true)
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let kind := mem_call_kind(f, v, fns, externs)
+			for k in 0..low.operand_n(f, v) {
+				if let s := slot_of(f, low.operand_at(f, v, k)) {
+					if not ((kind == 1 and k == 0) or (kind == 2 and k == 1)) {
+						ok[s as i64] = false
+					}
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			if let s := slot_of(f, a) {
+				ok[s as i64] = false
+			}
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				if let s := slot_of(f, a) {
+					ok[s as i64] = false
+				}
+			}
+		}
+	}
+	ok
+}
+
+// The `memset`s of the slots in `only_set` that no `memcpy` reads (their
+// results unused) taken out of `f`'s code.
+fn drop_unread_sets(f: mut low.LFunction, fns: []u8, externs: []u8, only_set: []bool) {
+	let mut read: [..]bool
+	for _ in f.slots {
+		read.append(false)
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			if mem_call_kind(f, v, fns, externs) == 2 {
+				let i := f.insts[v as i64]
+				if let s := slot_of(f, f.refs[i.b as i64 + 1]) {
+					read[s as i64] = true
+				}
+			}
+		}
+	}
+	let uses := use_counts(f)
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			if mem_call_kind(f, v, fns, externs) == 1 and uses[v as i64] == 0 {
+				let i := f.insts[v as i64]
+				if let s := slot_of(f, f.refs[i.b as i64]) {
+					if only_set[s as i64] and not read[s as i64] {
+						continue
+					}
+				}
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// What call `v` of `f` is by `mem_kind` (0: not a call of either) when
+// it has the three arguments of one.
+fn mem_call_kind(f: low.LFunction, v: u32, fns: []u8, externs: []u8) -> u8 {
+	let i := f.insts[v as i64]
+	let kind := if i.op == Op.Call and (i.a as i64) < len(fns) { fns[i.a as i64] } else if i.op == Op.CallExtern and (i.a as i64) < len(externs) { externs[i.a as i64] } else { 0 }
+	if i.c == 3 { kind } else { 0 }
+}
+
+// The slot whose address value `v` is, if it is one.
+fn slot_of(f: low.LFunction, v: u32) -> ?u32 {
+	let i := f.insts[v as i64]
+	if i.op == Op.Slot { i.a } else { none }
+}
+
+fn use_counts(f: low.LFunction) -> [..]i64 {
+	let mut n: [..]i64
+	for _ in f.insts {
+		n.append(0)
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			for k in 0..low.operand_n(f, v) {
+				n[low.operand_at(f, v, k) as i64] += 1
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			n[a as i64] += 1
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				n[a as i64] += 1
+			}
+		}
+	}
+	n
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn add(f: mut low.LFunction, i: low.Inst, uses: mut [..]i64) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	uses.append(0)
+	(len(f.insts) - 1) as u32
+}

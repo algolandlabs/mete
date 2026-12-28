@@ -1,0 +1,774 @@
+// How a Mete function's values cross a call: the convention the compiler gives
+// Mete functions, which khan takes, so khan's code and the LLVM-built runtime
+// call each other's functions and function values.
+//
+// Read from what LLVM 21 makes of it on `arm64-apple-macosx` (`llc` over small
+// cases):
+//
+//   * a parameter of more than 16 bytes, or a `mut` one, is the address
+//     of the caller's copy; a smaller struct, tuple, array or function
+//     value is passed as LLVM passes an aggregate: each scalar inside
+//     (its *leaves*, arrays item by item) in a register of its own, in
+//     order, not packed as C's convention would; what does not fit in
+//     `x0` .. `x7` goes on the stack, each leaf at its natural size and
+//     alignment. A parameter that is an array of leaves of one type is
+//     one block: all of it in registers or all of it on the stack (and
+//     then no register is left for the parameters after it);
+//   * a result of more than 64 bytes is written to an address the caller
+//     passes last; a smaller aggregate comes back in `x0` .. `x7`, a leaf
+//     a register, when it has eight leaves or fewer, else through an
+//     address the caller passes in `x8` (LLVM's own fallback);
+//   * a float, alone or a leaf, goes in `v0` .. `v7` instead, counted
+//     apart from the `x` registers both ways: a function may take
+//     eight of each in registers, and a block of floats that does not
+//     fit uses up the `v` registers only;
+//   * a function value is three words, `{code, env, drop}`; it is called
+//     as `code(env, args...)`.
+//
+// The low IR keeps an aggregate by address everywhere; a function records which
+// of its address parameters stand for a value passed by value, and the type of
+// a result written through an address. The arm64 stage moves the leaves between
+// that memory and the registers at calls, entries and returns. On x86-64 khan
+// builds every function of a program, the runtime too, so nothing of LLVM's is
+// called with Mete's convention and khan's is its own (`x86/args.mete` gives
+// each argument its place): what LLVM does there, three results in registers, a
+// slice through memory and a third float on the x87 stack, is not worth
+// copying. The rows above stand, but:
+//
+//   * six integers are passed in registers, in C's order (`rdi`, `rsi`,
+//     `rdx`, `rcx`, `r8`, `r9`), eight floats in `xmm0` .. `xmm7`; every
+//     aggregate is all in registers or all on the stack, and one on the
+//     stack uses up no registers: C's rule for a struct, so one rule
+//     does for both;
+//   * a result of at most seven integers and eight floats comes back in
+//     registers (`rax`, `rdx`, then the arguments': C's first two), any
+//     other through an address passed in `rdi` before the arguments.
+
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const layouts := @import("layout.mete")
+const Kind := types.Kind
+const LType := low.LType
+
+/// Parameters of more bytes than this are passed by the address of the caller's
+/// copy.
+pub const BY_REF_BYTES: i64 = 16
+
+/// Results of more bytes than this come back through an address passed last.
+pub const SRET_BYTES: i64 = 64
+
+/// The registers results and arguments take (`x0` .. `x7`, and for
+/// floats `v0` .. `v7`).
+pub const REGS: i64 = 8
+
+/// The registers the integers of a result take on x86-64: every one a
+/// call changes but `r10` and `r11`, left to the code around a call.
+pub const X86_INT_RESULTS: i64 = 7
+
+/// The words of a result a Cortex-M gives back in registers: `r0` ..
+/// `r3`, the ones a call changes (the others are the caller's, which the
+/// return restores).
+pub const THUMB_RESULTS: i64 = 4
+
+/// One scalar inside an aggregate: its byte and its type in a register.
+pub struct Leaf {
+	pub off: i64
+	pub ty: LType
+}
+
+/// How a function's result comes back.
+pub enum Way {
+	/// No result, or a scalar in `x0` (a float in `v0`).
+	Plain
+	/// An aggregate's leaves in `x0` .. and `v0` ..; the low function writes it to an
+	/// address of its own (a slot of the frame) that the arm64 stage
+	/// reads them from.
+	Regs
+	/// An aggregate written to the address the caller gives in `x8` (on
+	/// x86-64 in `rdi`, before the arguments).
+	X8
+	/// An aggregate written to the address the caller gives as its last
+	/// argument.
+	Last
+}
+
+/// Whether `ty` is a scalar: one register, passed as itself.
+pub fn is_scalar(t: types.Types, ty: u32) -> bool {
+	match t.kind(ty) {
+		// (C's `long double` is a value in memory, as an aggregate.)
+		Float => not is_long(t, ty)
+		Int, Bool, Char, Ptr, Dyn, Box, CFn, Map, Handle => true
+		// A plain enum is its tag; `?*T` the pointer.
+		Enum => t.is_plain_enum(ty)
+		Optional => t.arity(ty) == 0
+		_ => false
+	}
+}
+
+/// Whether `ty` is a `long double` of C wider than the machine's floats:
+/// x86-64's 80-bit one, the x87's, or AArch64 Linux's 128-bit one, libgcc's.
+/// Each lies in 16 aligned bytes and is no register's value in the low IR.
+pub fn is_long(t: types.Types, ty: u32) -> bool {
+	let info := t.get(ty)
+	info.kind == Kind.Float and info.bits > 64
+}
+
+// Whether `ty` is an 80-bit float or a C struct (or array) with one inside.
+fn has_x87(t: types.Types, ty: u32) -> bool {
+	let info := t.get(ty)
+	match info.kind {
+		Float => info.bits == 80
+		Array => info.count > 0 and has_x87(t, info.elem)
+		Struct, Tuple => {
+			for i in 0..t.arity(ty) {
+				if has_x87(t, t.part(ty, i)) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+/// Whether a C function gives back `ty` at the top of the x87 stack
+/// (`st(0)`): a `long double`, or a struct that is one and nothing more;
+/// or a complex one (class COMPLEX_X87), its imaginary part in `st(1)`.
+pub fn x87_result(arch: high.Arch, t: types.Types, ls: mut layouts.Layouts, ty: u32) -> bool {
+	// (Windows' C writes one to the address its caller gives.)
+	arch == high.Arch.X86_64 and not ls.windows and (ls.of(t, ty).size == 16 or t.get(ty).complex) and has_x87(t, ty)
+}
+
+/// The type of a register a 128-bit float is passed in on arm64: a `q`.
+pub const QUAD := LType.V2F64
+
+/// Whether a leaf of type `t` goes in a float register.
+pub fn in_float(t: LType) -> bool {
+	low.is_float(t) or low.is_vector(t)
+}
+
+/// The register type of a scalar.
+pub fn scalar_type(t: types.Types, ty: u32) -> LType {
+	let info := t.get(ty)
+	match info.kind {
+		Int => low.int_type(info.bits)
+		Float => if info.bits == 16 { LType.F16 } else if info.bits == 32 { LType.F32 } else { LType.F64 }
+		Bool => LType.Bool
+		Char => LType.I32
+		Enum => low.int_type(t.bits(info.elem))
+		// `?*T`.
+		Optional => LType.Ptr
+		_ => LType.Ptr
+	}
+}
+
+/// How a value of type `ty` goes to C in a register (`low.Widen`): an
+/// integer below 32 bits extended by its sign, a `bool` with zeros.
+pub fn widen(t: types.Types, ty: u32) -> low.Widen {
+	let info := t.get(ty)
+	match info.kind {
+		Bool => low.Widen.Zero
+		Int => if info.bits >= 32 { low.Widen.Keep } else if info.signed { low.Widen.Sign } else { low.Widen.Zero }
+		Enum => if is_scalar(t, ty) { widen(t, info.elem) } else { low.Widen.Keep }
+		_ => low.Widen.Keep
+	}
+}
+
+/// The leaves of `ty` in order, each at its offset; `none` when one of
+/// them is not passed in one register (an `i128`: LLVM gives it two, a
+/// case khan does not take yet).
+pub fn leaves(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> ?[..]Leaf {
+	let mut out: [..]Leaf
+	if not add_leaves(t, ls, ty, 0, out) {
+		return none
+	}
+	out
+}
+
+fn add_leaves(t: types.Types, ls: mut layouts.Layouts, ty: u32, at: i64, out: mut [..]Leaf) -> bool {
+	let info := t.get(ty)
+	match info.kind {
+		Unit => true
+		Int, Float, Bool, Char, Ptr, Dyn, Box, CFn, Map, Handle => {
+			if info.kind == Kind.Int and info.bits == 128 {
+				return false
+			}
+			if is_long(t, ty) {
+				// The x87's is in no register an argument takes.
+				if info.bits == 128 {
+					out.append(Leaf{off: at, ty: QUAD})
+				}
+				return info.bits == 128
+			}
+			out.append(Leaf{off: at, ty: scalar_type(t, ty)})
+			true
+		}
+		// `{data, vtable}`, `{box, vtable}`.
+		Iface, BoxDyn => {
+			out.append(Leaf{off: at, ty: LType.Ptr})
+			out.append(Leaf{off: at + (t.ptr_bits / 8) as i64, ty: LType.Ptr})
+			true
+		}
+		// `{code, env, drop}`.
+		Fn => {
+			for k in 0..3 {
+				out.append(Leaf{off: at + (t.ptr_bits / 8) as i64 * k, ty: LType.Ptr})
+			}
+			true
+		}
+		// `{data, len, ctrl, generation}`: at words of 8 bytes with
+		// 32-bit pointers too (the lengths are aligned so).
+		Slice => {
+			for k, lt in [LType.Ptr, LType.I64, LType.Ptr, LType.I64] {
+				out.append(Leaf{off: at + 8 * k, ty: lt})
+			}
+			true
+		}
+		// `{ptr, len, buf}`.
+		Str => {
+			for k, lt in [LType.Ptr, LType.I64, LType.Ptr] {
+				out.append(Leaf{off: at + 8 * k, ty: lt})
+			}
+			true
+		}
+		Array => {
+			let size := ls.of(t, info.elem).size
+			for i in 0..info.count {
+				if not add_leaves(t, ls, info.elem, at + i * size, out) {
+					return false
+				}
+			}
+			true
+		}
+		// A plain enum is its tag; one with data its tag, then the payload's
+		// words (`(tag, [n]word)`).
+		Enum => {
+			if not add_leaves(t, ls, info.elem, at, out) {
+				return false
+			}
+			if t.is_plain_enum(ty) {
+				return true
+			}
+			payload_leaves(ls.enum_payload(t, ty), ls.of(t, info.elem).size, at, out)
+		}
+		// The `u32` tag, then the payload's words.
+		Union => {
+			out.append(Leaf{off: at, ty: LType.I32})
+			payload_leaves(ls.union_payload(t, ty), 4, at, out)
+		}
+		// `?*T` is the pointer; others `(bool, elem)`, parts as a tuple's.
+		Optional => {
+			if t.arity(ty) == 0 {
+				out.append(Leaf{off: at, ty: LType.Ptr})
+				return true
+			}
+			for i in 0..2 as u32 {
+				if not add_leaves(t, ls, t.part(ty, i), at + ls.offset(t, ty, i), out) {
+					return false
+				}
+			}
+			true
+		}
+		Struct, Tuple, Range => {
+			for i in 0..t.arity(ty) {
+				if not add_leaves(t, ls, t.part(ty, i), at + ls.offset(t, ty, i), out) {
+					return false
+				}
+			}
+			true
+		}
+	}
+}
+
+// The words of an enum's or union's payload after a tag of `tag` bytes;
+// `false` for words of 16 bytes (two registers each in LLVM's way).
+fn payload_leaves(w: layouts.Payload, tag: i64, at: i64, out: mut [..]Leaf) -> bool {
+	if w.word == 16 {
+		return false
+	}
+	let base := layouts.round_up(tag, w.word)
+	for k in 0..w.count {
+		out.append(Leaf{off: at + base + k * w.word, ty: low.int_type((w.word * 8) as u32)})
+	}
+	true
+}
+
+/// Whether a parameter of type `ty` (not `mut`) is passed by value as
+/// its leaves: an aggregate of 16 bytes or less.
+pub fn by_value(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> bool {
+	not is_scalar(t, ty) and ty != types.UNIT and ls.of(t, ty).size <= BY_REF_BYTES
+}
+
+/// Whether a parameter of type `ty` passed by value is one block (all in
+/// registers or all on the stack): an array whose leaves are all of one
+/// type (LLVM's `functionArgumentNeedsConsecutiveRegisters` on arm64).
+pub fn is_block(t: types.Types, ty: u32, ls: []Leaf) -> bool {
+	if t.kind(ty) != Kind.Array or len(ls) < 2 {
+		return false
+	}
+	for l in ls {
+		if l.ty != ls[0].ty {
+			return false
+		}
+	}
+	true
+}
+
+/// The leaves of `ty` as the 32-bit registers of a Cortex-M hold them: one of
+/// 64 bits is two words, a float its bits.
+pub fn word_leaves(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> ?[..]Leaf {
+	let lv := leaves(t, ls, ty) else return none
+	let mut out: [..]Leaf
+	for l in lv {
+		match l.ty {
+			I64, F64 => {
+				out.append(Leaf{off: l.off, ty: LType.I32})
+				out.append(Leaf{off: l.off + 4, ty: LType.I32})
+			}
+			F32 => out.append(Leaf{off: l.off, ty: LType.I32})
+			F16 => out.append(Leaf{off: l.off, ty: LType.I16})
+			_ => out.append(l)
+		}
+	}
+	out
+}
+
+/// How a result of type `ty` comes back.
+pub fn way(arch: high.Arch, t: types.Types, ls: mut layouts.Layouts, ty: u32) -> Way {
+	if ty == types.UNIT or is_scalar(t, ty) {
+		return Way.Plain
+	}
+	if ls.of(t, ty).size > SRET_BYTES {
+		return Way.Last
+	}
+	if arch == high.Arch.Thumb {
+		let words := word_leaves(t, ls, ty) else return Way.X8
+		return if len(words) <= THUMB_RESULTS { Way.Regs } else { Way.X8 }
+	}
+	let lv := leaves(t, ls, ty) else return Way.X8
+	let mut floats := 0
+	for l in lv {
+		if in_float(l.ty) {
+			floats += 1
+		}
+	}
+	let ints := if arch == high.Arch.X86_64 { X86_INT_RESULTS } else { REGS }
+	if floats <= REGS and len(lv) - floats <= ints { Way.Regs } else { Way.X8 }
+}
+
+// --- C's convention for structs ----------------------------------
+
+/// How a C struct passed or returned by value crosses a call on arm64 (AAPCS64,
+/// Apple's too), as clang lowers it and `the compiler's `classify` takes it:
+/// what the leaves are matters, not the fields' types.
+pub enum CClass {
+	/// 1 to 4 floats of one type, a homogeneous float aggregate: the
+	/// array of them, in `v` registers as one block (`elem` the float
+	/// type).
+	Floats(elem: u32, n: i64)
+	/// Another struct of up to 16 bytes: its bytes as 1 or 2 words, in
+	/// `x` registers (2 words as one block).
+	Words(n: i64)
+	/// A bigger one: the address of a copy as an argument, the address
+	/// in `x8` for a result.
+	Memory
+}
+
+// What C type `ty` is made of, each at its byte: the fields of structs,
+// the items of arrays, but a vector whole; never empty (a type without
+// fields is itself).
+fn units(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> [..](i64, u32) {
+	let mut out: [..](i64, u32)
+	add_units(t, ls, ty, 0, out)
+	if len(out) == 0 {
+		out.append((0, ty))
+	}
+	out
+}
+
+fn add_units(t: types.Types, ls: mut layouts.Layouts, ty: u32, at: i64, out: mut [..](i64, u32)) {
+	let info := t.get(ty)
+	match info.kind {
+		Struct, Tuple => {
+			for i in 0..t.arity(ty) {
+				add_units(t, ls, t.part(ty, i), at + ls.offset(t, ty, i), out)
+			}
+		}
+		Array => {
+			if info.vector {
+				out.append((at, ty))
+				return
+			}
+			let size := ls.of(t, info.elem).size
+			for i in 0..info.count {
+				add_units(t, ls, info.elem, at + i * size, out)
+			}
+		}
+		_ => out.append((at, ty))
+	}
+}
+
+// The bytes of vector `ty`; 0 of another type.
+fn vector_bytes(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> i64 {
+	if t.get(ty).vector { ls.of(t, ty).size } else { 0 }
+}
+
+fn has_vector(t: types.Types, ls: mut layouts.Layouts, us: [](i64, u32)) -> bool {
+	for u in us {
+		if vector_bytes(t, ls, u.1) > 0 {
+			return true
+		}
+	}
+	false
+}
+
+// Whether `ty` is a vector of one `double`, which the x86-64 ABI's readers
+// (GCC, clang) pass in memory.
+fn is_lone_double(t: types.Types, ty: u32) -> bool {
+	let info := t.get(ty)
+	info.vector and info.count == 1 and info.elem == types.F64
+}
+
+// The register word a vector of 8 bytes is on x86-64: an SSE one, but for
+// one integer of 64 bits on Apple's systems (clang's `isX86MMXType`).
+fn eight_bytes(t: types.Types, ls: layouts.Layouts, ty: u32) -> u32 {
+	let info := t.get(ty)
+	if ls.apple and info.count == 1 and t.kind(info.elem) == Kind.Int { types.U64 } else { types.F64 }
+}
+
+// What a vector of 16 bytes is there: a whole `xmm`, but for one integer
+// of 128 bits on Apple's systems, two general registers.
+fn sixteen_bytes(t: mut types.Types, ls: mut layouts.Layouts, ty: u32) -> u32 {
+	if ls.apple and t.get(ty).count == 1 {
+		// clang passes the two apart: one may be in the last register, the
+		// other on the stack (an empty array of `u16` says so).
+		return t.tuple([t.array(types.U16, 0), t.array(types.U64, 2)])
+	}
+	t.array(types.F128, 1)
+}
+
+/// Whether the words of `ty`, the type a C argument travels as on x86-64,
+/// are passed as arguments of their own (`sixteen_bytes`).
+pub fn is_loose(t: types.Types, ty: u32) -> bool {
+	if t.kind(ty) != Kind.Tuple {
+		return false
+	}
+	let first := t.part(ty, 0)
+	t.kind(first) == Kind.Array and t.get(first).count == 0 and t.elem(first) == types.U16
+}
+
+/// The type of each lane of `ty` in a C function's result, when it is wider
+/// than in memory: on arm64 the lanes of a vector of less than 8 bytes fill a
+/// `d` register (a `vector[2]i8` comes back as two of 32 bits). An argument's
+/// do not: its bytes are a word's.
+pub fn result_lanes(arch: high.Arch, t: types.Types, ls: mut layouts.Layouts, ty: u32) -> ?LType {
+	let n := t.get(ty).count
+	if arch != high.Arch.Arm64 or n < 2 or vector_bytes(t, ls, ty) == 0 or vector_bytes(t, ls, ty) >= 8 {
+		return none
+	}
+	low.int_type((64 / n) as u32)
+}
+
+/// The class of C struct (or vector) `ty`.
+pub fn c_class(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> CClass {
+	let size := ls.of(t, ty).size
+	let us := units(t, ls, ty)
+	let wide := vector_bytes(t, ls, us[0].1)
+	if wide > 0 {
+		// 1 to 4 vectors of one size, 8 or 16 bytes, whatever their lanes:
+		// each a whole `v` register (clang's homogeneous aggregate).
+		let mut same := (wide == 8 or wide == 16) and len(us) <= 4
+		for u in us {
+			same = same and vector_bytes(t, ls, u.1) == wide
+		}
+		if same {
+			return CClass.Floats(if wide == 8 { types.F64 } else { types.F128 }, len(us))
+		}
+	}
+	let lv: ?[..]Leaf = if has_vector(t, ls, us[..]) { none } else { leaves(t, ls, ty) }
+	if let lv := lv {
+		let first := if len(lv) > 0 { lv[0].ty } else { LType.None }
+		let mut same := len(lv) >= 1 and len(lv) <= 4 and in_float(first)
+		for l in lv {
+			if l.ty != first {
+				same = false
+			}
+		}
+		if same {
+			return CClass.Floats(if first == QUAD { types.F128 } else if first == LType.F16 { types.F16 } else if first == LType.F32 { types.F32 } else { types.F64 }, len(lv))
+		}
+	}
+	if size > BY_REF_BYTES {
+		CClass.Memory
+	} else {
+		CClass.Words((size + 7) / 8)
+	}
+}
+
+/// The type a struct of class `c` travels as: the array of its floats
+/// or words, whose leaves and blocks `machine_args` and `way` take as
+/// they are (`Memory`: `none`, the struct stays in memory).
+pub fn c_type(t: mut types.Types, c: CClass) -> ?u32 {
+	match c {
+		Floats(elem, n) => t.array(elem, n)
+		Words(n) => t.array(types.U64, n)
+		Memory => none
+	}
+}
+
+/// The type whose leaves a C struct argument travels as on `arch`, `none`
+/// when the address of a copy is passed.
+///
+/// x86-64 has no such address: a struct in memory is copied onto the
+/// stack, so it is always an array of words, one of more than two
+/// (`x86/args.mete` puts it on the stack).
+pub fn c_pass(arch: high.Arch, t: mut types.Types, ls: mut layouts.Layouts, ty: u32, fpu: bool = false) -> ?u32 {
+	if ls.windows {
+		return win64_word(t, ls, ty)
+	}
+	if arch == high.Arch.X86_64 {
+		let size := ls.of(t, ty).size
+		if let words := sysv_words(t, ls, ty) {
+			return aligned(t, ls, ty, words)
+		}
+		let words := t.array(types.U64, (size + 7) / 8)
+		if size > BY_REF_BYTES {
+			return aligned(t, ls, ty, words)
+		}
+		// (A `long double` is 16 aligned bytes there, which an empty array
+		// of `u128` says.)
+		if ls.of(t, ty).align >= 16 {
+			let none_in := t.array(types.U8, 0)
+			let boundary := t.array(types.U128, 0)
+			return t.tuple([none_in, boundary, words])
+		}
+		// (One of 16 bytes or fewer looks as if registers held it: an empty
+		// array of bytes before it says that none does.)
+		let first := t.array(types.U8, 0)
+		return t.tuple([first, words])
+	}
+	if arch == high.Arch.Thumb {
+		return same_floats(t, ls, ty, fpu) else aapcs_words(t, ls, ty)
+	}
+	let class := c_class(t, ls, ty)
+	let words := c_type(t, class) else return none
+	match class {
+		Words(_) => aligned(t, ls, ty, words)
+		_ => words
+	}
+}
+
+// The type an aggregate of C travels as on Windows, as an argument or a result:
+// one integer of its size, whatever is in it, when that is 1, 2, 4 or 8 bytes;
+// else `none`, by address. (Of vectors that are not 16 bytes clang and GCC say
+// different things; this is GCC's.)
+fn win64_word(t: mut types.Types, ls: mut layouts.Layouts, ty: u32) -> ?u32 {
+	let word := match ls.of(t, ty).size {
+		1 => types.U8
+		2 => types.U16
+		4 => types.U32
+		8 => types.U64
+		_ => return none
+	}
+	t.array(word, 1)
+}
+
+// `words`, what argument `ty` travels as, with the 16-byte alignment of `ty` if
+// it has one (C's `_Alignas(16)`): an even pair of registers on arm64, 16
+// aligned bytes of the stack. An empty array of `u128` before them says so and
+// has no leaves (`pair_aligned`).
+fn aligned(t: mut types.Types, ls: mut layouts.Layouts, ty: u32, words: u32) -> u32 {
+	let align := ls.of(t, ty).align
+	if align < 16 or is_loose(t, words) {
+		return words
+	}
+	// (Apple's systems align a vector on the stack to 16 at most.)
+	let first := if align == 16 or (ls.apple and t.get(ty).vector) {
+		t.array(types.U128, 0)
+	} else {
+		let wide := t.vector(types.F64, align / 8)
+		t.array(wide, 0)
+	}
+	t.tuple([first, words])
+}
+
+/// Whether `ty`, the type a C argument travels as, starts at 16 aligned
+/// bytes (`aligned`).
+pub fn pair_aligned(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> bool {
+	t.kind(ty) == Kind.Tuple and ls.of(t, ty).align >= 16
+}
+
+/// Whether `ty`, the type a C argument travels as on x86-64, is on the
+/// stack whatever registers are free (`c_pass`).
+pub fn in_memory(t: types.Types, ls: mut layouts.Layouts, ty: u32) -> bool {
+	if ls.of(t, ty).size > BY_REF_BYTES {
+		return true
+	}
+	if t.kind(ty) != Kind.Tuple {
+		return false
+	}
+	let first := t.part(ty, 0)
+	t.kind(first) == Kind.Array and t.get(first).count == 0 and t.elem(first) == types.U8
+}
+
+/// Whether `ty` is the type SSA makes of a C struct's words, whose leaves
+/// it travels as (`c_pass`): no C type itself is an array (but a vector,
+/// which says so) or a tuple.
+pub fn is_words(t: types.Types, ty: u32) -> bool {
+	(t.kind(ty) == Kind.Array and not t.get(ty).vector) or t.kind(ty) == Kind.Tuple
+}
+
+// The array of floats a C struct is to a 32-bit Arm with an FPU (`hf`): 1
+// to 4 of one type, which travel in its registers as on arm64.
+fn same_floats(t: mut types.Types, ls: mut layouts.Layouts, ty: u32, fpu: bool) -> ?u32 {
+	if not fpu {
+		return none
+	}
+	match c_class(t, ls, ty) {
+		Floats(elem, n) => if elem == types.F16 { none } else { t.array(elem, n) }
+		_ => none
+	}
+}
+
+/// The type whose leaves a C struct result comes back as on `arch`,
+/// `none` when it is written to an address the caller gives.
+pub fn c_result(arch: high.Arch, t: mut types.Types, ls: mut layouts.Layouts, ty: u32, fpu: bool = false) -> ?u32 {
+	if ls.windows {
+		// A vector of 16 bytes (not a struct of one) comes back in `xmm0`.
+		if t.get(ty).vector and ls.of(t, ty).size == 16 {
+			return sixteen_bytes(t, ls, ty)
+		}
+		return win64_word(t, ls, ty)
+	}
+	if arch == high.Arch.X86_64 {
+		// A vector comes back in registers whatever its size, up to four of
+		// them (`xmm0` .. `xmm3`); as an argument it may be in memory.
+		if t.get(ty).vector {
+			let size := ls.of(t, ty).size
+			if is_lone_double(t, ty) {
+				return t.array(types.F64, 1)
+			}
+			if size > 16 {
+				return if size <= SRET_BYTES { t.array(types.F128, size / 16) } else { none }
+			}
+		}
+		let words := sysv_words(t, ls, ty) else return none
+		// (A slot of the struct's own size, whatever words it has.)
+		return aligned(t, ls, ty, words)
+	}
+	// AAPCS32: up to 4 bytes in `r0`, a bigger one in memory.
+	if arch == high.Arch.Thumb {
+		if let floats := same_floats(t, ls, ty, fpu) {
+			return floats
+		}
+		return if ls.of(t, ty).size <= 4 { aapcs_words(t, ls, ty) } else { none }
+	}
+	let bytes := vector_bytes(t, ls, ty)
+	if bytes > 0 and bytes < 8 {
+		return t.array(types.F64, 1)
+	}
+	// (clang gives one integer of 128 bits back as an integer.)
+	if bytes == 16 and t.get(ty).count == 1 {
+		return t.array(types.U64, 2)
+	}
+	c_type(t, c_class(t, ls, ty))
+}
+
+// A C struct as AAPCS32 passes it, of any size: its words one after
+// another, or pairs of them for one of 8-byte boundaries, which start at
+// an even register (`thumb/args.mete`).
+fn aapcs_words(t: mut types.Types, ls: mut layouts.Layouts, ty: u32) -> u32 {
+	let l := ls.of(t, ty)
+	if l.align >= 8 { t.array(types.U64, (l.size + 7) / 8) } else { t.array(types.U32, (l.size + 3) / 4) }
+}
+
+// A C struct of up to 16 bytes as the System V convention splits it: each
+// word of 8 bytes goes in a float register when only floats lie in it
+// (the class SSE), else in a general one (INTEGER), as a word whole: two
+// `f32` are one `f64`, the floats beside an integer are bits of a `u64`.
+// A word of padding alone has no class and is not passed (after
+// `_Alignas(16) char`). `none`: a bigger one, or one with a field off its
+// boundary (the class MEMORY).
+fn sysv_words(t: mut types.Types, ls: mut layouts.Layouts, ty: u32) -> ?u32 {
+	let size := ls.of(t, ty).size
+	if size > BY_REF_BYTES or t.get(ty).unaligned or has_x87(t, ty) {
+		return none
+	}
+	let n := (size + 7) / 8
+	let us := units(t, ls, ty)
+	if has_vector(t, ls, us[..]) {
+		return vector_words(t, ls, ty, us[..], n)
+	}
+	// A 16-byte integer inside has no leaves: two general words.
+	let lv := leaves(t, ls, ty) else return t.array(types.U64, n)
+	let mut words: [..]u32
+	for k in 0..n {
+		let mut floats := true
+		let mut any := false
+		for l in lv {
+			if l.off / 8 == k {
+				any = true
+				floats = floats and low.is_float(l.ty)
+			}
+		}
+		if not any {
+			continue
+		}
+		words.append(if floats { types.F64 } else { types.U64 })
+	}
+	// An array where the words are alike, which is one block too.
+	if len(words) == 2 and words[0] != words[1] { t.tuple(words[..]) } else { t.array(if len(words) > 0 { words[0] } else { types.U64 }, len(words)) }
+}
+
+// `sysv_words` of a vector, or a struct with one inside, of units `us`: a
+// vector is of one class whole, SSE when it is 8 or 16 bytes, so its lanes say
+// nothing (`the compiler's, `classify`).
+fn vector_words(t: mut types.Types, ls: mut layouts.Layouts, _ty: u32, us: [](i64, u32), n: i64) -> ?u32 {
+	for u in us {
+		if is_lone_double(t, u.1) {
+			return none
+		}
+	}
+	if len(us) == 1 and vector_bytes(t, ls, us[0].1) == 16 {
+		return sixteen_bytes(t, ls, us[0].1)
+	}
+	let mut words: [..]u32
+	for k in 0..n {
+		let mut any := false
+		let mut word: u32 = types.F64
+		for u in us {
+			if u.0 / 8 != k {
+				continue
+			}
+			any = true
+			let info := t.get(u.1)
+			let of := if ls.of(t, u.1).size == 8 and info.vector { eight_bytes(t, ls, u.1) } else if info.kind == Kind.Float { types.F64 } else { types.U64 }
+			if of == types.U64 {
+				word = of
+			}
+		}
+		if any {
+			words.append(word)
+		}
+	}
+	if len(words) == 2 and words[0] != words[1] { t.tuple(words[..]) } else { t.array(words[0], len(words)) }
+}
+
+/// The words of C's `va_list` on `arch`, as each machine's ABI lays them out;
+/// tools/cc gives the type as plain bytes. Word `k` is `Op.VaWord` `k`. Apple's
+/// (and wasm's): the address of the next argument on the stack. AAPCS64's
+/// `struct __va_list`: that, the ends of the saved `x` and `v` registers, how
+/// far before them the next ones are. System V's `struct __va_list_tag`: where
+/// the next integer and the next float are in the saved registers, the next
+/// argument on the stack, the saved registers. Windows' is as Apple's: the
+/// callee keeps the registers' arguments under the stack's.
+pub fn va_words(arch: high.Arch, aapcs: bool, windows: bool = false) -> [..]Leaf {
+	if arch == high.Arch.X86_64 and not windows {
+		return [Leaf{off: 0, ty: LType.I32}, Leaf{off: 4, ty: LType.I32}, Leaf{off: 8, ty: LType.Ptr}, Leaf{off: 16, ty: LType.Ptr}]
+	}
+	if arch == high.Arch.Arm64 and aapcs {
+		return [Leaf{off: 0, ty: LType.Ptr}, Leaf{off: 8, ty: LType.Ptr}, Leaf{off: 16, ty: LType.Ptr}, Leaf{off: 24, ty: LType.I32}, Leaf{off: 28, ty: LType.I32}]
+	}
+	[Leaf{off: 0, ty: LType.Ptr}]
+}

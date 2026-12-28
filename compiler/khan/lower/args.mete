@@ -1,0 +1,823 @@
+// A parameter every call gives the same constant made that constant in the
+// function (as LLVM's interprocedural constant propagation, IPSCCP).
+//
+// A whole program knows every call of its functions but a few: the C
+// `main` and the program's own entry, a function whose address is taken
+// (called through it), one an extern's symbol may reach (its calls left
+// as calls of the extern), the back end's (it calls the panics) and
+// those the optimizer calls later (the dynamic array's growth,
+// `memset`). For every other function, a parameter that each of its
+// calls gives the same constant (`print`'s integers:
+// `mete_write_int64(o, v, 64, 1, 0, -1)` at every call) is that constant
+// in its body: the optimizer then folds what it decides (the radix,
+// the sign, the width: LLVM's `mete_write_int64` was 55 instructions,
+// khan's 133). The calls still pass it (a later pass may drop it).
+//
+// Input and output: a whole program, its functions in SSA form, before
+// the optimizer.
+
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const inline := @import("inline.mete")
+const link := @import("link.mete")
+
+const Op := low.Op
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Each parameter of a function of `p` that every call gives the same
+/// constant made that constant in its body. Whether any was.
+///
+/// As LLVM's IPSCCP, a call counts only where its block may run, and a
+/// value is a constant where it folds: a branch on a value known is one
+/// way (`known_values`), a block's parameter given the same constant on
+/// every way in is it. `mete_write_int64`'s flags known, its way to the
+/// hexadecimal `digits64(.., 16)` is not taken: `digits64`'s `base` is
+/// 10. Rounds until no parameter is left (a constant parameter may make
+/// its function's calls constant in turn).
+pub fn propagate_constant_args(p: mut low.LProgram) -> bool {
+	if not p.whole {
+		return false
+	}
+	let open := callers_known(p)
+	let mut done: map[u64]bool = {}
+	let mut changed := false
+	for _ in 0..MAX_ROUNDS {
+		let consts := call_constants(p, open[..])
+		let mut round := false
+		for k in 0..len(p.fns) {
+			if not open[k] or len(p.fns[k].blocks) == 0 or len(consts[k]) == 0 {
+				continue
+			}
+			let params := p.fns[k].block_params(0).clone()
+			for x in 0..len(params) {
+				let key := (k as u64) << 32 | x as u64
+				if x >= len(consts[k]) or p.fns[k].is_copied(x) or done.get(key) == true {
+					continue
+				}
+				let c := consts[k][x] else continue
+				let t, value := c
+				if p.fns[k].insts[params[x] as i64].ty != t {
+					continue
+				}
+				make_constant(p.fns[k], params[x], t, value)
+				done[key] = true
+				round = true
+			}
+		}
+		if not round {
+			break
+		}
+		changed = true
+	}
+	changed
+}
+
+/// The most rounds of `propagate_constant_args`, and of `known_values`.
+const MAX_ROUNDS: i64 = 6
+
+// Per function of `p` whose calls are all known (`open`), per parameter:
+// the constant every call that may run gives (its type and value), or
+// `none`; empty for a function with no such call.
+fn call_constants(p: low.LProgram, open: []bool) -> [..][..]?(low.LType, u128) {
+	let mut consts: [..][..]?(low.LType, u128)
+	let mut fixed: [..][..]bool
+	let mut seen: [..]bool
+	for f in p.fns {
+		let mut cs: [..]?(low.LType, u128)
+		let mut fs: [..]bool
+		for _ in f.param_types {
+			cs.append(none)
+			fs.append(true)
+		}
+		consts.append(cs)
+		fixed.append(fs)
+		seen.append(false)
+	}
+	for f in p.fns {
+		if len(f.blocks) == 0 {
+			continue
+		}
+		let mut kv := known_values(f)
+		for b in 0..len(f.blocks) {
+			if not kv.reach[b] {
+				continue
+			}
+			for v in f.block_code(b as u32) {
+				let i := f.insts[v as i64]
+				if i.op != Op.Call or not open[i.a as i64] {
+					continue
+				}
+				let k := i.a as i64
+				let first := not seen[k]
+				seen[k] = true
+				for x, a in f.ref_list(i.b, i.c) {
+					if x >= len(fixed[k]) or not fixed[k][x] {
+						continue
+					}
+					let ty := f.insts[a as i64].ty
+					let value := if low.is_float(ty) { none } else { kv.value(f, a) }
+					let got := value else {
+						fixed[k][x] = false
+						continue
+					}
+					let c := (ty, got & egraph.mask(ty))
+					if first {
+						consts[k][x] = c
+					} else if let old := consts[k][x] {
+						if old.0 != c.0 or old.1 != c.1 {
+							fixed[k][x] = false
+						}
+					} else {
+						fixed[k][x] = false
+					}
+				}
+			}
+		}
+	}
+	for k in 0..len(consts) {
+		if not seen[k] {
+			consts[k] = []
+			continue
+		}
+		for x in 0..len(consts[k]) {
+			if not fixed[k][x] {
+				consts[k][x] = none
+			}
+		}
+	}
+	consts
+}
+
+/// What is known of a function's values before it is optimized
+/// (`known_values`): the blocks that may run, the constants its blocks'
+/// parameters are, and the values found to be constants.
+pub struct Known {
+	pub reach: [..]bool
+	phis: map[u32]u128 = {}
+	// The values found (`known`) and found not to be constants (`unknown`).
+	known: map[u32]u128 = {}
+	unknown: map[u32]bool = {}
+
+	/// The constant value `v` of `f` is, if one: a constant, a block's
+	/// parameter found one, an integer operation of constants (as
+	/// `egraph.fold`), a select on a constant of what it picks.
+	pub fn value(mut self, f: low.LFunction, v: u32) -> ?u128 {
+		if let m := self.known.get(v) {
+			return m
+		}
+		if self.unknown.get(v) == true {
+			return none
+		}
+		let i := f.insts[v as i64]
+		let r: ?u128 = match i.op {
+			Const => f.consts[i.a as i64]
+			Param => self.phis.get(v)
+			Select => {
+				let c := self.value(f, f.refs[i.a as i64])
+				if let k := c { self.value(f, f.refs[(i.a + if k & 1 != 0 { 1 } else { 2 }) as i64]) } else { none }
+			}
+			_ => self.folded(f, i)
+		}
+		if let x := r {
+			self.known[v] = x
+		} else {
+			self.unknown[v] = true
+		}
+		r
+	}
+
+	// Operation `i` of `f` of constants, folded.
+	fn folded(mut self, f: low.LFunction, i: low.Inst) -> ?u128 {
+		if low.is_float(i.ty) or not (i.op in FOLDED) {
+			return none
+		}
+		let from := f.insts[i.a as i64].ty
+		let x := self.value(f, i.a) else return none
+		let mut y: u128 = 0
+		if low.takes_b(i.op) {
+			y = self.value(f, i.b) else return none
+		}
+		egraph.fold(i.op, i.ty, from, x, y)
+	}
+}
+
+// The integer operations `Known.value` folds (`egraph.fold`'s).
+const FOLDED := [Op.Add, Op.Sub, Op.Mul, Op.And, Op.Or, Op.Xor, Op.Shl, Op.ShrU, Op.ShrS, Op.DivU, Op.RemU, Op.DivS, Op.RemS, Op.Eq, Op.Ne, Op.LtU, Op.LeU, Op.GtU, Op.GeU, Op.LtS, Op.LeS, Op.GtS, Op.GeS, Op.Not, Op.Neg, Op.Trunc, Op.ExtU, Op.ExtS, Op.Bits]
+
+/// The blocks of `f` that may run and its values known constants: from
+/// the entry, a branch on a value known goes one way, a block's
+/// parameter that every way in that may run gives the same constant is
+/// it; again until nothing changes (each round's facts hold: a block
+/// left out runs on no way).
+pub fn known_values(f: low.LFunction) -> Known {
+	let mut kv := Known{reach: []}
+	for _ in 0..MAX_ROUNDS {
+		kv.known = {}
+		kv.unknown = {}
+		let reach := reached(f, kv)
+		// Each block parameter's values on the ways in that may run.
+		let mut given: map[u32]u128 = {}
+		let mut mixed: map[u32]bool = {}
+		for b in 0..len(f.blocks) {
+			if not reach[b] {
+				continue
+			}
+			for e in taken_edges(f, b, kv) {
+				let ed := f.edges[e as i64]
+				// The entry's parameters are its callers' too: never known.
+				if ed.target == 0 {
+					continue
+				}
+				let ps := f.block_params(ed.target)
+				for x, a in f.edge_args(e) {
+					if x >= len(ps) {
+						continue
+					}
+					let q := ps[x]
+					let c := kv.value(f, a) else {
+						mixed[q] = true
+						continue
+					}
+					if let old := given.get(q) {
+						if old != c {
+							mixed[q] = true
+						}
+					} else {
+						given[q] = c
+					}
+				}
+			}
+		}
+		let mut phis: map[u32]u128 = {}
+		for q, c in given {
+			if mixed.get(q) != true {
+				phis[q] = c
+			}
+		}
+		let same := len(phis) == len(kv.phis) and reach == kv.reach
+		kv.phis = phis
+		kv.reach = reach
+		if same {
+			break
+		}
+	}
+	kv.known = {}
+	kv.unknown = {}
+	kv
+}
+
+// The blocks of `f` the entry reaches by the ways that may be taken
+// (`taken_edges`), and the pads of those.
+fn reached(f: low.LFunction, kv: mut Known) -> [..]bool {
+	let mut seen: [..]bool
+	for _ in f.blocks {
+		seen.append(false)
+	}
+	let mut work: [..]u32 = [0]
+	seen[0] = true
+	while len(work) > 0 {
+		let b := work.pop()
+		let mut next: [..]u32
+		for e in taken_edges(f, b as i64, kv) {
+			next.append(f.edges[e as i64].target)
+		}
+		let pad := f.blocks[b as i64].pad
+		if pad != low.NO_PAD {
+			next.append(pad)
+		}
+		for t in next {
+			if not seen[t as i64] {
+				seen[t as i64] = true
+				work.append(t)
+			}
+		}
+	}
+	seen
+}
+
+// The edges block `b` of `f` may go along: of a branch on a value known,
+// the one it takes.
+fn taken_edges(f: low.LFunction, b: i64, kv: mut Known) -> [..]u32 {
+	let t := f.blocks[b].term
+	let c := match t {
+		If(c, _, _) => c
+		_ => 0xFFFFFFFF
+	}
+	if c != 0xFFFFFFFF {
+		if let k := kv.value(f, c) {
+			return [f.edge_at(t, if k & 1 != 0 { 0 } else { 1 })]
+		}
+	}
+	f.term_edges(t)
+}
+
+/// Each parameter no code of its function reads taken out, of the functions of
+/// `p` whose calls it holds all of, and from those calls (as LLVM's dead
+/// argument elimination): a constant made a parameter's value
+/// (`propagate_constant_args`) is no longer set in front of each call
+/// (`print`'s four `mov`s). Not the result's address (the last parameter of a
+/// function that returns an aggregate), a copy of an aggregate, nor a parameter
+/// of an entry jumped to. Whether any was.
+pub fn drop_unused_params(p: mut low.LProgram) -> bool {
+	if not p.whole {
+		return false
+	}
+	let open := callers_known(p)
+	let mut gone: [..][..]bool
+	let mut any := false
+	for k in 0..len(p.fns) {
+		let drop := if open[k] { unused_params(p.fns[k]) } else { [] }
+		if true in drop {
+			take_params(p.fns[k], drop[..])
+			any = true
+		}
+		gone.append(drop)
+	}
+	if not any {
+		return false
+	}
+	// Every call of such a function, its code's or not (an optimized
+	// function keeps instructions it no longer runs in its list),
+	// without the arguments of the parameters taken out.
+	for g in 0..len(p.fns) {
+		for v in 0..len(p.fns[g].insts) {
+			let i := p.fns[g].insts[v]
+			if i.op != Op.Call or (i.a as i64) >= len(gone) or not (true in gone[i.a as i64]) {
+				continue
+			}
+			let args := p.fns[g].ref_list(i.b, i.c).clone()
+			let first := len(p.fns[g].refs) as u32
+			for x, a in args {
+				if x < len(gone[i.a as i64]) and gone[i.a as i64][x] {
+					continue
+				}
+				p.fns[g].refs.append(a)
+			}
+			p.fns[g].insts[v].b = first
+			p.fns[g].insts[v].c = len(p.fns[g].refs) as u32 - first
+		}
+	}
+	true
+}
+
+// Which parameters of `f` no code reads (each true), of those that may
+// be taken out (`drop_unused_params`); empty when none may.
+fn unused_params(f: low.LFunction) -> [..]bool {
+	if len(f.blocks) == 0 or f.naked {
+		return []
+	}
+	let params := f.block_params(0)
+	let mut read: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			for k in 0..low.operand_n(f, v) {
+				read[low.operand_at(f, v, k)] = true
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			read[a] = true
+		}
+		for k in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k)
+			// A jump to the entry gives its parameters values.
+			if f.edges[e as i64].target == 0 {
+				return []
+			}
+			for a in f.edge_args(e) {
+				read[a] = true
+			}
+		}
+	}
+	let mut out: [..]bool
+	for x, q in params {
+		let result_place := x == len(params) - 1 and f.result_type != low.NO_TYPE
+		out.append(read.get(q) != true and not result_place and not f.is_copied(x))
+	}
+	out
+}
+
+// Parameters `drop` of `f` taken out: of its entry's list (the others
+// renumbered), its types and what is known of each.
+fn take_params(f: mut low.LFunction, drop: []bool) {
+	let bl := f.blocks[0]
+	let first := bl.params_first as i64
+	let params := f.block_params(0).clone()
+	let mut n: i64 = 0
+	let mut types: [..]low.LType
+	let mut by_value: [..]u32
+	let mut copied: [..]bool
+	for x, q in params {
+		if drop[x] {
+			continue
+		}
+		f.params[first + n] = q
+		f.insts[q as i64].b = n as u32
+		n += 1
+		if x < len(f.param_types) {
+			types.append(f.param_types[x])
+		}
+		if x < len(f.by_value) {
+			by_value.append(f.by_value[x])
+		}
+		if x < len(f.copied) {
+			copied.append(f.copied[x])
+		}
+	}
+	f.blocks[0].params_n = n as u32
+	f.param_types = types
+	f.by_value = by_value
+	f.copied = copied
+}
+
+/// The most parameters in integer registers, and in float registers, a
+/// function may have after its aggregates are passed as their fields
+/// (`promote_aggregates`): AAPCS64's `x0`..`x7` and `v0`..`v7`; more go
+/// on the stack.
+pub const MAX_REG_PARAMS: i64 = 8
+
+/// A field of an aggregate parameter its function reads: its offset, its
+/// type and its memory (`Inst.kind`).
+struct Field {
+	off: i64
+	ty: low.LType
+	kind: u8
+}
+
+/// Each aggregate parameter (the address of the caller's copy, which no one
+/// else changes during the call, `LFunction.copied`) whose function only loads
+/// fields of it, at constant offsets, passed as those fields instead (as LLVM's
+/// argument promotion): of the functions whose calls the program holds all of;
+/// each call loads them in front of it. A slice `buf: []u8` is then its pointer
+/// and length in two registers, as LLVM's: the caller's copy (stored, its
+/// address passed) and the callee's loads go (`digits64`'s `ldp x10, x9, [x0]`
+/// and the loads again after each call). Rounds until none is left: a caller
+/// passing its own such parameter on loads it after the first. Whether any was.
+pub fn promote_aggregates(p: mut low.LProgram) -> bool {
+	if not p.whole {
+		return false
+	}
+	let open := callers_known(p)
+	let mut any := false
+	for _ in 0..3 {
+		let mut fields: [..][..]?[..]Field
+		let mut round := false
+		for k in 0..len(p.fns) {
+			let fs := if open[k] { promotable(p.fns[k]) } else { [] }
+			for x in fs {
+				if x != none {
+					round = true
+				}
+			}
+			fields.append(fs)
+		}
+		if not round {
+			break
+		}
+		any = true
+		for k in 0..len(p.fns) {
+			if len(fields[k]) > 0 {
+				promote_params(p.fns[k], fields[k][..])
+			}
+		}
+		for g in 0..len(p.fns) {
+			load_at_calls(p.fns[g], fields[..])
+		}
+	}
+	any
+}
+
+// For each parameter of `f`, the fields it reads of it when it may be
+// passed as them (`promote_aggregates`), else `none`; empty when no
+// parameter may.
+fn promotable(f: low.LFunction) -> [..]?[..]Field {
+	if len(f.blocks) == 0 or f.naked {
+		return []
+	}
+	let params := f.block_params(0)
+	let mut candidate: map[u32]i64 = {}
+	for x, q in params {
+		let copied := x < len(f.copied) and f.copied[x] and f.by_value_of(x) == low.NO_TYPE
+		if copied {
+			candidate[q] = x
+		}
+	}
+	if len(candidate) == 0 {
+		return []
+	}
+	// The offsets of the parameters (`offset q, c`): value -> (q, c).
+	let mut offsets: map[u32](u32, i64) = {}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Offset and candidate.get(i.a) != none {
+				let c := f.insts[i.b as i64]
+				if c.op == Op.Const {
+					offsets[v] = (i.a, f.consts[c.a as i64] as i64)
+				}
+			}
+		}
+	}
+	let mut bad: map[u32]bool = {}
+	let mut read: map[u32][..]Field = {}
+	// Every read of a parameter or of one of its offsets: a load of it
+	// (a field) or, of a parameter, a constant offset of it; any other
+	// read spoils it.
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			for k in 0..low.operand_n(f, v) {
+				let a := low.operand_at(f, v, k)
+				let mut root := a
+				let mut off: i64 = 0
+				if let o := offsets.get(a) {
+					root = o.0
+					off = o.1
+				} else if candidate.get(a) == none {
+					continue
+				}
+				if i.op == Op.Load and k == 0 and scalar(i.ty) and off >= 0 {
+					let mut fs := read.get(root) else []
+					add_field(fs, Field{off: off, ty: i.ty, kind: i.kind})
+					read[root] = fs
+				} else if not (i.op == Op.Offset and k == 0 and offsets.get(v) != none) {
+					bad[root] = true
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			spoil(bad, offsets, a)
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				spoil(bad, offsets, a)
+			}
+		}
+	}
+	// The registers the parameters take after: within AAPCS64's.
+	let mut ints: i64 = 0
+	let mut floats: i64 = 0
+	for q in params {
+		let fs := if bad.get(q) == none { read.get(q) else [] } else { [] }
+		if candidate.get(q) != none and bad.get(q) == none and len(fs) > 0 {
+			for fd in fs {
+				if low.is_float(fd.ty) { floats += 1 } else { ints += 1 }
+			}
+		} else if low.is_float(f.insts[q as i64].ty) {
+			floats += 1
+		} else {
+			ints += if f.insts[q as i64].ty == low.LType.I128 { 2 } else { 1 }
+		}
+	}
+	if ints > MAX_REG_PARAMS or floats > MAX_REG_PARAMS or f.result_type != low.NO_TYPE {
+		return []
+	}
+	let mut out: [..]?[..]Field
+	let mut some := false
+	for q in params {
+		if candidate.get(q) != none and bad.get(q) == none {
+			// A parameter not read at all stays (`drop_unused_params`
+			// takes it out).
+			let mut fs := read.get(q) else []
+			if len(fs) > 0 {
+				// By offset: a slice is its pointer, then its length.
+				fs.sort_by(fn(x: Field, y: Field) -> Order { x.off.cmp(y.off) })
+				out.append(fs)
+				some = true
+				continue
+			}
+		}
+		out.append(none)
+	}
+	if some { out } else { [] }
+}
+
+// Whether a load of type `t` may be a parameter: a scalar of one
+// register.
+fn scalar(t: low.LType) -> bool {
+	match t {
+		Bool, I8, I16, I32, I64, Ptr, F32, F64 => true
+		_ => false
+	}
+}
+
+// Field `fd` added to `fs` unless one of its offset and type is there.
+fn add_field(fs: mut [..]Field, fd: Field) {
+	for k in 0..len(fs) {
+		if fs[k].off == fd.off and fs[k].ty == fd.ty {
+			if fs[k].kind != fd.kind {
+				fs[k].kind = low.MEM_ANY
+			}
+			return
+		}
+	}
+	fs.append(fd)
+}
+
+// Value `a`, read otherwise than loaded from, spoils the parameter it is
+// (or is an offset of).
+fn spoil(bad: mut map[u32]bool, offsets: map[u32](u32, i64), a: u32) {
+	if let o := offsets.get(a) {
+		bad[o.0] = true
+	} else {
+		bad[a] = true
+	}
+}
+
+// The parameters of `f` given fields (`fields`, as `promotable` gives
+// them) made those fields: each load of one the field's parameter, the
+// loads and the offsets taken out of the code.
+fn promote_params(f: mut low.LFunction, fields: []?[..]Field) {
+	let params := f.block_params(0).clone()
+	let first := len(f.params) as u32
+	let mut types: [..]low.LType
+	let mut by_value: [..]u32
+	let mut copied: [..]bool
+	// Each parameter promoted: its field parameters, by (offset, type).
+	let mut gone: map[u32]bool = {}
+	let mut made: map[u32][..](Field, u32) = {}
+	for x, q in params {
+		if x < len(fields) {
+			if let fs := fields[x] {
+				let mut list: [..](Field, u32)
+				for fd in fs {
+					let v := len(f.insts) as u32
+					let pos := len(f.params) as u32 - first
+					f.insts.append(low.Inst{op: Op.Param, ty: fd.ty, a: 0, b: pos})
+					let name := if (q as i64) < len(f.names) and f.names[q as i64] != "" { f.names[q as i64] } else { "p{x}" }
+					f.names.append("{name}.{fd.off}")
+					f.params.append(v)
+					types.append(fd.ty)
+					by_value.append(low.NO_TYPE)
+					copied.append(false)
+					list.append((fd, v))
+				}
+				made[q] = list
+				gone[q] = true
+				continue
+			}
+		}
+		let pos := len(f.params) as u32 - first
+		f.insts[q as i64].b = pos
+		f.params.append(q)
+		types.append(if x < len(f.param_types) { f.param_types[x] } else { f.insts[q as i64].ty })
+		by_value.append(f.by_value_of(x))
+		copied.append(x < len(f.copied) and f.copied[x])
+	}
+	f.blocks[0].params_first = first
+	f.blocks[0].params_n = len(f.params) as u32 - first
+	f.param_types = types
+	f.by_value = by_value
+	f.copied = copied
+	// The loads of a field its parameter; they and the offsets go.
+	let mut offsets: map[u32](u32, i64) = {}
+	let mut drop: map[u32]bool = {}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Offset and gone.get(i.a) == true {
+				offsets[v] = (i.a, f.consts[f.insts[i.b as i64].a as i64] as i64)
+				drop[v] = true
+			}
+		}
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32).clone() {
+			let i := f.insts[v as i64]
+			if i.op != Op.Load {
+				continue
+			}
+			let mut root := i.a
+			let mut off: i64 = 0
+			if let o := offsets.get(i.a) {
+				root = o.0
+				off = o.1
+			}
+			let list := made.get(root) else continue
+			for e in list {
+				if e.0.off == off and e.0.ty == i.ty {
+					inline.replace_uses(f, v, e.1)
+					drop[v] = true
+				}
+			}
+		}
+	}
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32) {
+			if drop.get(v) != true {
+				order.append(v)
+			}
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// Each call in `f` of a function whose parameters were made fields
+// (`fields`, by function) given those fields: each loaded from the
+// argument's address in front of the call.
+fn load_at_calls(f: mut low.LFunction, fields: [][..]?[..]Field) {
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			let i := f.insts[v as i64]
+			if i.op == Op.Call and len(fields[i.a as i64]) > 0 {
+				let fs := fields[i.a as i64][..]
+				let args := f.ref_list(i.b, i.c).clone()
+				let mut list: [..]u32
+				for x, a in args {
+					let given := if x < len(fs) { fs[x].clone() } else { none }
+					let fds := given else {
+						list.append(a)
+						continue
+					}
+					for fd in fds {
+						let mut addr := a
+						if fd.off != 0 {
+							f.consts.append(fd.off as u128)
+							let c := add(f, low.Inst{op: Op.Const, ty: low.LType.I64, a: (len(f.consts) - 1) as u32})
+							addr = add(f, low.Inst{op: Op.Offset, ty: low.LType.Ptr, a: a, b: c})
+							order.append(addr)
+						}
+						let l := add(f, low.Inst{op: Op.Load, ty: fd.ty, kind: fd.kind, a: addr})
+						order.append(l)
+						list.append(l)
+					}
+				}
+				let first := len(f.refs) as u32
+				f.refs.append_all(list[..])
+				f.insts[v as i64].b = first
+				f.insts[v as i64].c = len(list) as u32
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn add(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+// Every use of parameter `q` of `f` made a use of a constant of type `t`
+// and `value`.
+fn make_constant(f: mut low.LFunction, q: u32, t: low.LType, value: u128) {
+	f.consts.append(value)
+	f.insts.append(low.Inst{op: Op.Const, ty: t, a: (len(f.consts) - 1) as u32})
+	f.names.append("")
+	inline.replace_uses(f, q, (len(f.insts) - 1) as u32)
+}
+
+// Whether each function of `p` is called only by the calls `p` holds:
+// not a root nor the back end's or the optimizer's, its address never
+// taken, no extern of its symbol called or taken.
+fn callers_known(p: low.LProgram) -> [..]bool {
+	let n := len(p.fns)
+	let mut open: [..]bool
+	for f in p.fns {
+		let root := low.is_start_symbol(f.symbol) or f.entry or f.root or (not f.local and f.symbol == "") or f.naked
+		let used := f.symbol in link.BACK_END_SYMBOLS or f.symbol in link.GROW_SYMBOLS or f.symbol == link.DYN_PUSH or f.symbol == "memset"
+		open.append(not root and not used)
+	}
+	// The externs' symbols called or taken: a function of one of them may
+	// be reached through it.
+	let mut extern_used: map[str]bool = {}
+	for f in p.fns {
+		for i in f.insts {
+			if i.op == Op.Symbol and i.b == 0 and i.a != NONE and (i.a as i64) < n {
+				open[i.a as i64] = false
+			}
+			if (i.op == Op.Symbol and i.b == 1) or i.op == Op.CallExtern {
+				if (i.a as i64) < len(p.externs) {
+					extern_used[low.extern_symbol(p.externs[i.a as i64])] = true
+				}
+			}
+		}
+	}
+	for d in p.data_relocs {
+		if d.to == low.RelocTo.Func and (d.target as i64) < n {
+			open[d.target as i64] = false
+		}
+		if d.to == low.RelocTo.Extern and (d.target as i64) < len(p.externs) {
+			extern_used[low.extern_symbol(p.externs[d.target as i64])] = true
+		}
+	}
+	for k, f in p.fns {
+		let name := if f.symbol != "" { f.symbol } else { f.name }
+		if extern_used.get(name) == true {
+			open[k] = false
+		}
+	}
+	open
+}

@@ -1,0 +1,548 @@
+// The state of choosing a function's x86-64 instructions and what each choice
+// of `select.mete` is made of: registers for values, constants, memory
+// operands.
+//
+// As on arm64 (`arm64/state.mete`) a block is chosen from its last
+// instruction to its first: one that takes an operand's instruction into
+// its own (`mov rax, [rdi + 8*rsi + 16]` for a load of `offset (offset p,
+// mul i, 8), 16`) marks that one covered, and a covered pure instruction
+// with no other use is not written. The instructions of each value go
+// into `seq`.
+//
+// A value of 8, 16 or 32 bits (a `bool` too) is the low part of its
+// register; the bits above are undefined, so what reads them extends
+// first. A constant, a symbol's or a slot's address has no place in the
+// code: each use makes it, as an immediate, in the memory operand or in a
+// new register.
+
+const low := @import("../ir/low.mete")
+const m := @import("machine.mete")
+const Form := m.Form
+const LType := low.LType
+const MOp := m.MOp
+const Op := low.Op
+
+/// The first symbol that stands for a vector of `Sel.late`.
+pub const LATE: u32 = 0xC000_0000
+
+/// No block.
+pub const NO_BLOCK: u32 = 0xFFFFFFFF
+
+/// A memory operand: `[base + (index << scale) + disp]`, or `[sym +
+/// disp]`.
+pub struct Addr {
+	pub base: u32 = m.NONE
+	pub index: u32 = m.NONE
+	pub scale: u32 = 0
+	pub disp: i64 = 0
+	pub sym: u32 = m.NONE
+
+	/// The place `by` bytes further.
+	pub fn past(self, by: i64) -> Addr {
+		Addr{base: self.base, index: self.index, scale: self.scale, disp: self.disp + by, sym: self.sym}
+	}
+}
+
+/// `i` with memory operand `a`.
+pub fn with(i: m.MInst, a: Addr) -> m.MInst {
+	let mut out := i
+	out.base = a.base
+	out.index = a.index
+	out.scale = a.scale
+	out.disp = a.disp
+	out.sym = a.sym
+	out
+}
+
+pub struct Sel {
+	/// The low function (read only).
+	pub f: low.LFunction
+	/// The machine function being written.
+	pub out: m.MFunction
+	// Each value's virtual register (`m.NONE`: none yet), and the second
+	// one of an `i128` a parameter or a call gives (its high word).
+	vregs: [..]u32
+	high_vregs: map[u32]u32 = {}
+	/// Each value's uses not folded into another instruction; whether it
+	/// was folded into one; its block (`plan.count_uses`).
+	pub uses: [..]i64
+	pub covered: [..]bool
+	pub home: [..]u32
+	/// The block being chosen.
+	pub cur: u32 = NO_BLOCK
+	/// The symbols of the program's functions and externs, by their
+	/// indexes; of the texts, the data and the float constants (by
+	/// `float_key`) the function names.
+	pub fn_symbols: [..]u32
+	pub extern_symbols: [..]u32
+	pub text_syms: map[u32]u32 = {}
+	pub data_syms: map[u32]u32 = {}
+	/// The symbol of each thread-local a `thread.addr` names, by its operand,
+	/// and whether it is the program's own.
+	pub thread_syms: map[u32](u32, bool) = {}
+	pub float_syms: map[u128]u32 = {}
+	/// The vectors read from memory (`x86/lanes.mete`), found while the
+	/// function is chosen: an instruction names the k-th as symbol `LATE +
+	/// k` until `select.mete` has made its own.
+	pub late: [..]u128 = []
+	/// The parameters that are aggregates passed by value: each the slot
+	/// the entry stores it in, read as a `slot` value is.
+	pub param_slots: map[u32]u32 = {}
+	/// The instructions of the value being chosen, in order.
+	pub seq: [..]m.MInst = []
+	/// The place in the source `emit` gives its instructions.
+	pub line: u32 = 0
+
+	/// The state for `f`.
+	pub fn new(f: own low.LFunction, out: own m.MFunction, fn_symbols: own [..]u32, extern_symbols: own [..]u32) -> Sel {
+		let mut s := Sel{f: f, out: out, vregs: [], uses: [], covered: [], home: [], fn_symbols: fn_symbols, extern_symbols: extern_symbols}
+		for _ in s.f.insts {
+			s.vregs.append(m.NONE)
+			s.uses.append(0)
+			s.covered.append(false)
+			s.home.append(NO_BLOCK)
+		}
+		s
+	}
+
+	// --- What is asked of a value ----------------------------------------
+
+	/// Whether value `v` is a constant.
+	pub fn is_const(self, v: u32) -> bool {
+		self.f.insts[v as i64].op == Op.Const
+	}
+
+	/// A constant's value, read by its type's sign (a `bool` is 0 or 1).
+	pub fn value(self, v: u32) -> i64 {
+		let i := self.f.insts[v as i64]
+		signed_value(self.f.consts[i.a as i64], i.ty)
+	}
+
+	/// The value of integer constant `v` as an immediate of an instruction
+	/// of `bytes` bytes, when one takes it: 32 bits, extended by their
+	/// sign.
+	pub fn immediate(self, v: u32, bytes: i64) -> ?i64 {
+		if not self.is_const(v) or self.is_float(v) {
+			return none
+		}
+		let k := self.value(v)
+		if bytes == 8 and (k < -0x8000_0000 or k > 0x7FFF_FFFF) { none } else { k }
+	}
+
+	/// A value's low type.
+	pub fn ty(self, v: u32) -> LType {
+		self.f.insts[v as i64].ty
+	}
+
+	/// Whether a value is a float.
+	pub fn is_float(self, v: u32) -> bool {
+		low.is_float(self.ty(v))
+	}
+
+	/// The bytes an instruction on value `v` works on when the bits above
+	/// a narrow value do not matter: 8, or 4 for anything smaller.
+	pub fn work(self, v: u32) -> u32 {
+		work_of(self.ty(v))
+	}
+
+	/// Whether value `v` may be folded into the instruction being chosen: this
+	/// is its only use, and it is of the same block.
+	pub fn foldable(self, v: u32) -> bool {
+		self.uses[v as i64] == 1 and self.home[v as i64] == self.cur
+	}
+
+	// Whether `v`, a constant past a value, may be folded into the access
+	// being chosen: as `foldable`, or whatever its uses, as each access
+	// reads it; made in another block, only while its base has a register
+	// of its own (`arm64/state.mete`, `foldable_address`).
+	fn foldable_past(self, v: u32) -> bool {
+		if self.foldable(v) {
+			return true
+		}
+		let i := self.f.insts[v as i64]
+		self.home[v as i64] == self.cur or not self.covered[i.a as i64]
+	}
+
+	/// Marks an operand's instruction as folded into the one being chosen.
+	pub fn cover(mut self, v: u32) {
+		self.uses[v as i64] -= 1
+		self.covered[v as i64] = true
+	}
+
+	// --- Registers -------------------------------------------------------
+
+	/// Appends an instruction to the value's sequence.
+	pub fn emit(mut self, given: m.MInst) {
+		let mut i := given
+		if i.line == 0 {
+			i.line = self.line
+		}
+		self.seq.append(i)
+	}
+
+	/// A new register for a value of type `t`.
+	pub fn new_for(mut self, t: LType) -> u32 {
+		self.out.vreg_float.append(in_float_class(t))
+		m.VREG + (len(self.out.vreg_float) - 1) as u32
+	}
+
+	/// A new general register.
+	pub fn temp(mut self) -> u32 {
+		self.new_for(LType.I64)
+	}
+
+	/// The register value `v` is written to.
+	pub fn def(mut self, v: u32) -> u32 {
+		if self.vregs[v as i64] == m.NONE {
+			self.vregs[v as i64] = self.new_for(self.ty(v))
+		}
+		self.vregs[v as i64]
+	}
+
+	/// The register of word `k` (0 low, 1 high) of `i128` value `v`: a
+	/// `pair`'s operand, or one of the two of a parameter or a call.
+	pub fn half(mut self, v: u32, k: i64) -> u32 {
+		let i := self.f.insts[v as i64]
+		if i.op == Op.Pair {
+			return self.use(if k == 0 { i.a } else { i.b })
+		}
+		if k == 0 {
+			if self.vregs[v as i64] == m.NONE {
+				self.vregs[v as i64] = self.temp()
+			}
+			return self.vregs[v as i64]
+		}
+		if let r := self.high_vregs.get(v) {
+			return r
+		}
+		let r := self.temp()
+		self.high_vregs[v] = r
+		r
+	}
+
+	/// A register holding value `v` here.
+	pub fn use(mut self, v: u32) -> u32 {
+		let i := self.f.insts[v as i64]
+		if i.op == Op.Const or i.op == Op.Symbol or i.op == Op.Text or i.op == Op.Data or self.slot_of(v) != m.NONE {
+			let r := self.new_for(i.ty)
+			self.make(r, v)
+			return r
+		}
+		self.def(v)
+	}
+
+	/// Value `v`, one with no place in the code, made in register `r`. The
+	/// flags stay as they are.
+	pub fn make(mut self, r: u32, v: u32) {
+		let i := self.f.insts[v as i64]
+		if i.op == Op.Const {
+			if low.is_float(i.ty) {
+				self.float_into(r, self.f.consts[i.a as i64], i.ty)
+			} else {
+				self.emit(m.MInst{op: MOp.MovI, d: r, imm: self.word(v)})
+			}
+			return
+		}
+		if i.op == Op.Symbol and i.b == 1 {
+			// Another object's function or data: its address is in the GOT.
+			self.emit(m.MInst{op: MOp.GotLoad, d: r, sym: self.extern_symbols[i.a as i64]})
+			return
+		}
+		let a := self.address(v)
+		self.emit(with(m.MInst{op: MOp.Lea, form: Form.M, d: r}, a))
+	}
+
+	// An integer constant as `mov` writes it: one below 64 bits with
+	// zeros above, which is the shorter instruction.
+	fn word(self, v: u32) -> i64 {
+		let k := self.value(v)
+		if low.bits_of(self.ty(v)) == 64 { k } else { k & 0xFFFF_FFFF }
+	}
+
+	/// Float `bits` of type `t` into register `r`: zero without memory, a
+	/// half through a general register, any other from khan's constants.
+	pub fn float_into(mut self, r: u32, bits: u128, t: LType) {
+		if bits == 0 {
+			self.emit(m.MInst{op: MOp.Fzero, d: r})
+		} else if t == LType.F16 {
+			let w := self.temp()
+			self.emit(m.MInst{op: MOp.MovI, d: w, imm: bits as i64})
+			self.emit(m.MInst{op: MOp.GpToX, bytes: 4, d: r, n: w})
+		} else {
+			self.emit(m.MInst{op: MOp.Fload, form: Form.M, bytes: size_of(t) as u32, d: r, sym: self.float_syms[float_key(bits, t)]})
+		}
+	}
+
+	/// Register `n` moved to `d`, both of a value of type `t`.
+	pub fn move(mut self, d: u32, n: u32, t: LType) {
+		self.emit(m.MInst{op: if in_float_class(t) { MOp.Fmov } else { MOp.Mov }, bytes: if low.is_vector(t) { 16 } else { work_of(t) }, d: d, n: n})
+	}
+
+	// --- Memory ----------------------------------------------------------
+
+	// The slot value `v` is the address of, `m.NONE` for another value.
+	fn slot_of(self, v: u32) -> u32 {
+		let i := self.f.insts[v as i64]
+		if i.op == Op.Slot { i.a } else { self.param_slots.get(v) else m.NONE }
+	}
+
+	/// The memory operand for address `v`, read by this use: constants past
+	/// it, an index times 1, 2, 4 or 8, a slot or a symbol folded in where
+	/// nothing else needs them in a register.
+	pub fn address(mut self, v: u32) -> Addr {
+		let mut a := Addr{}
+		let mut x := self.strip(v, a)
+		let i := self.f.insts[x as i64]
+		// A sum of two values: one the base, one the index (an address
+		// made of integers, `memcpy`'s `s + n - 16`, as an offset's).
+		let sum := i.op == Op.Offset or (i.op == Op.Add and i.ty == LType.I64)
+		if sum and not self.is_const(i.b) and self.foldable(x) {
+			self.cover(x)
+			// (The index the one that can be scaled.)
+			let scaled_a := self.scaled(i.a) != none and self.scaled(i.b) == none and i.op == Op.Add
+			self.index_into(a, if scaled_a { i.a } else { i.b })
+			x = self.strip(if scaled_a { i.b } else { i.a }, a)
+		}
+		self.base_into(a, x)
+		a
+	}
+
+	/// The memory operand of address `p` and the bytes `by` (no constant)
+	/// past it.
+	pub fn sum(mut self, p: u32, by: u32) -> Addr {
+		let mut a := Addr{}
+		self.index_into(a, by)
+		let base := self.strip(p, a)
+		self.base_into(a, base)
+		a
+	}
+
+	/// Value `v` as `(i, k)` when it is `i * 2^k`, `k` 1 to 3, and may be
+	/// folded into the instruction being chosen.
+	pub fn scaled(self, v: u32) -> ?(u32, u32) {
+		let i := self.f.insts[v as i64]
+		if not (i.op == Op.Mul or i.op == Op.Shl) or not self.is_const(i.b) or not self.foldable(v) {
+			return none
+		}
+		let c := self.value(i.b)
+		let k := if i.op == Op.Shl { c } else { exponent(c) }
+		if k >= 1 and k <= 3 { (i.a, k as u32) } else { none }
+	}
+
+	// The value `v` is constants past: they go into `a.disp`.
+	fn strip(mut self, v: u32, a: mut Addr) -> u32 {
+		let mut x := v
+		while true {
+			let i := self.f.insts[x as i64]
+			let k := self.past(x) else return x
+			// A slot's own place is added later, so a margin is kept.
+			if not self.foldable_past(x) or a.disp + k < -0x4000_0000 or a.disp + k > 0x4000_0000 {
+				return x
+			}
+			// One others read too may still be made for them: its base
+			// then has this access as a reader of its own, so that nobody
+			// folds it away.
+			if not self.foldable(x) {
+				self.uses[i.a as i64] += 1
+			}
+			self.cover(x)
+			a.disp += k
+			x = i.a
+		}
+		x
+	}
+
+	// The constant value `x` is past its first operand: an offset's, an
+	// addition's or a subtraction's of 64-bit integers (an address made of
+	// numbers), or 0 for a pointer seen as its number and back.
+	fn past(self, x: u32) -> ?i64 {
+		let i := self.f.insts[x as i64]
+		match i.op {
+			Offset => self.immediate(i.b, 8)
+			Add => if i.ty == LType.I64 { self.immediate(i.b, 8) } else { none }
+			Sub => {
+				let k := self.immediate(i.b, 8) else return none
+				if i.ty == LType.I64 { -k } else { none }
+			}
+			Bits => {
+				let from := self.ty(i.a)
+				let words := (i.ty == LType.Ptr and from == LType.I64) or (i.ty == LType.I64 and from == LType.Ptr)
+				if words { 0 } else { none }
+			}
+			_ => none
+		}
+	}
+
+	// Index `v` (bytes) into `a`, `i * 2^k` as `i` scaled.
+	fn index_into(mut self, a: mut Addr, v: u32) {
+		if let sc := self.scaled(v) {
+			self.cover(v)
+			a.index = self.use(sc.0)
+			a.scale = sc.1
+			return
+		}
+		// `x * 24` (an index into 24-byte items) as `(x + x * 2) * 8`: a
+		// `lea` and the scale, not an `imul` of 3 cycles. So for 3, 5 and 9
+		// times 2, 4 or 8.
+		if let odd := self.odd_scaled(v) {
+			self.cover(v)
+			let x := self.use(odd.0)
+			let t := self.temp()
+			self.emit(m.MInst{op: MOp.Lea, form: Form.M, d: t, base: x, index: x, scale: odd.1})
+			a.index = t
+			a.scale = odd.2
+			return
+		}
+		a.index = self.use(v)
+	}
+
+	// Value `v` as `(i, j, k)` when it is a 64-bit `i * (2^j + 1) * 2^k`,
+	// `j` and `k` 1 to 3, and may be folded into the access being chosen.
+	fn odd_scaled(self, v: u32) -> ?(u32, u32, u32) {
+		let i := self.f.insts[v as i64]
+		if i.op != Op.Mul or i.ty != LType.I64 or not self.is_const(i.b) or not self.foldable(v) {
+			return none
+		}
+		let c := self.value(i.b)
+		for k in 1..4 {
+			let odd := c >> k
+			if odd << k == c and (odd == 3 or odd == 5 or odd == 9) {
+				return (i.a, exponent(odd - 1) as u32, k as u32)
+			}
+		}
+		none
+	}
+
+	// The base `x` into `a`: the slot itself, a symbol read from `rip`
+	// (it takes no index: then in a register), else its register.
+	fn base_into(mut self, a: mut Addr, x: u32) {
+		let sl := self.slot_of(x)
+		if sl != m.NONE {
+			a.base = m.SLOT + sl
+			return
+		}
+		let i := self.f.insts[x as i64]
+		let sym := match i.op {
+			Symbol => if i.b == 1 { m.NONE } else { self.fn_symbols[i.a as i64] }
+			Text => self.text_syms[i.a]
+			Data => self.data_syms[i.a]
+			_ => m.NONE
+		}
+		if sym == m.NONE {
+			a.base = self.use(x)
+			return
+		}
+		if a.index == m.NONE {
+			a.sym = sym
+			return
+		}
+		let r := self.temp()
+		self.emit(m.MInst{op: MOp.Lea, form: Form.M, d: r, sym: sym})
+		a.base = r
+	}
+
+	/// The value of type `t` at `a` into register `d`, an integer of 1 or
+	/// 2 bytes extended with zeros.
+	pub fn load(mut self, d: u32, t: LType, a: Addr) {
+		let size := size_of(t) as u32
+		if t == LType.F16 {
+			// No float instruction reads two bytes before SSE4.1.
+			let w := self.temp()
+			self.emit(with(m.MInst{op: MOp.Movzx, form: Form.M, bytes: 4, from: 2, d: w}, a))
+			self.emit(m.MInst{op: MOp.GpToX, bytes: 4, d: d, n: w})
+		} else if in_float_class(t) {
+			self.emit(with(m.MInst{op: MOp.Fload, form: Form.M, bytes: size, d: d}, a))
+		} else if size < 4 {
+			self.emit(with(m.MInst{op: MOp.Movzx, form: Form.M, bytes: 4, from: size, d: d}, a))
+		} else {
+			self.emit(with(m.MInst{op: MOp.Load, form: Form.M, bytes: size, d: d}, a))
+		}
+	}
+
+	/// Register `r`, a value of type `t`, stored at `a`.
+	pub fn store(mut self, r: u32, t: LType, a: Addr) {
+		let size := size_of(t) as u32
+		if t == LType.F16 {
+			let w := self.temp()
+			self.emit(m.MInst{op: MOp.XToGp, bytes: 4, d: w, n: r})
+			self.emit(with(m.MInst{op: MOp.Store, form: Form.MR, bytes: 2, n: w}, a))
+		} else {
+			self.emit(with(m.MInst{op: if in_float_class(t) { MOp.Fstore } else { MOp.Store }, form: Form.MR, bytes: size, n: r}, a))
+		}
+	}
+
+	/// Value `v` stored at `a`: a constant as an immediate when 32 bits
+	/// hold it.
+	pub fn store_value(mut self, v: u32, a: Addr) {
+		let t := self.ty(v)
+		let size := size_of(t)
+		if self.is_const(v) {
+			// A float's bits are an integer's here.
+			let k := signed_value(self.f.consts[self.f.insts[v as i64].a as i64], int_of(t))
+			if size < 8 or (k >= -0x8000_0000 and k <= 0x7FFF_FFFF) {
+				self.emit(with(m.MInst{op: MOp.Store, form: Form.MI, bytes: size as u32, imm: k}, a))
+				return
+			}
+		}
+		let r := self.use(v)
+		self.store(r, t, a)
+	}
+}
+
+// `bits` read by the sign of type `t`; a `bool` is 0 or 1.
+fn signed_value(bits: u128, t: LType) -> i64 {
+	match t {
+		Bool => (bits & 1) as i64
+		I8 => @bitCast[i8]((bits & 0xFF) as u8) as i64
+		I16 => @bitCast[i16]((bits & 0xFFFF) as u16) as i64
+		I32 => @bitCast[i32]((bits & 0xFFFF_FFFF) as u32) as i64
+		_ => @bitCast[i64]((bits & 0xFFFF_FFFF_FFFF_FFFF) as u64)
+	}
+}
+
+// The integer type as wide as `t`.
+fn int_of(t: LType) -> LType {
+	match t {
+		F16 => LType.I16
+		F32 => LType.I32
+		F64 => LType.I64
+		_ => t
+	}
+}
+
+/// The exponent of a power of two, -1 for any other number.
+pub fn exponent(c: i64) -> i64 {
+	if c <= 0 or c & (c - 1) != 0 {
+		return -1
+	}
+	let mut k: i64 = 0
+	while (c >> k) != 1 {
+		k += 1
+	}
+	k
+}
+
+/// A float constant's key in `Sel.float_syms`.
+pub fn float_key(bits: u128, t: LType) -> u128 {
+	if t == LType.F64 { bits | 1 << 64 } else { bits }
+}
+
+/// The bytes of a low type in memory.
+pub fn size_of(t: LType) -> i64 {
+	match t {
+		None => 0
+		Bool => 1
+		_ => low.bits_of(t) as i64 / 8
+	}
+}
+
+/// Whether a value of type `t` lives in a float register: a vector too.
+pub fn in_float_class(t: LType) -> bool {
+	low.is_float(t) or low.is_vector(t)
+}
+
+/// The bytes an instruction on a value of type `t` works on: 8, or 4 for
+/// anything smaller.
+pub fn work_of(t: LType) -> u32 {
+	if size_of(t) == 8 { 8 } else { 4 }
+}

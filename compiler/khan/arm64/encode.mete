@@ -1,0 +1,1321 @@
+// The machine form after registers and frames as arm64 words.
+//
+// Each instruction is one word, but for two:
+//
+//   * a conditional branch (`b.cond`, `cbz`, `cbnz`) whose block is farther
+//     than its 19 bits reach (±1 MiB) takes the long form: the inverted
+//     branch over the next word, then `b` to the block (±128 MiB);
+//   * `probe #N` is the loop that moves `sp` down a page at a time,
+//     touching each (5 words, over `x17`).
+//
+// Branches to blocks are resolved here: block offsets are found by laying
+// the function out with every branch short, then again with the ones out
+// of range long, until no branch changes (a branch only ever grows, so it
+// ends). Symbols are left to the linker as relocations: `bl` (BRANCH26),
+// `adrp` / `add` of a symbol (PAGE21 / PAGEOFF12), and of a function from
+// elsewhere through its GOT slot (GOT_LOAD_PAGE21 / GOT_LOAD_PAGEOFF12,
+// the `add` becoming an `ldr`).
+//
+// The encoder takes the verifier's word (arm64/verify.mete) that only
+// machine registers are left; what it still cannot encode (an immediate
+// out of its field, `sp` where the instruction means the zero register)
+// is a khan bug, reported with the instruction.
+
+const objfile := @import("../../objfile/macho.mete")
+const cores := @import("../cores.mete")
+const dwarf := @import("../mach/dwarf.mete")
+const pads := @import("../mach/pads.mete")
+const asm_ops := @import("asm_ops.mete")
+const asm_simd := @import("asm_simd.mete")
+const imm := @import("imm.mete")
+const m := @import("machine.mete")
+const MOp := m.MOp
+const Cond := m.Cond
+
+/// What a relocation asks of the linker.
+pub enum RelocKind {
+	/// `bl`: the 26-bit word offset to the symbol.
+	Branch26
+	/// `adrp`: the symbol's page.
+	Page21
+	/// `add`: the symbol's offset in its page.
+	PageOff12
+	/// `adrp` / `ldr` of the symbol's GOT slot (a function from elsewhere).
+	GotPage21
+	GotPageOff12
+	/// 8 bytes: the symbol's address (`.quad sym` in an `@asm`).
+	Abs64
+	/// `adrp` / `add` or `ldr` of a thread-local's descriptor (Mach-O).
+	TlvPage21
+	TlvPageOff12
+	/// `adrp` / `ldr` of the GOT slot with another object's thread-local's
+	/// offset from the thread pointer (ELF).
+	TpGotPage21
+	TpGotPageOff12
+	/// `add`s of such an offset of the program's own: bits 12-23, 0-11.
+	TpOffHi12
+	TpOffLo12
+}
+
+/// A relocation: the word at byte `at` of the function, the symbol it names.
+pub struct Reloc {
+	pub at: i64
+	pub kind: RelocKind
+	pub symbol: u32
+}
+
+/// A function's code.
+pub struct Code {
+	pub words: [..]u32
+	pub relocs: [..]Reloc
+	/// Each word's text (only when `Options.texts`).
+	pub texts: [..]str
+	/// The byte offset of each block.
+	pub block_at: [..]i64
+	/// The compact unwind encoding of its frame.
+	pub unwind: u32 = 0
+	/// The call-site table of its LSDA: each range of calls that land in one
+	/// pad, as byte offsets in the function (start, length, the pad) and
+	/// whether the pad catches; empty when no call has a pad.
+	pub sites: [..](i64, i64, i64, bool) = []
+	/// The DWARF call frame instructions of a frame without `x29` set
+	/// (`MFunction.cfa`): its FDE's program (`cfi`); empty for any other
+	/// function, which compact unwind describes alone.
+	pub cfi: [..]u8 = []
+	/// What its `@asm` says of it: the boundary it starts at, and the symbols
+	/// that are places in it (the symbol, the byte).
+	pub align: i64 = 4
+	pub labels: [..](u32, i64) = []
+	/// The places in the source: from this byte on, the code is of this one (a
+	/// text id); empty without debug information.
+	pub lines: [..](i64, u32) = []
+}
+
+/// How to encode.
+pub struct Options {
+	/// Keep each word's text (`khan dump asm`).
+	pub texts: bool = false
+	/// The bytes a conditional branch reaches (tests make it small).
+	pub cond_reach: i64 = 1048576
+	/// Call frame instructions for every frame (Linux has no compact unwind;
+	/// ELF's `.eh_frame` describes each function), not only for those without
+	/// `x29` set.
+	pub dwarf_all: bool = false
+}
+
+/// The code of every function of `p`, in order, and the mistakes.
+pub fn program(p: m.MProgram, o: Options) -> ([..]Code, [..]str) {
+	// Each function on its own, on the cores: the words of one say nothing of
+	// where another's are.
+	let made := cores.map(p.fns[..], fn(f: m.MFunction) -> ([..]Code, [..]str) {
+		let c, es := function(p, f, o)
+		([c], es)
+	}, at_once: 16)
+	let mut out: [..]Code
+	let mut errs: [..]str
+	for one in made {
+		out.append_all(one.0[..])
+		errs.append_all(one.1[..])
+	}
+	(out, errs)
+}
+
+/// The code of one function, and its mistakes.
+pub fn function(p: m.MProgram, f: m.MFunction, o: Options) -> (Code, [..]str) {
+	let mut e := Enc{o: o, code: Code{words: [], relocs: [], texts: [], block_at: []}, bads: []}
+	let long := e.layout(f)
+	// Every call, its offset and its block's pad.
+	let mut calls: [..](i64, i64, u32)
+	// Where the prologue ends (the frame record stored, then `sp` moved
+	// below it): -1 until it is passed; `in_prologue` while `sp` moves.
+	let mut frame_end: i64 = -1
+	let mut in_prologue := false
+	// Where `x29` is set to the frame (`mov x29, sp` after the record):
+	// -1 until it is passed.
+	let mut fp_set: i64 = -1
+	// Where `sp` moves and where the code leaves (`exact_cfi`).
+	let mut moves: [..]SpMove
+	// Where a frame with `x29` set gives `x29` and `x30` back, and the
+	// bytes from `sp` to the caller's `sp` after that (`exact_fp_cfi`).
+	let mut gives: [..](i64, i64)
+	for b in 0..len(f.blocks) {
+		let bl := f.blocks[b]
+		for k in 0..bl.n {
+			let at := (bl.first + k) as i64
+			let i := f.insts[at]
+			if f.at != 0 and i.line != 0 {
+				let n := len(e.code.lines)
+				if n == 0 or e.code.lines[n - 1].1 != i.line {
+					e.code.lines.append((4 * len(e.code.words), i.line))
+				}
+			}
+			if i.op == MOp.Bl or i.op == MOp.Blr {
+				let at := 4 * len(e.code.words)
+				calls.append((at, at + 4, if i.a == m.CALL_QUIET { m.NONE } else { bl.pad }))
+			}
+			e.inst(p, f, i, long[at])
+			if i.op == MOp.JumpTable {
+				e.jump_table(f, at, long[at])
+			}
+			let leaves := i.op == MOp.Ret or i.op == MOp.B
+			if f.at != 0 and (leaves or sp_change(i) != 0) {
+				moves.append(SpMove{at: 4 * len(e.code.words), by: sp_change(i), leaves: leaves})
+			}
+			if fp_set < 0 and i.op == MOp.AddI and i.d == m.FP and i.n == m.SP {
+				fp_set = 4 * len(e.code.words)
+			}
+			if f.at != 0 and i.d == m.FP and i.n == m.LR and (i.op == MOp.LdpPost or (i.op == MOp.Ldp and i.m == m.SP)) {
+				gives.append((4 * len(e.code.words), if i.op == MOp.LdpPost { 0 } else { i.imm + 16 }))
+			}
+			let record := (i.op == MOp.StpPre or (i.op == MOp.Stp and i.m == m.SP)) and i.d == m.FP and i.n == m.LR
+			if frame_end < 0 and record {
+				frame_end = 4 * len(e.code.words)
+				in_prologue = true
+			} else if in_prologue and ((i.op == MOp.SubI and i.d == m.SP and i.n == m.SP) or i.op == MOp.Probe) {
+				frame_end = 4 * len(e.code.words)
+			} else {
+				in_prologue = false
+			}
+		}
+	}
+	e.code.unwind = unwind_encoding(f)
+	if f.framed and f.cfa > 0 {
+		// The row from the prologue's end; from the start when a call is
+		// laid out before it (a block of the frame placed first): the
+		// rows are exact at calls, all the unwinder reads them at.
+		let first_call := if len(calls) > 0 { calls[0].0 } else { frame_end }
+		e.code.cfi = if f.at != 0 and frame_end >= 0 and first_call >= frame_end {
+			exact_cfi(f, frame_end, moves[..], 4 * len(e.code.words))
+		} else {
+			cfi(f, if frame_end < 0 or first_call < frame_end { 0 } else { frame_end })
+		}
+	} else if (o.dwarf_all or f.at != 0) and fp_set >= 0 {
+		// A frame with `x29` set: its row from where `x29` is, or from the
+		// start when a call is laid out before that. For a debugger (every
+		// frame of a `--dev` build), the ways out too.
+		let first_call := if len(calls) > 0 { calls[0].0 } else { fp_set }
+		let pairs := fp_pairs(f) else []
+		let from := if first_call < fp_set { 0 } else { fp_set }
+		e.code.cfi = if f.at != 0 and from > 0 {
+			exact_fp_cfi(pairs[..], from, gives[..], moves[..], 4 * len(e.code.words))
+		} else {
+			fp_cfi(pairs[..], from)
+		}
+		// The unwinder reads these rows then, and finds the frame's
+		// cleanups by them: a Mach-O entry of a function with rows carries
+		// no personality and no LSDA of its own (`mach/macho.mete`), so a
+		// frame left in the compact form would lose its `defer`s and
+		// destructors when a panic unwinds.
+		e.code.unwind = objfile.UNWIND_ARM64_MODE_DWARF
+	}
+	let mut catches: [..]bool
+	for bl in f.blocks {
+		catches.append(bl.catches)
+	}
+	e.code.sites = pads.call_sites(calls[..], e.code.block_at[..], catches[..])
+	let mut errs: [..]str
+	for x in e.bads {
+		errs.append("khan bug: fn {f.name}: cannot encode `{m.inst_text(p, f, x.0)}`: {x.1}")
+	}
+	(e.code, errs)
+}
+
+// The encoder of one function. Its methods that read the function or
+// the program take them as arguments (the encoder does not keep a copy).
+struct Enc {
+	o: Options
+	code: Code
+	// The instructions it could not encode, and why.
+	bads: [..](m.MInst, str)
+
+	// --- Layout ----------------------------------------------------------
+
+	// Which conditional branches take the long form, the block offsets set
+	// to match.
+	fn layout(mut self, f: m.MFunction) -> [..]bool {
+		let mut long: [..]bool
+		for _ in f.insts {
+			long.append(false)
+		}
+		let mut changed := true
+		while changed {
+			changed = false
+			let at := self.offsets(f, long[..])
+			for b in f.blocks {
+				for k in 0..b.n {
+					let x := (b.first + k) as i64
+					let i := f.insts[x]
+					if not long[x] and i.op == MOp.JumpTable and not self.bytes_reach(f, at[..], x) {
+						long[x] = true
+						changed = true
+					}
+					if long[x] or not (i.op in [MOp.BCond, MOp.Cbz, MOp.Cbnz, MOp.Tbz, MOp.Tbnz]) {
+						continue
+					}
+					// A bit test reaches 32 KiB, the others 1 MiB.
+					let mut reach := self.o.cond_reach
+					if (i.op == MOp.Tbz or i.op == MOp.Tbnz) and reach > 1 << 15 {
+						reach = 1 << 15
+					}
+					let dist := self.code.block_at[i.aux as i64] - at[x]
+					if dist < -reach or dist >= reach {
+						long[x] = true
+						changed = true
+					}
+				}
+			}
+		}
+		long
+	}
+
+	// Whether the entries of jump table `x` (at offsets `at`) reach their
+	// blocks in a signed byte of words from the table's start.
+	fn bytes_reach(self, f: m.MFunction, at: []i64, x: i64) -> bool {
+		let start := at[x] + 16
+		for k in 0..f.insts[x].imm {
+			let dist := (self.code.block_at[f.insts[x + 1 + k].aux as i64] - start) / 4
+			if dist < -128 or dist >= 128 {
+				return false
+			}
+		}
+		true
+	}
+
+	// Each instruction's byte offset, and each block's in `code.block_at`.
+	fn offsets(mut self, f: m.MFunction, long: []bool) -> [..]i64 {
+		let mut at: [..]i64
+		for _ in f.insts {
+			at.append(0)
+		}
+		self.code.block_at.clear()
+		let mut pc: i64 = 0
+		for b in f.blocks {
+			self.code.block_at.append(pc)
+			for k in 0..b.n {
+				let x := (b.first + k) as i64
+				at[x] = pc
+				pc += 4 * words_of(f, f.insts[x], long[x])
+			}
+		}
+		at
+	}
+
+	// --- Output ----------------------------------------------------------
+
+	fn pc(self) -> i64 {
+		4 * len(self.code.words)
+	}
+
+	fn word(mut self, w: u32, text: str) {
+		self.code.words.append(w)
+		if self.o.texts {
+			self.code.texts.append(text)
+		}
+	}
+
+	fn reloc(mut self, kind: RelocKind, symbol: u32) {
+		self.code.relocs.append(Reloc{at: self.pc(), kind: kind, symbol: symbol})
+	}
+
+	fn bad(mut self, i: m.MInst, why: str) {
+		self.bads.append((i, why))
+	}
+
+	// A register field: `x0` .. `x30`, and 31 for the zero register or for
+	// `sp`, as the field means (`sp31`: the field's 31 is `sp`).
+	fn reg(mut self, i: m.MInst, r: u32, sp31: bool) -> u32 {
+		if r <= 30 {
+			return r
+		}
+		if m.is_v(r) {
+			self.bad(i, "a float register where an `x` register is meant")
+			return 0
+		}
+		if (r == m.SP and sp31) or (r == m.ZR and not sp31) {
+			return 31
+		}
+		self.bad(i, if r == m.SP { "`sp` where 31 is the zero register" } else if r == m.ZR { "the zero register where 31 is `sp`" } else { "not a machine register" })
+		0
+	}
+
+	// A float register's field: `v0` .. `v31`.
+	fn vreg(mut self, i: m.MInst, r: u32) -> u32 {
+		if m.is_v(r) {
+			return r - m.V0
+		}
+		self.bad(i, "not a float register")
+		0
+	}
+
+	// The register a load, a store or a pair moves, of either class.
+	fn data_reg(mut self, i: m.MInst, r: u32) -> u32 {
+		if m.is_v(r) { r - m.V0 } else { self.reg(i, r, false) }
+	}
+
+	// --- Instructions ----------------------------------------------------
+
+	fn inst(mut self, p: m.MProgram, f: m.MFunction, i: m.MInst, long: bool) {
+		let sf: u32 = if i.wide { 1 << 31 } else { 0 }
+		let text := if self.o.texts { m.inst_text(p, f, i) } else { "" }
+		match i.op {
+			Mov => {
+				if m.is_v(i.d) or m.is_v(i.n) {
+					self.word(self.fmov(i), text)
+				} else if i.d == m.SP or i.n == m.SP {
+					// `mov` to or from `sp` is `add #0`.
+					let w := 0x91000000 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, true)
+					self.word(w, text)
+				} else {
+					// `orr d, zr, n`.
+					self.word(0x2A000000 | sf | self.reg(i, i.n, false) << 16 | 31 << 5 | self.reg(i, i.d, false), text)
+				}
+			}
+			MovZ, MovN, MovK => {
+				let opc: u32 = match i.op {
+					MovN => 0
+					MovZ => 2
+					_ => 3
+				}
+				if i.imm < 0 or i.imm > 0xFFFF or i.aux % 16 != 0 or i.aux >= (if i.wide { 64 } else { 32 }) {
+					self.bad(i, "the immediate is not 16 bits at a shift of 0, 16, 32 or 48")
+				}
+				self.word(0x12800000 | sf | opc << 29 | (i.aux / 16) << 21 | (i.imm as u32 & 0xFFFF) << 5 | self.reg(i, i.d, false), text)
+			}
+			AddR, SubR, AddsR, SubsR, AndR, OrrR, EorR, OrnR, AndsR => {
+				let base: u32 = match i.op {
+					AddR => 0x0B000000
+					SubR => 0x4B000000
+					AddsR => 0x2B000000
+					SubsR => 0x6B000000
+					AndR => 0x0A000000
+					OrrR => 0x2A000000
+					EorR => 0x4A000000
+					OrnR => 0x2A200000
+					_ => 0x6A000000
+				}
+				self.word(base | sf | self.rrr(i), text)
+			}
+			AddRs, SubRs, SubsRs, AndRs, OrrRs, EorRs => {
+				// The logical ones take the same fields (shift 22, amount
+				// 10); their `ror` is not made.
+				let base: u32 = match i.op {
+					AddRs => 0x0B000000
+					SubRs => 0x4B000000
+					AndRs => 0x0A000000
+					OrrRs => 0x2A000000
+					EorRs => 0x4A000000
+					_ => 0x6B000000
+				}
+				if i.aux > 2 or i.imm < 0 or i.imm >= (if i.wide { 64 } else { 32 }) {
+					self.bad(i, "the shift")
+				}
+				self.word(base | sf | (i.aux & 3) << 22 | (i.imm as u32 & 63) << 10 | self.rrr(i), text)
+			}
+			AddI, SubI, AddsI, SubsI => self.add_imm(i, sf, text)
+			AndI, OrrI, EorI, AndsI => {
+				let base: u32 = match i.op {
+					AndI => 0x12000000
+					OrrI => 0x32000000
+					AndsI => 0x72000000
+					_ => 0x52000000
+				}
+				let width: u32 = if i.wide { 64 } else { 32 }
+				let fields := imm.logical_fields(i.imm as u64, width) else {
+					self.bad(i, "not a logical immediate")
+					return
+				}
+				let w := base | sf | fields.0 << 22 | fields.1 << 16 | fields.2 << 10 | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, i.op != MOp.AndsI)
+				self.word(w, text)
+			}
+			CmpExt => {
+				// `subs zr, n, m, ext`: `n` here is `sp` at 31.
+				let w := 0x6B200000 | sf | self.reg(i, i.m, false) << 16 | (i.aux & 7) << 13 | self.reg(i, i.n, true) << 5 | 31
+				self.word(w, text)
+			}
+			Mul => self.word(0x1B007C00 | sf | self.rrr(i), text)
+			Msub => self.word(0x1B008000 | sf | self.reg(i, i.a, false) << 10 | self.rrr(i), text)
+			Madd => self.word(0x1B000000 | sf | self.reg(i, i.a, false) << 10 | self.rrr(i), text)
+			Sdiv => self.word(0x1AC00C00 | sf | self.rrr(i), text)
+			Udiv => self.word(0x1AC00800 | sf | self.rrr(i), text)
+			Lslv => self.word(0x1AC02000 | sf | self.rrr(i), text)
+			Lsrv => self.word(0x1AC02400 | sf | self.rrr(i), text)
+			Asrv => self.word(0x1AC02800 | sf | self.rrr(i), text)
+			Smulh => self.word(0x9B407C00 | self.rrr(i), text)
+			Umulh => self.word(0x9BC07C00 | self.rrr(i), text)
+			Smaddl => self.word(0x9B200000 | self.reg(i, i.a, false) << 10 | self.rrr(i), text)
+			Umaddl => self.word(0x9BA00000 | self.reg(i, i.a, false) << 10 | self.rrr(i), text)
+			AddExt => {
+				if i.imm < 0 or i.imm > 4 {
+					self.bad(i, "the extended register is shifted by more than 4")
+				}
+				// 31 is `sp` in `d` and `n`.
+				self.word(0x8B200000 | self.reg(i, i.m, false) << 16 | (i.aux & 7) << 13 | (i.imm as u32 & 7) << 10 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, true), text)
+			}
+			Smull => self.word(0x9B207C00 | self.rrr(i), text)
+			Umull => self.word(0x9BA07C00 | self.rrr(i), text)
+			LslI, LsrI, AsrI => {
+				// The bitfield moves: `lsl #s` is `ubfm #(-s mod w), #(w-1-s)`,
+				// `lsr #s` `ubfm #s, #(w-1)`, `asr #s` `sbfm #s, #(w-1)`.
+				let width: u32 = if i.wide { 64 } else { 32 }
+				let s := i.imm as u32 & (width - 1)
+				let fields: (u32, u32) = match i.op {
+					LslI => ((width - s) % width, width - 1 - s)
+					_ => (s, width - 1)
+				}
+				self.bitfield(i, i.op != MOp.AsrI, fields.0, fields.1, text)
+			}
+			Extr => self.word((if i.wide { 0x93C00000 } else { 0x13800000 }) | i.imm as u32 << 10 | self.rrr(i), text)
+			Sxtb => self.bitfield(i, false, 0, 7, text)
+			Sxth => self.bitfield(i, false, 0, 15, text)
+			Sxtw => self.bitfield(i, false, 0, 31, text)
+			Uxtb => self.bitfield(i, true, 0, 7, text)
+			Uxth => self.bitfield(i, true, 0, 15, text)
+			Cset => {
+				// `csinc d, zr, zr, !cond`.
+				self.word(0x1A9F07E0 | sf | (m.invert(i.cond) as u32) << 12 | self.reg(i, i.d, false), text)
+			}
+			Csel => {
+				if m.is_v(i.d) {
+					let fw := 0x1E200C00 | fty(i) | self.vreg(i, i.m) << 16 | (i.cond as u32) << 12 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d)
+					self.word(fw, text)
+					return
+				}
+				let w := 0x1A800000 | sf | self.reg(i, i.m, false) << 16 | (i.cond as u32) << 12 | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false)
+				self.word(w, text)
+			}
+			LdrI, StrI, LdrsI => self.mem_imm(i, text)
+			LdrR, StrR, LdrsR => self.mem_reg(i, text)
+			Adrp => {
+				let got := p.symbols[i.aux as i64].kind == m.SymKind.Extern
+				self.reloc(if got { RelocKind.GotPage21 } else { RelocKind.Page21 }, i.aux)
+				self.word(0x90000000 | self.reg(i, i.d, false), if got { "adrp {m.reg_name(f, i.d, true)}, {p.symbols[i.aux as i64].name}@gotpage" } else { text })
+			}
+			AddLo => {
+				// A function from elsewhere: its address read from its GOT
+				// slot (`ldr d, [n]`); khan's own symbols: `add d, n, #lo`.
+				if p.symbols[i.aux as i64].kind == m.SymKind.Extern {
+					self.reloc(RelocKind.GotPageOff12, i.aux)
+					let t := "ldr {m.reg_name(f, i.d, true)}, [{m.reg_name(f, i.n, true)}, {p.symbols[i.aux as i64].name}@gotpageoff]"
+					self.word(0xF9400000 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, false), t)
+				} else {
+					self.reloc(RelocKind.PageOff12, i.aux)
+					self.word(0x91000000 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, true), text)
+				}
+			}
+			B => {
+				let dist := self.code.block_at[i.aux as i64] - self.pc()
+				if dist < -(1 << 27) or dist >= 1 << 27 {
+					self.bad(i, "the block is farther than 128 MiB")
+				}
+				self.word(0x14000000 | ((dist >> 2) as u32 & 0x3FFFFFF), text)
+			}
+			BCond, Cbz, Cbnz, Tbz, Tbnz => self.cond_branch(f, i, long, text)
+			Bl => {
+				self.reloc(RelocKind.Branch26, i.aux)
+				self.word(0x94000000, text)
+			}
+			BTail => if i.n != m.NONE {
+				self.word(0xD61F0000 | self.reg(i, i.n, false) << 5, text)
+			} else {
+				self.reloc(RelocKind.Branch26, i.aux)
+				self.word(0x14000000, text)
+			}
+			Blr => self.word(0xD63F0000 | self.reg(i, i.n, false) << 5, text)
+			// Written with the table (`jump_table`).
+			JumpTable, JumpCase => {}
+			Ret => self.word(0xD65F03C0, text)
+			Brk => self.word(0xD4200000 | (if i.imm == 0 { 1 } else { i.imm as u32 }) << 5, text)
+			StpPre, LdpPost => {
+				if i.imm % 8 != 0 or i.imm < -512 or i.imm > 504 {
+					self.bad(i, "the offset is not a multiple of 8 in -512 .. 504")
+				}
+				let ints: u32 = if i.op == MOp.StpPre { 0xA9800000 } else { 0xA8C00000 }
+				// The same pair of `d` registers.
+				let base: u32 = if m.is_v(i.d) { ints ^ 0xC4000000 } else { ints }
+				if m.is_v(i.d) != m.is_v(i.n) {
+					self.bad(i, "a pair of two classes")
+				}
+				let w := base | ((i.imm / 8) as u32 & 0x7F) << 15 | self.data_reg(i, i.n) << 10 | 31 << 5 | self.data_reg(i, i.d)
+				self.word(w, text)
+			}
+			Fadd, Fsub, Fmul, Fdiv => {
+				let base: u32 = match i.op {
+					Fadd => 0x1E202800
+					Fsub => 0x1E203800
+					Fmul => 0x1E200800
+					_ => 0x1E201800
+				}
+				self.word(base | fty(i) | self.vreg(i, i.m) << 16 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			}
+			Fabs => self.word(0x1E20C000 | fty(i) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Fneg => self.word(0x1E214000 | fty(i) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Fsqrt => self.word(0x1E21C000 | fty(i) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Frintm, Frintp, Frinta, Frintz => {
+				let base: u32 = match i.op {
+					Frintm => 0x1E254000
+					Frintp => 0x1E24C000
+					Frinta => 0x1E264000
+					_ => 0x1E25C000
+				}
+				self.word(base | fty(i) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			}
+			Fmadd, Fmsub, Fnmsub => {
+				let base: u32 = match i.op {
+					Fmadd => 0x1F000000
+					Fmsub => 0x1F008000
+					_ => 0x1F208000
+				}
+				self.word(base | fty(i) | self.vreg(i, i.m) << 16 | self.vreg(i, i.a) << 10 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			}
+			Fcmp => {
+				// Against zero: bit 3 and no `m`.
+				let right: u32 = if i.m == m.NONE { 8 } else { self.vreg(i, i.m) << 16 }
+				self.word(0x1E202000 | fty(i) | right | self.vreg(i, i.n) << 5, text)
+			}
+			FmovI => {
+				if i.imm < 0 or i.imm > 255 {
+					self.bad(i, "the immediate is not 8 bits")
+				}
+				self.word(0x1E201000 | fty(i) | (i.imm as u32 & 0xFF) << 13 | self.vreg(i, i.d), text)
+			}
+			Scvtf, Ucvtf => {
+				let base: u32 = if i.op == MOp.Scvtf { 0x1E220000 } else { 0x1E230000 }
+				let from: u32 = if i.aux == 8 { 1 << 31 } else { 0 }
+				self.word(base | from | fty(i) | self.reg(i, i.n, false) << 5 | self.vreg(i, i.d), text)
+			}
+			Fcvtzs, Fcvtzu => {
+				let base: u32 = if i.op == MOp.Fcvtzs { 0x1E380000 } else { 0x1E390000 }
+				// `aux`: the float's bytes (2 a half's).
+				let from := if i.aux == 2 { 3 as u32 << 22 } else { ftype(i.aux == 8) }
+				self.word(base | sf | from | self.vreg(i, i.n) << 5 | self.reg(i, i.d, false), text)
+			}
+			// The type field is the source's, `opc` the result's: `aux` the
+			// source's bytes; 0, `fcvt d, s` or `fcvt s, d` by `wide`.
+			Fcvt => {
+				if i.aux == 0 {
+					self.word((if i.wide { 0x1E22C000 as u32 } else { 0x1E624000 }) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+				} else {
+					let from: u32 = match i.aux {
+						2 => 3
+						4 => 0
+						_ => 1
+					}
+					let to: u32 = if i.half { 3 } else if i.wide { 1 } else { 0 }
+					self.word(0x1E224000 | from << 22 | to << 15 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+				}
+			}
+			// The offset's 12 bits are the linker's, scaled by the size
+			// (`[n, #lo]`, as the unsigned offset form of `mem_imm`).
+			LdrLo, StrLo => {
+				if p.symbols[i.aux as i64].kind != m.SymKind.Data {
+					self.bad(i, "a load or store at khan's own data only")
+				}
+				let size: u32 = if i.imm != 0 { i.imm as u32 } else if i.wide { 8 } else { 4 }
+				let sz := size_code(size) else {
+					self.bad(i, "the size is not 1, 2, 4 or 8")
+					return
+				}
+				let opc: u32 = if i.op == MOp.LdrLo { 1 << 22 } else { 0 }
+				let v: u32 = if m.is_v(i.d) { 1 << 26 } else { 0 }
+				self.reloc(RelocKind.PageOff12, i.aux)
+				self.word(0x39000000 | sz << 30 | opc | v | self.reg(i, i.n, true) << 5 | self.data_reg(i, i.d), text)
+			}
+			Probe => self.probe(i)
+			Asm => self.asm(f.asms[i.aux as i64])
+			// Bits: `clz`, `rbit`, `rev` of a `w` or an `x` register; `cnt
+			// v.8b` and `addv b, v.8b` of the vector unit.
+			Clz => self.word(0x5AC01000 | sf | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false), text)
+			Rbit => self.word(0x5AC00000 | sf | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false), text)
+			Rev16 => self.word((if i.wide { 0xDAC00400 } else { 0x5AC00400 }) | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false), text)
+			Rev => self.word((if i.wide { 0xDAC00C00 } else { 0x5AC00800 }) | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false), text)
+			// Atomics: the size in bits 30-31; `ldadd`'s order in bits 23
+			// (acquire) and 22 (release), `cas`'s in 22 and 15. `ldapr` (`imm`
+			// 1) or `ldar`.
+			Ldar => self.word((if i.imm == 1 { 0x38BFC000 } else { 0x08DFFC00 }) | size_bits(i.aux) << 30 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, false), text)
+			Stlr => self.word(0x089FFC00 | size_bits(i.aux) << 30 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, false), text)
+			// LRCPC2's unscaled forms, a 9-bit signed offset.
+			Ldapur, Stlur => self.word((if i.op == MOp.Ldapur { 0x19400000 } else { 0x19000000 }) | size_bits(i.aux) << 30 | ((i.imm & 0x1FF) as u32) << 12 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, false), text)
+			Ldadd => {
+				let o := (i.imm & 3) as u32
+				// Bits 12-14: add, clear, exclusive or, set; bit 15: `swp`.
+				let does: u32 = if i.imm & m.RMW_SWP != 0 { 1 << 15 } else { ((i.imm >> 2) & 3) as u32 << 12 }
+				self.word(0x38200000 | does | size_bits(i.aux) << 30 | (o >> 1) << 23 | (o & 1) << 22 | self.reg(i, i.m, false) << 16 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, false), text)
+			}
+			Cas => {
+				let o := (i.imm & 3) as u32
+				self.word(0x08A07C00 | size_bits(i.aux) << 30 | (o >> 1) << 22 | self.reg(i, i.d, false) << 16 | (o & 1) << 15 | self.reg(i, i.n, true) << 5 | self.reg(i, i.m, false), text)
+			}
+			Dmb => self.word(0xD503309F | (i.imm as u32 & 0xF) << 8 | 0x20, text)
+			Cnt => self.word(0x0E205800 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Addv => self.word(0x0E31B800 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Uaddlv => self.word(0x6E303800 | self.vreg(i, i.n) << 5 | self.vreg(i, i.d), text)
+			Vec, VecAcc => self.vector(f, i, text)
+			Ldp, Stp => self.mem_pair(i, text)
+			Copies, ArgIn, SlotAddr => self.bad(i, "a form of the virtual registers, gone after the frame")
+		}
+	}
+
+	// A vector instruction: its text (`machine.vec_text`) through khan's
+	// assembler, whose forms are checked against clang's.
+	fn vector(mut self, f: m.MFunction, i: m.MInst, text: str) {
+		let l := asm_ops.split_line(m.vec_text(f, i))
+		let mut o: [..]asm_ops.Opnd
+		for t in l.operands {
+			let x := asm_ops.operand(t) else |e| {
+				self.bad(i, "the vector instruction `{m.vec_text(f, i)}`: {e}")
+				return
+			}
+			o.append(x)
+		}
+		let w := if l.mnemonic == "orr" { asm_simd.vector_logical("orr", o[..]) } else { asm_simd.instruction(l.mnemonic, o[..]) }
+		let word := w else |e| {
+			self.bad(i, "the vector instruction `{m.vec_text(f, i)}`: {e}")
+			return
+		}
+		self.word(word, text)
+	}
+
+	// `fmov` between float registers, or the bits between the classes.
+	fn fmov(mut self, i: m.MInst) -> u32 {
+		if m.is_v(i.d) and m.is_v(i.n) {
+			return 0x1E204000 | fty(i) | self.vreg(i, i.n) << 5 | self.vreg(i, i.d)
+		}
+		let sf: u32 = if i.wide { 1 << 31 } else { 0 }
+		if m.is_v(i.d) {
+			return 0x1E270000 | sf | fty(i) | self.reg(i, i.n, false) << 5 | self.vreg(i, i.d)
+		}
+		0x1E260000 | sf | fty(i) | self.vreg(i, i.n) << 5 | self.reg(i, i.d, false)
+	}
+
+	// The three registers `d`, `n`, `m` in their usual fields, 31 the zero
+	// register.
+	fn rrr(mut self, i: m.MInst) -> u32 {
+		self.reg(i, i.m, false) << 16 | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false)
+	}
+
+	// `add` / `sub` / `adds` / `subs` with an immediate: `n` is `sp` at 31,
+	// `d` too but for the flag-setting forms (there it is the zero
+	// register: `cmp`, `cmn`).
+	fn add_imm(mut self, i: m.MInst, sf: u32, text: str) {
+		let base: u32 = match i.op {
+			AddI => 0x11000000
+			SubI => 0x51000000
+			AddsI => 0x31000000
+			_ => 0x71000000
+		}
+		if i.imm < 0 or i.imm > 0xFFF or (i.aux != 0 and i.aux != 12) {
+			self.bad(i, "the immediate is not 12 bits, shifted by 0 or 12")
+		}
+		let flags := i.op == MOp.AddsI or i.op == MOp.SubsI
+		let sh: u32 = if i.aux == 12 { 1 << 22 } else { 0 }
+		let w := base | sf | sh | (i.imm as u32 & 0xFFF) << 10 | self.reg(i, i.n, true) << 5 | self.reg(i, i.d, not flags)
+		self.word(w, text)
+	}
+
+	// `ubfm` (`unsigned`) or `sbfm` with fields `immr`, `imms`.
+	fn bitfield(mut self, i: m.MInst, unsigned: bool, immr: u32, imms: u32, text: str) {
+		let base: u32 = if unsigned { 0x53000000 } else { 0x13000000 }
+		// `sf` and `N` are both the width.
+		let wide: u32 = if i.wide { 1 << 31 | 1 << 22 } else { 0 }
+		self.word(base | wide | immr << 16 | imms << 10 | self.reg(i, i.n, false) << 5 | self.reg(i, i.d, false), text)
+	}
+
+	// `ldr` / `str` (`b`, `h`, or of the register's width) at `[n + imm]`:
+	// the scaled 12-bit form, else the unscaled 9-bit one (`ldur`).
+	fn mem_imm(mut self, i: m.MInst, text: str) {
+		if i.aux == 16 {
+			self.mem_q(i, text)
+			return
+		}
+		let sz := size_code(i.aux) else {
+			self.bad(i, "the size is not 1, 2, 4 or 8")
+			return
+		}
+		let opc := self.load_opc(i)
+		let v := self.float_mem(i)
+		let regs := v | self.reg(i, i.n, true) << 5 | self.data_reg(i, i.d)
+		if imm.mem_offset(i.imm, i.aux) {
+			self.word(0x39000000 | sz << 30 | opc | (i.imm / i.aux as i64) as u32 << 10 | regs, text)
+		} else if i.imm >= -256 and i.imm < 256 {
+			self.word(0x38000000 | sz << 30 | opc | (i.imm as u32 & 0x1FF) << 12 | regs, text)
+		} else {
+			self.bad(i, "the offset fits neither load form")
+		}
+	}
+
+	// A vector's 16 bytes: `ldr q` / `str q` at `[n + imm]` or `[n + (m <<
+	// imm)]` (`imm` 0 or 4); the size field 0, `opc` 3 or 2.
+	fn mem_q(mut self, i: m.MInst, text: str) {
+		if not m.is_v(i.d) {
+			self.bad(i, "16 bytes into no `q` register")
+			return
+		}
+		let load := i.op == MOp.LdrI or i.op == MOp.LdrR
+		let opc: u32 = if load { 3 << 22 } else { 2 << 22 }
+		let rt := i.d - m.V0
+		if i.op == MOp.LdrR or i.op == MOp.StrR {
+			let k := m.index_shift(i.imm)
+			if k != 0 and k != 4 {
+				self.bad(i, "the index is shifted by neither 0 nor 4")
+			}
+			let sh: u32 = if k != 0 { 1 << 12 } else { 0 }
+			self.word(0x3C200800 | m.index_option(i.imm) << 13 | opc | sh | self.reg(i, i.m, false) << 16 | self.reg(i, i.n, true) << 5 | rt, text)
+		} else if imm.mem_offset(i.imm, 16) {
+			self.word(0x3D000000 | opc | (i.imm / 16) as u32 << 10 | self.reg(i, i.n, true) << 5 | rt, text)
+		} else if i.imm >= -256 and i.imm < 256 {
+			self.word(0x3C000000 | opc | (i.imm as u32 & 0x1FF) << 12 | self.reg(i, i.n, true) << 5 | rt, text)
+		} else {
+			self.bad(i, "the offset fits neither load form")
+		}
+	}
+
+	// `ldp` / `stp` of `d` and `n` at `[m + imm]` (signed offset), items
+	// of `aux` bytes: `w`/`x` or `s`/`d`/`q` by the registers' class.
+	fn mem_pair(mut self, i: m.MInst, text: str) {
+		let s := i.aux as i64
+		let v := m.is_v(i.d)
+		if v != m.is_v(i.n) {
+			self.bad(i, "a pair of two classes")
+			return
+		}
+		// `opc` and `V` by the class and size; `x`/`w` have no 16.
+		let base: u32 = if s == 16 and v { 0xAD000000 } else if s == 8 { if v { 0x6D000000 } else { 0xA9000000 } } else if s == 4 { if v { 0x2D000000 } else { 0x29000000 } } else { 0 }
+		if base == 0 {
+			self.bad(i, "a pair of {s}-byte items")
+			return
+		}
+		if i.imm % s != 0 or i.imm / s < -64 or i.imm / s > 63 {
+			self.bad(i, "the offset is not a multiple of {s} in reach")
+			return
+		}
+		let load: u32 = if i.op == MOp.Ldp { 1 << 22 } else { 0 }
+		self.word(base | load | ((i.imm / s) as u32 & 0x7F) << 15 | self.data_reg(i, i.n) << 10 | self.reg(i, i.m, true) << 5 | self.data_reg(i, i.d), text)
+	}
+
+	// `ldr` / `str` at `[n + (m << imm)]`, `imm` 0 or the size's shift.
+	fn mem_reg(mut self, i: m.MInst, text: str) {
+		if i.aux == 16 {
+			self.mem_q(i, text)
+			return
+		}
+		let sz := size_code(i.aux) else {
+			self.bad(i, "the size is not 1, 2, 4 or 8")
+			return
+		}
+		let k := m.index_shift(i.imm)
+		if k != 0 and k != sz as i64 {
+			self.bad(i, "the index is shifted by neither 0 nor the size")
+		}
+		let opc := self.load_opc(i)
+		let s: u32 = if k != 0 { 1 << 12 } else { 0 }
+		let w := 0x38200800 | m.index_option(i.imm) << 13 | self.float_mem(i) | sz << 30 | opc | s | self.reg(i, i.m, false) << 16 | self.reg(i, i.n, true) << 5 | self.data_reg(i, i.d)
+		self.word(w, text)
+	}
+
+	// A load's or a store's `opc` field: 0 a store, 1 a load, 2 one
+	// sign-extended to 64 bits, 3 to 32.
+	fn load_opc(mut self, i: m.MInst) -> u32 {
+		match i.op {
+			LdrI, LdrR => 1 << 22
+			LdrsI, LdrsR => {
+				if i.aux > (if i.wide { 4 } else { 2 }) or m.is_v(i.d) {
+					self.bad(i, "a load that has nothing to extend")
+				}
+				if i.wide { 2 << 22 } else { 3 << 22 }
+			}
+			_ => 0
+		}
+	}
+
+	// The bit of a load or store that says its register is a float's.
+	fn float_mem(mut self, i: m.MInst) -> u32 {
+		if not m.is_v(i.d) {
+			return 0
+		}
+		if i.aux != 2 and i.aux != 4 and i.aux != 8 {
+			self.bad(i, "a float of {i.aux} bytes")
+		}
+		1 << 26
+	}
+
+	// A conditional branch to a block: one word, or the long form (the
+	// inverted branch over a `b`).
+	// A jump through the table after it (`MOp.JumpTable` at `x` of
+	// `f.insts`, its entries the `JumpCase`s after it; as LLVM's
+	// compressed tables): `x17` the table's start, `x16` the entry `n`
+	// reads, a signed byte (a half when `long`) of the block's distance
+	// from the start in words, then the jump. A spilled `n` is reloaded
+	// into `x16` (`regs.SCRATCH_N`), which `adr` leaves.
+	fn jump_table(mut self, f: m.MFunction, x: i64, long: bool) {
+		let i := f.insts[x]
+		let n := self.reg(i, i.n, false)
+		if n == 17 {
+			self.bad(i, "the entry in `x17`, the table's address")
+		}
+		let start := self.pc() + 16
+		let reg := m.reg_name(f, i.n, i.wide)
+		let index := if i.wide { reg } else { "{reg}, uxtw" }
+		// `adr x17, .+16`: immhi (bits 5 ..) = 16 >> 2.
+		self.word(0x10000000 | 4 << 5 | 17, "adr x17, .+16")
+		// `ldrsb x16, [x17, n]` or `ldrsh x16, [x17, n, lsl #1]`; a
+		// 32-bit `n` extended (`uxtw`).
+		let option: u32 = if i.wide { 3 } else { 2 }
+		if long {
+			self.word(0x78A00800 | n << 16 | option << 13 | 1 << 12 | 17 << 5 | 16, "ldrsh x16, [x17, {index} #1]")
+		} else {
+			self.word(0x38A00800 | n << 16 | option << 13 | 17 << 5 | 16, "ldrsb x16, [x17, {index}]")
+		}
+		self.word(0x8B000000 | 16 << 16 | 2 << 10 | 17 << 5 | 16, "add x16, x17, x16, lsl #2")
+		self.word(0xD61F0000 | 16 << 5, "br x16")
+		// The entries, little-endian, packed into words.
+		let bytes: i64 = if long { 2 } else { 1 }
+		let mut w: u32 = 0
+		let mut filled: i64 = 0
+		for k in 0..i.imm {
+			let c := f.insts[x + 1 + k]
+			let dist := (self.code.block_at[c.aux as i64] - start) / 4
+			let reach: i64 = if long { 1 << 15 } else { 1 << 7 }
+			if dist < -reach or dist >= reach {
+				self.bad(c, "the block is too far from its table")
+			}
+			let bits := (dist as u32) & (if long { 0xFFFF } else { 0xFF })
+			w = w | bits << (8 * filled) as u32
+			filled += bytes
+			if filled == 4 or k == i.imm - 1 {
+				self.word(w, ".word {w}")
+				w = 0
+				filled = 0
+			}
+		}
+	}
+
+	fn cond_branch(mut self, f: m.MFunction, i: m.MInst, long: bool, text: str) {
+		let target := self.code.block_at[i.aux as i64]
+		let first := if long { 8 } else { target - self.pc() }
+		let field := ((first >> 2) as u32 & 0x7FFFF) << 5
+		let sf: u32 = if i.wide { 1 << 31 } else { 0 }
+		let block := f.blocks[i.aux as i64].name
+		match i.op {
+			BCond => {
+				let c := if long { m.invert(i.cond) } else { i.cond }
+				self.word(0x54000000 | field | c as u32, if long { "b.{m.cond_name(c)} .+8" } else { text })
+			}
+			Tbz, Tbnz => {
+				let zero := (i.op == MOp.Tbz) != long
+				let name := if zero { "tbz" } else { "tbnz" }
+				let base: u32 = if zero { 0x36000000 } else { 0x37000000 }
+				let bit := i.imm as u32
+				let field14 := ((first >> 2) as u32 & 0x3FFF) << 5
+				let t := if long { "{name} {m.reg_name(f, i.n, i.wide)}, #{bit}, .+8" } else { text }
+				self.word(base | (bit >> 5) << 31 | (bit & 31) << 19 | field14 | self.reg(i, i.n, false), t)
+			}
+			_ => {
+				let zero := (i.op == MOp.Cbz) != long
+				let name := if zero { "cbz" } else { "cbnz" }
+				let base: u32 = if zero { 0x34000000 } else { 0x35000000 }
+				self.word(base | sf | field | self.reg(i, i.n, false), if long { "{name} {m.reg_name(f, i.n, i.wide)}, .+8" } else { text })
+			}
+		}
+		if long {
+			let dist := target - self.pc()
+			if dist < -(1 << 27) or dist >= 1 << 27 {
+				self.bad(i, "the block is farther than 128 MiB")
+			}
+			self.word(0x14000000 | ((dist >> 2) as u32 & 0x3FFFFFF), "b {block}")
+		}
+	}
+
+	// `probe #N`: `sp` moved down N pages of 4096 bytes, each touched as it
+	// is reached (the system's guard page is met in order):
+	//
+	//     movz x17, #N
+	//     sub  sp, sp, #1, lsl #12
+	//     str  xzr, [sp]
+	//     subs x17, x17, #1
+	//     b.ne .-12
+	// An `@asm`'s words, its relocations moved to where they are.
+	fn asm(mut self, a: m.MAsm) {
+		let base := self.pc()
+		if a.align > self.code.align {
+			self.code.align = a.align
+		}
+		// (`.balign` counts from the start of the text: the text must be
+		// the first of its function, as a table of vectors is.)
+		if a.align > 4 and base % a.align != 0 {
+			self.bads.append((m.MInst{op: MOp.Asm}, "its boundary (`.balign`) is not at the start of the function"))
+		}
+		for g in a.globals {
+			self.code.labels.append((g.0, base + g.1))
+		}
+		for r in a.relocs {
+			self.code.relocs.append(Reloc{at: base + r.0, kind: reloc_kind(r.1), symbol: r.2})
+		}
+		let lines := a.code.trim().split("\n")
+		for k, w in a.words {
+			self.word(w, if k == 0 { "asm: {lines[..].join("; ")}" } else { "asm" })
+		}
+	}
+
+	fn probe(mut self, i: m.MInst) {
+		if i.imm < 1 or i.imm > 0xFFFF {
+			self.bad(i, "the pages are not 1 .. 65535")
+		}
+		self.word(0xD2800000 | (i.imm as u32 & 0xFFFF) << 5 | 17, "movz x17, #{i.imm}")
+		self.word(0xD14007FF, "sub sp, sp, #1, lsl #12")
+		self.word(0xF90003FF, "str xzr, [sp]")
+		self.word(0xF1000631, "subs x17, x17, #1")
+		self.word(0x54FFFFA1, "b.ne .-12")
+	}
+}
+
+// The type field of a float instruction: `d` registers, else `s`.
+// An atomic access's size field: 0 for a byte .. 3 for 8 bytes.
+fn size_bits(size: u32) -> u32 {
+	match size {
+		1 => 0
+		2 => 1
+		4 => 2
+		_ => 3
+	}
+}
+
+fn ftype(wide: bool) -> u32 {
+	if wide { 1 << 22 } else { 0 }
+}
+
+// Instruction `i`'s float type field: `h` (0b11) for a half's, else `d` or `s`
+// by `wide`.
+fn fty(i: m.MInst) -> u32 {
+	if i.half { 3 << 22 } else { ftype(i.wide) }
+}
+
+/// The relocation kind of number `k` (`MAsm.relocs`).
+pub fn reloc_kind(k: u32) -> RelocKind {
+	let all := [RelocKind.Branch26, RelocKind.Page21, RelocKind.PageOff12, RelocKind.GotPage21, RelocKind.GotPageOff12, RelocKind.Abs64, RelocKind.TlvPage21, RelocKind.TlvPageOff12, RelocKind.TpGotPage21, RelocKind.TpGotPageOff12, RelocKind.TpOffHi12, RelocKind.TpOffLo12]
+	all[k as i64]
+}
+
+// The words instruction `i` takes.
+fn words_of(f: m.MFunction, i: m.MInst, long: bool) -> i64 {
+	if i.op == MOp.Probe {
+		return 5
+	}
+	if i.op == MOp.Asm {
+		return len(f.asms[i.aux as i64].words)
+	}
+	if i.op == MOp.JumpTable {
+		// The 4 instructions, then an entry a byte (a half when `long`),
+		// the table filled to a word.
+		let bytes: i64 = if long { 2 } else { 1 }
+		return 4 + (i.imm * bytes + 3) / 4
+	}
+	if i.op == MOp.JumpCase {
+		return 0
+	}
+	if long { 2 } else { 1 }
+}
+
+// The `size` field of a load or store of `bytes` bytes.
+fn size_code(bytes: u32) -> ?u32 {
+	match bytes {
+		1 => 0
+		2 => 1
+		4 => 2
+		8 => 3
+		_ => none
+	}
+}
+
+/// The compact unwind encoding of `f`'s frame: a function with `stp x29, x30,
+/// [sp, #-16]!` has a frame, and the pairs it pushes right after are the kept
+/// registers; any other is a leaf that moves no `sp`.
+pub fn unwind_encoding(f: m.MFunction) -> u32 {
+	if len(f.insts) == 0 or len(f.blocks) == 0 {
+		return objfile.UNWIND_ARM64_MODE_FRAMELESS
+	}
+	// A frame without `x29` set: DWARF's, the linker finds its FDE (as LLVM's
+	// every frame in the build).
+	if f.framed and f.cfa > 0 {
+		return objfile.UNWIND_ARM64_MODE_DWARF
+	}
+	// The frame's own record of its pairs.
+	if f.framed {
+		let mut enc := objfile.UNWIND_ARM64_MODE_FRAME
+		for p in f.kept {
+			enc = enc | pair_bit(p.1)
+		}
+		return enc
+	}
+	// The frame may be made after the entry (`shrink.mete`): its `stp x29, x30`
+	// is wherever it is (the code before it calls nothing, so no unwinding
+	// starts there).
+	let mut first: i64 = -1
+	for k, i in f.insts {
+		if i.op == MOp.StpPre and i.d == m.FP and i.n == m.LR {
+			first = k as i64
+			break
+		}
+	}
+	if first < 0 {
+		return objfile.UNWIND_ARM64_MODE_FRAMELESS
+	}
+	let mut enc := objfile.UNWIND_ARM64_MODE_FRAME
+	// After `stp x29, x30` and `mov x29, sp`: the pairs, `stp x20, x19`
+	// first (compact unwind finds `x19` at `x29 - 8`).
+	let mut k := first + 2
+	while k < len(f.insts) and f.insts[k].op == MOp.StpPre {
+		enc = enc | pair_bit(f.insts[k].n)
+		k += 1
+	}
+	enc
+}
+
+/// The DWARF call frame instructions of `f`'s frame without `x29` set,
+/// its row from byte `from` (as LLVM writes them, `.cfi_def_cfa_offset`
+/// and a `.cfi_offset` a register): the CFA `sp + f.cfa`, `x30` and
+/// `x29` at its last 16 bytes, each kept pair below them (the CIE's data
+/// factor is -8).
+pub fn cfi(f: m.MFunction, from: i64) -> [..]u8 {
+	let mut b: [..]u8
+	if from > 0 {
+		dwarf.advance(b, from)
+	}
+	b.append(0x0e)
+	dwarf.uleb(b, f.cfa as u64)
+	saves_of(b, f)
+	b
+}
+
+// Where the frame keeps the caller's registers.
+fn saves_of(b: mut [..]u8, f: m.MFunction) {
+	dwarf.saved_at(b, 30, 1)
+	dwarf.saved_at(b, 29, 2)
+	for k, p in f.kept {
+		dwarf.saved_at(b, dwarf_reg(p.0), (2 * k + 4) as u64)
+		dwarf.saved_at(b, dwarf_reg(p.1), (2 * k + 3) as u64)
+	}
+}
+
+// After byte `at` of a function `sp` is `by` bytes lower, or the code
+// after it is not its next (`leaves`: a return, a jump).
+struct SpMove {
+	at: i64
+	by: i64
+	leaves: bool
+}
+
+// The bytes instruction `i` moves `sp` down by (up: below 0).
+fn sp_change(i: m.MInst) -> i64 {
+	match i.op {
+		StpPre, LdpPost => -i.imm
+		SubI => if i.d == m.SP and i.n == m.SP { i.imm << i.aux as i64 } else { 0 }
+		AddI => if i.d == m.SP and i.n == m.SP { -(i.imm << i.aux as i64) } else { 0 }
+		Probe => 4096 * i.imm
+		_ => 0
+	}
+}
+
+// `cfi` with a row for each move of `sp`: a debugger asks for the caller at any
+// instruction, the unwinder at calls alone. The frame is made at the function's
+// start, its last store ends at byte `made`; each way out has its own way back,
+// after which the code goes on in the frame (`DW_CFA_remember_state` before it,
+// `restore_state` after). `end`: the function's bytes.
+fn exact_cfi(f: m.MFunction, made: i64, moves: []SpMove, end: i64) -> [..]u8 {
+	let mut b: [..]u8
+	// The byte the rows are at, the bytes the frame has there, whether
+	// its registers are told.
+	let mut pos: i64 = 0
+	let mut size: i64 = 0
+	let mut saves := false
+	for v in moves {
+		if not saves and v.at > made {
+			if made > pos {
+				dwarf.advance(b, made - pos)
+			}
+			pos = made
+			saves_of(b, f)
+			saves = true
+		}
+		if v.leaves {
+			// (A jump inside the frame changes nothing.)
+			if saves and size < f.cfa and v.at < end {
+				dwarf.advance(b, v.at - pos)
+				pos = v.at
+				b.append(0x0b)
+				size = f.cfa
+			}
+			continue
+		}
+		dwarf.advance(b, v.at - pos)
+		pos = v.at
+		if v.by < 0 and size == f.cfa {
+			b.append(0x0a)
+		}
+		size += v.by
+		b.append(0x0e)
+		dwarf.uleb(b, size as u64)
+		if size == 0 {
+			dwarf.restored(b, 30)
+			dwarf.restored(b, 29)
+			for p in f.kept {
+				dwarf.restored(b, dwarf_reg(p.0))
+				dwarf.restored(b, dwarf_reg(p.1))
+			}
+		}
+	}
+	if not saves {
+		if made > pos {
+			dwarf.advance(b, made - pos)
+		}
+		saves_of(b, f)
+	}
+	b
+}
+
+/// The kept pairs of a frame with `x29` set, as compact unwind reads
+/// them (`unwind_encoding`): the frame's own record (`f.kept`), or the
+/// pairs pushed right after `stp x29, x30` and `mov x29, sp` of a frame
+/// made after the entry; none when `f` sets no `x29`.
+pub fn fp_pairs(f: m.MFunction) -> ?[..](u32, u32) {
+	if f.framed and f.cfa == 0 {
+		return f.kept.clone()
+	}
+	let mut first: i64 = -1
+	for k, i in f.insts {
+		if i.op == MOp.StpPre and i.d == m.FP and i.n == m.LR {
+			first = k as i64
+			break
+		}
+	}
+	if first < 0 {
+		return none
+	}
+	let mut out: [..](u32, u32)
+	let mut k := first + 2
+	while k < len(f.insts) and f.insts[k].op == MOp.StpPre {
+		out.append((f.insts[k].d, f.insts[k].n))
+		k += 1
+	}
+	out
+}
+
+/// The DWARF call frame instructions of a frame with `x29` set, its row from
+/// byte `from`: the CFA `x29 + 16` (`DW_CFA_def_cfa`), `x30` and `x29` at its
+/// last 16 bytes, each kept pair below them, as for the frames without `x29`
+/// (`cfi`: compact unwind's places).
+pub fn fp_cfi(pairs: [](u32, u32), from: i64) -> [..]u8 {
+	let mut b: [..]u8
+	if from > 0 {
+		dwarf.advance(b, from)
+	}
+	b.append(0x0c)
+	dwarf.uleb(b, 29)
+	dwarf.uleb(b, 16)
+	dwarf.saved_at(b, 30, 1)
+	dwarf.saved_at(b, 29, 2)
+	for k, p in pairs {
+		dwarf.saved_at(b, dwarf_reg(p.0), (2 * k + 4) as u64)
+		dwarf.saved_at(b, dwarf_reg(p.1), (2 * k + 3) as u64)
+	}
+	b
+}
+
+// `fp_cfi` with the rows of each way out (as `exact_cfi`'s): a debugger that
+// steps over a return stops between `ldp x29, x30` and `ret`, where `x29` is
+// the caller's again and the frame is found from `sp`. `gives`: the byte after
+// each `ldp x29, x30` and the bytes from `sp` to the caller's `sp` there; a
+// move of `sp` after it (`moves`, the pop of the kept pairs) counts until the
+// code leaves, after which the code goes on in the frame. `end`: the function's
+// bytes.
+fn exact_fp_cfi(pairs: [](u32, u32), from: i64, gives: [](i64, i64), moves: []SpMove, end: i64) -> [..]u8 {
+	let mut b := fp_cfi(pairs, from)
+	let mut pos := from
+	let mut next := 0
+	for g in gives {
+		if g.0 <= pos {
+			continue
+		}
+		dwarf.advance(b, g.0 - pos)
+		pos = g.0
+		// The state in the frame is kept for the code after the way out.
+		b.append(0x0a)
+		let mut left := g.1
+		b.append(0x0c)
+		dwarf.uleb(b, 31)
+		dwarf.uleb(b, left as u64)
+		dwarf.restored(b, 30)
+		dwarf.restored(b, 29)
+		while next < len(moves) and moves[next].at <= g.0 {
+			next += 1
+		}
+		while next < len(moves) {
+			let v := moves[next]
+			next += 1
+			if v.leaves {
+				if v.at < end {
+					dwarf.advance(b, v.at - pos)
+					pos = v.at
+					b.append(0x0b)
+				}
+				break
+			}
+			dwarf.advance(b, v.at - pos)
+			pos = v.at
+			left += v.by
+			b.append(0x0e)
+			dwarf.uleb(b, left as u64)
+		}
+	}
+	b
+}
+
+// A register's DWARF number: `x0` .. `x30` as they are, `v0` .. `v31`
+// from 64.
+fn dwarf_reg(r: u32) -> u32 {
+	if r >= m.V0 { 64 + r - m.V0 } else { r }
+}
+
+// The compact unwind bit of the kept pair whose lower register is `low` (`x19`
+// .. `x27`: from 0x1; `d8` .. `d14`: from 0x100).
+fn pair_bit(low: u32) -> u32 {
+	if low >= 19 and low <= 27 and (low - 19) % 2 == 0 {
+		return 1 as u32 << ((low - 19) / 2)
+	}
+	if low >= m.V0 + 8 and low <= m.V0 + 14 and (low - m.V0) % 2 == 0 {
+		return 0x100 as u32 << ((low - m.V0 - 8) / 2)
+	}
+	0
+}
+
+/// The functions' code as text with each word's offset and bytes:
+/// `khan dump asm`.
+pub fn write(p: m.MProgram, codes: []Code) -> str {
+	let mut out: [..]str
+	out.append("khan 1\nasm arm64")
+	for fi, f in p.fns {
+		out.append("\nfn {f.name}")
+		let mut b := 0
+		let mut l := 0
+		for k, w in codes[fi].words {
+			while b < len(f.blocks) and codes[fi].block_at[b] == 4 * k {
+				out.append("block {f.blocks[b].name}")
+				b += 1
+			}
+			// The places in the source, each where its code starts.
+			if l < len(codes[fi].lines) and codes[fi].lines[l].0 == 4 * k {
+				let place := codes[fi].lines[l].1 as i64
+				out.append("\tline {if place < len(p.places) { p.places[place] } else { "none" }}")
+				l += 1
+			}
+			let text := if k < len(codes[fi].texts) { codes[fi].texts[k] } else { "" }
+			out.append("\t{(4 * k):06x}  {w:08x}  {text}")
+		}
+		for r in codes[fi].relocs {
+			out.append("\treloc {r.at:06x} {RELOC_NAMES[r.kind as i64]} {p.symbols[r.symbol as i64].name}")
+		}
+		out.append("end")
+	}
+	"{out[..].join("\n")}\n"
+}
+
+const RELOC_NAMES := ["branch26", "page21", "pageoff12", "got.page21", "got.pageoff12"]

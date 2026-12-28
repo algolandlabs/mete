@@ -1,0 +1,937 @@
+// Khan's x86-64 assembler, for `@asm`: text in Intel syntax, as LLVM reads it,
+// to the bytes LLVM's assembler writes, labels resolved, a symbol's relocations
+// kept.
+//
+// An instruction has 1 to 15 bytes, and a jump to a label has two sizes:
+// so the text is first made into pieces (each instruction's bytes, the
+// jumps apart), then laid out with every jump short, again with the ones
+// that do not reach long, until none changes (a jump only ever grows, so
+// it ends). This file has the integer instructions, `asm_sse.mete` the
+// SSE ones; `asm_cases.mete` holds what llvm-mc writes for every case.
+
+const text := @import("../arm64/asm_ops.mete")
+const avx := @import("asm_avx.mete")
+const ops := @import("asm_ops.mete")
+const out := @import("asm_out.mete")
+const sse := @import("asm_sse.mete")
+const x87 := @import("asm_x87.mete")
+const emit := @import("emit.mete")
+
+const Opnd := ops.Opnd
+const AsmError := ops.AsmError
+const Ins := out.Ins
+const Op := emit.Op
+const RelocKind := emit.RelocKind
+
+/// A relocation: the 32 bits at byte `at` hold `symbol + addend - at`.
+pub struct AsmReloc {
+	pub at: i64
+	pub kind: RelocKind
+	pub symbol: str
+	pub addend: i64
+}
+
+/// `@asm`'s text assembled: its bytes, their relocations and the mistakes
+/// (`line N: TEXT: what`), none when it assembled.
+pub struct Assembled {
+	pub bytes: [..]u8
+	pub relocs: [..]AsmReloc
+	pub errors: [..]str
+	/// The boundary its code must start at (`.p2align` before any of it).
+	pub align: i64 = 1
+	/// The labels other code may name (`.globl`), each with the byte it is
+	/// before; the others, which assembly at file scope gives the object as
+	/// symbols of its own; what it says is `.weak`.
+	pub globals: [..](str, i64) = []
+	pub locals: [..](str, i64) = []
+	pub weak: [..]str = []
+}
+
+/// The conditions in their encoding's order, each with its other names.
+const CONDS := [["o", "", ""], ["no", "", ""], ["b", "c", "nae"], ["ae", "nc", "nb"], ["e", "z", ""], ["ne", "nz", ""], ["be", "na", ""], ["a", "nbe", ""], ["s", "", ""], ["ns", "", ""], ["p", "pe", ""], ["np", "po", ""], ["l", "nge", ""], ["ge", "nl", ""], ["le", "ng", ""], ["g", "nle", ""]]
+
+/// The instructions without operands, and their bytes in hexadecimal.
+const ALONE: [54](str, str) = [
+	("ret", "C3"), ("nop", "90"), ("hlt", "F4"), ("int3", "CC"), ("leave", "C9"), ("cld", "FC"),
+	("std", "FD"), ("clc", "F8"), ("stc", "F9"), ("cmc", "F5"), ("cli", "FA"), ("sti", "FB"),
+	("cbw", "66 98"), ("cwde", "98"), ("cdqe", "48 98"), ("cwd", "66 99"), ("cdq", "99"), ("cqo", "48 99"),
+	("pushfq", "9C"), ("popfq", "9D"), ("lahf", "9F"), ("sahf", "9E"), ("syscall", "0F 05"), ("sysretq", "48 0F 07"),
+	("ud2", "0F 0B"), ("cpuid", "0F A2"), ("rdtsc", "0F 31"), ("rdtscp", "0F 01 F9"), ("rdmsr", "0F 32"), ("wrmsr", "0F 30"),
+	("rdpmc", "0F 33"), ("xgetbv", "0F 01 D0"), ("xsetbv", "0F 01 D1"), ("swapgs", "0F 01 F8"), ("pause", "F3 90"), ("wbinvd", "0F 09"),
+	("mfence", "0F AE F0"), ("lfence", "0F AE E8"), ("sfence", "0F AE F8"), ("endbr64", "F3 0F 1E FA"), ("iretq", "48 CF"),
+	("movsb", "A4"), ("movsw", "66 A5"), ("movsd", "A5"), ("movsq", "48 A5"),
+	("stosb", "AA"), ("stosw", "66 AB"), ("stosd", "AB"), ("stosq", "48 AB"),
+	("lodsb", "AC"), ("lodsq", "48 AD"), ("scasb", "AE"), ("cmpsb", "A6"), ("cmpsq", "48 A7"),
+]
+
+/// The prefixes written as words before an instruction, and their bytes.
+const PREFIXES: [6](str, u8) = [("lock", 0xF0), ("rep", 0xF3), ("repe", 0xF3), ("repz", 0xF3), ("repne", 0xF2), ("repnz", 0xF2)]
+
+// A part of the text: an instruction's bytes, or a jump to a label, whose
+// size the layout chooses.
+struct Piece {
+	ins: Ins
+	// 0: no jump, 1: `jmp`, 2: `jcc` (`cond` its condition).
+	jump: u32 = 0
+	cond: u32 = 0
+	target: str = ""
+	// The line and the text, for a mistake.
+	line: i64
+	// The jump takes 32 bits.
+	far: bool = false
+
+	fn size(self) -> i64 {
+		if self.jump == 0 {
+			return len(self.ins.bytes)
+		}
+		if not self.far {
+			return 2
+		}
+		if self.jump == 1 { 5 } else { 6 }
+	}
+}
+
+// A label: its name and the piece it is before.
+struct Label {
+	name: str
+	at: i64
+}
+
+// An instruction's line, for its mistakes.
+struct Where {
+	k: i64
+	text: str
+}
+
+// The assembler's state over one text.
+struct Asm {
+	pieces: [..]Piece
+	labels: [..]Label
+	// The names `.globl` gives.
+	open: [..]str = []
+	done: Assembled
+
+	fn mistake(mut self, w: Where, e: AsmError) {
+		let msg := match e {
+			Bad(m) => m
+		}
+		self.done.errors.append("line {w.k + 1}: `{w.text}`: {msg}")
+	}
+
+	// The piece `name` is before, seen from piece `from`: `1f` the next
+	// label `1`, `1b` the last one, any other name wherever it is.
+	fn find(self, name: str, from: i64) -> ?i64 {
+		let n := len(name)
+		if not ops.is_local(name) {
+			for l in self.labels {
+				if l.name == name {
+					return l.at
+				}
+			}
+			return none
+		}
+		let forward := name[n - 1] == 'f'
+		let mut found: ?i64 = none
+		for l in self.labels {
+			if l.name != name[..n - 1] {
+				continue
+			}
+			if forward and l.at > from {
+				return l.at
+			}
+			if not forward and l.at <= from {
+				found = l.at
+			}
+		}
+		found
+	}
+
+	// The instructions of one line: its labels, prefixes, then each
+	// instruction up to a `;`.
+	fn line(mut self, k: i64, raw: str) {
+		for part in without_comment(raw).split(";") {
+			let mut rest := part.trim()
+			while true {
+				let colon := rest.find(":") else break
+				let head := rest[..colon]
+				if len(head) == 0 or not text.is_label_text(head) {
+					break
+				}
+				if self.find(head, 0) != none and not digits(head) {
+					self.mistake(Where{k: k, text: part.trim()}, AsmError.Bad("a second label `{head}`"))
+				}
+				self.labels.append(Label{name: head, at: len(self.pieces)})
+				rest = rest[colon + 1..].trim()
+			}
+			if len(rest) == 0 {
+				continue
+			}
+			let w := Where{k: k, text: rest}
+			self.statement(w, rest) else |e| {
+				self.mistake(w, e)
+			}
+		}
+	}
+
+	fn statement(mut self, w: Where, written: str) -> AsmError! {
+		let mut mn, rest := word(written)
+		if mn.starts_with(".") {
+			return self.directive(mn, rest)
+		}
+		let mut before: [..]u8
+		while true {
+			let p := prefix(mn) else break
+			before.append(p)
+			// A prefix alone on its line is a byte of its own.
+			if len(rest) == 0 {
+				self.pieces.append(Piece{ins: Ins{bytes: before}, line: w.k})
+				return
+			}
+			let m2, r2 := word(rest)
+			mn = m2
+			rest = r2
+		}
+		let mut o: [..]Opnd
+		for t in text.split_operands(rest) {
+			o.append(try ops.operand(t))
+		}
+		if try self.jump(w, mn, o[..]) {
+			return
+		}
+		let mut i := try instruction(mn, o[..])
+		if len(before) > 0 {
+			let n := len(before)
+			// The operands' `66` stays the first byte, as LLVM writes it (the
+			// processor takes prefixes in any order).
+			let first := if i.bytes[0] == 0x66 { 1 } else { 0 }
+			let mut all: [..]u8
+			all.append_all(i.bytes[..first])
+			all.append_all(before[..])
+			all.append_all(i.bytes[first..])
+			i.bytes = all
+			i.at = if i.at < 0 { -1 } else { i.at + n }
+		}
+		self.pieces.append(Piece{ins: i, line: w.k})
+	}
+
+	// The directives of a text of code: `.text` where it is already, `.type`
+	// and `.size`, which say nothing khan needs; a boundary before any code; a
+	// label's binding.
+	fn directive(mut self, mn: str, rest: str) -> AsmError! {
+		let o := text.split_operands(rest)
+		match mn {
+			".text", ".type", ".size" => {}
+			".globl", ".global", ".weak" => {
+				if len(o) != 1 or not text.is_label_text(o[0]) {
+					return AsmError.Bad("one name")
+				}
+				self.open.append(o[0])
+				if mn == ".weak" {
+					self.done.weak.append(o[0])
+				}
+			}
+			".p2align", ".align", ".balign" => {
+				let v := if len(o) > 0 { text.integer(o[0]) else -1 } else { -1 }
+				// (`.align` is in bytes on x86's ELF, 2^N on Mach-O: a number
+				// both read alike there is none, so it is not taken.)
+				if mn == ".align" or v < 0 or (mn == ".p2align" and v > 12) or v > 4096 {
+					return AsmError.Bad("a boundary khan does not know")
+				}
+				let to := if mn == ".p2align" { 1 << v } else { v }
+				if to < 1 or to & (to - 1) != 0 {
+					return AsmError.Bad("a boundary of {to} bytes: a power of two")
+				}
+				if len(self.pieces) > 0 {
+					return AsmError.Bad("a boundary after code")
+				}
+				if to > self.done.align {
+					self.done.align = to
+				}
+			}
+			_ => return AsmError.Bad("no directive khan knows")
+		}
+	}
+
+	// The labels' places, once the code is written.
+	fn symbols(mut self) {
+		let at := self.layout()
+		for l in self.labels.clone() {
+			if l.name in self.open {
+				self.done.globals.append((l.name, at[l.at]))
+			} else if not digits(l.name) and not (l.name[0] == 'L' or l.name[0] == '.') {
+				self.done.locals.append((l.name, at[l.at]))
+			}
+		}
+	}
+
+	// A `jmp`, `jcc` or `call` to a name: whether it was one.
+	fn jump(mut self, w: Where, mn: str, o: []Opnd) -> AsmError!bool {
+		if len(o) != 1 {
+			return false
+		}
+		let name := match o[0] {
+			Name(s) => s
+			_ => return false
+		}
+		if mn == "call" {
+			self.pieces.append(Piece{ins: Ins{bytes: [0xE8, 0, 0, 0, 0], at: 1, sym: name, addend: -4}, line: w.k})
+			return true
+		}
+		if mn == "jmp" {
+			self.pieces.append(Piece{ins: Ins{bytes: []}, jump: 1, target: name, line: w.k})
+			return true
+		}
+		if mn[0] != 'j' {
+			return false
+		}
+		let c := cond(mn[1..]) else return false
+		self.pieces.append(Piece{ins: Ins{bytes: []}, jump: 2, cond: c, target: name, line: w.k})
+		true
+	}
+
+	// The offset of every piece, and of the end.
+	fn layout(self) -> [..]i64 {
+		let mut at: [..]i64
+		let mut pos := 0
+		for p in self.pieces {
+			at.append(pos)
+			pos += p.size()
+		}
+		at.append(pos)
+		at
+	}
+
+	// The jumps that do not reach their label in 8 bits made long, until
+	// none changes; one to another unit's function is long at once.
+	fn relax(mut self) {
+		let mut changed := true
+		while changed {
+			changed = false
+			let at := self.layout()
+			for k in 0..len(self.pieces) {
+				if self.pieces[k].jump == 0 or self.pieces[k].far {
+					continue
+				}
+				let reach := if let t := self.find(self.pieces[k].target, k) {
+					let d := at[t] - at[k + 1]
+					d >= -128 and d <= 127
+				} else {
+					false
+				}
+				if not reach {
+					self.pieces[k].far = true
+					changed = true
+				}
+			}
+		}
+	}
+
+	fn write(mut self) {
+		let at := self.layout()
+		for k in 0..len(self.pieces) {
+			let p := self.pieces[k].clone()
+			if p.jump == 0 {
+				self.done.bytes.append_all(p.ins.bytes[..])
+				if p.ins.sym != "" {
+					self.name(k, at[..], at[k] + p.ins.at, p.ins.sym, p.ins.addend, p.ins.got, p.ins.bytes[0] == 0xE8)
+				}
+				continue
+			}
+			if not p.far {
+				let t := self.find(p.target, k) else panic("a short jump to no label")
+				self.done.bytes.append(if p.jump == 1 { 0xEB } else { (0x70 | p.cond) as u8 })
+				emit.number(self.done.bytes, at[t] - at[k + 1], 1)
+				continue
+			}
+			if p.jump == 1 {
+				self.done.bytes.append(0xE9)
+			} else {
+				self.done.bytes.append(0x0F)
+				self.done.bytes.append((0x80 | p.cond) as u8)
+			}
+			emit.number(self.done.bytes, 0, 4)
+			self.name(k, at[..], at[k + 1] - 4, p.target, -4, false, true)
+		}
+	}
+
+	// The 32 bits at byte `pos` say how far `name` is: a label's distance
+	// written now, a symbol's left to the linker.
+	fn name(mut self, k: i64, at: []i64, pos: i64, name: str, addend: i64, got: bool, code: bool) {
+		if not got {
+			if let t := self.find(name, k) {
+				let d := at[t] + addend - pos
+				for b in 0..4 {
+					self.done.bytes[pos + b] = ((d >> (8 * b)) & 0xFF) as u8
+				}
+				return
+			}
+			if name[0] >= '0' and name[0] <= '9' {
+				self.done.errors.append("line {self.pieces[k].line + 1}: no label `{name}`")
+				return
+			}
+		}
+		let kind := if got { RelocKind.GotPcRel } else if code { RelocKind.Plt32 } else { RelocKind.Pc32 }
+		self.done.relocs.append(AsmReloc{at: pos, kind: kind, symbol: name, addend: addend})
+	}
+}
+
+/// `@asm`'s text assembled.
+pub fn assemble(code: str) -> Assembled {
+	let mut a := Asm{pieces: [], labels: [], done: Assembled{bytes: [], relocs: [], errors: []}}
+	for k, l in code.split("\n") {
+		a.line(k, l)
+	}
+	if len(a.done.errors) == 0 {
+		a.relax()
+		a.write()
+		a.symbols()
+	}
+	a.done
+}
+
+fn without_comment(raw: str) -> str {
+	let mut t := raw
+	if let at := t.find("//") {
+		t = t[..at]
+	}
+	if let at := t.find("#") {
+		t = t[..at]
+	}
+	t
+}
+
+// The first word, in lower case, and what follows it.
+fn word(t: str) -> (str, str) {
+	let mut end := 0
+	while end < len(t) and t[end] != ' ' and t[end] != '\t' {
+		end += 1
+	}
+	(t[..end].lower(), t[end..].trim())
+}
+
+fn digits(t: str) -> bool {
+	for c in t.bytes() {
+		if c < '0' or c > '9' {
+			return false
+		}
+	}
+	len(t) > 0
+}
+
+fn prefix(mn: str) -> ?u8 {
+	for p in PREFIXES {
+		if p.0 == mn {
+			return p.1
+		}
+	}
+	none
+}
+
+// A condition's code.
+fn cond(t: str) -> ?u32 {
+	if len(t) == 0 {
+		return none
+	}
+	for k, names in CONDS {
+		for n in names {
+			if n == t {
+				return k as u32
+			}
+		}
+	}
+	none
+}
+
+/// The bytes of a text of hexadecimal pairs.
+fn hex_bytes(t: str) -> [..]u8 {
+	let mut b: [..]u8
+	for p in t.split(" ") {
+		if let v := text.integer("0x{p}") {
+			b.append(v as u8)
+		}
+	}
+	b
+}
+
+// --- The integer instructions --------------------------------------------
+
+// An operation on operands of `bytes` bytes: `code` the opcode's byte
+// form, the next one the form of 16, 32 and 64 bits.
+fn of_size(code: u32, map: u32, bytes: u32) -> Op {
+	Op{code: if bytes == 1 { code } else { code | 1 }, map: map, wide: bytes == 8, p66: bytes == 2}
+}
+
+// The immediate `v` of an operation on `bytes` bytes as its sign-extended
+// value: either sign's range is taken (`add eax, 0xFFFFFFFF` adds -1), but
+// 64 bits take only what 32 bits hold.
+fn immediate(v: i64, bytes: u32) -> AsmError!i64 {
+	let bits := if bytes == 8 { 32 } else { bytes as i64 * 8 }
+	let half: i64 = 1 << (bits - 1)
+	if v >= 0 - half and v < half {
+		return v
+	}
+	if bytes != 8 and v >= half and v < half * 2 {
+		return v - half * 2
+	}
+	AsmError.Bad("an immediate of {v}, past {bits} bits")
+}
+
+// The bytes an immediate of an operation on `bytes` bytes takes.
+fn imm_size(bytes: u32) -> i64 {
+	if bytes == 8 { 4 } else { bytes as i64 }
+}
+
+fn fits8(v: i64) -> bool {
+	v >= -128 and v <= 127
+}
+
+fn count(o: []Opnd, lo: i64, hi: i64) -> AsmError! {
+	if len(o) < lo or len(o) > hi {
+		return AsmError.Bad(if lo == hi { "{lo} operands, not {len(o)}" } else { "{lo} to {hi} operands, not {len(o)}" })
+	}
+}
+
+// The operand `o` whose size must be said: by itself, or by `ptr`.
+fn known(o: Opnd) -> AsmError!out.RmArg {
+	let a := try out.gp_mem(o)
+	if a.bytes == 0 {
+		return AsmError.Bad("an address whose size is not said (`dword ptr [...]`)")
+	}
+	if a.bytes > 8 {
+		return AsmError.Bad("an operand of {a.bytes} bytes")
+	}
+	a
+}
+
+// One operand or none past 8 bits: 16, 32 or 64 bits.
+fn not_byte(bytes: u32) -> AsmError! {
+	if bytes == 1 {
+		return AsmError.Bad("no form of 8 bits")
+	}
+}
+
+fn is_al(o: Opnd) -> bool {
+	match o {
+		Gp(n, _) => n == 0
+		_ => false
+	}
+}
+
+fn find_word(list: []str, w: str) -> ?u32 {
+	for k, t in list {
+		if t == w {
+			return k as u32
+		}
+	}
+	none
+}
+
+const ALU := ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+const SHIFTS := ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"]
+const UNARY := ["test", "", "not", "neg", "mul", "imul", "div", "idiv"]
+const BITS := ["bt", "bts", "btr", "btc"]
+// Instructions on one address, in `0F AE`'s and `0F C7`'s extensions.
+const STATE := ["fxsave", "fxrstor", "ldmxcsr", "stmxcsr", "xsave", "xrstor", "xsaveopt", "clflush"]
+const PREFETCH := ["prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2"]
+
+// The instruction `mn` with its operands (jumps to names are not here).
+fn instruction(mn: str, o: []Opnd) -> AsmError!Ins {
+	if len(o) == 0 {
+		for a in ALONE {
+			if a.0 == mn {
+				return out.bytes(hex_bytes(a.1)[..])
+			}
+		}
+	}
+	if let i := try sse.instruction(mn, o) {
+		return i
+	}
+	if let i := try avx.instruction(mn, o) {
+		return i
+	}
+	if let i := try x87.instruction(mn, o) {
+		return i
+	}
+	if let k := find_word(ALU[..], mn) {
+		return alu(k, o)
+	}
+	if let k := find_word(SHIFTS[..], mn) {
+		return shift(if mn == "sal" { 4 } else { k }, o)
+	}
+	if let k := find_word(BITS[..], mn) {
+		return bit_test(k, o)
+	}
+	if let k := find_word(STATE[..], mn) {
+		try count(o, 1, 1)
+		return out.make(Op{code: 0xAE, map: emit.MAP_0F}, out.ext(k), try out.memory(o[0]), 0, 0)
+	}
+	if let k := find_word(PREFETCH[..], mn) {
+		try count(o, 1, 1)
+		return out.make(Op{code: 0x18, map: emit.MAP_0F}, out.ext(k), try out.memory(o[0]), 0, 0)
+	}
+	if len(mn) > 3 and mn.starts_with("set") {
+		if let c := cond(mn[3..]) {
+			try count(o, 1, 1)
+			return out.make(Op{code: 0x90 | c, map: emit.MAP_0F}, out.ext(0), try out.sized(try out.gp_mem(o[0]), 1), 0, 0)
+		}
+	}
+	if len(mn) > 4 and mn.starts_with("cmov") {
+		if let c := cond(mn[4..]) {
+			return reg_rm(Op{code: 0x40 | c, map: emit.MAP_0F}, o)
+		}
+	}
+	match mn {
+		"mov" => mov(o)
+		"movabs" => {
+			try count(o, 2, 2)
+			let r, bytes := try out.gp(o[0])
+			if bytes != 8 {
+				return AsmError.Bad("a register of 64 bits")
+			}
+			mov_wide(r.n, try out.imm(o[1]))
+		}
+		"movzx" => extend(0xB6, o)
+		"movsx" => extend(0xBE, o)
+		"movsxd" => {
+			try count(o, 2, 2)
+			let r, bytes := try out.gp(o[0])
+			try not_byte(bytes)
+			out.make(of_size(0x63, emit.MAP_ONE, bytes), r, try out.sized(try out.gp_mem(o[1]), 4), 0, 0)
+		}
+		"lea" => {
+			try count(o, 2, 2)
+			let r, bytes := try out.gp(o[0])
+			try not_byte(bytes)
+			out.make(Op{code: 0x8D, wide: bytes == 8, p66: bytes == 2}, r, try out.memory(o[1]), 0, 0)
+		}
+		"test" => test_bits(o)
+		"xchg" => exchange(o)
+		"push", "pop" => push(mn == "push", o)
+		"inc", "dec" => {
+			try count(o, 1, 1)
+			let a := try known(o[0])
+			out.make(of_size(0xFE, emit.MAP_ONE, a.bytes), out.ext(if mn == "inc" { 0 } else { 1 }), a, 0, 0)
+		}
+		"not", "neg", "mul", "div", "idiv" => unary(mn, o)
+		"imul" => multiply(o)
+		"shld", "shrd" => double_shift(if mn == "shld" { 0xA4 } else { 0xAC }, o)
+		"bsf" => reg_rm(Op{code: 0xBC, map: emit.MAP_0F}, o)
+		"bsr" => reg_rm(Op{code: 0xBD, map: emit.MAP_0F}, o)
+		"tzcnt" => reg_rm(Op{code: 0xBC, map: emit.MAP_0F, rep: 0xF3}, o)
+		"lzcnt" => reg_rm(Op{code: 0xBD, map: emit.MAP_0F, rep: 0xF3}, o)
+		"popcnt" => reg_rm(Op{code: 0xB8, map: emit.MAP_0F, rep: 0xF3}, o)
+		"bswap" => {
+			try count(o, 1, 1)
+			let r, bytes := try out.gp(o[0])
+			if bytes < 4 {
+				return AsmError.Bad("a register of 32 or 64 bits")
+			}
+			let mut b: [..]u8
+			emit.short(b, Op{code: 0xC8, map: emit.MAP_0F, wide: bytes == 8}, r.n)
+			Ins{bytes: b}
+		}
+		"cmpxchg" => rm_reg(0xB0, o)
+		"xadd" => rm_reg(0xC0, o)
+		"cmpxchg8b", "cmpxchg16b" => {
+			try count(o, 1, 1)
+			let wide := mn == "cmpxchg16b"
+			out.make(Op{code: 0xC7, map: emit.MAP_0F, wide: wide}, out.ext(1), try out.sized(try out.memory(o[0]), if wide { 16 } else { 8 }), 0, 0)
+		}
+		"rdrand", "rdseed" => {
+			try count(o, 1, 1)
+			let r, bytes := try out.gp(o[0])
+			try not_byte(bytes)
+			out.make(Op{code: 0xC7, map: emit.MAP_0F, wide: bytes == 8, p66: bytes == 2}, out.ext(if mn == "rdrand" { 6 } else { 7 }), out.RmArg{rm: emit.Rm.Reg(r.n), bytes: bytes}, 0, 0)
+		}
+		"movbe" => {
+			try count(o, 2, 2)
+			let store := out.is_mem(o[0])
+			let r, bytes := try out.gp(if store { o[1] } else { o[0] })
+			try not_byte(bytes)
+			let a := try out.sized(try out.memory(if store { o[0] } else { o[1] }), bytes)
+			out.make(Op{code: if store { 0xF1 } else { 0xF0 }, map: emit.MAP_0F38, wide: bytes == 8, p66: bytes == 2}, r, a, 0, 0)
+		}
+		"movnti" => {
+			try count(o, 2, 2)
+			let r, bytes := try out.gp(o[1])
+			if bytes < 4 {
+				return AsmError.Bad("a register of 32 or 64 bits")
+			}
+			out.make(Op{code: 0xC3, map: emit.MAP_0F, wide: bytes == 8}, r, try out.sized(try out.memory(o[0]), bytes), 0, 0)
+		}
+		"crc32" => {
+			try count(o, 2, 2)
+			let r, bytes := try out.gp(o[0])
+			let a := try known(o[1])
+			let fits := if bytes == 8 { a.bytes == 8 or a.bytes == 1 } else { bytes == 4 and a.bytes < 8 }
+			if not fits {
+				return AsmError.Bad("a register of 64 bits for 64 or 8 bits, of 32 for 32 or fewer")
+			}
+			let mut op := of_size(0xF0, emit.MAP_0F38, a.bytes)
+			op.rep = 0xF2
+			op.wide = bytes == 8
+			out.make(op, r, a, 0, 0)
+		}
+		"nop" => {
+			try count(o, 1, 1)
+			let a := try known(o[0])
+			try not_byte(a.bytes)
+			out.make(Op{code: 0x1F, map: emit.MAP_0F, wide: a.bytes == 8, p66: a.bytes == 2}, out.ext(0), a, 0, 0)
+		}
+		"jmp", "call" => {
+			try count(o, 1, 1)
+			let a := try out.sized(try out.gp_mem(o[0]), 8)
+			out.make(Op{code: 0xFF}, out.ext(if mn == "jmp" { 4 } else { 2 }), a, 0, 0)
+		}
+		"ret" => {
+			try count(o, 0, 1)
+			let v := try out.imm(o[0])
+			if v < 0 or v > 65535 {
+				return AsmError.Bad("an immediate of 16 bits, not {v}")
+			}
+			out.bytes([0xC2, (v & 0xFF) as u8, (v >> 8) as u8][..])
+		}
+		"int" => {
+			try count(o, 1, 1)
+			let v := try out.imm8(o[0])
+			if v == 3 {
+				return out.bytes(hex_bytes("CC")[..])
+			}
+			out.bytes([0xCD, (v & 0xFF) as u8][..])
+		}
+		_ => AsmError.Bad("no instruction `{mn}`")
+	}
+}
+
+// `add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp`: the `k`th.
+fn alu(k: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	let code := k << 3
+	if out.is_imm(o[1]) {
+		let a := try known(o[0])
+		let v := try immediate(try out.imm(o[1]), a.bytes)
+		if a.bytes > 1 and fits8(v) {
+			let mut op := of_size(0x82, emit.MAP_ONE, a.bytes)
+			op.code = 0x83
+			return out.make(op, out.ext(k), a, v, 1)
+		}
+		if is_al(o[0]) {
+			return accumulator(code | 4, a.bytes, v)
+		}
+		return out.make(of_size(0x80, emit.MAP_ONE, a.bytes), out.ext(k), a, v, imm_size(a.bytes))
+	}
+	two_way(code, o)
+}
+
+// An operation of `al`, `ax`, `eax` or `rax` with an immediate.
+fn accumulator(code: u32, bytes: u32, v: i64) -> AsmError!Ins {
+	let mut b: [..]u8
+	emit.plain(b, of_size(code, emit.MAP_ONE, bytes))
+	emit.number(b, v, imm_size(bytes))
+	Ins{bytes: b}
+}
+
+// An operation whose opcode `code` is `rm, reg` and `code + 2` `reg, rm`.
+fn two_way(code: u32, o: []Opnd) -> AsmError!Ins {
+	if out.is_mem(o[1]) {
+		let r, bytes := try out.gp(o[0])
+		return out.make(of_size(code | 2, emit.MAP_ONE, bytes), r, try out.sized(try out.gp_mem(o[1]), bytes), 0, 0)
+	}
+	let r, bytes := try out.gp(o[1])
+	out.make(of_size(code, emit.MAP_ONE, bytes), r, try out.sized(try out.gp_mem(o[0]), bytes), 0, 0)
+}
+
+// `rm, reg` in the map `0F`.
+fn rm_reg(code: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	let r, bytes := try out.gp(o[1])
+	out.make(of_size(code, emit.MAP_0F, bytes), r, try out.sized(try out.gp_mem(o[0]), bytes), 0, 0)
+}
+
+// `reg, rm` of 16, 32 or 64 bits.
+fn reg_rm(q: Op, o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	let r, bytes := try out.gp(o[0])
+	try not_byte(bytes)
+	let mut op := q
+	op.wide = bytes == 8
+	op.p66 = bytes == 2
+	out.make(op, r, try out.sized(try out.gp_mem(o[1]), bytes), 0, 0)
+}
+
+fn mov(o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	if not out.is_imm(o[1]) {
+		return two_way(0x88, o)
+	}
+	let v := try out.imm(o[1])
+	let a := try known(o[0])
+	if out.is_mem(o[0]) {
+		return out.make(of_size(0xC6, emit.MAP_ONE, a.bytes), out.ext(0), a, try immediate(v, a.bytes), imm_size(a.bytes))
+	}
+	let r, bytes := try out.gp(o[0])
+	if bytes == 8 {
+		// 32 bits sign-extended, or all 64.
+		if v >= -2147483648 and v <= 2147483647 {
+			return out.make(Op{code: 0xC7, wide: true}, out.ext(0), a, v, 4)
+		}
+		return mov_wide(r.n, v)
+	}
+	let mut b: [..]u8
+	emit.short(b, Op{code: if bytes == 1 { 0xB0 } else { 0xB8 }, p66: bytes == 2, rex: r.rex}, r.n)
+	emit.number(b, try immediate(v, bytes), bytes as i64)
+	Ins{bytes: b}
+}
+
+// `mov` of all 64 bits.
+fn mov_wide(r: u32, v: i64) -> AsmError!Ins {
+	let mut b: [..]u8
+	emit.short(b, Op{code: 0xB8, wide: true}, r)
+	emit.number(b, v, 8)
+	Ins{bytes: b}
+}
+
+// `movzx`, `movsx`: from 8 bits (`code`) or 16 (`code + 1`).
+fn extend(code: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	let r, bytes := try out.gp(o[0])
+	let a := try known(o[1])
+	if a.bytes > 2 or a.bytes >= bytes {
+		return AsmError.Bad("from 8 or 16 bits to more")
+	}
+	out.make(Op{code: code | a.bytes - 1, map: emit.MAP_0F, wide: bytes == 8, p66: bytes == 2}, r, a, 0, 0)
+}
+
+fn test_bits(o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	if out.is_imm(o[1]) {
+		let a := try known(o[0])
+		let v := try immediate(try out.imm(o[1]), a.bytes)
+		if is_al(o[0]) {
+			return accumulator(0xA8, a.bytes, v)
+		}
+		return out.make(of_size(0xF6, emit.MAP_ONE, a.bytes), out.ext(0), a, v, imm_size(a.bytes))
+	}
+	// Either order is one instruction.
+	let swap := out.is_mem(o[1])
+	let r, bytes := try out.gp(if swap { o[0] } else { o[1] })
+	out.make(of_size(0x84, emit.MAP_ONE, bytes), r, try out.sized(try out.gp_mem(if swap { o[1] } else { o[0] }), bytes), 0, 0)
+}
+
+fn exchange(o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	let swap := out.is_mem(o[1])
+	let r, bytes := try out.gp(if swap { o[0] } else { o[1] })
+	let a := try out.sized(try out.gp_mem(if swap { o[1] } else { o[0] }), bytes)
+	if out.is_mem(o[0]) or swap {
+		return out.make(of_size(0x86, emit.MAP_ONE, bytes), r, a, 0, 0)
+	}
+	// Two registers: the first one is ModRM's `reg`.
+	let l, _ := try out.gp(o[0])
+	if bytes > 1 and (l.n == 0 or r.n == 0) and not (bytes == 4 and l.n == 0 and r.n == 0) {
+		// With the accumulator: one byte. Not `xchg eax, eax`, which
+		// clears the upper half, as `nop` (its one byte) does not.
+		let other := l.n | r.n
+		let mut b: [..]u8
+		emit.short(b, Op{code: 0x90, wide: bytes == 8 and other != 0, p66: bytes == 2}, other)
+		return Ins{bytes: b}
+	}
+	out.make(of_size(0x86, emit.MAP_ONE, bytes), l, try out.gp_mem(o[1]), 0, 0)
+}
+
+// `push` and `pop`: 64 bits, or 16.
+fn push(push: bool, o: []Opnd) -> AsmError!Ins {
+	try count(o, 1, 1)
+	let mut b: [..]u8
+	if push and out.is_imm(o[0]) {
+		let v := try immediate(try out.imm(o[0]), 8)
+		b.append(if fits8(v) { 0x6A } else { 0x68 })
+		emit.number(b, v, if fits8(v) { 1 } else { 4 })
+		return Ins{bytes: b}
+	}
+	let a := try out.gp_mem(o[0])
+	if a.bytes != 0 and a.bytes != 2 and a.bytes != 8 {
+		return AsmError.Bad("`{if push { "push" } else { "pop" }}` of 16 or 64 bits")
+	}
+	if out.is_mem(o[0]) {
+		return out.make(Op{code: if push { 0xFF } else { 0x8F }, p66: a.bytes == 2}, out.ext(if push { 6 } else { 0 }), a, 0, 0)
+	}
+	let r, _ := try out.gp(o[0])
+	emit.short(b, Op{code: if push { 0x50 } else { 0x58 }, p66: a.bytes == 2}, r.n)
+	Ins{bytes: b}
+}
+
+// `not`, `neg`, `mul`, `imul`, `div`, `idiv` of one operand.
+fn unary(mn: str, o: []Opnd) -> AsmError!Ins {
+	try count(o, 1, 1)
+	let a := try known(o[0])
+	out.make(of_size(0xF6, emit.MAP_ONE, a.bytes), out.ext(find_word(UNARY[..], mn) else 0), a, 0, 0)
+}
+
+fn multiply(o: []Opnd) -> AsmError!Ins {
+	try count(o, 1, 3)
+	if len(o) == 1 {
+		return unary("imul", o)
+	}
+	if not out.is_imm(o[len(o) - 1]) {
+		return reg_rm(Op{code: 0xAF, map: emit.MAP_0F}, o)
+	}
+	// `imul r, 5` is `imul r, r, 5`.
+	let r, bytes := try out.gp(o[0])
+	try not_byte(bytes)
+	let a := try out.sized(try out.gp_mem(o[len(o) - 2]), bytes)
+	let v := try immediate(try out.imm(o[len(o) - 1]), bytes)
+	let mut op := of_size(0x69, emit.MAP_ONE, bytes)
+	if fits8(v) {
+		op.code = 0x6B
+		return out.make(op, r, a, v, 1)
+	}
+	out.make(op, r, a, v, imm_size(bytes))
+}
+
+// The shifts and rotations: by 1, by `cl`, by an immediate.
+fn shift(k: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 1, 2)
+	let a := try known(o[0])
+	if len(o) == 1 {
+		return out.make(of_size(0xD0, emit.MAP_ONE, a.bytes), out.ext(k), a, 0, 0)
+	}
+	if o[1] == Opnd.Gp(1, 1) {
+		return out.make(of_size(0xD2, emit.MAP_ONE, a.bytes), out.ext(k), a, 0, 0)
+	}
+	if not out.is_imm(o[1]) {
+		return AsmError.Bad("a shift by `cl` or an immediate")
+	}
+	let v := try out.imm8(o[1])
+	if v == 1 {
+		return out.make(of_size(0xD0, emit.MAP_ONE, a.bytes), out.ext(k), a, 0, 0)
+	}
+	out.make(of_size(0xC0, emit.MAP_ONE, a.bytes), out.ext(k), a, v, 1)
+}
+
+// `shld`, `shrd`: `code` by an immediate, `code + 1` by `cl`.
+fn double_shift(code: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 3, 3)
+	let r, bytes := try out.gp(o[1])
+	try not_byte(bytes)
+	let a := try out.sized(try out.gp_mem(o[0]), bytes)
+	let mut op := Op{code: code, map: emit.MAP_0F, wide: bytes == 8, p66: bytes == 2}
+	if o[2] == Opnd.Gp(1, 1) {
+		op.code = code | 1
+		return out.make(op, r, a, 0, 0)
+	}
+	out.make(op, r, a, try out.imm8(o[2]), 1)
+}
+
+// `bt`, `bts`, `btr`, `btc`.
+fn bit_test(k: u32, o: []Opnd) -> AsmError!Ins {
+	try count(o, 2, 2)
+	if out.is_imm(o[1]) {
+		let a := try known(o[0])
+		try not_byte(a.bytes)
+		return out.make(Op{code: 0xBA, map: emit.MAP_0F, wide: a.bytes == 8, p66: a.bytes == 2}, out.ext(4 + k), a, try out.imm8(o[1]), 1)
+	}
+	let r, bytes := try out.gp(o[1])
+	try not_byte(bytes)
+	out.make(Op{code: 0xA3 | k << 3, map: emit.MAP_0F, wide: bytes == 8, p66: bytes == 2}, r, try out.sized(try out.gp_mem(o[0]), bytes), 0, 0)
+}

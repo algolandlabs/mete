@@ -1,0 +1,198 @@
+// Calls of the C library's functions that are an operation made that operation
+// (as LLVM knows them by name).
+//
+//     r = call.extern floorf(x)   =>   r = floor x
+//     r = call.extern abs(x)      =>   n = neg x; c = lt.s x, 0
+//                                      r = select c, n, x
+//
+// `floor` and its kin are the runtime's own functions in a whole program
+// (lib/std/rt/libm_names.mete, by the bits, for an x86-64 with no
+// instruction for them): 20 instructions each where arm64 has one. So a
+// call of one of these is made the operation as well. A function the
+// program itself gives such a symbol is called: it may do anything.
+//
+// Input, output: a program in SSA form, before its functions are optimized.
+
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const std := @import("std")
+const LType := low.LType
+const Op := low.Op
+const mem := std.mem
+
+// What the names of the runtime's own start with.
+const RUNTIMES := "std_rt_libm_names_"
+
+/// What a known function does.
+enum Known {
+	/// One operation of its operand.
+	One(op: Op)
+	/// A float without its sign.
+	AbsF
+	/// An integer without its sign (the lowest value stays itself).
+	AbsI
+	/// The smaller or the larger of two floats, the other one for a NaN.
+	Least(op: Op)
+}
+
+/// Each call of a known function in `p` made its operation.
+pub fn known_calls(p: mut low.LProgram) {
+	if p.arch == high.Arch.Thumb {
+		// (Its floats may be bits in a library's functions.)
+		return
+	}
+	let mut externs: map[u32]Known = {}
+	for k, e in p.externs {
+		if not e.variadic {
+			if let how := known(p.arch, p.no_fp, low.extern_symbol(e), e.params[..], e.result) {
+				externs[k as u32] = how
+			}
+		}
+	}
+	let mut fns: map[u32]Known = {}
+	for k, f in p.fns {
+		if f.symbol != "" and f.name.starts_with(RUNTIMES) {
+			if let how := known(p.arch, p.no_fp, f.symbol, f.param_types[..], f.result) {
+				fns[k as u32] = how
+			}
+		}
+	}
+	if len(externs) == 0 and len(fns) == 0 {
+		return
+	}
+	for k in 0..len(p.fns) {
+		// (A function of the name may call itself: it says what it does.)
+		if p.fns[k].naked or (k as u32) in fns {
+			continue
+		}
+		let mut f := mem.take(p.fns[k])
+		in_function(f, externs, fns)
+		p.fns[k] = f
+	}
+}
+
+// What the function `name` of these types does; `none` for one not known,
+// or one `arch` has no instruction for.
+fn known(arch: high.Arch, no_fp: bool, name: str, params: []LType, result: LType) -> ?Known {
+	let one := len(params) == 1 and params[0] == result
+	if one and (name == "abs" and result == LType.I32 or name in ["labs", "llabs", "imaxabs"] and result == LType.I64) {
+		return Known.AbsI
+	}
+	if no_fp or (result != LType.F32 and result != LType.F64) {
+		return none
+	}
+	let mut base := name
+	if result == LType.F32 {
+		if not name.ends_with("f") {
+			return none
+		}
+		base = name[..len(name) - 1]
+	}
+	if len(params) == 2 and params[0] == result and params[1] == result {
+		return match base {
+			"fmin" => Known.Least(Op.LtF)
+			"fmax" => Known.Least(Op.GtF)
+			_ => none
+		}
+	}
+	if not one {
+		return none
+	}
+	// x86-64 rounds by a call of these very functions.
+	let rounds := arch == high.Arch.Arm64
+	match base {
+		"sqrt" => Known.One(Op.Sqrt)
+		"fabs" => Known.AbsF
+		"floor" => if rounds { Known.One(Op.Floor) } else { none }
+		"ceil" => if rounds { Known.One(Op.Ceil) } else { none }
+		"trunc" => if rounds { Known.One(Op.TruncF) } else { none }
+		"round" => if rounds { Known.One(Op.RoundF) } else { none }
+		_ => none
+	}
+}
+
+fn in_function(f: mut low.LFunction, externs: map[u32]Known, fns: map[u32]Known) {
+	let mut order: [..]u32
+	let mut any := false
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		for v in f.block_code(b as u32).clone() {
+			let i := f.insts[v as i64]
+			let how := match i.op {
+				CallExtern => externs.get(i.a)
+				Call => fns.get(i.a)
+				_ => none
+			}
+			if let h := how {
+				for x in replaced(f, v, h) {
+					order.append(x)
+				}
+				any = true
+			}
+			order.append(v)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	if any {
+		f.order = order
+	}
+}
+
+// Call `v` made what `how` says; the instructions to stand before it.
+fn replaced(f: mut low.LFunction, v: u32, how: Known) -> [..]u32 {
+	let call := f.insts[v as i64]
+	let args := f.ref_list(call.b, call.c).clone()
+	let ty := call.ty
+	let x := args[0]
+	match how {
+		One(op) => {
+			f.insts[v as i64] = low.Inst{op: op, ty: ty, a: x}
+			[]
+		}
+		AbsF => {
+			let word := if ty == LType.F32 { LType.I32 } else { LType.I64 }
+			let bits := added(f, Op.Bits, word, x, 0)
+			let rest := constant(f, word, (1 as u128 << (low.bits_of(ty) - 1) as u128) - 1)
+			let kept := added(f, Op.And, word, bits, rest)
+			f.insts[v as i64] = low.Inst{op: Op.Bits, ty: ty, a: kept}
+			[bits, rest, kept]
+		}
+		AbsI => {
+			let zero := constant(f, ty, 0)
+			let less := added(f, Op.LtS, LType.Bool, x, zero)
+			let neg := added(f, Op.Neg, ty, x, 0)
+			select(f, v, less, neg, x)
+			[zero, less, neg]
+		}
+		Least(op) => {
+			// `x < y ? x : y == y ? y : x`.
+			let y := args[1]
+			let number := added(f, Op.EqF, LType.Bool, y, y)
+			let other := added(f, Op.Select, ty, 0, 0)
+			select(f, other, number, y, x)
+			let first := added(f, op, LType.Bool, x, y)
+			select(f, v, first, x, other)
+			[number, other, first]
+		}
+	}
+}
+
+// Value `v` made `select c, x, y`.
+fn select(f: mut low.LFunction, v: u32, c: u32, x: u32, y: u32) {
+	let at := len(f.refs) as u32
+	f.refs.append_all([c, x, y])
+	let ty := f.insts[v as i64].ty
+	f.insts[v as i64] = low.Inst{op: Op.Select, ty: ty, a: at}
+}
+
+fn constant(f: mut low.LFunction, ty: LType, v: u128) -> u32 {
+	f.consts.append(v)
+	added(f, Op.Const, ty, (len(f.consts) - 1) as u32, 0)
+}
+
+fn added(f: mut low.LFunction, op: Op, ty: LType, a: u32, b: u32) -> u32 {
+	f.insts.append(low.Inst{op: op, ty: ty, a: a, b: b})
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}

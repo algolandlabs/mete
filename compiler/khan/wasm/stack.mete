@@ -1,0 +1,297 @@
+// Which values of a function stay on wasm's stack instead of in a local (part
+// 2).
+//
+// Input: an expanded function of the low IR, its blocks' order
+// (`flow.Flow`), and which of its calls open a catch (`code.mete`).
+// Output: a `Plan`: each value made where it is used ("inline": no
+// local, no `local.set` and `local.get`), and each value no one reads
+// ("dead": not made at all).
+//
+// `code.mete` writes every value into its local where it is made and
+// reads it where it is used. A value read once, later in its own block,
+// can instead be made right where it is read, on the stack, as a tree
+// of the code that reads it (LLVM's `WebAssemblyRegStackify`). Moving a
+// value later is right when:
+//
+//   * it reads only locals (every value's local is set once; a block's
+//     parameters only at its end), so what it gives is the same later;
+//   * nothing it does (a load, a call, a trap) changes place with what
+//     another instruction does: a value that does something moves only
+//     when no instruction between it and its reader does anything, and
+//     a tree with such a value in it is itself one that does something.
+//
+// What stays in a local: a value read more than once or in another
+// block, an `i128` (two locals), the values the code reads more than
+// once itself (a `flag`'s operation and its operands, a switch's value,
+// an atomic's address), a tree with an operation that uses scratch
+// locals under one that keeps a scratch local while it pushes its other
+// operands (`holds_scratch`), and a call that opens a catch (its value
+// is set inside the `try_table`).
+
+const low := @import("../ir/low.mete")
+const flow := @import("flow.mete")
+const LType := low.LType
+const Op := low.Op
+
+/// The values of a function made where they are read, and those made
+/// nowhere.
+pub struct Plan {
+	pub inline: [..]bool = []
+	pub dead: [..]bool = []
+}
+
+/// Which values of `f` stay on the stack (`catches[v]`: call `v` opens a
+/// catch).
+pub fn plan(f: low.LFunction, fl: flow.Flow, catches: []bool) -> Plan {
+	let n := len(f.insts)
+	let mut p := Plan{}
+	for _ in 0..n {
+		p.inline.append(false)
+		p.dead.append(false)
+	}
+	let mut uses := count_uses(f, fl)
+	drop_dead(f, fl, uses, p)
+	for b in fl.order {
+		stack_block(f, b, uses[..], catches, p)
+	}
+	p
+}
+
+// How many times the code reads each value (as `code.mete` pushes it).
+fn count_uses(f: low.LFunction, fl: flow.Flow) -> [..]i64 {
+	let mut uses: [..]i64
+	for _ in 0..len(f.insts) {
+		uses.append(0)
+	}
+	for b in fl.order {
+		for v in f.block_code(b) {
+			add_uses(f, v, uses, 1)
+		}
+		let t := f.blocks[b as i64].term
+		for x in low.term_values(t) {
+			uses[x as i64] += 1
+		}
+		// A switch reads its value once a case.
+		match t {
+			Switch(x, _, _, _) => uses[x as i64] += 2
+			_ => {}
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				uses[a as i64] += 1
+			}
+		}
+	}
+	uses
+}
+
+// The reads of instruction `v` added to `uses` (`by`: 1, or -1 when it
+// is found dead).
+fn add_uses(f: low.LFunction, v: u32, uses: mut [..]i64, by: i64) {
+	let i := f.insts[v as i64]
+	match i.op {
+		// An access through an `offset` by a constant reads the offset's
+		// base (`code.mete`'s `address`), not the offset.
+		Load, Store => {
+			uses[address_read(f, i.a) as i64] += by
+			if i.op == Op.Store {
+				uses[i.b as i64] += by
+			}
+			return
+		}
+		// `flag x` does `x` again from its operands.
+		Flag => {
+			let x := f.insts[i.a as i64]
+			uses[i.a as i64] += 3 * by
+			uses[x.a as i64] += 2 * by
+			uses[x.b as i64] += 2 * by
+			return
+		}
+		AtomicAdd => uses[i.a as i64] += by
+		AtomicCas => uses[f.ref_list(i.a, 3)[0] as i64] += by
+		_ => {}
+	}
+	for k in 0..low.operand_n(f, v) {
+		uses[low.operand_at(f, v, k) as i64] += by
+	}
+}
+
+// What an access at address `a` reads: the base of an `offset` by a
+// constant of 0 to 2^31 - 1 (it becomes the access's own offset), else
+// `a`. The same rule as `code.mete`'s `offset_of`.
+pub fn address_read(f: low.LFunction, a: u32) -> u32 {
+	let i := f.insts[a as i64]
+	if i.op != Op.Offset {
+		return a
+	}
+	let k := f.insts[i.b as i64]
+	if k.op != Op.Const {
+		return a
+	}
+	let c := f.consts[k.a as i64] & 0xFFFF_FFFF_FFFF_FFFF
+	if c >= 0x8000_0000 { a } else { i.a }
+}
+
+// The values that do nothing and that no one reads, and then those
+// only they read: not made.
+fn drop_dead(f: low.LFunction, fl: flow.Flow, uses: mut [..]i64, p: mut Plan) {
+	let mut work: [..]u32
+	for b in fl.order {
+		for v in f.block_code(b) {
+			if uses[v as i64] == 0 and droppable(f, v) {
+				work.append(v)
+			}
+		}
+	}
+	while len(work) > 0 {
+		let v := work.pop()
+		if p.dead[v as i64] {
+			continue
+		}
+		p.dead[v as i64] = true
+		add_uses(f, v, uses, -1)
+		for k in 0..low.operand_n(f, v) {
+			let x := low.operand_at(f, v, k)
+			if uses[x as i64] == 0 and droppable(f, x) {
+				work.append(x)
+			}
+		}
+	}
+}
+
+// Whether value `v`, read by no one, need not be made.
+fn droppable(f: low.LFunction, v: u32) -> bool {
+	let i := f.insts[v as i64]
+	i.ty != LType.None and not low.is_free(i.op) and i.op != Op.Param and i.op != Op.Landing and not acts(i.op)
+}
+
+// Whether an operation does something besides giving its value: reads
+// or writes memory, calls, may trap.
+fn acts(op: Op) -> bool {
+	match op {
+		Load, AtomicLoad, Store, AtomicStore, AtomicAdd, AtomicCas => true
+		Call, CallExtern, CallIndirect, Fence, Breakpoint, Asm, Landing => true
+		DivS, DivU, RemS, RemU => true
+		_ => false
+	}
+}
+
+// Whether value `v` may be made where it is read (`catches`: the calls
+// that open a catch).
+fn movable(f: low.LFunction, v: u32, catches: []bool) -> bool {
+	let i := f.insts[v as i64]
+	if i.ty == LType.None or i.ty == LType.I128 {
+		return false
+	}
+	match i.op {
+		Param, Landing, Pair, AtomicAdd, AtomicCas, Asm => false
+		AddFlagS, AddFlagU, SubFlagS, SubFlagU, MulFlagS, MulFlagU => false
+		Call, CallExtern, CallIndirect => not catches[v as i64]
+		_ => not low.is_free(i.op)
+	}
+}
+
+// Whether `code.mete` writes an operation with its scratch locals.
+fn uses_scratch(op: Op) -> bool {
+	op in [Op.AtomicAdd, Op.AtomicCas, Op.MulHiU, Op.MulHiS, Op.RoundF, Op.Bswap, Op.Flag]
+}
+
+// Whether it keeps a value in a scratch local while it pushes another
+// operand: a tree under it must use none.
+fn holds_scratch(op: Op) -> bool {
+	op in [Op.AtomicAdd, Op.AtomicCas, Op.MulHiU, Op.MulHiS]
+}
+
+// The values of block `b` made where they are read: each instruction's
+// operands, last its end's values and its edges' arguments.
+fn stack_block(f: low.LFunction, b: u32, uses: []i64, catches: []bool, p: mut Plan) {
+	let code := f.block_code(b)
+	// Each value's place in the block (-1: not of it), and whether the
+	// instruction there (with its trees) does something.
+	let mut at: map[u32]i64 = {}
+	let mut does: [..]bool
+	// Whether the instruction's tree uses scratch locals.
+	let mut scratchy: [..]bool
+	for k in 0..len(code) {
+		at[code[k]] = k
+		does.append(false)
+		scratchy.append(false)
+	}
+	for k in 0..len(code) {
+		let v := code[k]
+		if p.dead[v as i64] {
+			continue
+		}
+		let i := f.insts[v as i64]
+		let mut acted := acts(i.op)
+		let mut scratch := uses_scratch(i.op)
+		let holds := holds_scratch(i.op)
+		for x in reads(f, v) {
+			if holds {
+				if let j := at.get(x) {
+					if scratchy[j] {
+						continue
+					}
+				}
+			}
+			let at_x := take(f, x, at, k, false, uses, catches, p, does[..])
+			if at_x >= 0 {
+				acted = acted or does[at_x]
+				scratch = scratch or scratchy[at_x]
+			}
+		}
+		does[k] = acted
+		scratchy[k] = scratch
+	}
+	// The end: a panic may push inside a catch: only trees that do
+	// nothing there. (A return's value is pushed before the frame is
+	// given back.)
+	let t := f.blocks[b as i64].term
+	let pure_only := match t {
+		If(_, _, _), Goto(_), Return(_) => false
+		_ => true
+	}
+	// (A switch's value is read once a case: `uses` keeps it a local.)
+	let here := len(code)
+	for x in low.term_values(t) {
+		take(f, x, at, here, pure_only, uses, catches, p, does[..])
+	}
+	for e in 0..f.edge_n(t) {
+		for a in f.edge_args(f.edge_at(t, e)) {
+			take(f, a, at, here, pure_only, uses, catches, p, does[..])
+		}
+	}
+}
+
+// Value `x` made where it is read, at place `here` of its block, when it
+// may be (`pure_only`: only a tree that does nothing): its place in the
+// block, or -1 when it stays in its local.
+fn take(f: low.LFunction, x: u32, at: map[u32]i64, here: i64, pure_only: bool, uses: []i64, catches: []bool, p: mut Plan, does: []bool) -> i64 {
+	let k := at.get(x) else return -1
+	if uses[x as i64] != 1 or p.dead[x as i64] or not movable(f, x, catches) {
+		return -1
+	}
+	if does[k] {
+		if pure_only {
+			return -1
+		}
+		for j in k + 1..here {
+			if does[j] {
+				return -1
+			}
+		}
+	}
+	p.inline[x as i64] = true
+	k
+}
+
+/// The values instruction `v` reads, as `add_uses` counts them (an
+/// access its address's base when the offset is folded).
+pub fn reads(f: low.LFunction, v: u32) -> [..]u32 {
+	let i := f.insts[v as i64]
+	match i.op {
+		Load => [address_read(f, i.a)]
+		Store => [address_read(f, i.a), i.b]
+		_ => low.operands(f, v)
+	}
+}

@@ -1,0 +1,263 @@
+// The preemption checks of the loops that call nothing, after the optimizer.
+//
+// In `server` code a task gives its worker up at safepoints: SSA puts a check
+// at the entry of a function that loops or calls and before the way back of a
+// loop that calls or holds a loop (`ssa.safepoints`). A loop that calls nothing
+// gets its check here, in the loop as the optimizer left it: a check before
+// would have kept it from being unrolled, vectorized or its array kept in
+// registers (a recursive program's `descend`: a load and a branch on each of
+// its 8 items, the array in memory).
+//
+// For every loop of a `polled` function (innermost first, so a loop
+// around one that got a check counts as checked) on which some turn
+// passes no call and no check, a call of `mete_safepoint` goes before the
+// end of the block that closes it, then a copy of the runtime's body
+// takes its place (a relaxed load of `mete_preempt_pending` and a cold
+// call of `mete_yield_slow`), as LLVM's `always-inline` does. Without
+// the runtime's body in the program (not a whole program) the call stays
+// a call.
+//
+// Input: an optimized program. Output: the same, with the checks.
+
+const std := @import("std")
+const mem := std.mem
+const low := @import("../ir/low.mete")
+const inline := @import("inline.mete")
+const Op := low.Op
+const LType := low.LType
+
+/// What a check calls: function `index` of the program (`func`), else
+/// extern `index`.
+pub struct Safepoint {
+	pub func: bool
+	pub index: u32
+}
+
+/// The runtime's `mete_safepoint`: its function when the program has its
+/// body, else its extern (added when there is none).
+pub fn safepoint(p: mut low.LProgram) -> Safepoint {
+	for k, f in p.fns {
+		if f.symbol == "mete_safepoint" and len(f.blocks) > 0 {
+			return Safepoint{func: true, index: k as u32}
+		}
+	}
+	for k, e in p.externs {
+		if low.extern_symbol(e) == "mete_safepoint" {
+			return Safepoint{func: false, index: k as u32}
+		}
+	}
+	p.externs.append(low.LExtern{name: "mete_safepoint", params: [], result: LType.None})
+	Safepoint{func: false, index: (len(p.externs) - 1) as u32}
+}
+
+/// The checks of function `k` of `p` (see the file's head), the runtime's
+/// body copied in; `mem_fns` and `mem_externs` say which calls are
+/// `memcpy`s and the like (`stores.mem_kind`), which do not count as
+/// calls (as LLVM's `llvm.*` intrinsics). Whether any was added.
+pub fn add_checks(p: mut low.LProgram, k: u32, at: Safepoint, mem_fns: []u8, mem_externs: []u8) -> bool {
+	if not p.fns[k as i64].polled or p.fns[k as i64].naked or len(p.fns[k as i64].blocks) == 0 {
+		return false
+	}
+	let latches := unchecked_latches(p.fns[k as i64], mem_fns, mem_externs)
+	if len(latches) == 0 {
+		return false
+	}
+	let mut g := mem.take(p.fns[k as i64])
+	for b in latches {
+		let first := len(g.refs) as u32
+		let op := if at.func { Op.Call } else { Op.CallExtern }
+		g.insts.append(low.Inst{op: op, ty: LType.None, a: at.index, b: first, c: 0})
+		g.names.append("")
+		let v := (len(g.insts) - 1) as u32
+		let j := len(g.block_code(b)) as i64
+		put_last(g, b, v)
+		if at.func {
+			inline.splice_plain(g, b, j, v, p.fns[at.index as i64])
+		}
+	}
+	p.fns[k as i64] = g
+	true
+}
+
+// Value `v` put at the end of block `b`'s code (before its end).
+fn put_last(f: mut low.LFunction, b: u32, v: u32) {
+	let mut order: [..]u32
+	for x in 0..len(f.blocks) {
+		let at := len(order) as u32
+		order.append_all(f.block_code(x as u32))
+		if x as u32 == b {
+			order.append(v)
+		}
+		f.blocks[x].first = at
+		f.blocks[x].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+/// The blocks a check goes at the end of: of each loop of `f` (innermost
+/// first) on which a turn may pass no call and no check, the block whose
+/// end goes back to its header.
+pub fn unchecked_latches(f: low.LFunction, mem_fns: []u8, mem_externs: []u8) -> [..]u32 {
+	let n := len(f.blocks)
+	let mut succ: [..][..]u32
+	let mut preds: [..][..]u32
+	for _ in 0..n {
+		succ.append([])
+		preds.append([])
+	}
+	for b in 0..n {
+		succ[b] = successors(f, b as u32)
+		for t in succ[b] {
+			preds[t as i64].append(b as u32)
+		}
+	}
+	let mut checks: [..]bool
+	for b in 0..n {
+		checks.append(has_call(f, b as u32, mem_fns, mem_externs))
+	}
+	// Each way back (latch -> header) and its loop's blocks, the smaller
+	// loops first.
+	let mut loops: [..](u32, u32, [..]bool, i64)
+	for e in back_edges(succ[..]) {
+		let body := loop_blocks(preds[..], n, e.0, e.1)
+		let mut size: i64 = 0
+		for x in body {
+			if x {
+				size += 1
+			}
+		}
+		loops.append((e.0, e.1, body, size))
+	}
+	loops.sort_by(fn(x: (u32, u32, [..]bool, i64), y: (u32, u32, [..]bool, i64)) -> Order { x.3.cmp(y.3) })
+	let mut out: [..]u32
+	for l in loops {
+		let latch, header, body, _ := l
+		if every_turn_checks(succ[..], body[..], checks[..], header, latch) {
+			continue
+		}
+		out.append(latch)
+		checks[latch as i64] = true
+	}
+	out
+}
+
+// Block `b`'s successors: its edges' targets, then its pad.
+fn successors(f: low.LFunction, b: u32) -> [..]u32 {
+	let mut out: [..]u32
+	let t := f.blocks[b as i64].term
+	for k in 0..f.edge_n(t) {
+		let to := f.edges[f.edge_at(t, k) as i64].target
+		if (to as i64) < len(f.blocks) {
+			out.append(to)
+		}
+	}
+	let pad := f.blocks[b as i64].pad
+	if pad != low.NO_PAD and (pad as i64) < len(f.blocks) {
+		out.append(pad)
+	}
+	out
+}
+
+// Whether block `b` calls a function (a `memcpy` and the like aside) or
+// asm: a call checks at its entry, or is the runtime's own.
+fn has_call(f: low.LFunction, b: u32, mem_fns: []u8, mem_externs: []u8) -> bool {
+	for v in f.block_code(b) {
+		let i := f.insts[v as i64]
+		match i.op {
+			Op.Call => if (i.a as i64) >= len(mem_fns) or mem_fns[i.a as i64] == 0 { return true }
+			Op.CallExtern => if (i.a as i64) >= len(mem_externs) or mem_externs[i.a as i64] == 0 { return true }
+			Op.CallIndirect, Op.Asm => return true
+			_ => {}
+		}
+	}
+	false
+}
+
+// The edges to a block on the depth-first walk's stack: one per loop.
+fn back_edges(succ: [][..]u32) -> [..](u32, u32) {
+	let n := len(succ)
+	let mut edges: [..](u32, u32)
+	if n == 0 {
+		return edges
+	}
+	// 0 not seen, 1 on the stack, 2 done.
+	let mut color: [..]u8
+	for _ in 0..n {
+		color.append(0)
+	}
+	let mut stack: [..](u32, i64) = [(0 as u32, 0 as i64)]
+	color[0] = 1
+	while len(stack) > 0 {
+		let top := len(stack) - 1
+		let b, i := stack[top]
+		if i < len(succ[b as i64]) {
+			stack[top] = (b, i + 1)
+			let t := succ[b as i64][i]
+			match color[t as i64] {
+				0 => {
+					color[t as i64] = 1
+					stack.append((t, 0))
+				}
+				1 => edges.append((b, t))
+				_ => {}
+			}
+		} else {
+			color[b as i64] = 2
+			stack.truncate(top)
+		}
+	}
+	edges
+}
+
+// The blocks of the loop closed by `latch -> header`: backwards from the
+// latch, stopping at the header.
+fn loop_blocks(preds: [][..]u32, n: i64, latch: u32, header: u32) -> [..]bool {
+	let mut in_loop := falses(n)
+	in_loop[header as i64] = true
+	let mut work: [..]u32 = [latch]
+	while len(work) > 0 {
+		let b := work.pop()
+		if in_loop[b as i64] {
+			continue
+		}
+		in_loop[b as i64] = true
+		work.append_all(preds[b as i64][..])
+	}
+	in_loop
+}
+
+// Whether every turn of the loop (`body`, entered at `header`, closed at
+// `latch`) passes a block with a call or a check: not just some block of it
+// (a loop and the loop in it with one latch, the outer part
+// checked, the inner turn not). Looks for a way from the header to the latch
+// through blocks of the loop that do not check.
+fn every_turn_checks(succ: [][..]u32, body: []bool, checks: []bool, header: u32, latch: u32) -> bool {
+	if checks[header as i64] {
+		return true
+	}
+	let mut seen := falses(len(succ))
+	let mut work: [..]u32 = [header]
+	seen[header as i64] = true
+	while len(work) > 0 {
+		let b := work.pop()
+		if b == latch {
+			return false
+		}
+		for t in succ[b as i64] {
+			if body[t as i64] and not seen[t as i64] and not checks[t as i64] {
+				seen[t as i64] = true
+				work.append(t)
+			}
+		}
+	}
+	true
+}
+
+// `n` times `false`.
+fn falses(n: i64) -> [..]bool {
+	let mut out: [..]bool
+	for _ in 0..n {
+		out.append(false)
+	}
+	out
+}

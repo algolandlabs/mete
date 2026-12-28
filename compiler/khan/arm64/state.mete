@@ -1,0 +1,683 @@
+// The state of instruction choice: what the code generated from
+// `rules/arm64.rules` and the selector of `select.mete` both work on.
+//
+// One block is chosen at a time, from its last instruction to its first:
+// a rule that folds an operand's instruction into its own (`ldr x, [p,
+// #8]` for `load (offset p, 8)`) marks that instruction covered, and when
+// the selector reaches it later, a covered pure instruction with no other
+// use is not written. Each value's instructions are written in order into
+// `seq`, and the block's sequences are put in order at the end.
+//
+// Every low value that needs a register gets a virtual one (`def`); an
+// operand (`use`) is its value's register, or, for a value with no place
+// in the code, a new register it is made in right there: a constant (the
+// fewest instructions, `imm.mete`), a function's address (`adrp` and
+// `add`), a slot's address.
+
+const low := @import("../ir/low.mete")
+const symbols := @import("../mach/symbols.mete")
+const floats := @import("../text/float.mete")
+const imm := @import("imm.mete")
+const m := @import("machine.mete")
+const std := @import("std")
+const task := std.task
+const LType := low.LType
+const MOp := m.MOp
+
+/// The state of choosing one function's instructions.
+/// No block.
+pub const NO_BLOCK: u32 = 0xFFFFFFFF
+
+pub struct Sel {
+	/// The low function (read only).
+	pub f: low.LFunction
+	/// The machine function being written.
+	pub out: m.MFunction
+	/// Each value's virtual register (`m.NONE`: none yet).
+	vregs: [..]u32
+	/// Each value's uses not folded into another instruction.
+	pub uses: [..]i64
+	/// Whether a value was folded into another instruction (its operands
+	/// are that instruction's now).
+	pub covered: [..]bool
+	/// The block of each value of the code (`NO_BLOCK`: a parameter, or a value
+	/// of no block), and the block being chosen: a rule folds only an operand
+	/// of its own block (one of a block chosen before was chosen there already,
+	/// its own operands perhaps folded into it).
+	pub home: [..]u32
+	pub cur: u32 = NO_BLOCK
+	/// The symbols of the program's functions and externs, one table for all
+	/// the functions being chosen.
+	pub names: task.Shared[symbols.Names]
+	/// The data symbol of each text a `text` value names.
+	pub text_syms: map[u32]u32 = {}
+	/// The data symbol of each of the program's `data` the function names.
+	pub data_syms: map[u32]u32 = {}
+	/// The symbol of each thread-local a `thread.addr` names, by its operand,
+	/// and whether it is the program's own.
+	pub thread_syms: map[u32](u32, bool) = {}
+	/// The data symbol of each float constant no `fmov` holds, by `float_key`.
+	pub float_syms: map[u128]u32 = {}
+	/// The instructions of the value being chosen, in order.
+	pub seq: [..]m.MInst
+	/// The place in the source `emit` gives its instructions.
+	pub line: u32 = 0
+	/// Whether the value being chosen is a volatile load or store: `emit` marks
+	/// its access so.
+	pub volatile: bool = false
+	/// The virtual registers that hold halves: an instruction that computes
+	/// one, or compares or converts one, is a half's (`emit`).
+	half_vregs: [..]u32 = []
+	/// For a value whose instructions end by setting the flags (`add.flag.s`
+	/// ...), the condition that holds when the operation overflowed; `Al`
+	/// for the others.
+	pub flags: [..]m.Cond
+	/// The second register of each `i128` a parameter or a call gives (its high
+	/// word; the low one is `vregs`').
+	high_vregs: map[u32]u32 = {}
+	/// The constants a loop uses that take more than two instructions to make
+	/// (an integer's `movz` and `movk`s, a float loaded from memory), each made
+	/// once in the entry block into its register (as LLVM's MachineLICM): the
+	/// loop's blocks (`in_loop`) read that register.
+	pub hoisted: map[u32]u32 = {}
+	/// The block each hoisted constant is made in: the nearest block out
+	/// of every loop that dominates the loop blocks reading it.
+	pub hoist_home: map[u32]u32 = {}
+	/// The blocks' immediate dominators (`select.dominators`), for
+	/// `use`: a hoisted register is read only where its home dominates.
+	pub hoist_idom: [..]u32 = []
+	/// The parameters that are aggregates passed by value (in registers or on
+	/// the stack), each the slot the entry stores them in: read as that slot,
+	/// as a `slot` value is.
+	pub param_slots: map[u32]u32 = {}
+	pub in_loop: [..]bool = []
+
+	/// The state for `f`.
+	pub fn new(f: own low.LFunction, out: own m.MFunction, names: own task.Shared[symbols.Names]) -> Sel {
+		let mut s := Sel{f: f, out: out, vregs: [], uses: [], names: names, seq: [], flags: [], covered: [], home: []}
+		for _ in 0..len(s.f.insts) {
+			s.home.append(NO_BLOCK)
+			s.vregs.append(m.NONE)
+			s.uses.append(0)
+			s.flags.append(m.Cond.Al)
+			s.covered.append(false)
+		}
+		s
+	}
+
+	// --- What a rule asks of a value -------------------------------------
+
+	/// Whether value `v` is a constant.
+	pub fn is_const(self, v: u32) -> bool {
+		self.f.insts[v as i64].op == low.Op.Const
+	}
+
+	/// A constant's value, read by its type's sign.
+	pub fn value(self, v: u32) -> i128 {
+		let i := self.f.insts[v as i64]
+		let bits := self.f.consts[i.a as i64]
+		// A `bool` is 0 or 1 in a register, never -1 (`ne b, true` compared `b`
+		// with -1).
+		if i.ty == LType.Bool {
+			return (bits & 1) as i128
+		}
+		let w := low.bits_of(i.ty)
+		if w == 0 or w >= 128 {
+			return bits as i128
+		}
+		let mk := (1 as u128 << w as u128) - 1
+		let x := bits & mk
+		if (x >> (w - 1) as u128) & 1 == 1 {
+			return -(((mk - x) + 1) as i128)
+		}
+		x as i128
+	}
+
+	/// A value's low type.
+	pub fn ty(self, v: u32) -> LType {
+		self.f.insts[v as i64].ty
+	}
+
+	/// Whether a value is 64 bits in a register (`i64`, `ptr`, `f64`).
+	pub fn wide(self, v: u32) -> bool {
+		is_wide(self.ty(v))
+	}
+
+	/// Whether a value is an integer of 8, 16 or 32 bits.
+	pub fn narrow(self, v: u32) -> bool {
+		let t := self.ty(v)
+		t == LType.I8 or t == LType.I16 or t == LType.I32
+	}
+
+	/// Whether a value is a `bool`.
+	pub fn is_bool(self, v: u32) -> bool {
+		self.ty(v) == LType.Bool
+	}
+
+	/// Whether a value is an integer (not a `bool`).
+	pub fn is_int(self, v: u32) -> bool {
+		(self.wide(v) and not self.is_float(v)) or self.narrow(v)
+	}
+
+	/// Whether a value is a float.
+	pub fn is_float(self, v: u32) -> bool {
+		low.is_float(self.ty(v))
+	}
+
+	/// The bytes a value takes in memory.
+	pub fn size(self, v: u32) -> i128 {
+		size_of(self.ty(v)) as i128
+	}
+
+	/// Whether value `v`'s instruction works on 64 bits: its result's
+	/// width, or for a `bool` result (a compare) or none (a store) its
+	/// first operand's (a store's: the value stored).
+	pub fn work_wide(self, v: u32) -> bool {
+		let i := self.f.insts[v as i64]
+		if i.op == low.Op.Store {
+			return self.wide(i.b)
+		}
+		if i.ty == LType.Bool or i.ty == LType.None {
+			if low.is_binary(i.op) or i.op == low.Op.Flag {
+				return self.wide(i.a)
+			}
+		}
+		is_wide(i.ty)
+	}
+
+	/// The bytes value `v` loads or stores.
+	pub fn mem_size(self, v: u32) -> i128 {
+		let i := self.f.insts[v as i64]
+		if i.op == low.Op.Store {
+			return self.size(i.b)
+		}
+		self.size(v)
+	}
+
+	/// Records that value `v`'s instructions end by setting the flags,
+	/// and the condition of an overflow.
+	pub fn set_flag(mut self, v: u32, c: m.Cond) {
+		self.flags[v as i64] = c
+	}
+
+	/// Whether a rule may fold value `v` into the instruction being chosen:
+	/// this is its only use, and it is of the same block.
+	pub fn foldable(self, v: u32) -> bool {
+		self.uses[v as i64] == 1 and self.home[v as i64] == self.cur
+	}
+
+	/// Whether the address `v` (an `offset`) may be folded into the
+	/// access being chosen: as `foldable`, or a constant past a value
+	/// made in this block, whatever its uses: each load and store reads
+	/// it as `[p, #k]` (LLVM folds it into each too), and the `add` is
+	/// made only for a use that is no access. Its base stays a register
+	/// of its own: the `add` folds nothing of it.
+	pub fn foldable_address(self, v: u32) -> bool {
+		if self.foldable(v) {
+			return true
+		}
+		let i := self.f.insts[v as i64]
+		if i.op != low.Op.Offset or self.f.insts[i.b as i64].op != low.Op.Const {
+			return false
+		}
+		// Made in another block (a count read, checked, then written back after
+		// the check's branch, `add x9, x2, #16` kept for the store): its base
+		// read here instead, when that is a register of its own, not folded
+		// into what made it.
+		self.home[v as i64] == self.cur or not self.covered[i.a as i64]
+	}
+
+	/// Marks an operand's instruction as folded into the one being
+	/// chosen.
+	pub fn cover(mut self, v: u32) {
+		self.uses[v as i64] -= 1
+		self.covered[v as i64] = true
+	}
+
+	// --- Registers -------------------------------------------------------
+
+	/// A new virtual register of the `x` class.
+	pub fn new_vreg(mut self, wide: bool) -> u32 {
+		self.out.vreg_wide.append(wide)
+		self.out.vreg_float.append(false)
+		self.out.vreg_vec.append(false)
+		m.VREG + (len(self.out.vreg_wide) - 1) as u32
+	}
+
+	/// A new register for a value of type `t`: its width and class.
+	pub fn new_for(mut self, t: LType) -> u32 {
+		let r := self.new_vreg(is_wide(t))
+		// A vector is in the float registers, all 128 bits.
+		self.out.vreg_float[(r - m.VREG) as i64] = low.is_float(t) or low.is_vector(t)
+		self.out.vreg_vec[(r - m.VREG) as i64] = low.is_vector(t)
+		if t == LType.F16 {
+			self.half_vregs.append(r)
+		}
+		r
+	}
+
+	// Whether register `r` holds a half.
+	fn is_half(self, r: u32) -> bool {
+		m.is_vreg(r) and r in self.half_vregs
+	}
+
+	/// A new register as value `v`'s.
+	pub fn temp(mut self, v: u32) -> u32 {
+		self.new_for(self.ty(v))
+	}
+
+	/// The register value `v` is written to.
+	pub fn def(mut self, v: u32) -> u32 {
+		if self.vregs[v as i64] == m.NONE {
+			self.vregs[v as i64] = self.new_for(self.ty(v))
+		}
+		self.vregs[v as i64]
+	}
+
+	/// The register of word `k` (0 low, 1 high) of `i128` value `v`: a `pair`'s
+	/// operand, or one of the two registers of a parameter or a call.
+	pub fn half(mut self, v: u32, k: i64) -> u32 {
+		let i := self.f.insts[v as i64]
+		if i.op == low.Op.Pair {
+			return self.use(if k == 0 { i.a } else { i.b })
+		}
+		if k == 0 {
+			if self.vregs[v as i64] == m.NONE {
+				self.vregs[v as i64] = self.new_vreg(true)
+			}
+			return self.vregs[v as i64]
+		}
+		if let r := self.high_vregs.get(v) {
+			return r
+		}
+		let r := self.new_vreg(true)
+		self.high_vregs[v] = r
+		r
+	}
+
+	// Whether hoisted value `v`'s home dominates the block being selected:
+	// up the dominators from it (`NO_DOM`, all ones, past the entry).
+	fn home_dominates(self, v: u32) -> bool {
+		let home := self.hoist_home.get(v) else return false
+		let mut x := self.cur
+		while true {
+			if x == home {
+				return true
+			}
+			if x == 0 or (x as i64) >= len(self.hoist_idom) or self.hoist_idom[x as i64] == 0xFFFFFFFF {
+				return false
+			}
+			x = self.hoist_idom[x as i64]
+		}
+		false
+	}
+
+	/// A register holding value `v` here.
+	pub fn use(mut self, v: u32) -> u32 {
+		let i := self.f.insts[v as i64]
+		// A constant or an address made once in the entry for the loops
+		// (`select.hoist_constants`). Only where its home dominates: a product
+		// fused into its reader in another block (`fmsub` of a `mul` made
+		// before the loop) reads the product's constant in the reader's block,
+		// one `hoist_constants` did not count among the constant's readers.
+		if self.cur != NO_BLOCK and (self.cur as i64) < len(self.in_loop) and self.in_loop[self.cur as i64] {
+			if let r := self.hoisted.get(v) {
+				if self.home_dominates(v) {
+					return r
+				}
+			}
+		}
+		match i.op {
+			Const => {
+				if low.is_float(i.ty) {
+					return self.float_constant(self.f.consts[i.a as i64], i.ty)
+				}
+				let r := self.new_vreg(is_wide(i.ty))
+				self.constant(r, self.f.consts[i.a as i64] as u64, is_wide(i.ty))
+				r
+			}
+			Symbol, Text, Data => {
+				let r := self.new_vreg(true)
+				self.address_into(r, v)
+				r
+			}
+			Slot => {
+				let r := self.new_vreg(true)
+				self.emit(m.MInst{op: MOp.SlotAddr, d: r, aux: i.a})
+				r
+			}
+			_ => {
+				if let sl := self.param_slots.get(v) {
+					let r := self.new_vreg(true)
+					self.emit(m.MInst{op: MOp.SlotAddr, d: r, aux: sl})
+					return r
+				}
+				self.def(v)
+			}
+		}
+	}
+
+	/// The address value `v` stands for (a function's, a text's bytes, the
+	/// program's data) into `r`: `adrp` + `add`.
+	pub fn address_into(mut self, r: u32, v: u32) {
+		let i := self.f.insts[v as i64]
+		// `b` = 1: an external function's, through its GOT slot.
+		let sym := match i.op {
+			Symbol => if i.b == 1 { self.names.of_extern(i.a) } else { self.names.of_fn(i.a) }
+			Text => self.text_syms[i.a]
+			_ => self.data_syms[i.a]
+		}
+		self.emit(m.MInst{op: MOp.Adrp, d: r, aux: sym})
+		self.emit(m.MInst{op: MOp.AddLo, d: r, n: r, aux: sym})
+	}
+
+	// A float constant in a new register: 0.0 from the zero register, one
+	// `fmov` holds in its 8 bits, any other loaded from khan's constants
+	// (`float_syms`).
+	fn float_constant(mut self, bits: u128, t: LType) -> u32 {
+		let r := self.new_for(t)
+		self.float_into(r, bits, t)
+		r
+	}
+
+	/// Float constant `bits` of type `t` into register `r`.
+	pub fn float_into(mut self, r: u32, bits: u128, t: LType) {
+		let wide := is_wide(t)
+		if bits == 0 {
+			self.emit(m.MInst{op: MOp.Mov, wide: wide, d: r, n: m.ZR})
+		} else if let k := floats.imm8(bits, low.bits_of(t)) {
+			self.emit(m.MInst{op: MOp.FmovI, wide: wide, d: r, imm: k})
+		} else if t == LType.F16 or one_move(bits, wide) {
+			// A half's 16 bits through a `w` register: `fmov s, w` puts them in
+			// the low half of the float register. And any one `mov` makes
+			// (2^63), as LLVM's: no load.
+			let w := self.new_vreg(wide)
+			self.constant(w, bits as u64, wide)
+			self.emit(m.MInst{op: MOp.Mov, wide: wide, d: r, n: w})
+		} else {
+			let sym := self.float_syms[float_key(bits, wide)]
+			let page := self.new_vreg(true)
+			self.emit(m.MInst{op: MOp.Adrp, d: page, aux: sym})
+			self.emit(m.MInst{op: MOp.LdrLo, wide: wide, d: r, n: page, aux: sym})
+		}
+	}
+
+	/// A memory operand's base for value `v`: a slot's address is the
+	/// slot itself (the frame gives its place).
+	pub fn base(mut self, v: u32) -> u32 {
+		let i := self.f.insts[v as i64]
+		if i.op == low.Op.Slot {
+			return m.SLOT + i.a
+		}
+		if let sl := self.param_slots.get(v) {
+			return m.SLOT + sl
+		}
+		self.use(v)
+	}
+
+	/// `v` in register `r` in the fewest instructions.
+	pub fn constant(mut self, r: u32, v: u64, wide: bool) {
+		for step in imm.mov_plan(v, if wide { 64 } else { 32 }) {
+			if step.0 == MOp.OrrI {
+				self.emit(m.MInst{op: MOp.OrrI, wide: wide, d: r, n: m.ZR, imm: step.1})
+			} else {
+				self.emit(m.MInst{op: step.0, wide: wide, d: r, imm: step.1, aux: step.2})
+			}
+		}
+	}
+
+	/// Appends an instruction to the value's sequence; a float instruction on a
+	/// half is marked so: by its result, a compare by its operand (a
+	/// conversion's source is its `aux`).
+	pub fn emit(mut self, ins: m.MInst) {
+		let mut i := ins
+		if len(self.half_vregs) > 0 {
+			match i.op {
+				Fadd, Fsub, Fmul, Fdiv, Fneg, Fabs, Fsqrt, Frintm, Frintp, Frinta, Frintz, Fmadd, Fmsub, Fnmsub, FmovI, Scvtf, Ucvtf => i.half = self.is_half(i.d)
+				Fcmp => i.half = self.is_half(i.n)
+				// A conversion between floats: `aux` is the source's bytes.
+				Fcvt => i.half = self.is_half(i.d)
+				_ => {}
+			}
+		}
+		if i.line == 0 {
+			i.line = self.line
+		}
+		match i.op {
+			LdrI, LdrR, LdrLo, StrI, StrR, StrLo => i.volatile = self.volatile
+			_ => {}
+		}
+		self.seq.append(i)
+	}
+
+	/// An instruction a rule makes: `regs` are its registers in the order
+	/// the rule writes them (for an operation with a result, the result
+	/// first; for a store, the value stored first), `imm` its immediate and
+	/// `shift` the kind of its operand's shift (or a `cmp.ext`'s
+	/// extension), `size` a load's or store's bytes, `cond` the condition
+	/// of `cset` / `csel`. An immediate the
+	/// instruction does not take is made fit here: a negative one turns
+	/// `add` into `sub` (and back), one of 12 bits shifted takes the shift,
+	/// a load's offset too large goes in a register, a shift's amount is
+	/// taken modulo the width.
+	pub fn op(mut self, op: MOp, wide: bool, regs: []u32, imm_value: i128, shift: u32, size: i128, cond: m.Cond) {
+		let mut i := m.MInst{op: op, wide: wide, imm: imm_value as i64, aux: shift, cond: cond}
+		if len(regs) > 0 {
+			i.d = regs[0]
+		}
+		if len(regs) > 1 {
+			i.n = regs[1]
+		}
+		if len(regs) > 2 {
+			i.m = regs[2]
+		}
+		if len(regs) > 3 {
+			i.a = regs[3]
+		}
+		match op {
+			CmpExt => {
+				// `cmp.ext x, y, sxtb`: two registers read, none written.
+				i.n = i.d
+				i.m = if len(regs) > 1 { regs[1] } else { m.NONE }
+				i.d = m.NONE
+			}
+			AddI, SubI, AddsI, SubsI => {
+				i.aux = 0
+				// A slot's address and an offset (`offset slot, k`): one `add`
+				// from `sp`, the frame's (the slot's address was made just now,
+				// for this alone: `use`).
+				let last := len(self.seq) - 1
+				if (op == MOp.AddI or op == MOp.SubI) and wide and last >= 0 and self.seq[last].op == MOp.SlotAddr and self.seq[last].d == i.n {
+					i.n = m.SLOT + self.seq[last].aux
+					i.op = MOp.AddI
+					if op == MOp.SubI {
+						i.imm = -i.imm
+					}
+					self.seq.pop()
+					self.emit(i)
+					return
+				}
+				if i.imm < 0 {
+					i.op = match op {
+						AddI => MOp.SubI
+						SubI => MOp.AddI
+						AddsI => MOp.SubsI
+						_ => MOp.AddsI
+					}
+					i.imm = -i.imm
+				}
+				if not wide {
+					i.imm = i.imm & 0xFFFFFFFF
+				}
+				let fit := imm.add_imm(i.imm) else {
+					// Of 24 bits, its constant two instructions or more: two
+					// `add`s (`sub`s), the high 12 bits shifted, then the low
+					// (as LLVM: `add x9, x19, #0x10, lsl #12` and `add x9, x9,
+					// #0x3f`, not `mov`, `movk`, `add`). Not when the flags are
+					// wanted: the first would set them.
+					if (i.op == MOp.AddI or i.op == MOp.SubI) and i.imm < (1 << 24) and len(imm.mov_plan(i.imm as u64, if wide { 64 } else { 32 })) >= 2 {
+						let t := self.new_vreg(wide)
+						self.emit(m.MInst{op: i.op, wide: wide, d: t, n: i.n, imm: i.imm >> 12, aux: 12})
+						self.emit(m.MInst{op: i.op, wide: wide, d: i.d, n: t, imm: i.imm & 0xFFF, aux: 0})
+						return
+					}
+					// Too large: the immediate in a register.
+					let r := self.new_vreg(wide)
+					self.constant(r, i.imm as u64, wide)
+					i.op = match i.op {
+						AddI => MOp.AddR
+						SubI => MOp.SubR
+						AddsI => MOp.AddsR
+						_ => MOp.SubsR
+					}
+					i.m = r
+					i.imm = 0
+					self.emit(i)
+					return
+				}
+				i.imm = fit.0
+				i.aux = fit.1
+			}
+			LslI, LsrI, AsrI => {
+				i.imm = i.imm & (if wide { 63 } else { 31 })
+				i.aux = 0
+			}
+			LdrI, StrI => {
+				i.aux = size as u32
+				// (`ldur` takes -256 to 255 of any: C's `p[-1]`.)
+				let near := i.imm >= -256 and i.imm < 256 and not m.is_slot(i.n)
+				if not imm.mem_offset(i.imm, i.aux) and not near {
+					// An offset the instruction does not take: in a
+					// register.
+					let r := self.new_vreg(true)
+					self.constant(r, i.imm as u64, true)
+					i.op = if op == MOp.LdrI { MOp.LdrR } else { MOp.StrR }
+					i.m = r
+					i.imm = 0
+				}
+			}
+			LdrR, StrR => {
+				i.aux = size as u32
+			}
+			_ => {}
+		}
+		// A slot stays the base with a register offset too: the frame
+		// makes it `sp` when the slot is at `sp` (`[sp, x9]`, nothing to
+		// make in a loop: sieve's `strb wzr, [sp, x9]`), else its address
+		// in `x16` right before the access.
+		match i.op {
+			AddRs, SubRs, SubsRs, AndRs, OrrRs, EorRs => {
+				i.imm = i.imm & (if wide { 63 } else { 31 })
+			}
+			_ => {}
+		}
+		self.emit(i)
+	}
+}
+
+/// Whether one `mov` makes the bits of a float constant (with an `fmov` to the
+/// float register after it: no constant in memory).
+pub fn one_move(bits: u128, wide: bool) -> bool {
+	len(imm.mov_plan(bits as u64, if wide { 64 } else { 32 })) == 1
+}
+
+/// A float constant's key in `Sel.float_syms`: its bits, and its width
+/// above them.
+pub fn float_key(bits: u128, wide: bool) -> u128 {
+	if wide { bits | 1 << 64 } else { bits }
+}
+
+/// Whether a low type is 64 bits in a register.
+pub fn is_wide(t: LType) -> bool {
+	t == LType.I64 or t == LType.Ptr or t == LType.F64
+}
+
+/// The bytes of a low type in memory.
+pub fn size_of(t: LType) -> i64 {
+	match t {
+		Bool, I8 => 1
+		I16, F16 => 2
+		I32, F32 => 4
+		I128, V2F64, V4F32, V2I64, V4I32, V16I8 => 16
+		None => 0
+		_ => 8
+	}
+}
+
+/// Where one machine argument goes: register `reg` (`x0` .. or, for a
+/// float, `V0` ..), or (`reg` -1) the byte `off` of the caller's outgoing
+/// area.
+pub struct ArgPlace {
+	pub reg: i64 = -1
+	pub off: i64 = 0
+}
+
+/// Where the machine arguments of types `types` go (Apple's arm64 rules as LLVM
+/// applies them to Mete's functions, `lower/abi.mete`): each in the next of
+/// `x0` .. `x7`, a float in the next of `v0` .. `v7`; when those of its class
+/// are used up, on the stack at its natural size and alignment, one after the
+/// other from the bottom of the outgoing area. `blocks[k]` > 1 starts a block
+/// of that many arguments (an array passed by value) that goes all in registers
+/// or all on the stack; one that does not fit uses up the registers left of its
+/// class. `blocks[k]` = `PAIR` starts the two words of an `i128`. The places
+/// and the bytes of the area. With `aapcs` (Linux) each argument on the stack,
+/// a whole block too, starts at 8 aligned bytes (AAPCS64's rules C.14 and
+/// C.16), not at its natural alignment as Apple's (`aapcs` false).
+pub fn arg_places(types: []LType, blocks: []i64, aapcs: bool) -> ([..]ArgPlace, i64) {
+	let mut out: [..]ArgPlace
+	// The next free register of each class: `x`, `v`.
+	let mut next: [2]i64 = [0, 0]
+	let mut off: i64 = 0
+	let mut k: i64 = 0
+	while k < len(types) {
+		// An `i128`'s two words (AAPCS64's rule C.8 for a 16-byte aligned
+		// value, as LLVM passes `i128`): an even-numbered pair of `x` registers
+		// (Apple: the next two), or 16 aligned bytes of the stack, and then no
+		// `x` register is left for later arguments.
+		if k < len(blocks) and blocks[k] == PAIR {
+			if aapcs {
+				next[0] += next[0] % 2
+			}
+			if next[0] + 2 <= 8 {
+				out.append(ArgPlace{reg: next[0]})
+				out.append(ArgPlace{reg: next[0] + 1})
+				next[0] += 2
+			} else {
+				next[0] = 8
+				off = (off + 15) / 16 * 16
+				out.append(ArgPlace{off: off})
+				out.append(ArgPlace{off: off + 8})
+				off += 16
+			}
+			k += 2
+			continue
+		}
+		let g := if k < len(blocks) and blocks[k] > 1 { blocks[k] } else { 1 }
+		// A block is of one type, so of one class.
+		// (A vector is an 128-bit float of C, `abi.QUAD`.)
+		let class := if low.is_float(types[k]) or low.is_vector(types[k]) { 1 } else { 0 }
+		if g > 1 and next[class] + g > 8 {
+			next[class] = 8
+		}
+		for j in k..k + g {
+			if next[class] < 8 {
+				out.append(ArgPlace{reg: next[class] + if class == 1 { m.V0 as i64 } else { 0 }})
+				next[class] += 1
+			} else {
+				// A block's parts follow each other as they do in memory;
+				// only its first starts a slot.
+				let size := size_of(types[j])
+				let align := if aapcs and j == k and size < 8 { 8 } else { size }
+				off = (off + align - 1) / align * align
+				out.append(ArgPlace{off: off})
+				off += size
+			}
+		}
+		k += g
+	}
+	// Linux's area ends with a whole slot.
+	(out, if aapcs { (off + 7) / 8 * 8 } else { off })
+}
+
+/// The mark of `arg_places`' blocks for an `i128`'s two words.
+pub const PAIR: i64 = -2

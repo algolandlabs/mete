@@ -1,0 +1,253 @@
+// 16 bytes copied through one float register, before the registers are chosen.
+//
+// A copy of 16 bytes (a `vector[16]u8` a load gives and a store takes,
+// `memcpy`'s `ld16` / `st16`; a struct of two words) comes out of
+// instruction choice as two loads of 8 bytes and two stores of them:
+//
+//     %1 = [p]; %2 = [p + 8]; ...; [q] = %1; [q + 8] = %2
+//
+// Here that is one `movups` each way through a float register, as LLVM
+// writes it (arm64 joins the pairs into `ldp` / `stp`, `arm64/pair.mete`):
+//
+//     %3 = xmmword [p]; ...; xmmword [q] = %3
+//
+// when each of the two values is read by its store alone. The second load
+// moves up to the first (nothing between them writes memory or the
+// address's registers) and the second store up to the first (nothing
+// between them reads or writes memory). The stores may be in a later
+// block (`memcpy`'s 33 to 128 bytes: the loads of both ends, then the
+// stores where the ways join).
+//
+// Input: a function of the machine form, registers not chosen. Output:
+// the same function.
+
+const m := @import("machine.mete")
+const tied := @import("tied.mete")
+const uses := @import("uses.mete")
+const MOp := m.MOp
+const Form := m.Form
+
+// How far on the second load or store of a pair is looked for.
+const WINDOW: i64 = 12
+
+/// The pairs of 8-byte copies of `f` made copies of 16 bytes.
+pub fn widen(f: mut m.MFunction) {
+	if f.naked {
+		return
+	}
+	let mut w := Words{reads: tied.count_reads(f), reader: [], block: []}
+	// Where each register is read (the last place, when more than once)
+	// and the block of each instruction.
+	for _ in w.reads {
+		w.reader.append(-1)
+	}
+	for b, bl in f.blocks {
+		for k in bl.first as i64..(bl.first + bl.n) as i64 {
+			w.block.append(b)
+			for r in uses.reads(f, f.insts[k]) {
+				if m.is_vreg(r) {
+					w.reader[(r - m.VREG) as i64] = k
+				}
+			}
+		}
+	}
+	let mut changed := false
+	for b in 0..len(f.blocks) {
+		let first := f.blocks[b].first as i64
+		let n := f.blocks[b].n as i64
+		for k in first..first + n {
+			if w.pair_at(f, k, first + n) {
+				changed = true
+			}
+		}
+	}
+	if not changed {
+		return
+	}
+	// The instructions taken out (`Int3` with `aux` 1) gone.
+	let mut insts: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let start := len(insts) as u32
+		for i in f.block_insts(b as u32) {
+			if not gone(i) {
+				insts.append(i)
+			}
+		}
+		f.blocks[b].first = start
+		f.blocks[b].n = len(insts) as u32 - start
+	}
+	f.insts = insts
+}
+
+// An instruction left where one was taken out, until the block is
+// written again.
+const GONE := m.MInst{op: MOp.Int3, aux: 1}
+
+fn gone(i: m.MInst) -> bool {
+	i.op == MOp.Int3 and i.aux == 1
+}
+
+// What the pairs are looked for with.
+struct Words {
+	// How many times each register is read, and where (the last place).
+	reads: [..]i64
+	reader: [..]i64
+	// The block of each instruction.
+	block: [..]i64
+
+	// The pair whose first load is instruction `k` (the block ends before
+	// `end`) made one copy; whether it was.
+	fn pair_at(self, f: mut m.MFunction, k: i64, end: i64) -> bool {
+		let l1 := f.insts[k]
+		if not plain_word(l1, MOp.Load) or not self.one_read(l1.d) {
+			return false
+		}
+		// The second load: 8 bytes further, nothing in between that writes
+		// memory or the address's registers.
+		let mut k2: i64 = -1
+		for j in k + 1..min(end, k + 1 + WINDOW) {
+			let i := f.insts[j]
+			if plain_word(i, MOp.Load) and next_word(l1, i) and self.one_read(i.d) {
+				k2 = j
+				break
+			}
+			if writes_memory_or(f, i, l1) {
+				return false
+			}
+		}
+		if k2 < 0 {
+			return false
+		}
+		let l2 := f.insts[k2]
+		// The stores of both values, in one block: this one after the loads,
+		// or another (which the loads' block comes before: it reads their
+		// values).
+		let s1 := self.reader_after(k2, l1.d) else return false
+		let s2 := self.reader_after(k2, l2.d) else return false
+		let a := f.insts[s1]
+		let c := f.insts[s2]
+		if not plain_word(a, MOp.Store) or not plain_word(c, MOp.Store) or a.n != l1.d or c.n != l2.d or not next_word(a, c) {
+			return false
+		}
+		if self.block[s1] != self.block[s2] {
+			return false
+		}
+		// Two stores of two lines of the source stay apart: a debugger stopped
+		// on the second line reads what the first stored.
+		if a.line != c.line {
+			return false
+		}
+		let lo := min(s1, s2)
+		let hi := max(s1, s2)
+		if hi - lo > WINDOW {
+			return false
+		}
+		for j in lo + 1..hi {
+			let i := f.insts[j]
+			if touches_memory(i) {
+				return false
+			}
+			// The first store's address is read where the second one stood.
+			for r in uses.writes(f, i) {
+				if r == a.base or r == a.index {
+					return false
+				}
+			}
+		}
+		let x := new_float(f)
+		f.insts[k] = GONE
+		f.insts[k2] = with_place(m.MInst{op: MOp.Fload, form: Form.M, bytes: 16, d: x, line: l1.line}, l1)
+		f.insts[lo] = with_place(m.MInst{op: MOp.Fstore, form: Form.MR, bytes: 16, n: x, line: a.line}, a)
+		f.insts[hi] = GONE
+		true
+	}
+
+	fn one_read(self, r: u32) -> bool {
+		m.is_vreg(r) and self.reads[(r - m.VREG) as i64] == 1
+	}
+
+	// The place of the instruction that reads register `r` (read once):
+	// after `k` in its block, or in another.
+	fn reader_after(self, k: i64, r: u32) -> ?i64 {
+		let j := self.reader[(r - m.VREG) as i64]
+		if j < 0 or (j <= k and self.block[j] == self.block[k]) {
+			return none
+		}
+		j
+	}
+}
+
+// Whether `i` is a load (`op` `Load`) or a store of a register (`Store`)
+// of 8 bytes that no one else must see in its place.
+fn plain_word(i: m.MInst, op: MOp) -> bool {
+	let form := if op == MOp.Load { Form.M } else { Form.MR }
+	i.op == op and i.form == form and i.bytes == 8 and not i.fixed and not i.lock and m.is_vreg(if op == MOp.Load { i.d } else { i.n })
+}
+
+// Whether `y`'s memory is the 8 bytes after `x`'s.
+fn next_word(x: m.MInst, y: m.MInst) -> bool {
+	x.base == y.base and x.index == y.index and x.scale == y.scale and x.sym == y.sym and y.disp == x.disp + 8
+}
+
+// Whether `i` may write memory, or writes a register `access`'s address
+// reads: the access may not move over it.
+fn writes_memory_or(f: m.MFunction, i: m.MInst, access: m.MInst) -> bool {
+	if m.writes_memory(i) or i.op in [MOp.Store, MOp.Fstore, MOp.Call, MOp.CallTo, MOp.Asm, MOp.Xchg, MOp.Xadd, MOp.Cmpxchg, MOp.Mfence, MOp.Copies] {
+		return true
+	}
+	for r in uses.writes(f, i) {
+		if r == access.base or r == access.index {
+			return true
+		}
+	}
+	false
+}
+
+// Whether `i` reads or writes memory.
+fn touches_memory(i: m.MInst) -> bool {
+	i.base != m.NONE or i.sym != m.NONE and i.op != MOp.Call or i.op in [MOp.Call, MOp.CallTo, MOp.Asm, MOp.Mfence, MOp.Copies]
+}
+
+fn with_place(i: m.MInst, at: m.MInst) -> m.MInst {
+	let mut x := i
+	x.base = at.base
+	x.index = at.index
+	x.scale = at.scale
+	x.disp = at.disp
+	x.sym = at.sym
+	x
+}
+
+// A new virtual float register of `f`.
+fn new_float(f: mut m.MFunction) -> u32 {
+	// (Registers past `vreg_float`'s end are general ones: it is made as
+	// long as the highest one first.)
+	let mut top: i64 = len(f.vreg_float)
+	for i in f.insts {
+		for r in [i.d, i.a, i.n, i.base, i.index] {
+			if m.is_vreg(r) and (r - m.VREG) as i64 + 1 > top {
+				top = (r - m.VREG) as i64 + 1
+			}
+		}
+	}
+	for pr in f.pairs {
+		for r in [pr.0, pr.1] {
+			if m.is_vreg(r) and (r - m.VREG) as i64 + 1 > top {
+				top = (r - m.VREG) as i64 + 1
+			}
+		}
+	}
+	while len(f.vreg_float) < top {
+		f.vreg_float.append(false)
+	}
+	f.vreg_float.append(true)
+	m.VREG + (len(f.vreg_float) - 1) as u32
+}
+
+fn min(a: i64, b: i64) -> i64 {
+	if a < b { a } else { b }
+}
+
+fn max(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}

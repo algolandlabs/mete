@@ -1,0 +1,1213 @@
+// 128-bit integers in 64-bit words: the last part of expansion, so a target
+// selects only values of a register's width ("128-bit integers").
+//
+// Input: an expanded low program whose values may be `i128`. Output: the
+// same program where each `i128` value is two `i64` words, low and high,
+// or what cannot be written so yet.
+//
+// What each operation of `i128` becomes:
+//
+//   * `add`, `sub`: the low words' operation, its carry (or borrow) as an
+//     unsigned compare of the low result, added to (taken from) the high
+//     words'; `mul`: the low product, and as the high word the high half
+//     of the low words' product (`mul.hi.u`) plus the two cross products;
+//     `neg x`: `0 - x`; `and`, `or`, `xor`, `not`: word by word;
+//   * `shl`, `shr.s`, `shr.u` by `n`: `n` modulo 128 (Mete's shifts take
+//     the amount modulo the width); within a word (`n & 63`) and across
+//     words (`n & 64`), chosen by `select`, with no branch (as LLVM);
+//   * `div.s`, `div.u`, `rem.s`, `rem.u`: the runtime's `__divti3`,
+//     `__udivti3`, `__modti3`, `__umodti3` (lib/std/rt/wide_names.mete,
+//     compiler-rt's names, which LLVM's code calls too);
+//   * compares: `eq` of both words' differences ored; an order by the
+//     high words (signed or not as the compare), the low words unsigned
+//     when the high ones are equal;
+//   * the operations with a flag: the words as above; the unsigned add's
+//     flag is the result below an operand, the unsigned sub's the left
+//     operand below the right, the signed ones the sign rule of the high
+//     words; `mul.flag.u`: the five ways the product leaves 128 bits;
+//     `mul.flag.s`: that of the magnitudes, and the sign's limit (arm64's
+//     C library has no `__muloti4`; LLVM writes it inline there too);
+//   * `load`, `store`: the two words, the high one 8 bytes on;
+//   * `ext.s`, `ext.u` to `i128`: the high word the sign's or zero;
+//     `trunc` of one: of the low word;
+//   * a float from one, one from a float: the runtime's `__floattidf`,
+//     `__fixdfti` and kin (which saturate as Mete's `as` does);
+//   * `popcount`, `clz`, `ctz`, `bswap`: of the two words, put together.
+//
+// An `i128` stays whole only where it crosses a call: a parameter of the
+// function (block 0's) and a call's result give their words with `lo` and
+// `hi`; a call's argument and a returned value are `pair lo, hi`. The
+// target passes such a value in two registers (arm64: an even-numbered
+// pair, AAPCS64's rule for `i128`, or 16 aligned bytes of the stack).
+//
+// Every `i128` value gets its two words before any block is written: a
+// loop's block may read a value whose block comes after it in the list.
+// The words of a value are first stand-ins, which `rep` then sends to the
+// values that compute them.
+
+const std := @import("std")
+const mem := std.mem
+const low := @import("../ir/low.mete")
+const plan := @import("../mach/plan.mete")
+const LType := low.LType
+const Op := low.Op
+
+// No value.
+const NONE: u32 = 0xFFFFFFFF
+
+/// The program with its `i128` values in words, and what it could not
+/// write so (`khan: not yet: ...`).
+pub fn widen(p: own low.LProgram) -> (low.LProgram, [..]str) {
+	split(p, LType.I128, false)
+}
+
+fn split(p: own low.LProgram, whole: LType, narrow: bool) -> (low.LProgram, [..]str) {
+	let word := if narrow { LType.I32 } else { LType.I64 }
+	let bits := low.bits_of(word) as u128
+	let mut w := Wide{p: p, whole: whole, word: word, bits: bits, mask: (1 << bits) - 1, narrow: narrow, errors: [], f: low.LFunction.new("", LType.None), lo: [], hi: [], rep: [], flags: {}, code: [], failed: false}
+	for k in 0..len(w.p.fns) {
+		w.function(k)
+	}
+	(mem.take(w.p), mem.take(w.errors))
+}
+
+struct Wide {
+	p: low.LProgram
+	// The type split, its words' type and their width, the bits of one.
+	whole: LType
+	word: LType
+	bits: u128
+	mask: u128
+	// `narrow` (the head comment is `widen`'s).
+	narrow: bool
+	errors: [..]str
+	// --- The function being written ---------------------------------------
+	f: low.LFunction
+	// The words of each `i128` value of the function as it came (`NONE`
+	// for another value).
+	lo: [..]u32
+	hi: [..]u32
+	// A value's replacement (itself when it has none).
+	rep: [..]u32
+	// The `bool` of an `i128` operation with a flag: what `flag` of it is.
+	flags: map[u32]u32
+	// The block being written.
+	code: [..]u32
+	// The code of the blocks made here (a switch's tests), by block.
+	made: map[u32][..]u32 = {}
+	failed: bool
+
+	fn fail(mut self, what: str) {
+		if not self.failed {
+			self.errors.append("khan: not yet: {what} (fn {self.f.name})")
+		}
+		self.failed = true
+	}
+
+	// The letters of compiler-rt's names for the split type.
+	fn mode(self) -> str {
+		if self.narrow { "di" } else { "ti" }
+	}
+
+	// --- Making values ----------------------------------------------------
+
+	fn new_value(mut self, i: low.Inst) -> u32 {
+		let id := len(self.f.insts) as u32
+		self.f.insts.append(i)
+		self.f.names.append("")
+		self.rep.append(id)
+		id
+	}
+
+	// An instruction placed at the end of the block being written.
+	fn emit(mut self, op: Op, ty: LType, a: u32, b: u32) -> u32 {
+		let id := self.new_value(low.Inst{op: op, ty: ty, a: a, b: b})
+		self.code.append(id)
+		id
+	}
+
+	// The values of `codes` that are another one without an operation, the
+	// word of a constant being 0: an `and` with a constant of 32 bits
+	// leaves nothing of the high word, a value whose high word is 0 has
+	// nothing to `or`. (The optimizer has run: nobody else folds it.) Once
+	// every value has its words: until then a word is read as 0.
+	fn simplify(mut self, codes: [][..]u32) {
+		let mut changed := true
+		while changed {
+			changed = false
+			for code in codes {
+				for v in code {
+					if self.rep[v as i64] != v {
+						continue
+					}
+					if let x := self.simpler(v) {
+						self.rep[v as i64] = x
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	fn simpler(self, v: u32) -> ?u32 {
+		let i := self.f.insts[v as i64]
+		if not (i.op in [Op.And, Op.Or, Op.Xor, Op.Pair]) {
+			return none
+		}
+		let a := self.find(i.a)
+		let b := self.find(i.b)
+		match i.op {
+			And => if self.is_zero(a) or self.is_ones(b) { a } else if self.is_zero(b) or self.is_ones(a) { b } else { none }
+			Or, Xor => if self.is_zero(b) { a } else if self.is_zero(a) { b } else { none }
+			_ => {
+				// The words of one whole, together again.
+				let l := self.f.insts[a as i64]
+				let h := self.f.insts[b as i64]
+				if l.op == Op.Lo and h.op == Op.Hi and l.a == h.a { l.a } else { none }
+			}
+		}
+	}
+
+	fn is_zero(self, v: u32) -> bool {
+		let i := self.f.insts[v as i64]
+		i.op == Op.Const and self.f.consts[i.a as i64] == 0
+	}
+
+	// Whether `v` is the constant of a word all ones.
+	fn is_ones(self, v: u32) -> bool {
+		let i := self.f.insts[v as i64]
+		i.op == Op.Const and i.ty == self.word and self.f.consts[i.a as i64] & self.mask == self.mask
+	}
+
+	fn konst(mut self, ty: LType, bits: u128) -> u32 {
+		let ci := len(self.f.consts) as u32
+		self.f.consts.append(bits)
+		self.new_value(low.Inst{op: Op.Const, ty: ty, a: ci})
+	}
+
+	fn ty(self, v: u32) -> LType {
+		self.f.insts[v as i64].ty
+	}
+
+	// `c ? a : b` of two words (or two `bool`s).
+	fn select(mut self, ty: LType, c: u32, a: u32, b: u32) -> u32 {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all([c, a, b])
+		self.emit(Op.Select, ty, first, 0)
+	}
+
+	// A call; its result is the value.
+	fn call(mut self, op: Op, callee: u32, args: []u32, result: LType) -> u32 {
+		let first := len(self.f.refs) as u32
+		for a in args {
+			self.f.refs.append(a)
+		}
+		let id := self.new_value(low.Inst{op: op, ty: result, a: callee, b: first, c: len(args) as u32})
+		self.code.append(id)
+		id
+	}
+
+	// The extern named `name` (declared now when it is not yet).
+	fn extern_fn(mut self, name: str, params: []LType, result: LType) -> u32 {
+		for i, e in self.p.externs {
+			if e.name == name {
+				return i as u32
+			}
+		}
+		let mut ps: [..]LType
+		for t in params {
+			ps.append(t)
+		}
+		self.p.externs.append(low.LExtern{name: name, params: ps, result: result})
+		(len(self.p.externs) - 1) as u32
+	}
+
+	// Value `v` (an `i128` the function came with) is the words `l`, `h`.
+	fn set(mut self, v: u32, l: u32, h: u32) {
+		self.rep[self.lo[v as i64] as i64] = l
+		self.rep[self.hi[v as i64] as i64] = h
+	}
+
+	// The words `l`, `h` as one value, placed now.
+	fn joined(mut self, l: u32, h: u32) -> u32 {
+		self.emit(Op.Pair, self.whole, l, h)
+	}
+
+	// `x op y` as one operation of the machine (`narrow`): its words, the
+	// flag right after it recorded under `v` when it has one.
+	fn together(mut self, v: u32, op: Op, xl: u32, xh: u32, yl: u32, yh: u32) -> (u32, u32) {
+		let x := self.joined(xl, xh)
+		let y := self.joined(yl, yh)
+		let w := self.emit(op, self.whole, x, y)
+		if op in [Op.AddFlagS, Op.AddFlagU, Op.SubFlagS, Op.SubFlagU] {
+			self.flags[v] = self.emit(Op.Flag, LType.Bool, w, 0)
+		}
+		let l := self.emit(Op.Lo, self.word, w, 0)
+		(l, self.emit(Op.Hi, self.word, w, 0))
+	}
+
+	// The product of two words, unsigned: both its words.
+	fn product(mut self, x: u32, y: u32) -> (u32, u32) {
+		if self.narrow {
+			let z := self.konst(self.word, 0)
+			return self.together(NONE, Op.Mul, x, z, y, z)
+		}
+		let l := self.emit(Op.Mul, self.word, x, y)
+		(l, self.emit(Op.MulHiU, self.word, x, y))
+	}
+
+	// `x` as one value: itself when it is whole (a parameter, a call),
+	// else `pair` of its words, placed now.
+	fn pair(mut self, x: u32) -> u32 {
+		if self.stays_whole(self.f.insts[x as i64]) {
+			return x
+		}
+		self.joined(self.lo[x as i64], self.hi[x as i64])
+	}
+
+	// Whether an `i128` stays whole: a parameter of the function, a call's
+	// result.
+	fn stays_whole(self, i: low.Inst) -> bool {
+		(i.op == Op.Param and i.a == 0) or i.op == Op.Call or i.op == Op.CallExtern or i.op == Op.CallIndirect
+	}
+
+	// A call of the runtime's `name` on `i128` values (or one float),
+	// whose `i128` result is `v`'s words.
+	fn wide_call(mut self, v: u32, name: str, args: []u32, params: []LType) {
+		let ext := self.extern_fn(name, params, self.whole)
+		let mut vals: [..]u32
+		for a in args {
+			vals.append(if self.ty(a) == self.whole { self.pair(a) } else { a })
+		}
+		let c := self.call(Op.CallExtern, ext, vals[..], self.whole)
+		let l := self.emit(Op.Lo, self.word, c, 0)
+		let h := self.emit(Op.Hi, self.word, c, 0)
+		self.set(v, l, h)
+	}
+
+	// --- A function -------------------------------------------------------
+
+	fn function(mut self, k: i64) {
+		self.p.fns[k].narrow = self.narrow
+		self.f = mem.take(self.p.fns[k])
+		let mut any := false
+		let mut wider := false
+		for i in self.f.insts {
+			if i.ty == self.whole {
+				any = true
+			}
+		}
+		// (Those `widen` put in words are still in the list, in no block.)
+		if self.narrow {
+			for list in [self.f.order[..], self.f.params[..]] {
+				for v in list {
+					wider = wider or self.f.insts[v as i64].ty == LType.I128
+				}
+			}
+		}
+		self.failed = false
+		if wider {
+			self.fail("an `i128` on a 32-bit Arm")
+		}
+		if not any or wider {
+			self.p.fns[k] = mem.take(self.f)
+			return
+		}
+		self.flags = {}
+		self.lo = []
+		self.hi = []
+		self.rep = []
+		let n := len(self.f.insts)
+		for v in 0..n {
+			self.lo.append(NONE)
+			self.hi.append(NONE)
+			self.rep.append(v as u32)
+		}
+		self.make_words(n)
+		let mut codes: [..][..]u32
+		let mut params: [..][..]u32
+		self.made = {}
+		let n_blocks := len(self.f.blocks)
+		for b in 0..n_blocks {
+			params.append(self.block_params(b as u32))
+			self.code = []
+			// A parameter of the function stays whole: its words first.
+			if b == 0 {
+				for q in self.f.block_params(0).clone() {
+					if self.ty(q) == self.whole {
+						self.code.append(self.lo[q as i64])
+						self.code.append(self.hi[q as i64])
+					}
+				}
+			}
+			for v in self.f.block_code(b as u32).clone() {
+				self.inst(v)
+			}
+			self.term(b as u32)
+			codes.append(mem.take(self.code))
+		}
+		// The blocks a switch's tests made, after the others.
+		for b in n_blocks..len(self.f.blocks) {
+			codes.append(self.made[b as u32].clone())
+			params.append([])
+		}
+		if self.failed {
+			self.p.fns[k] = mem.take(self.f)
+			return
+		}
+		self.edges()
+		if self.narrow {
+			self.simplify(codes[..])
+		}
+		self.finish(codes[..], params[..])
+		if self.narrow {
+			trim(self.f)
+		}
+		self.p.fns[k] = mem.take(self.f)
+	}
+
+	// The words of each `i128` value: a constant's two constants; a
+	// parameter's or a call's `lo` and `hi` of it; any other's stand-ins.
+	fn make_words(mut self, n: i64) {
+		for v in 0..n {
+			let i := self.f.insts[v]
+			if i.ty != self.whole {
+				continue
+			}
+			if i.op == Op.Const {
+				let c := self.f.consts[i.a as i64]
+				self.lo[v] = self.konst(self.word, c & self.mask)
+				self.hi[v] = self.konst(self.word, c >> self.bits)
+			} else if self.stays_whole(i) {
+				self.lo[v] = self.new_value(low.Inst{op: Op.Lo, ty: self.word, a: v as u32})
+				self.hi[v] = self.new_value(low.Inst{op: Op.Hi, ty: self.word, a: v as u32})
+			} else {
+				// (Not yet known: no constant, which `const_word` would read.)
+				self.lo[v] = self.new_value(low.Inst{op: Op.Lo, ty: self.word, a: v as u32})
+				self.hi[v] = self.new_value(low.Inst{op: Op.Hi, ty: self.word, a: v as u32})
+			}
+		}
+	}
+
+	// Block `b`'s parameters, an `i128` one (but the function's) as two
+	// `i64` parameters, numbered again.
+	fn block_params(mut self, b: u32) -> [..]u32 {
+		let mut out: [..]u32
+		for q in self.f.block_params(b).clone() {
+			if b != 0 and self.ty(q) == self.whole {
+				for w in [self.lo[q as i64], self.hi[q as i64]] {
+					self.f.insts[w as i64] = low.Inst{op: Op.Param, ty: self.word, a: b}
+					out.append(w)
+				}
+			} else {
+				out.append(q)
+			}
+		}
+		for pos, q in out {
+			self.f.insts[q as i64].b = pos as u32
+		}
+		out
+	}
+
+	// What value `v` becomes.
+	fn inst(mut self, v: u32) {
+		let i := self.f.insts[v as i64]
+		match i.op {
+			Call, CallExtern, CallIndirect, Asm => {
+				for r in i.b..i.b + i.c {
+					let a := self.f.refs[r as i64]
+					if self.ty(a) == self.whole {
+						self.f.refs[r as i64] = self.pair(a)
+					}
+				}
+				self.code.append(v)
+				if i.ty == self.whole {
+					self.code.append(self.lo[v as i64])
+					self.code.append(self.hi[v as i64])
+				}
+				return
+			}
+			_ => {}
+		}
+		if i.ty != self.whole and not self.reads_wide(i) {
+			self.code.append(v)
+			return
+		}
+		self.wide(v, i)
+	}
+
+	// Whether an instruction that gives no `i128` reads one.
+	fn reads_wide(self, i: low.Inst) -> bool {
+		match i.op {
+			Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord, Asm => false
+			Select, SliceCheck, AtomicCas, Simd3 => {
+				for a in self.f.ref_list(i.a, 3) {
+					if self.ty(a) == self.whole {
+						return true
+					}
+				}
+				false
+			}
+			_ => self.ty(i.a) == self.whole or (low.takes_b(i.op) and self.ty(i.b) == self.whole)
+		}
+	}
+
+	fn wide(mut self, v: u32, i: low.Inst) {
+		let a := i.a
+		match i.op {
+			MulHiU, MulHiS => if self.narrow {
+				let _, _, l, h := self.full_product(i.op == Op.MulHiS, self.lo[a as i64], self.hi[a as i64], self.lo[i.b as i64], self.hi[i.b as i64])
+				self.set(v, l, h)
+			} else {
+				self.fail("`{low.op_word(i.op)}` of a 128-bit integer")
+			}
+			Add, Sub, Mul, And, Or, Xor, AddFlagS, AddFlagU, SubFlagS, SubFlagU, MulFlagU => {
+				let l, h := self.arith(v, i.op, self.lo[a as i64], self.hi[a as i64], self.lo[i.b as i64], self.hi[i.b as i64])
+				self.set(v, l, h)
+			}
+			Neg => {
+				let z := self.konst(self.word, 0)
+				let l, h := self.arith(v, Op.Sub, z, z, self.lo[a as i64], self.hi[a as i64])
+				self.set(v, l, h)
+			}
+			Not => {
+				let l := self.emit(Op.Not, self.word, self.lo[a as i64], 0)
+				let h := self.emit(Op.Not, self.word, self.hi[a as i64], 0)
+				self.set(v, l, h)
+			}
+			Shl, ShrS, ShrU => self.shift(v, i)
+			DivS => self.wide_call(v, "__div{self.mode()}3", [a, i.b], [self.whole, self.whole])
+			DivU => self.wide_call(v, "__udiv{self.mode()}3", [a, i.b], [self.whole, self.whole])
+			RemS => self.wide_call(v, "__mod{self.mode()}3", [a, i.b], [self.whole, self.whole])
+			RemU => self.wide_call(v, "__umod{self.mode()}3", [a, i.b], [self.whole, self.whole])
+			MulFlagS => self.mul_flag_s(v, i)
+			Flag => {
+				let f := self.flags.get(a) else {
+					self.fail("`flag` of an `i128` operation without one")
+					return
+				}
+				self.rep[v as i64] = f
+			}
+			Eq, Ne, LtS, LtU, LeS, LeU, GtS, GtU, GeS, GeU => {
+				self.rep[v as i64] = self.compare(i.op, self.lo[a as i64], self.hi[a as i64], self.lo[i.b as i64], self.hi[i.b as i64])
+			}
+			// An address moved: its low word (`narrow`).
+			Offset => {
+				self.f.insts[v as i64].b = self.lo[i.b as i64]
+				self.code.append(v)
+			}
+			// An address as a number and back (`narrow`).
+			Bits => {
+				if i.ty == LType.Ptr {
+					self.f.insts[v as i64].a = self.lo[a as i64]
+					self.code.append(v)
+				} else if self.ty(a) == LType.Ptr {
+					let l := self.emit(Op.Bits, self.word, a, 0)
+					self.set(v, l, self.konst(self.word, 0))
+				} else {
+					self.fail("`bits` of `{low.type_name(self.ty(a))}`")
+				}
+			}
+			Trunc => {
+				let l := self.lo[a as i64]
+				self.rep[v as i64] = if i.ty == self.word { l } else { self.emit(Op.Trunc, i.ty, l, 0) }
+			}
+			ExtS, ExtU => {
+				let l := if self.ty(a) == self.word { a } else { self.emit(i.op, self.word, a, 0) }
+				let h := if i.op == Op.ExtS {
+					let sign := self.konst(self.word, self.bits - 1)
+					self.emit(Op.ShrS, self.word, l, sign)
+				} else {
+					self.konst(self.word, 0)
+				}
+				self.set(v, l, h)
+			}
+			Select => {
+				let r := self.f.ref_list(a, 3).clone()
+				let l := self.select(self.word, r[0], self.lo[r[1] as i64], self.lo[r[2] as i64])
+				let h := self.select(self.word, r[0], self.hi[r[1] as i64], self.hi[r[2] as i64])
+				self.set(v, l, h)
+			}
+			Load => {
+				let l := self.new_value(low.Inst{op: Op.Load, ty: self.word, a: a, c: i.c})
+				self.code.append(l)
+				let high2 := self.high_address(a)
+				let h := self.new_value(low.Inst{op: Op.Load, ty: self.word, a: high2, c: i.c})
+				self.code.append(h)
+				self.set(v, l, h)
+			}
+			Store => {
+				self.f.insts[v as i64] = low.Inst{op: Op.Store, ty: LType.None, a: a, b: self.lo[i.b as i64], c: i.c}
+				self.code.append(v)
+				let s := self.new_value(low.Inst{op: Op.Store, ty: LType.None, a: self.high_address(a), b: self.hi[i.b as i64], c: i.c})
+				self.code.append(s)
+			}
+			ToFloatS, ToFloatU => {
+				let s := if i.op == Op.ToFloatS { "" } else { "un" }
+				let name := if i.ty == LType.F64 { "__float{s}{self.mode()}df" } else { "__float{s}{self.mode()}sf" }
+				let ext := self.extern_fn(name, [self.whole], i.ty)
+				let arg := self.pair(a)
+				self.rep[v as i64] = self.call(Op.CallExtern, ext, [arg], i.ty)
+			}
+			ToIntSatS, ToIntSatU => {
+				let from := self.ty(a)
+				let s := if i.op == Op.ToIntSatS { "" } else { "uns" }
+				let name := if from == LType.F64 { "__fix{s}df{self.mode()}" } else { "__fix{s}sf{self.mode()}" }
+				self.wide_call(v, name, [a], [from])
+				self.clamp(v, a, from, i.op == Op.ToIntSatS)
+			}
+			Popcount, Clz, Ctz, Bswap => self.bit_ops(v, i)
+			_ => self.fail("`{low.op_word(i.op)}` of a 128-bit integer")
+		}
+	}
+
+	// The runtime's conversions (`__fixdfti`, `__fixunsdfti`) say nothing of a
+	// float the integer does not hold: compiler-rt's, libgcc's and Mete's own
+	// each give something else. As LLVM's `fptosi.sat` and `fptoui.sat`: `MAX`
+	// past the top, `MIN` below the bottom, 0 for a NaN.
+	fn clamp(mut self, v: u32, x: u32, from: LType, signed: bool) {
+		let t := self.word
+		let fb := LType.Bool
+		let wide := from == LType.F64
+		// The first float past the top and the one at the bottom: for an
+		// `i128` 2¹²⁷ or 2¹²⁸ (an `f32`'s infinity, the next float after its
+		// largest), and -2¹²⁷ or 0; with half the bits for an `i64`.
+		let power := 2 * self.bits - if signed { 1 } else { 0 }
+		let past: u128 = if wide { (1023 + power) << 52 } else { (127 + power) << 23 }
+		let least: u128 = if not signed { 0 } else { past | if wide { 1 << 63 } else { 1 << 31 } }
+		let over := self.emit(Op.GeF, fb, x, self.konst(from, past))
+		// Inside, every compare with a NaN is false: the last select's
+		// condition holds for the floats at the bottom or above only.
+		let held := self.emit(Op.GeF, fb, x, self.konst(from, least))
+		let l0 := self.lo[v as i64]
+		let h0 := self.hi[v as i64]
+		// `set` sent the stand-ins to the call's words: read them through.
+		let cl := self.rep[l0 as i64]
+		let ch := self.rep[h0 as i64]
+		let zero := self.konst(t, 0)
+		let mut high_out := zero
+		if signed {
+			let under := self.emit(Op.LtF, fb, x, self.konst(from, least))
+			high_out = self.select(t, under, self.konst(t, 1 << (self.bits - 1)), zero)
+		}
+		let low_out := self.select(t, held, cl, zero)
+		high_out = self.select(t, held, ch, high_out)
+		let l := self.select(t, over, self.konst(t, self.mask), low_out)
+		let h := self.select(t, over, self.konst(t, if signed { self.mask >> 1 } else { self.mask }), high_out)
+		self.set(v, l, h)
+	}
+
+	// The address of an `i128`'s high word at `p`.
+	fn high_address(mut self, p: u32) -> u32 {
+		self.emit(Op.Offset, LType.Ptr, p, self.konst(self.word, self.bits / 8))
+	}
+
+	// `x op y` of words `xl, xh` and `yl, yh` (`op` an `i128` operation
+	// with no call): the result's words; an operation with a flag also
+	// records its `bool` under `v`.
+	fn arith(mut self, v: u32, op: Op, xl: u32, xh: u32, yl: u32, yh: u32) -> (u32, u32) {
+		let t := self.word
+		if self.narrow and op == Op.Mul and self.is_signed_word(xl, xh) and self.is_signed_word(yl, yh) {
+			return self.signed_product(xl, yl)
+		}
+		if self.narrow and not (op in [Op.And, Op.Or, Op.Xor, Op.MulFlagU]) {
+			return self.together(v, op, xl, xh, yl, yh)
+		}
+		match op {
+			Add, AddFlagS, AddFlagU => {
+				let l := self.emit(Op.Add, t, xl, yl)
+				let carry := self.emit(Op.ExtU, t, self.emit(Op.LtU, LType.Bool, l, xl), 0)
+				let h := self.emit(Op.Add, t, self.emit(Op.Add, t, xh, yh), carry)
+				if op == Op.AddFlagU {
+					// Unsigned: the sum is below an operand.
+					self.flags[v] = self.compare(Op.LtU, l, h, xl, xh)
+				} else if op == Op.AddFlagS {
+					// Signed: both operands' signs differ from the sum's.
+					let both := self.emit(Op.And, t, self.emit(Op.Xor, t, xh, h), self.emit(Op.Xor, t, yh, h))
+					self.flags[v] = self.emit(Op.LtS, LType.Bool, both, self.konst(t, 0))
+				}
+				(l, h)
+			}
+			Sub, SubFlagS, SubFlagU => {
+				let l := self.emit(Op.Sub, t, xl, yl)
+				let borrow := self.emit(Op.ExtU, t, self.emit(Op.LtU, LType.Bool, xl, yl), 0)
+				let h := self.emit(Op.Sub, t, self.emit(Op.Sub, t, xh, yh), borrow)
+				if op == Op.SubFlagU {
+					self.flags[v] = self.compare(Op.LtU, xl, xh, yl, yh)
+				} else if op == Op.SubFlagS {
+					// Signed: the operands' signs differ, and the result's is
+					// not the left one's.
+					let both := self.emit(Op.And, t, self.emit(Op.Xor, t, xh, yh), self.emit(Op.Xor, t, xh, h))
+					self.flags[v] = self.emit(Op.LtS, LType.Bool, both, self.konst(t, 0))
+				}
+				(l, h)
+			}
+			Mul => {
+				let l := self.emit(Op.Mul, t, xl, yl)
+				let top := self.emit(Op.MulHiU, t, xl, yl)
+				let c1 := self.emit(Op.Mul, t, xl, yh)
+				let c2 := self.emit(Op.Mul, t, xh, yl)
+				let h := self.emit(Op.Add, t, self.emit(Op.Add, t, top, c1), c2)
+				(l, h)
+			}
+			MulFlagU => {
+				let l, h, over := self.mul_flag_u(xl, xh, yl, yh)
+				self.flags[v] = over
+				(l, h)
+			}
+			_ => {
+				// `and`, `or`, `xor`: word by word.
+				let l := self.emit(op, t, xl, yl)
+				let h := self.emit(op, t, xh, yh)
+				(l, h)
+			}
+		}
+	}
+
+	// The product of two words, signed: both its words (`narrow`).
+	fn signed_product(mut self, x: u32, y: u32) -> (u32, u32) {
+		let w := self.emit(Op.MulWideS, self.whole, x, y)
+		(self.emit(Op.Lo, self.word, w, 0), self.emit(Op.Hi, self.word, w, 0))
+	}
+
+	// The 128 bits of a product of two `i64`s in words (`narrow`): its low
+	// word, the next, and the high 64 bits. By the four products of words,
+	// the middle ones added to what the one below carries up, which never
+	// leaves 64 bits. Signed: less `y` where `x` is below 0, and `x` where
+	// `y` is.
+	fn full_product(mut self, signed: bool, xl: u32, xh: u32, yl: u32, yh: u32) -> (u32, u32, u32, u32) {
+		let z := self.konst(self.word, 0)
+		let w0, up := self.product(xl, yl)
+		let al, ah := self.product(xh, yl)
+		let bl, bh := self.together(NONE, Op.Add, al, ah, up, z)
+		let cl, ch := self.product(xl, yh)
+		let w1, dh := self.together(NONE, Op.Add, cl, ch, bl, z)
+		let el, eh := self.product(xh, yh)
+		let fl, fh := self.together(NONE, Op.Add, el, eh, bh, z)
+		let hl, hh := self.together(NONE, Op.Add, fl, fh, dh, z)
+		if not signed {
+			return (w0, w1, hl, hh)
+		}
+		let top := self.konst(self.word, 31)
+		let sx := self.emit(Op.ShrS, self.word, xh, top)
+		let sy := self.emit(Op.ShrS, self.word, yh, top)
+		let gl, gh := self.together(NONE, Op.Sub, hl, hh, self.emit(Op.And, self.word, sx, yl), self.emit(Op.And, self.word, sx, yh))
+		let kl, kh := self.together(NONE, Op.Sub, gl, gh, self.emit(Op.And, self.word, sy, xl), self.emit(Op.And, self.word, sy, xh))
+		(w0, w1, kl, kh)
+	}
+
+	// A word's value when it is a constant.
+	fn const_word(self, v: u32) -> ?u32 {
+		let i := self.f.insts[self.find(v) as i64]
+		if i.op == Op.Const { (self.f.consts[i.a as i64] & 0xFFFF_FFFF) as u32 } else { none }
+	}
+
+	// Whether the `i64` of words `l`, `h` is an `i32` with its sign:
+	// `h` is the low word's sign everywhere.
+	fn is_signed_word(self, l: u32, h: u32) -> bool {
+		if let c := self.const_word(l) {
+			return self.const_word(h) == (if c >> 31 == 1 { 0xFFFF_FFFF as u32 } else { 0 })
+		}
+		let i := self.f.insts[self.find(h) as i64]
+		i.op == Op.ShrS and self.find(i.a) == self.find(l) and self.const_word(i.b) == 31
+	}
+
+	// A checked product of two `i64`s in words (`narrow`): its words and
+	// its flag. All the bits above the low 64 are made, and must be the
+	// sign's, or 0 for an unsigned one.
+	//
+	// By a constant `c` of 32 bits, as most are, there are 96 bits, of two
+	// products: `xl * c` (both unsigned) and `xh * c` above it; with a `c`
+	// below 0 the first is `xl` too much in its high word.
+	fn checked_product(mut self, signed: bool, given_xl: u32, given_xh: u32, given_yl: u32, given_yh: u32) -> (u32, u32, u32) {
+		let t := self.word
+		let z := self.konst(t, 0)
+		let short := fn(s: Wide, l: u32, h: u32) -> bool { s.const_word(l) != none and (if signed { s.is_signed_word(l, h) } else { s.const_word(h) == 0 }) }
+		let turned := short(self, given_xl, given_xh)
+		let xl, xh := if turned { (given_yl, given_yh) } else { (given_xl, given_xh) }
+		let yl, yh := if turned { (given_xl, given_xh) } else { (given_yl, given_yh) }
+		let mut l: u32 = 0
+		let mut h: u32 = 0
+		let mut over: u32 = 0
+		if short(self, yl, yh) {
+			let w0, up := self.product(xl, yl)
+			let al, ah := if signed { self.signed_product(xh, yl) } else { self.product(xh, yl) }
+			let less := signed and self.const_word(yh) != 0
+			let bl, bh := if less { self.together(NONE, Op.Sub, al, ah, xl, z) } else { (al, ah) }
+			let w1, more := self.together(NONE, Op.Add, bl, bh, up, z)
+			l = w0
+			h = w1
+			over = if signed { self.emit(Op.Xor, t, more, self.emit(Op.ShrS, t, h, self.konst(t, 31))) } else { more }
+		} else {
+			let w0, w1, el, eh := self.full_product(signed, xl, xh, yl, yh)
+			l = w0
+			h = w1
+			if signed {
+				let sign := self.emit(Op.ShrS, t, h, self.konst(t, 31))
+				over = self.emit(Op.Or, t, self.emit(Op.Xor, t, el, sign), self.emit(Op.Xor, t, eh, sign))
+			} else {
+				over = self.emit(Op.Or, t, el, eh)
+			}
+		}
+		(l, h, self.emit(Op.Ne, LType.Bool, over, z))
+	}
+
+	// The unsigned product with its flag. With `x = xh·2⁶⁴ + xl` and the
+	// same of `y`, the product leaves 128 bits when both high words are
+	// not zero, when a cross product `xh·yl`, `xl·yh` leaves 64 bits, when
+	// their sum does, or when adding it to the high half of `xl·yl` does.
+	fn mul_flag_u(mut self, xl: u32, xh: u32, yl: u32, yh: u32) -> (u32, u32, u32) {
+		if self.narrow {
+			return self.checked_product(false, xl, xh, yl, yh)
+		}
+		let t := self.word
+		let b := LType.Bool
+		let z := self.konst(t, 0)
+		let l, top := self.product(xl, yl)
+		let c1, c1h := self.product(xh, yl)
+		let c2, c2h := self.product(xl, yh)
+		let both := self.emit(Op.And, b, self.emit(Op.Ne, b, xh, z), self.emit(Op.Ne, b, yh, z))
+		let o1 := self.emit(Op.Ne, b, c1h, z)
+		let o2 := self.emit(Op.Ne, b, c2h, z)
+		let cross := self.emit(Op.Add, t, c1, c2)
+		let o3 := self.emit(Op.LtU, b, cross, c1)
+		let h := self.emit(Op.Add, t, top, cross)
+		let o4 := self.emit(Op.LtU, b, h, top)
+		let mut over := self.emit(Op.Or, b, both, o1)
+		over = self.emit(Op.Or, b, over, o2)
+		over = self.emit(Op.Or, b, over, o3)
+		(l, h, self.emit(Op.Or, b, over, o4))
+	}
+
+	// The signed product with its flag, by the magnitudes (arm64's C
+	// library has no `__muloti4`; LLVM writes it inline there too): the
+	// product of `|x|` and `|y|` overflows unsigned, or is above 2¹²⁷ - 1
+	// (above 2¹²⁷ when the signs differ). The value is the wrapped product.
+	fn mul_flag_s(mut self, v: u32, i: low.Inst) {
+		let t := self.word
+		let b := LType.Bool
+		let xl := self.lo[i.a as i64]
+		let xh := self.hi[i.a as i64]
+		let yl := self.lo[i.b as i64]
+		let yh := self.hi[i.b as i64]
+		if self.narrow {
+			let l, h, over := self.checked_product(true, xl, xh, yl, yh)
+			self.flags[v] = over
+			self.set(v, l, h)
+			return
+		}
+		let sign := self.konst(t, self.bits - 1)
+		let sx := self.emit(Op.ShrS, t, xh, sign)
+		let sy := self.emit(Op.ShrS, t, yh, sign)
+		// `|x|` = `(x ^ s) - s`, `s` all ones for a negative `x`.
+		let al, ah := self.arith(v, Op.Sub, self.emit(Op.Xor, t, xl, sx), self.emit(Op.Xor, t, xh, sx), sx, sx)
+		let bl, bh := self.arith(v, Op.Sub, self.emit(Op.Xor, t, yl, sy), self.emit(Op.Xor, t, yh, sy), sy, sy)
+		let ml, mh, unsigned_over := self.mul_flag_u(al, ah, bl, bh)
+		let z := self.konst(t, 0)
+		let differ := self.emit(Op.Xor, t, sx, sy)
+		let negative := self.emit(Op.Ne, b, differ, z)
+		let positive := self.emit(Op.Eq, b, differ, z)
+		// Positive: the magnitude's top bit set; negative: above 2¹²⁷.
+		let top := self.konst(t, 1 << (self.bits - 1))
+		let pos_over := self.emit(Op.LtS, b, mh, z)
+		let above := self.emit(Op.GtU, b, mh, top)
+		let at_top := self.emit(Op.And, b, self.emit(Op.Eq, b, mh, top), self.emit(Op.Ne, b, ml, z))
+		let neg_over := self.emit(Op.Or, b, above, at_top)
+		let by_sign := self.emit(Op.Or, b, self.emit(Op.And, b, positive, pos_over), self.emit(Op.And, b, negative, neg_over))
+		self.flags[v] = self.emit(Op.Or, b, unsigned_over, by_sign)
+		let l, h := self.arith(v, Op.Mul, xl, xh, yl, yh)
+		self.set(v, l, h)
+	}
+
+	// A compare of `x` and `y` by their words: equality of both; an order
+	// by the high words, the low ones (unsigned) deciding when those are
+	// equal.
+	fn compare(mut self, op: Op, xl: u32, xh: u32, yl: u32, yh: u32) -> u32 {
+		let t := self.word
+		let b := LType.Bool
+		if op == Op.Eq or op == Op.Ne {
+			let d := self.emit(Op.Or, t, self.emit(Op.Xor, t, xl, yl), self.emit(Op.Xor, t, xh, yh))
+			return self.emit(op, b, d, self.konst(t, 0))
+		}
+		if self.narrow {
+			let x := self.joined(xl, xh)
+			let y := self.joined(yl, yh)
+			return self.emit(op, b, x, y)
+		}
+		// The strict order of the high words, the order of the low ones.
+		let high, low_op := match op {
+			LtS => (Op.LtS, Op.LtU)
+			LeS => (Op.LtS, Op.LeU)
+			GtS => (Op.GtS, Op.GtU)
+			GeS => (Op.GtS, Op.GeU)
+			LtU => (Op.LtU, Op.LtU)
+			LeU => (Op.LtU, Op.LeU)
+			GtU => (Op.GtU, Op.GtU)
+			_ => (Op.GtU, Op.GeU)
+		}
+		let by_high := self.emit(high, b, xh, yh)
+		let same := self.emit(Op.Eq, b, xh, yh)
+		let by_low := self.emit(low_op, b, xl, yl)
+		self.emit(Op.Or, b, by_high, self.emit(Op.And, b, same, by_low))
+	}
+
+	// A shift by `n` (below the whole's width) that is known.
+	fn shift_by(mut self, v: u32, op: Op, xl: u32, xh: u32, n: u128) {
+		let t := self.word
+		let z := self.konst(t, 0)
+		let fill := if op == Op.ShrS { self.emit(Op.ShrS, t, xh, self.konst(t, self.bits - 1)) } else { z }
+		if n == 0 {
+			self.set(v, xl, xh)
+			return
+		}
+		if n >= self.bits {
+			let k := self.konst(t, n - self.bits)
+			let from := if op == Op.Shl { xl } else { xh }
+			let moved := if n == self.bits { from } else { self.emit(op, t, from, k) }
+			if op == Op.Shl {
+				self.set(v, z, moved)
+			} else {
+				self.set(v, moved, fill)
+			}
+			return
+		}
+		let k := self.konst(t, n)
+		let back := self.konst(t, self.bits - n)
+		if op == Op.Shl {
+			let h := self.emit(Op.Or, t, self.emit(Op.Shl, t, xh, k), self.emit(Op.ShrU, t, xl, back))
+			self.set(v, self.emit(Op.Shl, t, xl, k), h)
+		} else {
+			let l := self.emit(Op.Or, t, self.emit(Op.ShrU, t, xl, k), self.emit(Op.Shl, t, xh, back))
+			self.set(v, l, self.emit(op, t, xh, k))
+		}
+	}
+
+	// A shift by `n` modulo 128: by `s = n & 63` within the words, the
+	// words exchanged when `n & 64` is set. The bits that cross from one
+	// word to the other move by `64 - s`, written `(w >> 1) >> (63 - s)`
+	// (and the mirror) so that `s = 0` moves none.
+	fn shift(mut self, v: u32, i: low.Inst) {
+		let t := self.word
+		let xl := self.lo[i.a as i64]
+		let xh := self.hi[i.a as i64]
+		let n := self.lo[i.b as i64]
+		if self.narrow {
+			let by := self.f.insts[i.b as i64]
+			if by.op == Op.Const {
+				self.shift_by(v, i.op, xl, xh, self.f.consts[by.a as i64] & 63)
+				return
+			}
+			let x := self.joined(xl, xh)
+			let w := self.emit(i.op, self.whole, x, n)
+			let l := self.emit(Op.Lo, t, w, 0)
+			self.set(v, l, self.emit(Op.Hi, t, w, 0))
+			return
+		}
+		let s := self.emit(Op.And, t, n, self.konst(t, self.bits - 1))
+		let back := self.emit(Op.Xor, t, s, self.konst(t, self.bits - 1))
+		let one := self.konst(t, 1)
+		let across := self.emit(Op.Ne, LType.Bool, self.emit(Op.And, t, n, self.konst(t, self.bits)), self.konst(t, 0))
+		match i.op {
+			Shl => {
+				let up := self.emit(Op.ShrU, t, self.emit(Op.ShrU, t, xl, one), back)
+				let th := self.emit(Op.Or, t, self.emit(Op.Shl, t, xh, s), up)
+				let tl := self.emit(Op.Shl, t, xl, s)
+				let h := self.select(t, across, tl, th)
+				let l := self.select(t, across, self.konst(t, 0), tl)
+				self.set(v, l, h)
+			}
+			_ => {
+				let down := self.emit(Op.Shl, t, self.emit(Op.Shl, t, xh, one), back)
+				let tl := self.emit(Op.Or, t, self.emit(Op.ShrU, t, xl, s), down)
+				let th := self.emit(i.op, t, xh, s)
+				let fill := if i.op == Op.ShrS { self.emit(Op.ShrS, t, xh, self.konst(t, self.bits - 1)) } else { self.konst(t, 0) }
+				let l := self.select(t, across, th, tl)
+				let h := self.select(t, across, fill, th)
+				self.set(v, l, h)
+			}
+		}
+	}
+
+	// `popcount`, `clz`, `ctz`, `bswap` of an `i128` (the result of its
+	// type): of the two words.
+	fn bit_ops(mut self, v: u32, i: low.Inst) {
+		let t := self.word
+		let xl := self.lo[i.a as i64]
+		let xh := self.hi[i.a as i64]
+		let z := self.konst(t, 0)
+		match i.op {
+			Popcount => {
+				let l := self.emit(Op.Add, t, self.emit(Op.Popcount, t, xl, 0), self.emit(Op.Popcount, t, xh, 0))
+				self.set(v, l, z)
+			}
+			Clz => {
+				let none_high := self.emit(Op.Eq, LType.Bool, xh, z)
+				let below := self.emit(Op.Add, t, self.emit(Op.Clz, t, xl, 0), self.konst(t, self.bits))
+				self.set(v, self.select(t, none_high, below, self.emit(Op.Clz, t, xh, 0)), z)
+			}
+			Ctz => {
+				let none_low := self.emit(Op.Eq, LType.Bool, xl, z)
+				let above := self.emit(Op.Add, t, self.emit(Op.Ctz, t, xh, 0), self.konst(t, self.bits))
+				self.set(v, self.select(t, none_low, above, self.emit(Op.Ctz, t, xl, 0)), z)
+			}
+			_ => self.set(v, self.emit(Op.Bswap, t, xh, 0), self.emit(Op.Bswap, t, xl, 0))
+		}
+	}
+
+	// The end of block `b`: a returned `i128` as `pair`.
+	fn term(mut self, b: u32) {
+		match self.f.blocks[b as i64].term {
+			Return(r) => if let x := r {
+				if self.ty(x) == self.whole {
+					self.f.blocks[b as i64].term = low.LTerm.Return(self.pair(x))
+				}
+			}
+			Switch(x, first, n, otherwise) => if self.ty(x) == self.whole {
+				self.switch(b, x, first, n, otherwise)
+			}
+			// A panic's numbers are its call's arguments (`narrow`).
+			PanicIndex(x, n, at, bytes) => if self.narrow {
+				let i := self.pair(x)
+				self.f.blocks[b as i64].term = low.LTerm.PanicIndex(i, self.pair(n), at, bytes)
+			}
+			PanicSlice(x, y, n, at) => if self.narrow {
+				let i := self.pair(x)
+				let j := self.pair(y)
+				self.f.blocks[b as i64].term = low.LTerm.PanicSlice(i, j, self.pair(n), at)
+			}
+			_ => {}
+		}
+	}
+
+	// A switch on an `i128`: its cases tested one after another, each in a
+	// block of its own after the first (the machine compares a word at a
+	// time; a case is two compares, as LLVM does for a few cases).
+	fn switch(mut self, b: u32, x: u32, first: u32, n: u32, otherwise: u32) {
+		let xl := self.lo[x as i64]
+		let xh := self.hi[x as i64]
+		let mut at := b
+		if n == 0 {
+			self.f.blocks[b as i64].term = low.LTerm.Goto(otherwise)
+			return
+		}
+		let base := self.f.blocks[b as i64]
+		let mut saved: [..]u32
+		for k in 0..n {
+			let c := self.f.cases[(first + k) as i64]
+			let yl := self.konst(self.word, c.value & self.mask)
+			let yh := self.konst(self.word, c.value >> self.bits)
+			let same := self.compare(Op.Eq, xl, xh, yl, yh)
+			if k == n - 1 {
+				self.f.blocks[at as i64].term = low.LTerm.If(same, c.edge, otherwise)
+				break
+			}
+			// The next test's block.
+			let next := len(self.f.blocks) as u32
+			self.f.blocks.append(low.LBlock{name: "{base.name}.case{k + 1}", pad: base.pad, cold: base.cold})
+			self.f.edges.append(low.Edge{target: next})
+			self.f.blocks[at as i64].term = low.LTerm.If(same, c.edge, (len(self.f.edges) - 1) as u32)
+			// Block `b`'s code goes back to the caller; a made block's is
+			// kept in `made`.
+			if at == b {
+				saved = mem.take(self.code)
+			} else {
+				self.made[at] = mem.take(self.code)
+			}
+			at = next
+		}
+		if at != b {
+			self.made[at] = mem.take(self.code)
+			self.code = saved
+		}
+	}
+
+	// The edges' arguments: an `i128` one as its two words.
+	fn edges(mut self) {
+		for e in 0..len(self.f.edges) {
+			let args := self.f.edge_args(e as u32).clone()
+			let mut any := false
+			for a in args {
+				if self.ty(a) == self.whole {
+					any = true
+				}
+			}
+			if not any {
+				continue
+			}
+			let first := len(self.f.refs) as u32
+			for a in args {
+				if self.ty(a) == self.whole {
+					self.f.refs.append(self.lo[a as i64])
+					self.f.refs.append(self.hi[a as i64])
+				} else {
+					self.f.refs.append(a)
+				}
+			}
+			self.f.edges[e].args_first = first
+			self.f.edges[e].args_n = len(self.f.refs) as u32 - first
+		}
+	}
+
+	fn find(self, v: u32) -> u32 {
+		let mut x := v
+		while self.rep[x as i64] != x {
+			x = self.rep[x as i64]
+		}
+		x
+	}
+
+	// The blocks' new parameters and code, every operand its replacement.
+	fn finish(mut self, codes: [][..]u32, params: [][..]u32) {
+		for k in 0..len(self.f.insts) {
+			let i := self.f.insts[k]
+			match i.op {
+				Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => {}
+				Call, CallExtern, CallIndirect, Asm => {
+					for r in i.b..i.b + i.c {
+						self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+					}
+				}
+				Select, SliceCheck, AtomicCas, Simd3 => {
+					for r in i.a..i.a + 3 {
+						self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+					}
+				}
+				_ => {
+					self.f.insts[k].a = self.find(i.a)
+					if low.takes_b(i.op) {
+						self.f.insts[k].b = self.find(i.b)
+					}
+				}
+			}
+		}
+		for e in 0..len(self.f.edges) {
+			let ed := self.f.edges[e]
+			for r in ed.args_first..ed.args_first + ed.args_n {
+				self.f.refs[r as i64] = self.find(self.f.refs[r as i64])
+			}
+		}
+		self.f.params = []
+		self.f.order = []
+		for b in 0..len(self.f.blocks) {
+			let mut bl := self.f.blocks[b]
+			bl.params_first = len(self.f.params) as u32
+			bl.params_n = len(params[b]) as u32
+			self.f.params.append_all(params[b][..])
+			bl.first = len(self.f.order) as u32
+			bl.n = len(codes[b]) as u32
+			self.f.order.append_all(codes[b][..])
+			bl.term = match bl.term {
+				Return(v) => low.LTerm.Return(if let x := v { self.find(x) } else { none })
+				If(c, x, y) => low.LTerm.If(self.find(c), x, y)
+				Switch(v, f, n, o) => low.LTerm.Switch(self.find(v), f, n, o)
+				PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(self.find(i), self.find(n), at, bytes)
+				PanicSlice(s, e, n, at) => low.LTerm.PanicSlice(self.find(s), self.find(e), self.find(n), at)
+				_ => bl.term
+			}
+			self.f.blocks[b] = bl
+		}
+	}
+}
+
+// --- What nobody reads ------------------------------------------------------
+
+// Takes out of `f` the values without an effect nobody reads, and makes a
+// sum, a difference or a product whose high word nobody reads the 32-bit
+// one of the low words.
+fn trim(f: mut low.LFunction) {
+	let n := len(f.insts)
+	let mut uses: [..]i64
+	let mut home: [..]u32
+	for _ in 0..n {
+		uses.append(0)
+		home.append(NONE)
+	}
+	plan.count_uses(f, uses, home)
+	// The `lo` and the `hi` in the code of each whole.
+	let mut low_of: [..]u32
+	let mut high_of: [..]u32
+	for _ in 0..n {
+		low_of.append(NONE)
+		high_of.append(NONE)
+	}
+	for v in f.order {
+		let i := f.insts[v as i64]
+		if i.op == Op.Lo {
+			low_of[i.a as i64] = v
+		} else if i.op == Op.Hi {
+			high_of[i.a as i64] = v
+		}
+	}
+	let mut gone: [..]bool
+	gone.resize(n, false)
+	let mut work := f.order.clone()
+	while len(work) > 0 {
+		let v := work.pop()
+		let i := f.insts[v as i64]
+		if gone[v as i64] or home[v as i64] == NONE {
+			continue
+		}
+		if uses[v as i64] == 0 and goes(i) {
+			gone[v as i64] = true
+			for a in low.operands(f, v) {
+				uses[a as i64] -= 1
+				work.append(a)
+			}
+			continue
+		}
+		// (Each whole has one `lo` and one `hi`, whose words the code reads.)
+		let l := low_of[v as i64]
+		let h := high_of[v as i64]
+		let lone := i.ty == LType.I64 and (i.op == Op.Add or i.op == Op.Sub or i.op == Op.Mul) and l != NONE and not gone[l as i64] and uses[v as i64] == 1 and (h == NONE or gone[h as i64])
+		if lone {
+			let mut words: [..]u32
+			for w in [i.a, i.b] {
+				if f.insts[w as i64].op == Op.Pair {
+					words.append(f.insts[w as i64].a)
+					continue
+				}
+				// A whole taken as it is: its `lo`, right after it, is read
+				// again (each whole has one).
+				let r := low_of[w as i64]
+				if gone[r as i64] {
+					gone[r as i64] = false
+					uses[w as i64] += 1
+				}
+				words.append(r)
+			}
+			let x := words[0]
+			let y := words[1]
+			f.insts[l as i64] = low.Inst{op: i.op, ty: LType.I32, a: x, b: y}
+			gone[v as i64] = true
+			uses[v as i64] = 0
+			uses[x as i64] += 1
+			uses[y as i64] += 1
+			for a in [i.a, i.b] {
+				uses[a as i64] -= 1
+				work.append(a)
+			}
+		}
+	}
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		for v in f.block_code(b as u32) {
+			if not gone[v as i64] {
+				order.append(v)
+			}
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+}
+
+// Whether an instruction nobody reads may go.
+fn goes(i: low.Inst) -> bool {
+	match i.op {
+		Store, Call, CallExtern, CallIndirect, Breakpoint, Asm, Landing, VaWord => false
+		AtomicLoad, AtomicStore, AtomicAdd, AtomicCas, Fence => false
+		Load => i.c == 0
+		_ => true
+	}
+}

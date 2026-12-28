@@ -1,0 +1,408 @@
+// A function's returns share one epilogue, and its returning blocks of the same
+// code are one.
+//
+// Each `return` of a function with a frame restores the registers it
+// kept, then returns: `sub sp, x29, #k`, an `ldp` a pair kept, `ldp x29,
+// x30`, `ret`. A function with many returns (the runtime's readers stop
+// at each malformed table) has that sequence at each. Here, on the final
+// code, one block's epilogue becomes a block of its own, the one after
+// it (that block falls into it), and every other copy of the same
+// sequence is a jump there, as LLVM's code has one return block. A
+// return with no frame to take down (only `ret`) is left: a jump would
+// be no shorter.
+//
+// Input: a function with machine registers and its frame made. Output:
+// the same function, the copies of its epilogue jumps.
+
+const m := @import("machine.mete")
+const regs := @import("regs.mete")
+const MOp := m.MOp
+
+/// The fewest instructions (its `ret` included) an epilogue shared has:
+/// a shorter one costs a jump no less than it saves.
+pub const MIN_SHARED: i64 = 3
+
+/// The fewest instructions a function has for all its epilogues to be
+/// shared: a larger one's returns are mostly its ways out of errors (the
+/// runtime's readers of tables). A smaller one shares only those its hot
+/// way out does not take (`shares`).
+pub const MIN_INSTS: i64 = 256
+
+/// Each call that is a returning block's last act before its epilogue, made a
+/// jump after it (as LLVM's sibling calls: `ldp x29, x30, [sp], #16; b
+/// wake_worker`): the callee returns to our caller, with the results it left. A
+/// call of an address too (`br x9`), when it is in a register the epilogue does
+/// not give back. Only a call of a function with no arguments on the stack, not
+/// in reach of a pad (a panic in it must not skip the frame's cleanup), and
+/// that no block taking a slot's address reaches (the callee could have been
+/// given it: as LLVM's tail call elimination, a slot given away on another way,
+/// `send`'s panic, does not keep the `unlock` a call).
+///
+/// Not in a function a debugger knows: its frame is the caller shown for what
+/// it calls.
+pub fn tail_calls(f: mut m.MFunction) {
+	if f.at != 0 or f.out_args > 0 or f.naked or f.twice {
+		return
+	}
+	let given := slot_given_reach(f)
+	for b in 0..len(f.blocks) {
+		if given[b] {
+			continue
+		}
+		let bl := f.blocks[b]
+		let code := f.block_insts(b as u32)
+		let n := len(code)
+		let k := epilogue_len(code)
+		// An epilogue (more than the `ret`) and a call just before it.
+		if k < 2 or n < k + 1 {
+			continue
+		}
+		let call := code[n - 1 - k]
+		let kept := call.op == MOp.Blr and (call.n >= 19 or m.is_v(call.n))
+		if not (call.op == MOp.Bl or call.op == MOp.Blr) or kept or (bl.pad != m.NONE and call.a != m.CALL_QUIET) {
+			continue
+		}
+		// The call moved after the epilogue, a jump; the `ret` gone.
+		let at := bl.first as i64 + n - 1 - k
+		for j in at..at + k - 1 {
+			f.insts[j] = f.insts[j + 1]
+		}
+		f.insts[at + k - 1] = m.MInst{op: MOp.BTail, n: call.n, aux: call.aux, imm: call.imm}
+		f.insts.remove(at + k)
+		f.blocks[b].n -= 1
+		for c in b + 1..len(f.blocks) {
+			f.blocks[c].first -= 1
+		}
+	}
+}
+
+/// The frame of a function whose calls all became jumps (`tail_calls`), taken
+/// out when it holds nothing but the return address and `x29` (`if c { return
+/// f(a) } 3` needs none, as LLVM's): nothing else moves or reads `sp`, and no
+/// code changes or reads the two.
+pub fn drop_empty_frame(f: mut m.MFunction) {
+	if not f.framed or f.at != 0 or len(f.kept) > 0 or len(f.slots) > 0 or f.naked or f.twice {
+		return
+	}
+	let mut drop: [..]bool
+	for i in f.insts {
+		let push := i.op == MOp.StpPre and i.d == m.FP and i.n == m.LR
+		let pop := i.op == MOp.LdpPost and i.d == m.FP and i.n == m.LR
+		drop.append(push or pop)
+		if push or pop {
+			continue
+		}
+		if i.op == MOp.Bl or i.op == MOp.Blr or i.op == MOp.Asm or i.op == MOp.Probe {
+			return
+		}
+		// (Every field, whatever the operation reads in it: a number that
+		// is no register only keeps the frame.)
+		for r in [i.d, i.n, i.m, i.a] {
+			if r == m.SP or r == m.FP or r == m.LR {
+				return
+			}
+		}
+	}
+	let mut insts: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let first := len(insts) as u32
+		let start := f.blocks[b].first as i64
+		for k in start..start + f.blocks[b].n as i64 {
+			if not drop[k] {
+				insts.append(f.insts[k])
+			}
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(insts) as u32 - first
+	}
+	f.insts = insts
+	f.framed = false
+	f.cfa = 0
+}
+
+// Each block that a block taking the address of a place in the frame
+// (`add xN, sp, #k`, `mov xN, sp`) reaches, itself included.
+fn slot_given_reach(f: m.MFunction) -> [..]bool {
+	let succ := regs.successors(f)
+	let mut reached: [..]bool
+	let mut work: [..]u32
+	for b in 0..len(f.blocks) {
+		let mut gives := false
+		for i in f.block_insts(b as u32) {
+			let from_sp := (i.op == MOp.AddI or i.op == MOp.SubI or i.op == MOp.Mov) and (i.n == m.SP or (f.base != m.NONE and i.n == f.base)) and i.d != m.SP
+			// What C's `alloca` gives is the frame's too.
+			if from_sp or (i.op == MOp.Asm and f.asms[i.aux as i64].over_args) {
+				gives = true
+			}
+		}
+		reached.append(gives)
+		if gives {
+			work.append(b as u32)
+		}
+	}
+	while len(work) > 0 {
+		let b := work.pop()
+		for s in succ[b as i64] {
+			if not reached[s as i64] {
+				reached[s as i64] = true
+				work.append(s)
+			}
+		}
+	}
+	reached
+}
+
+/// `f`'s epilogues after the first one replaced by jumps to it.
+pub fn share_epilogues(f: mut m.MFunction) {
+	let nb := len(f.blocks)
+	let mut codes: [..][..]m.MInst
+	for b in 0..nb {
+		codes.append(f.block_insts(b as u32).clone())
+	}
+	// The blocks ending in an epilogue, and its length; only blocks whose
+	// epilogue is the first one's, instruction for instruction, share it.
+	let mut first: i64 = -1
+	let mut len_first: i64 = 0
+	let mut sharing: [..]i64
+	let small := len(f.insts) < MIN_INSTS
+	// In a small function the return the likely way takes keeps its epilogue,
+	// the one shared (it falls into it); every other return jumps there (a word
+	// counter had twice LLVM's returns, each with its `ldp`s). Without a likely
+	// return found, only those `shares` lets.
+	let hot := if small { hot_return(codes[..]) } else { -1 }
+	if hot >= 0 {
+		let k := epilogue_len(codes[hot][..])
+		if k >= MIN_SHARED {
+			first = hot
+			len_first = k
+		}
+	}
+	for b in 0..nb {
+		let k := epilogue_len(codes[b][..])
+		if b as i64 == first or k < MIN_SHARED or (small and first < 0 and not shares(f.blocks[b], codes[b][..], k)) {
+			continue
+		}
+		if first < 0 {
+			first = b
+			len_first = k
+			continue
+		}
+		let mine := codes[b][len(codes[b]) - k..]
+		let theirs := codes[first][len(codes[first]) - len_first..]
+		if same(mine, theirs) {
+			sharing.append(b)
+		}
+	}
+	if len(sharing) == 0 {
+		return
+	}
+	// The new block, `first + 1`: every block index from there on moves
+	// up by one.
+	let at := (first + 1) as u32
+	for b in 0..nb {
+		for j in 0..len(codes[b]) {
+			if is_branch(codes[b][j]) and codes[b][j].aux >= at {
+				codes[b][j].aux += 1
+			}
+		}
+	}
+	let epi := codes[first][len(codes[first]) - len_first..].clone()
+	codes[first] = codes[first][..len(codes[first]) - len_first].clone()
+	for b in sharing {
+		let n := len(codes[b]) - len_first
+		let mut code := codes[b][..n].clone()
+		code.append(m.MInst{op: MOp.B, aux: at})
+		codes[b] = code
+	}
+	let mut blocks: [..]m.MBlock
+	let mut out: [..][..]m.MInst
+	for b in 0..nb {
+		let mut bl := f.blocks[b]
+		if bl.pad != m.NONE and bl.pad >= at {
+			bl.pad += 1
+		}
+		blocks.append(bl)
+		out.append(codes[b].clone())
+		if b == first {
+			blocks.append(m.MBlock{name: "{bl.name}.return"})
+			out.append(epi.clone())
+		}
+	}
+	let mut insts: [..]m.MInst
+	for b, code in out {
+		blocks[b].first = len(insts) as u32
+		blocks[b].n = len(code) as u32
+		insts.append_all(code[..])
+	}
+	f.blocks = blocks
+	f.insts = insts
+}
+
+/// Blocks that return, of the same code instruction for instruction (an error's
+/// `return false` at each test of a table), one block (a case of LLVM's tail
+/// merging): each copy after the first a jump to it, which
+/// `rotate.thread_jumps` then takes out of the way (a branch to the copy goes
+/// to the first, a block falling into it branches on the opposite condition). A
+/// copy of one instruction (`ret`) stays: a jump is no shorter; so do the
+/// entry, a pad and a catching block. Blocks that end in a jump to the same
+/// block are merged the same way: the moves of a loop's values on each way back
+/// to its test (`waitq_wake_all`'s `mov x9, x22; b` six times, LLVM's once). So
+/// are blocks that end in a call that does not return (a panic's call with its
+/// message, the same at each overflow test of a loop: a word counter's `main`
+/// had nine copies), of the same pad: a call of one lands where a call of the
+/// other does.
+pub fn merge_same_returns(f: mut m.MFunction) {
+	let nb := len(f.blocks)
+	let mut pads: [..]bool
+	for _ in 0..nb {
+		pads.append(false)
+	}
+	for bl in f.blocks {
+		if bl.pad != m.NONE and (bl.pad as i64) < nb {
+			pads[bl.pad as i64] = true
+		}
+	}
+	let mut kept: [..]i64
+	let mut changed := false
+	let mut codes: [..][..]m.MInst
+	for b in 0..nb {
+		codes.append(f.block_insts(b as u32).clone())
+	}
+	for b in 1..nb {
+		let code := codes[b][..]
+		let n := len(code)
+		if n < 2 or not ends_merged(code) or pads[b] or f.blocks[b].catches {
+			continue
+		}
+		let mut first: i64 = -1
+		for k in kept {
+			if f.blocks[k].pad == f.blocks[b].pad and same(codes[k][..], code) {
+				first = k
+				break
+			}
+		}
+		if first < 0 {
+			kept.append(b)
+			continue
+		}
+		codes[b] = [m.MInst{op: MOp.B, aux: first as u32}]
+		changed = true
+	}
+	if not changed {
+		return
+	}
+	let mut insts: [..]m.MInst
+	for b in 0..nb {
+		f.blocks[b].first = len(insts) as u32
+		f.blocks[b].n = len(codes[b]) as u32
+		insts.append_all(codes[b][..])
+	}
+	f.insts = insts
+}
+
+// Whether a block of code `code` ends where `merge_same_returns` merges
+// it: a return, a jump, a call that does not return and its trap (not
+// `breakpoint()`'s, which has a number).
+fn ends_merged(code: []m.MInst) -> bool {
+	let n := len(code)
+	let last := code[n - 1]
+	last.op in [MOp.Ret, MOp.B] or (last.op == MOp.Brk and last.imm == 0 and code[n - 2].op == MOp.Bl)
+}
+
+// The returning block the likely way from the entry reaches: each block
+// falls into the next (the layout puts a branch's likely way there) or
+// jumps (`b`); -1 when it ends elsewhere (a trap, a loop).
+fn hot_return(codes: [][..]m.MInst) -> i64 {
+	let nb := len(codes)
+	let mut b: i64 = 0
+	let mut steps := 0
+	while b < nb and steps <= nb {
+		steps += 1
+		let code := codes[b][..]
+		let n := len(code)
+		if n > 0 {
+			let last := code[n - 1]
+			if last.op == MOp.Ret {
+				return b
+			}
+			if last.op == MOp.Brk or last.op == MOp.JumpCase {
+				return -1
+			}
+			if last.op == MOp.B {
+				b = last.aux as i64
+				continue
+			}
+		}
+		b += 1
+	}
+	-1
+}
+
+// Whether a block of a small function, `code` with an epilogue of `k`
+// instructions, shares the function's one epilogue. Its hot way out keeps its
+// own: the jump costs it more than the bytes it saves (`mete_heap_get`'s return
+// of a small block, under every allocation; with every return shared, a binary
+// trees program ran 7 % slower, `make`, `mete_heap_get` and `mete_heap_put` a
+// third each). A cold block shares it, and so does one that returns right after
+// a call: the call and its return cost far more than the jump.
+fn shares(bl: m.MBlock, code: []m.MInst, k: i64) -> bool {
+	if bl.cold {
+		return true
+	}
+	let n := len(code)
+	if n <= k {
+		return false
+	}
+	let last := code[n - 1 - k].op
+	last == MOp.Bl or last == MOp.Blr
+}
+
+// How many of `code`'s last instructions are an epilogue: `ret`, the
+// `ldp ..., [sp], #16` before it, and `sp` set from `x29` before them
+// (0: the block does not return).
+fn epilogue_len(code: []m.MInst) -> i64 {
+	let n := len(code)
+	if n == 0 or code[n - 1].op != MOp.Ret {
+		return 0
+	}
+	let mut k: i64 = 1
+	while k < n and code[n - 1 - k].op == MOp.LdpPost {
+		k += 1
+	}
+	// The pairs read back at offsets before the last one's pop.
+	while k < n and code[n - 1 - k].op == MOp.Ldp and code[n - 1 - k].m == m.SP {
+		k += 1
+	}
+	if k > 1 and k < n {
+		let i := code[n - 1 - k]
+		// `sp` back to the pairs: from `x29`, or from itself in a frame without
+		// `x29` set.
+		if (i.op == MOp.SubI or i.op == MOp.AddI) and i.d == m.SP and (i.n == m.FP or i.n == m.SP) {
+			k += 1
+		}
+	}
+	k
+}
+
+// Whether two runs of instructions are the same.
+fn same(a: []m.MInst, b: []m.MInst) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k in 0..len(a) {
+		let x := a[k]
+		let y := b[k]
+		if x.op != y.op or x.d != y.d or x.n != y.n or x.m != y.m or x.a != y.a or x.imm != y.imm or x.aux != y.aux or x.wide != y.wide or x.half != y.half or x.cond != y.cond {
+			return false
+		}
+	}
+	true
+}
+
+// Whether `i` names a block (its `aux`).
+fn is_branch(i: m.MInst) -> bool {
+	match i.op {
+		B, BCond, Cbz, Cbnz, Tbz, Tbnz, JumpCase => true
+		_ => false
+	}
+}

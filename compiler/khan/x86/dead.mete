@@ -1,0 +1,298 @@
+// Copies read through and instructions whose result nobody reads taken out, in
+// the final code of a function, as arm64's `dead.mete` does before the
+// registers are chosen.
+//
+// With the registers chosen and the frame made, the code still has moves
+// the allocator could not join and values nobody reads: an address made
+// in its block and folded into the accesses of a later one, a result
+// moved to the register a shared return block reads (`mov rbx, r14`,
+// then that block's `mov rax, rbx`), which a copied return block
+// (`jumps.mete`) no longer needs.
+//
+//   * `forward`: in a block, after `mov r, s` (all 64 bits, or `movaps`
+//     of a float register), a read of `r` by an operand that may name any
+//     register reads `s` instead, until either is written again. The move
+//     is then often read by nobody.
+//   * `drop`: the registers live at each point are found over the whole
+//     function (the flags too, as one more register); an instruction that
+//     only writes registers no one reads after it, with no other effect,
+//     goes, and the liveness is found again until nothing more goes.
+//
+// Input: a function with machine registers and its frame made. Output:
+// the same function. The prologue's instructions stay as they are
+// (`encode.cfi` counts them).
+
+const m := @import("machine.mete")
+const uses := @import("uses.mete")
+const win64 := @import("win64.mete")
+const MOp := m.MOp
+const Form := m.Form
+
+// The bit of the flags among the registers' (`N_REGS` of them).
+const FLAGS: u64 = 1 << 32
+
+// The registers a return leaves to the caller besides its result: the
+// ones a call keeps (pushed and popped back when the function used them,
+// else never written) and `rsp`.
+const KEPT: [7]u32 = [m.RBX, m.RSP, m.RBP, 12, 13, 14, 15]
+
+/// The copies of `f` read through, its dead instructions taken out.
+pub fn clean(f: mut m.MFunction) {
+	if f.naked {
+		return
+	}
+	for b in 0..len(f.blocks) {
+		forward(f, b)
+	}
+	// Each instruction taken out may leave the ones it read dead.
+	for _ in 0..4 {
+		if not drop(f) {
+			break
+		}
+	}
+}
+
+// The first instructions of block `b` that are the prologue's.
+fn kept_first(f: m.MFunction, b: i64) -> i64 {
+	if b as u32 == f.frame_block { f.prologue } else { 0 }
+}
+
+// --- Copies read through ---------------------------------------------------
+
+// The reads of block `b` of the registers a move copied, made of the
+// register it copied.
+fn forward(f: mut m.MFunction, b: i64) {
+	// `same[r]`: the register `r` holds the same 64 bits as, or NONE.
+	let mut same: [32]u32 = [m.NONE; 32]
+	let first := f.blocks[b].first as i64
+	for k in first + kept_first(f, b)..first + f.blocks[b].n as i64 {
+		let mut i := f.insts[k]
+		read_through(i, same)
+		f.insts[k] = i
+		// What it writes holds what it held no more, and no copy of it
+		// does.
+		for r in 0..m.N_REGS {
+			let reg := r as u32
+			if uses.clobbers(f, i, reg) or reg in uses.writes(f, i) {
+				same[r] = m.NONE
+				for x in 0..m.N_REGS {
+					if same[x] == reg {
+						same[x] = m.NONE
+					}
+				}
+			}
+		}
+		if let c := copy_of(i) {
+			same[c.0 as i64] = of(same, c.1)
+		}
+	}
+}
+
+// The registers a move copies, `(to, from)`: a whole one of its class.
+fn copy_of(i: m.MInst) -> ?(u32, u32) {
+	let whole := (i.op == MOp.Mov and i.bytes == 8) or i.op == MOp.Fmov
+	if not whole or i.form != Form.R or i.d == i.n or i.d == m.RSP or i.n == m.RSP {
+		return none
+	}
+	(i.d, i.n)
+}
+
+// `i`'s operands that may name any register, of what they copy.
+fn read_through(i: mut m.MInst, same: [32]u32) {
+	if i.base != m.NONE and i.sym == m.NONE {
+		i.base = of(same, i.base)
+	}
+	// (`rsp` is no index.)
+	if i.index != m.NONE and of(same, i.index) != m.RSP {
+		i.index = of(same, i.index)
+	}
+	if i.form == Form.R and i.n != m.NONE and free_n(i.op) {
+		i.n = of(same, i.n)
+	}
+	// A compare's first operand, written by nobody.
+	if i.op in [MOp.Cmp, MOp.Test, MOp.Fcmp] and i.a != m.NONE {
+		i.a = of(same, i.a)
+	}
+}
+
+// The register `r` copies, or `r`.
+fn of(same: [32]u32, r: u32) -> u32 {
+	if r < m.N_REGS as u32 and same[r as i64] != m.NONE { same[r as i64] } else { r }
+}
+
+// Whether operand `n` of an operation (in form `R`) may be any register
+// of its class: not a shift's count (`cl`), not a register the operation
+// also writes.
+fn free_n(op: MOp) -> bool {
+	match op {
+		Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test, Mov, Store, Movzx, Movsx, Imul, Cmov, Push => true
+		Fmov, Fstore, Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fsqrt, Fcmp, GpToX, XToGp, IntToF, FToInt, Fconv => true
+		Vec, VecOf, PutWord, TakeWord, TakeSigns => true
+		_ => false
+	}
+}
+
+// --- Dead instructions -----------------------------------------------------
+
+// One walk: the instructions of `f` whose results nobody reads taken out.
+// Whether one was.
+fn drop(f: mut m.MFunction) -> bool {
+	let nb := len(f.blocks)
+	let succ := uses.successors(f)
+	// What is live at each block's start, found backwards until nothing
+	// changes.
+	let mut live_in: [..]u64
+	for _ in 0..nb {
+		live_in.append(0)
+	}
+	let mut changed := true
+	while changed {
+		changed = false
+		for back in 0..nb {
+			let b := nb - 1 - back
+			let mut live := live_out(succ[b][..], live_in)
+			for k in 0..f.blocks[b].n as i64 {
+				let i := f.insts[f.blocks[b].first as i64 + f.blocks[b].n as i64 - 1 - k]
+				live = step(f, i, live | leaving(f, b, i, live_in))
+			}
+			if live != live_in[b] {
+				live_in[b] = live
+				changed = true
+			}
+		}
+	}
+	// The instructions themselves, each block once more backwards.
+	let mut gone: [..]bool
+	for _ in 0..len(f.insts) {
+		gone.append(false)
+	}
+	let mut any := false
+	for b in 0..nb {
+		let first := f.blocks[b].first as i64
+		let n := f.blocks[b].n as i64
+		let keep := kept_first(f, b)
+		let mut live := live_out(succ[b][..], live_in)
+		for back in 0..n {
+			let k := n - 1 - back
+			let i := f.insts[first + k]
+			live |= leaving(f, b, i, live_in)
+			if k >= keep and removable(f, i, live) {
+				gone[first + k] = true
+				any = true
+				continue
+			}
+			live = step(f, i, live)
+		}
+	}
+	if not any {
+		return false
+	}
+	let mut insts: [..]m.MInst
+	for b in 0..nb {
+		let first := len(insts) as u32
+		for k in f.blocks[b].first as i64..(f.blocks[b].first + f.blocks[b].n) as i64 {
+			if not gone[k] {
+				insts.append(f.insts[k])
+			}
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(insts) as u32 - first
+	}
+	f.insts = insts
+	true
+}
+
+fn live_out(succ: []u32, live_in: [..]u64) -> u64 {
+	let mut live: u64 = 0
+	for s in succ {
+		live |= live_in[s as i64]
+	}
+	live
+}
+
+// What is live where `i`, of block `b`, may leave it: a branch's target
+// (one may stand before the block's end: a copied return after it,
+// `jumps.mete`), the block's pad at a call.
+fn leaving(f: m.MFunction, b: i64, i: m.MInst, live_in: [..]u64) -> u64 {
+	match i.op {
+		Jcc, Jmp, JumpCase => live_in[i.aux as i64]
+		Call, CallTo => if f.blocks[b].pad != m.NONE { live_in[f.blocks[b].pad as i64] } else { 0 }
+		_ => 0
+	}
+}
+
+fn bit(r: u32) -> u64 {
+	if r < m.N_REGS as u32 { (1 as u64) << (r as u64) } else { 0 }
+}
+
+// What is live before `i`, from what is live after it.
+fn step(f: m.MFunction, i: m.MInst, after: u64) -> u64 {
+	let mut live := after
+	for r in uses.writes(f, i) {
+		live &= ~bit(r)
+	}
+	if uses.flags(i) != uses.Flags.Keeps {
+		live &= ~FLAGS
+	}
+	live | reads(f, i)
+}
+
+// The registers `i` reads, a bit each, the flags among them; those it
+// reads without naming them too.
+fn reads(f: m.MFunction, i: m.MInst) -> u64 {
+	let mut r: u64 = 0
+	for x in uses.reads(f, i) {
+		r |= bit(x)
+	}
+	if uses.reads_flags(i) {
+		r |= FLAGS
+	}
+	match i.op {
+		// The caller reads what the function keeps for it; a jump to
+		// another function, anything that function may read.
+		Ret => {
+			for x in KEPT {
+				r |= bit(x)
+			}
+			if f.foreign {
+				for x in win64.KEPT {
+					r |= bit(x)
+				}
+			}
+		}
+		JmpTo => r = ~(0 as u64)
+		_ => {}
+	}
+	// A write of less than four bytes keeps the rest of the register.
+	if i.d != m.NONE and not m.is_xmm(i.d) and i.bytes < 4 and not (i.op in [MOp.Movzx, MOp.Movsx]) {
+		r |= bit(i.d)
+	}
+	r
+}
+
+// Whether `i` may go when `live` is what is live after it: it writes
+// nothing but registers (and flags) no one reads, and does nothing else.
+fn removable(f: m.MFunction, i: m.MInst, live: u64) -> bool {
+	// A copy read through may have become a move to its own register.
+	if copy_of(i) == none and (i.op == MOp.Mov and i.bytes == 8 or i.op == MOp.Fmov) and i.form == Form.R and i.d == i.n {
+		return true
+	}
+	let plain := match i.op {
+		Add, Or, Adc, Sbb, And, Sub, Xor, Mov, MovI, Load, Movzx, Movsx, Lea, Imul, ImulI, Neg, Not, Shl, Shr, Sar, Rol, Ror, Setcc, Cmov, Bsf, Bsr => true
+		Fmov, Fload, GpToX, XToGp, Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fsqrt, Fand, Fandn, For, Fxor, IntToF, FToInt, Fconv => true
+		Fzero, Fmask, Vec, VecOf, VecShift, PutWord, TakeWord, TakeSigns => true
+		_ => false
+	}
+	if not plain or m.writes_memory(i) or i.fixed or i.lock or i.d == m.RSP {
+		return false
+	}
+	if uses.flags(i) == uses.Flags.Sets and live & FLAGS != 0 {
+		return false
+	}
+	for r in uses.writes(f, i) {
+		if live & bit(r) != 0 {
+			return false
+		}
+	}
+	true
+}

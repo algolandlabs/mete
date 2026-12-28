@@ -1,0 +1,1232 @@
+// Slots to values.
+//
+// A slot whose address goes nowhere but into loads and stores at
+// constant offsets (never stored, passed, compared or copied) holds
+// values no one else can see: its loads and stores become values. The
+// slot is cut in words of 8 bytes, each a variable of `i64`; a store of
+// fewer bytes is a mask and a shift of the word, a load the shift and a
+// cut (and, for a float or a pointer, its bits). A load of what a store
+// of the same bytes and type wrote in the block is that store's value
+// (no shifts at all). A word only one type is read and written in, always
+// at the same bytes, is a variable of that type instead.
+//
+// The variables become SSA values as `ssa.mete` makes temps: a block
+// that more than one edge enters and where a variable is live takes a
+// parameter for it, each edge passes the word at its block's end; a
+// parameter every edge passes the same value (or itself) is that value.
+//
+// A slot also read or written in a block a pad reaches (cleanup code)
+// stays in memory there: the blocks outside are given values as the
+// others, and its words are written back to the slot, where they changed,
+// before each call or panic that may land in such a pad and at a jump
+// into such a block. Left in memory: a slot with a volatile access, an
+// access past its word, or of `i128` or a vector.
+//
+// Where vectors are in NEON's registers (`LFunction.lanes`) a slot with an
+// access of 16 bytes is cut in words of 16: each variable a vector, a store of
+// fewer bytes a lane put in, a load a lane read.
+
+const lanes := @import("../ir/lanes.mete")
+const low := @import("../ir/low.mete")
+const rows := @import("../ir/rows.mete")
+const std := @import("std")
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+// An access of a variable: the word, its first byte, its bytes, the type.
+struct Access {
+	var: u32
+	byte: u32
+	size: u32
+	ty: LType
+}
+
+// A value a store wrote into part of a word, known until a store over
+// those bytes.
+struct Field {
+	byte: u32
+	size: u32
+	ty: LType
+	value: u32
+}
+
+/// Promotes the slots of `f` it can; whether it promoted any.
+pub fn promote(f: mut low.LFunction) -> bool {
+	if len(f.blocks) == 0 or f.naked {
+		return false
+	}
+	let mut p := Promote{f: std.mem.take(f), accesses: [], access_of: [], vars: {}, var_ty: [], subst: [], new_params: [], args: [], shut: [], var_slot: [], var_first: [], var_end: [], region: rows.Rows.new(0, 0), clean: rows.Rows.new(0, 0), quiet: [], live: []}
+	let done := p.run()
+	f = std.mem.take(p.f)
+	done
+}
+
+struct Promote {
+	f: low.LFunction
+	// The accesses of promoted slots, and each instruction's (NONE: it is
+	// no load or store of one).
+	accesses: [..]Access
+	access_of: [..]u32
+	// The variable of (slot, word).
+	vars: map[(u32, u32)]u32
+	var_ty: [..]bool
+	// Whether each slot is cut in words of 16 bytes.
+	wide: [..]bool = []
+	// Each variable's type when every access of it is of the same bytes and of
+	// that one type (a pointer, a float): its values are of that type, no
+	// `bits` between (a pointer kept across a loop was a `mov` each turn, its
+	// `bits` a second register), and no word around a value narrower than one
+	// (a C `int` whose address a copied call took kept the word's other half
+	// with an `and` and an `or` at each store); `None` else, the word an `i64`.
+	var_whole: [..]LType = []
+	// A load's value, a trivial parameter's: what stands for it (NONE, or
+	// past the end: itself).
+	subst: [..]u32
+	// The variables each block takes a parameter for, and the parameters.
+	new_params: [..][..](u32, u32)
+	// The arguments each edge passes to its target's new parameters.
+	args: [..][..]u32
+	// The blocks a pad reaches.
+	shut: [..]bool
+	// Each variable's slot and word, and the bytes its accesses span
+	// (written back as they are).
+	var_slot: [..](u32, u32)
+	var_first: [..]u32
+	var_end: [..]u32
+	// The variables read or written in the blocks a block reaches, for
+	// the blocks cleanup code is in (`regions`).
+	region: rows.Rows
+	// Whether a variable's slot holds its word where a block starts
+	// (block × variable).
+	clean: rows.Rows
+	// The calls that never land in a pad (`LFunction.quiet`).
+	quiet: [..]bool
+	// The edges some block ends with. The passes before may leave others
+	// behind, their targets gone (`opt.compact`): run after them too, these are
+	// passed over.
+	live: [..]bool
+	fn run(mut self) -> bool {
+		for _ in self.f.edges {
+			self.live.append(false)
+		}
+		for bl in self.f.blocks {
+			for k50 in 0..self.f.edge_n(bl.term) {
+				let e := self.f.edge_at(bl.term, k50)
+				self.live[e as i64] = true
+			}
+		}
+		// A jump to the entry: its parameters are the function's, no room
+		// for more (`ssa.mete` never makes one; nothing is promoted).
+		for e, ed in self.f.edges {
+			if self.live[e] and ed.target == 0 {
+				return false
+			}
+		}
+		for _ in self.f.insts {
+			self.access_of.append(NONE)
+			self.quiet.append(false)
+		}
+		for v in self.f.quiet {
+			self.quiet[v as i64] = true
+		}
+		for _ in self.f.edges {
+			self.args.append([])
+		}
+		self.shut = self.pad_reached()
+		self.wide = self.wide_slots()
+		let open := self.candidates()
+		if not self.collect(open[..]) {
+			return false
+		}
+		let nv := len(self.var_ty)
+		let preds := self.edge_preds()
+		self.region = self.regions(nv)
+		self.clean = self.clean_at_starts(nv)
+		let live := self.liveness(nv)
+		self.place_params(preds[..], live)
+		self.rename(nv, preds[..])
+		self.drop_trivial()
+		self.finish()
+		true
+	}
+
+	// --- Which slots ---------------------------------------------------
+
+	// The blocks a pad reaches (a pad's own included).
+	fn pad_reached(self) -> [..]bool {
+		let mut out: [..]bool
+		let mut work: [..]u32
+		for _ in self.f.blocks {
+			out.append(false)
+		}
+		for bl in self.f.blocks {
+			if bl.pad != low.NO_PAD and (bl.pad as i64) < len(out) and not out[bl.pad as i64] {
+				out[bl.pad as i64] = true
+				work.append(bl.pad)
+			}
+		}
+		// (One walk from all of them: every way out of cleanup code, the
+		// pads of its own calls among them.)
+		while len(work) > 0 {
+			let bl := self.f.blocks[work.pop() as i64]
+			for k in 0..self.f.edge_n(bl.term) {
+				let t := self.f.edges[self.f.edge_at(bl.term, k) as i64].target
+				if (t as i64) < len(out) and not out[t as i64] {
+					out[t as i64] = true
+					work.append(t)
+				}
+			}
+		}
+		out
+	}
+
+	// The slot an address is in (NONE: not a slot's address moved by
+	// constants).
+	fn slot_of(self, v: u32) -> u32 {
+		let mut x := v
+		while true {
+			let i := self.f.insts[x as i64]
+			match i.op {
+				Slot => return i.a
+				Offset => {
+					if self.f.insts[i.b as i64].op != Op.Const {
+						return NONE
+					}
+					x = i.a
+				}
+				_ => return NONE
+			}
+		}
+		NONE
+	}
+
+	// The byte offset of an address `slot_of` found in a slot.
+	fn offset_of(self, v: u32) -> i64 {
+		let mut x := v
+		let mut off: i64 = 0
+		while self.f.insts[x as i64].op == Op.Offset {
+			let i := self.f.insts[x as i64]
+			off += self.f.consts[self.f.insts[i.b as i64].a as i64] as i64
+			x = i.a
+		}
+		off
+	}
+
+	// The slots with an access of a whole vector register.
+	fn wide_slots(self) -> [..]bool {
+		let mut out: [..]bool
+		for _ in self.f.slots {
+			out.append(false)
+		}
+		if not self.f.lanes {
+			return out
+		}
+		for v in self.f.order {
+			let i := self.f.insts[v as i64]
+			let t := match i.op {
+				Load => i.ty
+				Store => self.f.insts[i.b as i64].ty
+				_ => LType.None
+			}
+			if t == LType.V2F64 {
+				let s := self.slot_of(i.a)
+				if s != NONE {
+					out[s as i64] = true
+				}
+			}
+		}
+		out
+	}
+
+	// The bytes of a word of slot `s`.
+	fn unit(self, s: u32) -> u32 {
+		if self.wide[s as i64] { 16 } else { 8 }
+	}
+
+	// The bytes of a variable's word.
+	fn var_unit(self, x: u32) -> u32 {
+		self.unit(self.var_slot[x as i64].0)
+	}
+
+	// The bytes of an access of type `t` of slot `s`, 0 for one that keeps
+	// the slot in memory.
+	fn access_bytes(self, s: u32, t: LType) -> u32 {
+		if t == LType.V2F64 and self.wide[s as i64] { 16 } else { bytes_of(t, self.f.ptr_bits) }
+	}
+
+	// Which slots may be promoted: each slot not left in memory for a
+	// reason the file's comment names.
+	fn candidates(self) -> [..]bool {
+		let mut open: [..]bool
+		for _ in self.f.slots {
+			open.append(true)
+		}
+		for b in 0..len(self.f.blocks) {
+			// Cleanup code works on the memory, written back before it
+			// is entered: it may use a slot's address as it likes.
+			if self.shut[b] {
+				continue
+			}
+			for v in self.f.block_code(b as u32) {
+				let i := self.f.insts[v as i64]
+				// The address of a load or a store (and of an `offset` by a
+				// constant) is the one use that keeps a slot.
+				let kept_a := match i.op {
+					Load, Store => true
+					Offset => self.f.insts[i.b as i64].op == Op.Const
+					_ => false
+				}
+				for k, a in low.operands(self.f, v) {
+					let s := self.slot_of(a)
+					if s != NONE and not (k == 0 and kept_a) {
+						open[s as i64] = false
+					}
+				}
+				if i.op == Op.Load or i.op == Op.Store {
+					let s := self.slot_of(i.a)
+					if s != NONE {
+						let off := self.offset_of(i.a)
+						let ty := if i.op == Op.Load { i.ty } else { self.f.insts[i.b as i64].ty }
+						let size := self.access_bytes(s, ty)
+						let unit := self.unit(s) as i64
+						// (A vector's lane lies at a multiple of its size.)
+						if i.c != 0 or size == 0 or off < 0 or off % unit + size as i64 > unit or (unit == 16 and off % size as i64 != 0) {
+							open[s as i64] = false
+						}
+					}
+				}
+			}
+			let t := self.f.blocks[b].term
+			let mut vals := low.term_values(t)
+			for k51 in 0..self.f.edge_n(t) {
+				let e := self.f.edge_at(t, k51)
+				for a in self.f.edge_args(e) {
+					vals.append(a)
+				}
+			}
+			for a in vals {
+				let s := self.slot_of(a)
+				if s != NONE {
+					open[s as i64] = false
+				}
+			}
+		}
+		open
+	}
+
+	// The accesses of the slots kept open and their variables (a word
+	// only cleanup code reads or writes has none); whether there is one.
+	fn collect(mut self, open: []bool) -> bool {
+		for pass in [false, true] {
+			self.collect_pass(open, pass)
+		}
+		len(self.accesses) > 0
+	}
+
+	// The accesses outside cleanup code, or (`shut`) the bytes those in it
+	// add to the spans of the variables there are.
+	fn collect_pass(mut self, open: []bool, shut: bool) {
+		for b in 0..len(self.f.blocks) {
+			if self.shut[b] != shut {
+				continue
+			}
+			for v in self.f.block_code(b as u32).clone() {
+				let i := self.f.insts[v as i64]
+				if i.op != Op.Load and i.op != Op.Store {
+					continue
+				}
+				let s := self.slot_of(i.a)
+				if s == NONE or not open[s as i64] {
+					continue
+				}
+				let off := self.offset_of(i.a)
+				let unit := self.unit(s)
+				let word := (off / unit as i64) as u32
+				if shut and self.vars.get((s, word)) == none {
+					continue
+				}
+				let var := if let x := self.vars.get((s, word)) { x } else {
+					let x := len(self.var_ty) as u32
+					self.vars[(s, word)] = x
+					self.var_ty.append(true)
+					self.var_whole.append(if i.op == Op.Load { i.ty } else { self.f.insts[i.b as i64].ty })
+					self.var_slot.append((s, word))
+					self.var_first.append(unit)
+					self.var_end.append(0)
+					x
+				}
+				let ty := if i.op == Op.Load { i.ty } else { self.f.insts[i.b as i64].ty }
+				let byte := (off % unit as i64) as u32
+				let size := self.access_bytes(s, ty)
+				let first := self.var_end[var as i64] == 0
+				if self.var_whole[var as i64] != ty or (not first and (byte != self.var_first[var as i64] or byte + size != self.var_end[var as i64])) {
+					self.var_whole[var as i64] = LType.None
+				}
+				if byte < self.var_first[var as i64] {
+					self.var_first[var as i64] = byte
+				}
+				if byte + size > self.var_end[var as i64] {
+					self.var_end[var as i64] = byte + size
+				}
+				// Cleanup code keeps its loads and stores.
+				if not shut {
+					self.access_of[v as i64] = len(self.accesses) as u32
+					self.accesses.append(Access{var: var, byte: byte, size: size, ty: ty})
+				}
+			}
+		}
+	}
+
+	// The access instruction `v` is, of a promoted slot.
+	fn access(self, v: u32) -> ?Access {
+		if v as i64 >= len(self.access_of) or self.access_of[v as i64] == NONE {
+			return none
+		}
+		self.accesses[self.access_of[v as i64] as i64]
+	}
+
+	// For each block of cleanup code, the variables read or written in the
+	// blocks it reaches: through a load or a store of their word, or every word
+	// of a slot whose address goes elsewhere there (a pad's `release(slot _b)`
+	// reads all of `_b`; its words were not written back before the panic,
+	// `drop_panic_in_drop` printed a stack address for `self.n`).
+	fn regions(self, nv: i64) -> rows.Rows {
+		let nb := len(self.f.blocks)
+		let mut out := rows.Rows.new(nb, nv)
+		if not (true in self.shut) {
+			return out
+		}
+		let mut vars_of: [..][..]u32
+		for _ in self.f.slots {
+			vars_of.append([])
+		}
+		for x, vs in self.var_slot {
+			vars_of[vs.0 as i64].append(x as u32)
+		}
+		for k in 0..nb {
+			if not self.shut[k] {
+				continue
+			}
+			for v in self.f.block_code(k as u32) {
+				let i := self.f.insts[v as i64]
+				let access := i.op == Op.Load or i.op == Op.Store
+				// (An address moved by a constant: its loads and stores are
+				// looked at themselves.)
+				if i.op == Op.Offset and self.f.insts[i.b as i64].op == Op.Const {
+					continue
+				}
+				for j in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, j)
+					let slot := self.slot_of(a)
+					if slot == NONE {
+						continue
+					}
+					if access and j == 0 {
+						if let x := self.vars.get((slot, (self.offset_of(a) / self.unit(slot) as i64) as u32)) {
+							out.add(k, x as i64)
+						}
+					} else {
+						for x in vars_of[slot as i64] {
+							out.add(k, x as i64)
+						}
+					}
+				}
+			}
+		}
+		// And what the blocks each goes on to have, until nothing changes.
+		let mut changed := true
+		while changed {
+			changed = false
+			for r in 0..nb {
+				let b := nb - 1 - r
+				if not self.shut[b] {
+					continue
+				}
+				let bl := self.f.blocks[b]
+				for k in 0..self.f.edge_n(bl.term) {
+					changed = out.join_own(b, self.f.edges[self.f.edge_at(bl.term, k) as i64].target as i64) or changed
+				}
+				if bl.pad != low.NO_PAD {
+					changed = out.join_own(b, bl.pad as i64) or changed
+				}
+			}
+		}
+		out
+	}
+
+	// --- Where the variables are live ----------------------------------
+
+	// The edges into each block.
+	fn edge_preds(self) -> [..][..]u32 {
+		let mut out: [..][..]u32
+		for _ in self.f.blocks {
+			out.append([])
+		}
+		for bl in self.f.blocks {
+			for k52 in 0..self.f.edge_n(bl.term) {
+				let e := self.f.edge_at(bl.term, k52)
+				out[self.f.edges[e as i64].target as i64].append(e)
+			}
+		}
+		out
+	}
+
+	// Each block's variables live where it starts (block × variable): read
+	// before a store of the whole word, there or in a block after it. To
+	// write a word back for cleanup code (`write_back`) reads it too: a
+	// `defer` may read what nothing else does when the function only ever
+	// ends by a panic.
+	fn liveness(self, nv: i64) -> rows.Rows {
+		let nb := len(self.f.blocks)
+		let mut live := rows.Rows.new(nb, nv)
+		let mut killed := rows.Rows.new(nb, nv)
+		// The bytes of each variable's word the block has written so far (a bit
+		// each): all of them, in pieces too, are the whole word (a vector's
+		// lanes stored one by one).
+		let mut written: [..]u32
+		written.resize(nv, 0)
+		let mut touched: [..]u32
+		for b in 0..nb {
+			let pad := self.f.blocks[b].pad
+			for v in self.f.block_code(b as u32) {
+				let a := self.access(v) else {
+					if pad != low.NO_PAD and self.may_unwind(v) {
+						self.add_written_back(b, pad, killed, live)
+					}
+					continue
+				}
+				let x := a.var as i64
+				if killed.has(b, x) {
+					continue
+				}
+				let bytes := ((1 as u32 << a.size) - 1) << a.byte
+				if self.f.insts[v as i64].op == Op.Store {
+					if written[x] == 0 {
+						touched.append(a.var)
+					}
+					written[x] = written[x] | bytes
+					// (No bytes but the accesses' are ever read.)
+					let span := ((1 as u32 << (self.var_end[x] - self.var_first[x])) - 1) << self.var_first[x]
+					if written[x] == span {
+						killed.add(b, x)
+					}
+				} else if written[x] & bytes != bytes {
+					// A load of bytes from before the block.
+					live.add(b, x)
+				}
+			}
+			let t := self.f.blocks[b].term
+			if pad != low.NO_PAD and is_panic(t) {
+				self.add_written_back(b, pad, killed, live)
+			}
+			for k in 0..self.f.edge_n(t) {
+				let to := self.f.edges[self.f.edge_at(t, k) as i64].target
+				if self.shut[to as i64] {
+					self.add_written_back(b, to, killed, live)
+				}
+			}
+			// A word written in part keeps its other bytes from before.
+			for x in touched {
+				if not killed.has(b, x as i64) {
+					live.add(b, x as i64)
+				}
+				written[x as i64] = 0
+			}
+			touched.clear()
+		}
+		let mut changed := true
+		while changed {
+			changed = false
+			for r in 0..nb {
+				let b := nb - 1 - r
+				for k53 in 0..self.f.edge_n(self.f.blocks[b].term) {
+					let e := self.f.edge_at(self.f.blocks[b].term, k53)
+					let t := self.f.edges[e as i64].target as i64
+					for w in 0..live.width {
+						let at := b * live.width + w
+						let x := live.words[at] | live.words[t * live.width + w] & ~killed.words[at]
+						if x != live.words[at] {
+							live.words[at] = x
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		live
+	}
+
+	// Makes live in block `b` the words that `write_back` for `to` reads: of
+	// those that `to` needs, the ones whose slots may not hold them.
+	fn add_written_back(self, b: i64, to: u32, killed: rows.Rows, live: mut rows.Rows) {
+		for w in 0..live.width {
+			let at := b * live.width + w
+			let need := self.region.words[to as i64 * live.width + w]
+			live.words[at] = live.words[at] | need & ~killed.words[at] & ~self.clean.words[at]
+		}
+	}
+
+	// A parameter for each variable live where a block more than one
+	// edge enters starts.
+	fn place_params(mut self, preds: [][..]u32, live: rows.Rows) {
+		for b in 0..len(self.f.blocks) {
+			let mut ps: [..](u32, u32)
+			if len(preds[b]) >= 2 {
+				for x in live.list(b) {
+					let p := self.inst(Op.Param, self.word_type(x), b as u32, (self.f.blocks[b].params_n as i64 + len(ps)) as u32, 0)
+					ps.append((x, p))
+				}
+			}
+			self.new_params.append(ps)
+		}
+	}
+
+	// --- The values ----------------------------------------------------
+
+	// The blocks in reverse postorder from the entry along edges (a block
+	// one edge enters comes after the block of that edge).
+	fn rpo(self) -> [..]u32 {
+		let nb := len(self.f.blocks)
+		let mut seen: [..]bool
+		for _ in 0..nb {
+			seen.append(false)
+		}
+		let mut post: [..]u32
+		// (block, next edge index) frames, so deep functions need no
+		// deep recursion.
+		let mut stack: [..](u32, i64) = [(0, 0)]
+		seen[0] = true
+		while len(stack) > 0 {
+			let top := len(stack) - 1
+			let b, k := stack[top]
+			let es := self.f.term_edges(self.f.blocks[b as i64].term)
+			if k < len(es) {
+				stack[top] = (b, k + 1)
+				let t := self.f.edges[es[k] as i64].target
+				if not seen[t as i64] {
+					seen[t as i64] = true
+					stack.append((t, 0))
+				}
+			} else {
+				post.append(b)
+				stack.pop()
+			}
+		}
+		let mut out: [..]u32
+		for r in 0..len(post) {
+			out.append(post[len(post) - 1 - r])
+		}
+		out
+	}
+
+	// Each block's loads and stores of variables become values, in
+	// reverse postorder: a block one edge enters starts with its words
+	// at the end of that edge's block.
+	fn rename(mut self, nv: i64, preds: [][..]u32) {
+		let mut zeros: [..]u32
+		// (A vector of zeros is made, in the entry; `drop_dead` takes one
+		// nothing reads.)
+		let mut made: [..]u32
+		for x in 0..nv {
+			if self.word_type(x as u32) == LType.V2F64 {
+				if len(made) == 0 {
+					let zero := self.konst(LType.F64, 0)
+					let _ := self.emit(made, Op.Splat, LType.V2F64, zero, NONE)
+				}
+				zeros.append(made[0])
+			} else {
+				zeros.append(self.konst(self.word_type(x as u32), 0))
+			}
+		}
+		let mut block_of_edge: [..]u32
+		for _ in self.f.edges {
+			block_of_edge.append(NONE)
+		}
+		for b, bl in self.f.blocks {
+			for k54 in 0..self.f.edge_n(bl.term) {
+				let e := self.f.edge_at(bl.term, k54)
+				block_of_edge[e as i64] = b as u32
+			}
+		}
+		// Each block's words at its end, while a block it alone enters (how
+		// many are left in `next`) needs them.
+		let mut end: [..][..]u32
+		let mut next: [..]i64
+		let mut walked: [..]bool
+		for b in 0..len(self.f.blocks) {
+			end.append([])
+			walked.append(false)
+			let mut n := 0
+			for k in 0..self.f.edge_n(self.f.blocks[b].term) {
+				let t := self.f.edges[self.f.edge_at(self.f.blocks[b].term, k) as i64].target
+				n += if len(preds[t as i64]) == 1 { 1 } else { 0 }
+			}
+			next.append(n)
+		}
+		let mut code_of: [..][..]u32
+		for b in 0..len(self.f.blocks) {
+			code_of.append(self.f.block_code(b as u32).clone())
+		}
+		for b in self.rpo() {
+			let mut cur: [..]u32
+			if len(preds[b as i64]) == 1 {
+				let from := block_of_edge[preds[b as i64][0] as i64] as i64
+				next[from] -= 1
+				cur = if next[from] == 0 { std.mem.take(end[from]) } else { end[from].clone() }
+			}
+			if len(cur) != nv {
+				cur = zeros.clone()
+			}
+			for xp in self.new_params[b as i64] {
+				let x, p := xp
+				cur[x as i64] = p
+			}
+			code_of[b as i64] = self.block(b, code_of[b as i64][..], cur)
+			walked[b as i64] = true
+			// What its edges pass to their targets' new parameters.
+			for k in 0..self.f.edge_n(self.f.blocks[b as i64].term) {
+				let e := self.f.edge_at(self.f.blocks[b as i64].term, k)
+				self.pass(e, cur[..])
+			}
+			if next[b as i64] > 0 {
+				end[b as i64] = cur
+			}
+		}
+		// The new code of every block, in one order.
+		let mut order: [..]u32
+		for b in 0..len(self.f.blocks) {
+			let first := len(order) as u32
+			if b == 0 {
+				order.append_all(made[..])
+			}
+			order.append_all(code_of[b][..])
+			self.f.blocks[b].first = first
+			self.f.blocks[b].n = len(order) as u32 - first
+		}
+		self.f.order = order
+		// (The edges of a block not walked, which no variable is live in,
+		// pass zeros.)
+		for e in 0..len(self.f.edges) {
+			if self.live[e] and not walked[block_of_edge[e] as i64] {
+				self.pass(e as u32, zeros[..])
+			}
+		}
+	}
+
+	// Edge `e` gives its target's new parameters their words of `cur`.
+	fn pass(mut self, e: u32, cur: []u32) {
+		let t := self.f.edges[e as i64].target
+		let mut a: [..]u32
+		for xp in self.new_params[t as i64] {
+			a.append(cur[xp.0 as i64])
+		}
+		self.args[e as i64] = a
+	}
+
+	// One block's code with its variables' loads and stores made values;
+	// `cur` the words, from where it starts to where it ends.
+	fn block(mut self, b: u32, code: []u32, cur: mut [..]u32) -> [..]u32 {
+		let mut out: [..]u32
+		let mut fields: map[u32][..]Field = {}
+		// The variables whose slot may not hold their word (each, where
+		// the block starts).
+		let mut dirty: [..]u64
+		for w in 0..self.clean.width {
+			dirty.append(~self.clean.words[b as i64 * self.clean.width + w])
+		}
+		let pad := self.f.blocks[b as i64].pad
+		for v in code {
+			let a := self.access(v) else {
+				if pad != low.NO_PAD and self.may_unwind(v) {
+					self.write_back(pad, cur[..], dirty, out)
+				}
+				out.append(v)
+				continue
+			}
+			if self.f.insts[v as i64].op == Op.Store {
+				dirty[a.var as i64 >> 6] = dirty[a.var as i64 >> 6] | (1 as u64) << (a.var & 63) as u64
+			}
+			let i := self.f.insts[v as i64]
+			let mut known := fields.get(a.var) else []
+			if i.op == Op.Load {
+				let mut got := NONE
+				for fl in known {
+					if fl.byte == a.byte and fl.size == a.size and fl.ty == a.ty {
+						got = fl.value
+					}
+				}
+				if got == NONE {
+					got = self.read(cur[a.var as i64], a, out)
+					known.append(Field{byte: a.byte, size: a.size, ty: a.ty, value: got})
+				}
+				self.stands(v, got)
+			} else {
+				let value := self.find(i.b)
+				cur[a.var as i64] = self.write(cur[a.var as i64], a, value, out)
+				// The fields the store wrote over are not known any more.
+				let mut kept: [..]Field
+				for fl in known {
+					if fl.byte + fl.size <= a.byte or a.byte + a.size <= fl.byte {
+						kept.append(fl)
+					}
+				}
+				kept.append(Field{byte: a.byte, size: a.size, ty: a.ty, value: value})
+				known = kept
+			}
+			fields[a.var] = known
+		}
+		// A panic that lands in the pad, a jump into cleanup code.
+		let t := self.f.blocks[b as i64].term
+		if is_panic(t) and pad != low.NO_PAD {
+			self.write_back(pad, cur[..], dirty, out)
+		}
+		for k55 in 0..self.f.edge_n(t) {
+			let e := self.f.edge_at(t, k55)
+			let target := self.f.edges[e as i64].target
+			if self.shut[target as i64] {
+				self.write_back(target, cur[..], dirty, out)
+			}
+		}
+		out
+	}
+
+	// Where each block starts, the variables whose slots hold their words
+	// on every way in: written back at its end, or by a call or a panic
+	// before, and not stored to since, at the end of each edge's block
+	// (none at the entry, nor in a pad).
+	fn clean_at_starts(self, nv: i64) -> rows.Rows {
+		let nb := len(self.f.blocks)
+		let mut into: [..]i64
+		for _ in 0..nb {
+			into.append(0)
+		}
+		for bl in self.f.blocks {
+			for k56 in 0..self.f.edge_n(bl.term) {
+				let e := self.f.edge_at(bl.term, k56)
+				into[self.f.edges[e as i64].target as i64] += 1
+			}
+		}
+		let mut clean := rows.Rows.new(nb, nv)
+		// What each block makes clean, and what it stores to.
+		let mut gives := rows.Rows.new(nb, nv)
+		let mut takes := rows.Rows.new(nb, nv)
+		for b in 0..nb {
+			if into[b] > 0 and b != 0 {
+				clean.fill(b, nv)
+			}
+			self.clean_through(b, gives, takes)
+		}
+		let wide := clean.width
+		let mut changed := true
+		while changed {
+			changed = false
+			for b in 0..nb {
+				for k57 in 0..self.f.edge_n(self.f.blocks[b].term) {
+					let e := self.f.edge_at(self.f.blocks[b].term, k57)
+					let t := self.f.edges[e as i64].target as i64
+					for w in 0..wide {
+						let at := b * wide + w
+						let after := clean.words[at] & ~takes.words[at] | gives.words[at]
+						let x := clean.words[t * wide + w] & after
+						if x != clean.words[t * wide + w] {
+							clean.words[t * wide + w] = x
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		clean
+	}
+
+	// What block `b` does to the variables' slots, from its start to its
+	// end: the ones `block` writes back `gives`, the ones stored to since
+	// `takes`.
+	fn clean_through(self, b: i64, gives: mut rows.Rows, takes: mut rows.Rows) {
+		let pad := self.f.blocks[b].pad
+		for v in self.f.block_code(b as u32) {
+			if let a := self.access(v) {
+				if self.f.insts[v as i64].op == Op.Store {
+					gives.remove(b, a.var as i64)
+					takes.add(b, a.var as i64)
+				}
+			} else if pad != low.NO_PAD and self.may_unwind(v) {
+				gives.join(b, self.region, pad as i64)
+			}
+		}
+		let t := self.f.blocks[b].term
+		if is_panic(t) and pad != low.NO_PAD {
+			gives.join(b, self.region, pad as i64)
+		}
+		for k58 in 0..self.f.edge_n(t) {
+			let e := self.f.edge_at(t, k58)
+			let target := self.f.edges[e as i64].target
+			if self.shut[target as i64] {
+				gives.join(b, self.region, target as i64)
+			}
+		}
+	}
+
+	// Whether instruction `v` is a call that may land in its block's pad (a
+	// quiet one does not).
+	fn may_unwind(self, v: u32) -> bool {
+		let op := self.f.insts[v as i64].op
+		(op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect) and not self.quiet[v as i64]
+	}
+
+	// The words cleanup block `to` needs that may have changed stored to their
+	// slots: the bytes their accesses span, in pieces of 8, 4, 2 and 1.
+	fn write_back(mut self, to: u32, cur: []u32, dirty: mut [..]u64, out: mut [..]u32) {
+		let mut vars := rows.Rows{width: len(dirty), words: []}
+		for w in 0..len(dirty) {
+			let need := self.region.words[to as i64 * len(dirty) + w]
+			vars.words.append(need & dirty[w])
+			dirty[w] = dirty[w] & ~need
+		}
+		for x in vars.list(0) {
+			let slot, word := self.var_slot[x as i64]
+			let mut byte := self.var_first[x as i64]
+			let end := self.var_end[x as i64]
+			while byte < end {
+				let unit := self.var_unit(x)
+				let mut size: u32 = unit
+				while size > 1 and (byte % size != 0 or byte + size > end) {
+					size = size / 2
+				}
+				if self.var_whole[x as i64] != LType.None {
+					size = end - byte
+				}
+				let a := Access{var: x, byte: byte, size: size, ty: if self.var_whole[x as i64] != LType.None { self.var_whole[x as i64] } else if size == 16 { LType.V2F64 } else { int_of(size) }}
+				let value := self.read(cur[x as i64], a, out)
+				let base := self.inst(Op.Slot, LType.Ptr, slot, 0, 0)
+				let at := self.emit(out, Op.Offset, LType.Ptr, base, self.konst(LType.I64, (word * unit + byte) as u128))
+				self.emit(out, Op.Store, LType.None, at, value)
+				byte += size
+			}
+		}
+	}
+
+	// The type of variable `x`'s values: its accesses' one type, else its
+	// word's.
+	fn word_type(self, x: u32) -> LType {
+		let t := self.var_whole[x as i64]
+		if t != LType.None {
+			return t
+		}
+		if self.var_unit(x) == 16 { LType.V2F64 } else { LType.I64 }
+	}
+
+	// A value of `a.ty` read from word `w`.
+	fn read(mut self, w: u32, a: Access, out: mut [..]u32) -> u32 {
+		if self.var_whole[a.var as i64] != LType.None {
+			return w
+		}
+		if self.var_unit(a.var) == 16 {
+			return self.read_lane(w, a, out)
+		}
+		let mut x := w
+		if a.byte > 0 {
+			x = self.emit(out, Op.ShrU, LType.I64, x, self.konst(LType.I64, (a.byte * 8) as u128))
+		}
+		// A pointer of 4 bytes (wasm32) is its bits as `i64`: the word's other
+		// bytes masked away, no narrower integer.
+		if a.ty == LType.Ptr and a.size < 8 {
+			x = self.emit(out, Op.And, LType.I64, x, self.konst(LType.I64, 0xFFFF_FFFF))
+		} else if a.size < 8 {
+			x = self.emit(out, Op.Trunc, int_of(a.size), x, NONE)
+		}
+		match a.ty {
+			Bool => self.emit(out, Op.Ne, LType.Bool, x, self.konst(LType.I8, 0))
+			Ptr, F64, F32, F16 => self.emit(out, Op.Bits, a.ty, x, NONE)
+			_ => x
+		}
+	}
+
+	// Word `w` with value `v` of `a.ty` written at its bytes.
+	fn write(mut self, w: u32, a: Access, v: u32, out: mut [..]u32) -> u32 {
+		if self.var_whole[a.var as i64] != LType.None {
+			return v
+		}
+		if self.var_unit(a.var) == 16 {
+			return self.write_lane(w, a, v, out)
+		}
+		let mut x := match a.ty {
+			Bool => {
+				let one := self.konst(LType.I64, 1)
+				let zero := self.konst(LType.I64, 0)
+				let first := len(self.f.refs) as u32
+				self.f.refs.append(v)
+				self.f.refs.append(one)
+				self.f.refs.append(zero)
+				return self.mix(w, a, self.emit(out, Op.Select, LType.I64, first, NONE), out)
+			}
+			Ptr, F64 => self.emit(out, Op.Bits, LType.I64, v, NONE)
+			F32, F16 => self.emit(out, Op.Bits, int_of(a.size), v, NONE)
+			_ => v
+		}
+		// A pointer's bits are `i64` already, its upper half clear on wasm32.
+		if a.size < 8 and a.ty != LType.Ptr {
+			x = self.emit(out, Op.ExtU, LType.I64, x, NONE)
+		}
+		self.mix(w, a, x, out)
+	}
+
+	// `read` of a word that is a vector: a lane of it.
+	fn read_lane(mut self, w: u32, a: Access, out: mut [..]u32) -> u32 {
+		if a.size == 16 {
+			return w
+		}
+		let k := (a.byte / a.size) as i64
+		if low.is_float(a.ty) {
+			return self.lanes_inst(out, a.ty, w, w, lanes.code("lane", a.size, true, i: k))
+		}
+		let t := int_of(a.size)
+		let x := self.lanes_inst(out, t, w, w, lanes.code("lane.gp", a.size, true, i: k))
+		match a.ty {
+			Bool => self.emit(out, Op.Ne, LType.Bool, x, self.konst(LType.I8, 0))
+			Ptr => self.emit(out, Op.Bits, LType.Ptr, x, NONE)
+			_ => x
+		}
+	}
+
+	// `write` of such a word: the lane put in.
+	fn write_lane(mut self, w: u32, a: Access, v: u32, out: mut [..]u32) -> u32 {
+		if a.size == 16 {
+			return v
+		}
+		let k := (a.byte / a.size) as i64
+		if low.is_float(a.ty) {
+			return self.lanes_inst(out, LType.V2F64, w, v, lanes.code("ins", a.size, true, i: k, j: 0))
+		}
+		let x := match a.ty {
+			Bool => {
+				let first := len(self.f.refs) as u32
+				let one := self.konst(LType.I8, 1)
+				let zero := self.konst(LType.I8, 0)
+				self.f.refs.append_all([v, one, zero][..])
+				self.emit(out, Op.Select, LType.I8, first, NONE)
+			}
+			Ptr => self.emit(out, Op.Bits, LType.I64, v, NONE)
+			_ => v
+		}
+		self.lanes_inst(out, LType.V2F64, w, x, lanes.code("ins.gp", a.size, true, i: k))
+	}
+
+	fn lanes_inst(mut self, out: mut [..]u32, ty: LType, a: u32, b: u32, code: u32) -> u32 {
+		let v := self.inst(Op.Simd, ty, a, b, code)
+		out.append(v)
+		v
+	}
+
+	// Word `w` with the low `a.size` bytes of 64-bit `x` put at `a.byte`.
+	fn mix(mut self, w: u32, a: Access, x: u32, out: mut [..]u32) -> u32 {
+		if a.size == 8 {
+			return x
+		}
+		let bits := (a.size * 8) as u128
+		let mask := ((1 as u128 << bits) - 1) << (a.byte * 8) as u128
+		let kept := self.emit(out, Op.And, LType.I64, w, self.konst(LType.I64, mask ^ 0xFFFFFFFFFFFFFFFF))
+		let mut y := x
+		if a.byte > 0 {
+			y = self.emit(out, Op.Shl, LType.I64, x, self.konst(LType.I64, (a.byte * 8) as u128))
+		}
+		self.emit(out, Op.Or, LType.I64, kept, y)
+	}
+
+	// --- Parameters every edge passes the same value ------------------
+
+	fn find(self, v: u32) -> u32 {
+		let mut x := v
+		while self.is_gone(x) {
+			x = self.subst[x as i64]
+		}
+		x
+	}
+
+	// Whether something else stands for value `v`.
+	fn is_gone(self, v: u32) -> bool {
+		(v as i64) < len(self.subst) and self.subst[v as i64] != NONE
+	}
+
+	// `w` stands for `v` from now on.
+	fn stands(mut self, v: u32, w: u32) {
+		if v as i64 >= len(self.subst) {
+			self.subst.resize(len(self.f.insts), NONE)
+		}
+		self.subst[v as i64] = w
+	}
+
+	// A new parameter whose every argument is one value (or itself) is
+	// that value; again until none is.
+	fn drop_trivial(mut self) {
+		let mut into: [..][..]u32
+		for _ in self.f.blocks {
+			into.append([])
+		}
+		for e, ed in self.f.edges {
+			if self.live[e] {
+				into[ed.target as i64].append(e as u32)
+			}
+		}
+		let mut changed := true
+		while changed {
+			changed = false
+			for b in 0..len(self.f.blocks) {
+				for k, xp in self.new_params[b].clone() {
+					let _, p := xp
+					if self.is_gone(p) {
+						continue
+					}
+					let mut only := NONE
+					let mut many := false
+					for e in into[b] {
+						let v := self.find(self.args[e as i64][k])
+						if v != p and v != only {
+							if only == NONE {
+								only = v
+							} else {
+								many = true
+							}
+						}
+					}
+					if not many and only != NONE {
+						self.stands(p, only)
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	// --- Writing it back -----------------------------------------------
+
+	// The new parameters and arguments written in, every use of a load
+	// (or a dropped parameter) made a use of its value.
+	fn finish(mut self) {
+		// Parameters: each block's old ones, then its new ones still
+		// standing (numbered by their places).
+		let mut params: [..]u32
+		for b in 0..len(self.f.blocks) {
+			let first := len(params) as u32
+			params.append_all(self.f.block_params(b as u32))
+			for _, xp in self.new_params[b] {
+				let _, p := xp
+				if not self.is_gone(p) {
+					self.f.insts[p as i64].b = len(params) as u32 - first
+					params.append(p)
+				}
+			}
+			self.f.blocks[b].params_first = first
+			self.f.blocks[b].params_n = len(params) as u32 - first
+		}
+		self.f.params = params
+		// Arguments: an edge's old ones, then those of its target's
+		// standing new parameters.
+		for e in 0..len(self.f.edges) {
+			if not self.live[e] {
+				continue
+			}
+			let t := self.f.edges[e].target
+			let ps := self.new_params[t as i64].clone()
+			if len(ps) == 0 {
+				continue
+			}
+			let old := self.f.edge_args(e as u32).clone()
+			let first := len(self.f.refs) as u32
+			self.f.refs.append_all(old[..])
+			for k, xp in ps {
+				let _, p := xp
+				if not self.is_gone(p) {
+					self.f.refs.append(self.args[e][k])
+				}
+			}
+			self.f.edges[e].args_first = first
+			self.f.edges[e].args_n = len(self.f.refs) as u32 - first
+		}
+		self.substitute()
+	}
+
+	// Every operand through `subst`.
+	fn substitute(mut self) {
+		for k in 0..len(self.f.refs) {
+			self.f.refs[k] = self.find(self.f.refs[k])
+		}
+		for v in 0..len(self.f.insts) {
+			let i := self.f.insts[v]
+			match i.op {
+				Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => {}
+				Call, CallExtern, CallIndirect, Asm, Select, SliceCheck, AtomicCas, Simd3 => {}
+				_ => {
+					self.f.insts[v].a = self.find(i.a)
+					if low.takes_b(i.op) {
+						self.f.insts[v].b = self.find(i.b)
+					}
+				}
+			}
+		}
+		for b in 0..len(self.f.blocks) {
+			self.f.blocks[b].term = match self.f.blocks[b].term {
+				Return(v) => low.LTerm.Return(if let x := v { self.find(x) } else { none })
+				If(c, t, e) => low.LTerm.If(self.find(c), t, e)
+				Switch(v, first, n, other) => low.LTerm.Switch(self.find(v), first, n, other)
+				PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(self.find(i), self.find(n), at, bytes)
+				PanicSlice(a, e, n, at) => low.LTerm.PanicSlice(self.find(a), self.find(e), self.find(n), at)
+				_ => self.f.blocks[b].term
+			}
+		}
+	}
+
+	// --- Making instructions -------------------------------------------
+
+	fn inst(mut self, op: Op, ty: LType, a: u32, b: u32, c: u32) -> u32 {
+		self.f.insts.append(low.Inst{op: op, ty: ty, a: a, b: b, c: c})
+		self.f.names.append("")
+		(len(self.f.insts) - 1) as u32
+	}
+
+	// An instruction of the block's code (`b` NONE: one operand).
+	fn emit(mut self, out: mut [..]u32, op: Op, ty: LType, a: u32, b: u32) -> u32 {
+		let v := self.inst(op, ty, a, if b == NONE { 0 } else { b }, 0)
+		out.append(v)
+		v
+	}
+
+	fn konst(mut self, ty: LType, bits: u128) -> u32 {
+		let k := len(self.f.consts) as u32
+		self.f.consts.append(bits)
+		self.inst(Op.Const, ty, k, 0, 0)
+	}
+}
+
+// Whether a block ends by a panic of its own.
+fn is_panic(t: low.LTerm) -> bool {
+	match t {
+		Panic(_, _), PanicIndex(_, _, _, _), PanicSlice(_, _, _, _) => true
+		_ => false
+	}
+}
+
+// The bytes of a value of `t` in memory, pointers `ptr_bits` wide; 0 for one
+// not promoted.
+fn bytes_of(t: LType, ptr_bits: u32) -> u32 {
+	match t {
+		Bool, I8 => 1
+		I16, F16 => 2
+		I32, F32 => 4
+		I64, F64 => 8
+		Ptr => ptr_bits / 8
+		_ => 0
+	}
+}
+
+// The integer type of `n` bytes.
+fn int_of(n: u32) -> LType {
+	match n {
+		1 => LType.I8
+		2 => LType.I16
+		4 => LType.I32
+		_ => LType.I64
+	}
+}

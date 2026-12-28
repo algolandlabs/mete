@@ -1,0 +1,326 @@
+// A dynamic array filled in a loop grown once, before it.
+//
+// `for j in a..n { xs.append(v) }` pushes `n - a` items: the push's own
+// test (`len < cap`, else `rt_dyn_push` grows the array by doubling)
+// grows the array about log2(n) times, each time copying what it holds.
+// In front of such a loop the array is given room for all of them at
+// once (`rt_dyn_reserve`, what `xs.reserve(n - a)` does), and every push
+// in the loop finds room. LLVM leaves the loop as it is.
+//
+// Taken only when that changes nothing but the memory's size: the loop
+// leaves only by its test `j < n` (`j` the header's parameter that grows
+// by 1 each turn, `n` made before the loop), so it pushes exactly `n -
+// a` times; nothing in it panics or calls anything but the pushes'
+// growth (no other call sees the array, no panic comes after a growth
+// that did not happen); each push runs every turn (its test dominates
+// every way back) and is the only one of its array. An array's capacity
+// is not visible to a program, and no growth in the loop means no
+// change of its generation either (`rt_dyn_push` counts one, the
+// reserve none): no slice of it is read in the loop (a stale check
+// panics). The number of allocations is visible to an allocator of the
+// program's (`context.allocator`, one that counts its calls): the room is
+// made only while the allocator in use is the runtime's heap, a test of
+// two addresses in front of the loop.
+//
+// Input: an optimized function with its loops and dominator tree.
+// Output: the function with a reserve in front of each such loop.
+
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const induction := @import("induction.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// A function the pass calls or looks for: a call of the program's
+/// function `a` (`Op.Call`) or of extern `a` (`Op.CallExtern`).
+pub struct Callee {
+	pub op: Op
+	pub a: u32
+}
+
+/// The runtime's functions the reserve needs: the reserve itself, the
+/// allocator in use (as an integer) and the heap's (an address).
+pub struct Runtime {
+	pub reserve: Callee
+	pub context: Callee
+	pub heap: Callee
+}
+
+/// The dominator tree of a function's blocks (`opt.Opt`'s): each
+/// block's immediate dominator and depth (-1 not reached).
+pub struct Doms {
+	pub idom: [..]u32
+	pub depth: [..]i64
+
+	// Whether block `a` dominates block `b`.
+	fn dominates(self, a: u32, b: u32) -> bool {
+		if self.depth[a as i64] < 0 or self.depth[b as i64] < 0 {
+			return false
+		}
+		let mut x := b
+		while x != NONE and self.depth[x as i64] > self.depth[a as i64] {
+			x = self.idom[x as i64]
+		}
+		x == a
+	}
+}
+
+/// The loops of `f` that fill arrays by `push` calls as the head comment
+/// says, with what they fill.
+pub fn filling(f: low.LFunction, loops: []induction.Loop, doms: Doms, push: Callee) -> [..](induction.Loop, Fill) {
+	let mut out: [..](induction.Loop, Fill)
+	for l in loops {
+		if let found := fills(f, l, doms, push) {
+			out.append((l.clone(), found))
+		}
+	}
+	out
+}
+
+/// A reserve, a call of `reserve`, in front of each loop `filling` found.
+pub fn grow_once(f: mut low.LFunction, found: [](induction.Loop, Fill), rt: Runtime) {
+	for x in found {
+		put_reserve(f, x.0, x.1, rt)
+	}
+}
+
+/// What one loop fills: the trip count's two ends (the first `j`, `n`)
+/// and each array's slot address and item size.
+pub struct Fill {
+	first: u32
+	bound: u32
+	arrays: [..](u32, u32)
+}
+
+// The arrays loop `l` pushes to once a turn, when it has the shape the
+// head comment asks for.
+fn fills(f: low.LFunction, l: induction.Loop, doms: Doms, push: Callee) -> ?Fill {
+	let h := l.header
+	let n_old := len(l.body)
+	let mut c := NONE
+	let mut into := NONE
+	let mut out := NONE
+	match f.blocks[h as i64].term {
+		If(x, y, z) => {
+			c = x
+			into = y
+			out = z
+		}
+		_ => return none
+	}
+	let ci := f.insts[c as i64]
+	if ci.op != Op.LtS or not in_loop(l, f.edges[into as i64].target) or in_loop(l, f.edges[out as i64].target) {
+		return none
+	}
+	let params := f.block_params(h)
+	let jk := index_in(params, ci.a) else return none
+	if not outside(f, l, ci.b) {
+		return none
+	}
+	let mut found: [..](u32, u32)
+	let mut latches: [..]u32
+	let mut grows: [..]u32
+	for b in 0..n_old {
+		if not l.body[b] {
+			continue
+		}
+		let t := f.blocks[b].term
+		// The loop leaves by the header's test only, and nothing panics.
+		match t {
+			Goto(_), If(_, _, _), Switch(_, _, _, _) => {}
+			_ => return none
+		}
+		for k7 in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k7)
+			let to := f.edges[e as i64].target
+			if not in_loop(l, to) and not (b as u32 == h and e == out) {
+				return none
+			}
+			// A way back: `j + 1`.
+			if to == h {
+				let next := f.edge_args(e)[jk]
+				let ni := f.insts[next as i64]
+				if ni.op != Op.Add or ni.a != ci.a or const_of(f, ni.b) != 1 {
+					return none
+				}
+				latches.append(b as u32)
+			}
+		}
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Call or i.op == Op.CallExtern or i.op == Op.CallIndirect or i.op == Op.Asm {
+				if i.op != push.op or i.a != push.a or i.c != 2 {
+					return none
+				}
+				let slot := f.refs[i.b as i64]
+				let size := f.refs[i.b as i64 + 1]
+				if not outside(f, l, slot) or const_of(f, size) == none {
+					return none
+				}
+				// One push of each array.
+				for x in found {
+					if x.0 == slot {
+						return none
+					}
+				}
+				found.append((slot, size))
+				grows.append(b as u32)
+			}
+		}
+	}
+	if len(found) == 0 {
+		return none
+	}
+	// Each push runs every turn: the test before its growth dominates
+	// every way back.
+	for g in grows {
+		let d := doms.idom[g as i64]
+		if d == NONE {
+			return none
+		}
+		for x in latches {
+			if not doms.dominates(d, x) {
+				return none
+			}
+		}
+	}
+	let e := pre_edge(f, l) else return none
+	Fill{first: f.edge_args(e)[jk], bound: ci.b, arrays: found}
+}
+
+// The preheader's jump to the header.
+fn pre_edge(f: low.LFunction, l: induction.Loop) -> ?u32 {
+	match f.blocks[l.preheader as i64].term {
+		Goto(e) => e
+		_ => none
+	}
+}
+
+// The blocks in front of the loop: `count = n - first`; when it is
+// above 0, each array's reserve (the preheader's unwinding with them: a
+// growth that fails panics as the first push's would), then the loop.
+//
+//   preheader: goto check
+//   check: count = sub n, first; if lt.s 0, count goto heap else header(args)
+//   heap: if eq context(), bits heap() goto room else header(args)
+//   room: rt_dyn_reserve(slot, count, size) ...; goto header(args)
+fn put_reserve(f: mut low.LFunction, l: induction.Loop, found: Fill, rt: Runtime) {
+	let e := pre_edge(f, l) else return
+	let args := f.edge_args(e).clone()
+	// The loop's unwinding: a growth that fails panics as the first
+	// push's would.
+	let pad := f.blocks[l.header as i64].pad
+	let name := f.blocks[l.header as i64].name
+	let mut codes: [..][..]u32
+	for b in 0..len(f.blocks) {
+		codes.append(f.block_code(b as u32).clone())
+	}
+	let check := new_block(f, codes, "{name}.check", pad)
+	let heap := new_block(f, codes, "{name}.heap", pad)
+	let room := new_block(f, codes, "{name}.room", pad)
+	f.edges[e as i64] = low.Edge{target: check}
+	// The count is an `i64`, as the reserve takes it: a narrower counter's
+	// bounds extended by their sign (the test is `lt.s`), their difference then
+	// fits. `n - 0` is `n` (a loop from 0, the usual one).
+	let bound := wide(f, codes, check, found.bound)
+	let count := if const_of(f, found.first) == 0 { bound } else { value(f, codes, check, low.Inst{op: Op.Sub, ty: LType.I64, a: bound, b: wide(f, codes, check, found.first)}) }
+	let some := value(f, codes, check, low.Inst{op: Op.LtS, ty: LType.Bool, a: konst(f, 0), b: count})
+	let to_heap := edge(f, heap, [])
+	let skip := edge(f, l.header, args[..])
+	f.blocks[check as i64].term = low.LTerm.If(some, to_heap, skip)
+	let in_use := value(f, codes, heap, low.Inst{op: rt.context.op, ty: LType.I64, a: rt.context.a, b: len(f.refs) as u32, c: 0})
+	let heap_at := value(f, codes, heap, low.Inst{op: rt.heap.op, ty: LType.Ptr, a: rt.heap.a, b: len(f.refs) as u32, c: 0})
+	let own_bits := value(f, codes, heap, low.Inst{op: Op.Bits, ty: LType.I64, a: heap_at})
+	let is_heap := value(f, codes, heap, low.Inst{op: Op.Eq, ty: LType.Bool, a: in_use, b: own_bits})
+	let to_room := edge(f, room, [])
+	let skip_heap := edge(f, l.header, args[..])
+	f.blocks[heap as i64].term = low.LTerm.If(is_heap, to_room, skip_heap)
+	for a in found.arrays {
+		let first := len(f.refs) as u32
+		f.refs.append_all([a.0, count, a.1])
+		let _ := value(f, codes, room, low.Inst{op: rt.reserve.op, ty: LType.None, a: rt.reserve.a, b: first, c: 3})
+	}
+	f.blocks[room as i64].term = low.LTerm.Goto(edge(f, l.header, args[..]))
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let at := len(order) as u32
+		order.append_all(codes[b][..])
+		f.blocks[b].first = at
+		f.blocks[b].n = len(order) as u32 - at
+	}
+	f.order = order
+}
+
+// `v` as an `i64`: itself, or its extension by its sign in block `b`.
+fn wide(f: mut low.LFunction, codes: mut [..][..]u32, b: u32, v: u32) -> u32 {
+	if f.insts[v as i64].ty == LType.I64 {
+		return v
+	}
+	value(f, codes, b, low.Inst{op: Op.ExtS, ty: LType.I64, a: v})
+}
+
+fn new_block(f: mut low.LFunction, codes: mut [..][..]u32, name: str, pad: u32) -> u32 {
+	f.blocks.append(low.LBlock{name: name, params_first: len(f.params) as u32, term: low.LTerm.Unreachable, pad: pad})
+	codes.append([])
+	(len(f.blocks) - 1) as u32
+}
+
+fn edge(f: mut low.LFunction, target: u32, args: []u32) -> u32 {
+	let first := len(f.refs) as u32
+	f.refs.append_all(args)
+	f.edges.append(low.Edge{target: target, args_first: first, args_n: len(args) as u32})
+	(len(f.edges) - 1) as u32
+}
+
+// A new value at the end of block `b`'s code.
+fn value(f: mut low.LFunction, codes: mut [..][..]u32, b: u32, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	let v := (len(f.insts) - 1) as u32
+	codes[b as i64].append(v)
+	v
+}
+
+fn konst(f: mut low.LFunction, x: u128) -> u32 {
+	f.consts.append(x)
+	f.insts.append(low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+fn in_loop(l: induction.Loop, b: u32) -> bool {
+	(b as i64) < len(l.body) and l.body[b as i64]
+}
+
+fn index_in(xs: []u32, v: u32) -> ?i64 {
+	for k, x in xs {
+		if x == v {
+			return k
+		}
+	}
+	none
+}
+
+// Whether `v` is made outside the loop (or is free: a constant, a slot).
+fn outside(f: low.LFunction, l: induction.Loop, v: u32) -> bool {
+	if low.is_free(f.insts[v as i64].op) {
+		return true
+	}
+	for b in 0..len(l.body) {
+		if l.body[b] and (v in f.block_code(b as u32) or v in f.block_params(b as u32)) {
+			return false
+		}
+	}
+	true
+}
+
+fn const_of(f: low.LFunction, v: u32) -> ?i128 {
+	let i := f.insts[v as i64]
+	if i.op != Op.Const {
+		return none
+	}
+	egraph.signed(f.consts[i.a as i64], 64)
+}

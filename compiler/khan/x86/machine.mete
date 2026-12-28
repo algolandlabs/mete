@@ -1,0 +1,989 @@
+// The machine form of x86-64: its instructions over registers not chosen yet,
+// what the register allocator reads and the encoder (`encode.mete`) writes.
+//
+// A register operand is a number:
+//
+//   * 0 .. 15: the general registers by their numbers in the encoding
+//     (`RAX` 0, `RCX` 1, `RDX` 2, `RBX` 3, `RSP` 4, ... `r15`);
+//   * `X0` + k, k 0 .. 15: the float registers `xmm0` .. `xmm15`;
+//   * `VREG` + k: virtual register k (`%k`), of one class for good;
+//   * `SLOT` + k: the address of the frame's slot k, only as a memory
+//     operand's base;
+//   * `MADE` + k: the value the function's `made[k]` makes, only where
+//     `Copies` reads: a constant with no register (step d);
+//   * `NONE`: no operand.
+//
+// `Copies` also reads and writes a slot's 8 bytes, as `SLOT` + k.
+//
+// Most of the machine's operations write one of the registers they read.
+// The form says so without losing the value: `d` is written, `a` is the
+// operand it starts as (`d = a op n`), and after the registers are chosen
+// the two must be one (the frame's stage puts a move before when they are
+// not). A compare has `a` and no `d`.
+//
+// The second operand is a register, an immediate or memory, and for some
+// operations memory is the first: `form` says which. An instruction's
+// `bytes` is the size it works on (1, 2, 4, 8); one of 4 bytes clears the
+// upper half of the register it writes, one of 1 or 2 keeps the rest.
+//
+// Blocks, slots and symbols are the arm64 form's: nothing in them is of
+// a machine.
+
+const arm := @import("../arm64/machine.mete")
+const std := @import("std")
+
+pub const MBlock := arm.MBlock
+pub const MSlot := arm.MSlot
+pub const Symbol := arm.Symbol
+pub const SymKind := arm.SymKind
+pub const VREG: u32 = arm.VREG
+pub const SLOT: u32 = arm.SLOT
+pub const NONE: u32 = arm.NONE
+pub const MADE: u32 = 0x80000000
+/// A call's `aux` when it never lands in its block's pad.
+pub const CALL_QUIET: u32 = arm.CALL_QUIET
+
+pub const RAX: u32 = 0
+pub const RCX: u32 = 1
+pub const RDX: u32 = 2
+pub const RBX: u32 = 3
+pub const RSP: u32 = 4
+pub const RBP: u32 = 5
+pub const RSI: u32 = 6
+pub const RDI: u32 = 7
+/// `xmm0`.
+pub const X0: u32 = 16
+/// The machine's registers are under this.
+pub const N_REGS: i64 = 32
+
+/// Whether a register operand is one of `xmm0` .. `xmm15`.
+pub fn is_xmm(r: u32) -> bool {
+	r >= X0 and r < X0 + 16
+}
+
+/// Whether a register operand is virtual.
+pub fn is_vreg(r: u32) -> bool {
+	arm.is_vreg(r)
+}
+
+/// Whether a register operand is a slot's address.
+pub fn is_slot(r: u32) -> bool {
+	r >= SLOT and r < MADE
+}
+
+/// A condition on the flags (the codes of the encoding). After a compare
+/// of `a` and `n`: `B` below, `A` above (unsigned), `L` less, `G` greater
+/// (signed); after a compare of floats `P` says one is a NaN, and `B`,
+/// `A` order them.
+pub enum Cond {
+	O
+	No
+	B
+	Ae
+	E
+	Ne
+	Be
+	A
+	S
+	Ns
+	P
+	Np
+	L
+	Ge
+	Le
+	G
+}
+
+const COND_NAMES := ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+
+/// The condition's name in the text.
+pub fn cond_name(c: Cond) -> str {
+	COND_NAMES[c as i64]
+}
+
+/// The condition that holds when `c` does not.
+pub fn invert(c: Cond) -> Cond {
+	match c {
+		O => Cond.No
+		No => Cond.O
+		B => Cond.Ae
+		Ae => Cond.B
+		E => Cond.Ne
+		Ne => Cond.E
+		Be => Cond.A
+		A => Cond.Be
+		S => Cond.Ns
+		Ns => Cond.S
+		P => Cond.Np
+		Np => Cond.P
+		L => Cond.Ge
+		Ge => Cond.L
+		Le => Cond.G
+		G => Cond.Le
+	}
+}
+
+/// The condition of `n` and `a` that `c` is of `a` and `n` (a compare's
+/// operands swapped).
+pub fn mirror(c: Cond) -> Cond {
+	match c {
+		B => Cond.A
+		A => Cond.B
+		Ae => Cond.Be
+		Be => Cond.Ae
+		L => Cond.G
+		G => Cond.L
+		Ge => Cond.Le
+		Le => Cond.Ge
+		_ => c
+	}
+}
+
+/// What the operands of an instruction are.
+pub enum Form {
+	/// `d = a op n`.
+	R
+	/// `d = a op imm`.
+	I
+	/// `d = a op [memory]`.
+	M
+	/// `[memory] op= n`.
+	MR
+	/// `[memory] op= imm`.
+	MI
+}
+
+/// A machine operation. "src" is what `form` says: `n`, `imm` or memory;
+/// "tied" operations start as `a` (`d = a op src`).
+///
+/// | Operation | Fields |
+/// |-----------|--------|
+/// | `Add` `Or` `Adc` `Sbb` `And` `Sub` `Xor` | tied; every form; sets the flags |
+/// | `Cmp` `Test` | the flags of `a - src`, `a & src` (no `d`); every form, `Test` not `M` |
+/// | `Mov` | `d = n` (general registers) |
+/// | `MovI` | `d = imm`, all 64 bits, in the fewest bytes; the flags stay |
+/// | `Load` `Store` | `d = [memory]`, `[memory] = n` or `imm` (`Store` is `MR` or `MI`) |
+/// | `Movzx` `Movsx` | `d` = `n` or memory (`R`, `M`) of `from` bytes extended to `bytes` (`Movzx` from 4, to 4 or 8: a `mov` of 32 bits, the upper half of `d` zero) |
+/// | `Lea` | `d` = the address of the memory operand |
+/// | `GotLoad` | `d` = the address of symbol `sym`, read from its GOT slot (a function from elsewhere) |
+/// | `Imul` | tied; `R`, `M`; 2 to 8 bytes |
+/// | `ImulI` | `d = n * imm` (`I`), `d = [memory] * imm` (`M`); not tied |
+/// | `MulWide` `ImulWide` | `rdx:rax = rax * src` (`R`, `M`), unsigned, signed; 2 to 8 bytes |
+/// | `Div` `Idiv` | `rax`, `rdx` = `rdx:rax` divided by src (`R`, `M`), the remainder; 2 to 8 bytes |
+/// | `SignRdx` | `rdx` = the sign of `rax` (`cqo`, `cdq`, `cwd`) |
+/// | `Neg` `Not` | tied, no src |
+/// | `Shl` `Shr` `Sar` `Rol` `Ror` | tied; by `imm` (`I`) or by `cl` (`R`, `n` is `RCX`) |
+/// | `Shld` `Shrd` | tied; the bits of `n` moved in; by `imm` (`I`) or `cl` (`R`) |
+/// | `Bt` | the carry = bit `n` (`R`) or `imm` (`I`) of `a` |
+/// | `Bsf` `Bsr` | `d` = the lowest, the highest set bit of `n`; undefined for 0 (the zero flag is set) |
+/// | `Bswap` | tied, no src; 4 or 8 bytes |
+/// | `Setcc` | `d`'s low byte = `cond` |
+/// | `Cmov` | tied; `d = cond ? src : a`; `R`, `M`; 2 to 8 bytes |
+/// | `Fmov` | `d = n` (float registers, all 128 bits) |
+/// | `Fzero` | `d` = 0.0, all 128 bits zero (`xorps d, d`: reads nothing) |
+/// | `Fload` `Fstore` | `d = [memory]` (the rest zero), `[memory] = n`; `bytes` 4, 8, 16 |
+/// | `GpToX` `XToGp` | the bits of a general register `n` in a float one `d`, and back; 4 or 8 bytes |
+/// | `Fadd` `Fsub` `Fmul` `Fdiv` `Fmin` `Fmax` | tied; `R`, `M`; `bytes` 4, 8 |
+/// | `Fsqrt` | `d` = the root of src (`R`, `M`); not tied |
+/// | `Fand` `Fandn` `For` `Fxor` | tied; all 128 bits (`Fandn`: `~a & src`); `R`, `M` (aligned to 16) |
+/// | `Fcmp` | the flags of `a` and src (`ucomiss`, `ucomisd`); `R`, `M` |
+/// | `Fmask` | tied; all bits of the float set when the predicate `imm` holds of `a` and src (`cmpss`), else none |
+/// | `IntToF` | `d` (a float of `bytes`) = the signed integer src of `from` bytes (4, 8), the rest of `d` kept |
+/// | `FToInt` | `d` (an integer of `bytes`) = src, a float of `from` bytes, cut toward zero; out of range: the lowest integer |
+/// | `Fconv` | `d` (a float of `bytes`) = src, a float of `from` bytes |
+/// | `Fround` | `d` = src rounded as `imm` says (SSE4.1: macOS's baseline has it, Linux's does not) |
+/// | `Vec` | tied; `d = a op n` of vectors, `aux` the `VecOp`, `imm` its number; `bytes` 16, as the next two; `R`, `M` (aligned to 16) |
+/// | `VecOf` | `d = op n`, `imm` its number; `R`, `M` as `Vec` |
+/// | `VecShift` | tied; each lane of `a` shifted by `imm` |
+/// | `PutWord` | tied; lane `imm` of 16 bits of `a` = the low bits of the general register `n` |
+/// | `TakeWord` | the general register `d` = lane `imm` of 16 bits of `n`, zeros above |
+/// | `TakeSigns` | the general register `d` = the sign of each lane of `bytes` bytes (1, 4, 8) of `n`, a bit each |
+/// | `Xchg` | `d` = the old `[memory]`, `a` stored there (atomic) |
+/// | `Xadd` | `d` = the old `[memory]`, `a` added to it (atomic with `lock`) |
+/// | `Cmpxchg` | where `[memory]` is `rax`, `n` stored; `rax` = the old value; the zero flag: stored |
+/// | `Mfence` | a barrier of all accesses |
+/// | `Jmp` `Jcc` | to block `aux`, when `cond` |
+/// | `JumpTable` | jumps to entry `n` (64 bits, checked below `imm` before) of the `imm` `JumpCase`s after it, the last instructions of its block; `d` and `a`: two registers it writes over |
+/// | `JumpCase` | an entry of the jump table before it: block `aux`, its distance from the table in 32 bits |
+/// | `Call` | calls symbol `sym`; `imm` (`call_imm`) the registers it reads and writes; `aux` `CALL_QUIET` when it never lands in its block's pad |
+/// | `CallTo` | calls the address in `n` (`R`) or memory (`M`); `imm`, `aux` as `Call` |
+/// | `JmpTo` | jumps to symbol `sym`: a call as the function's last act |
+/// | `Ret` | returns; `imm` (`ret_imm`) how many of `INT_RESULTS` and of `xmm0` .. hold the result |
+/// | `Ud2` | stops (after a call that does not return) |
+/// | `Int3` | `breakpoint()` |
+/// | `Push` `Pop` | of 8 bytes: `n`, `d` |
+/// | `Probe` | `rsp` moved down `imm` pages of 4096 bytes, each touched (a loop over `r11`) |
+/// | `Asm` | an `@asm`: `MFunction.asms[aux]` |
+/// | `Copies` | moves to the next block's parameters, pairs `aux .. aux + imm` of `MFunction.pairs`, at once |
+/// | `ArgIn` | `d` = the incoming argument of `bytes` bytes at byte `imm` of
+/// the caller's outgoing area; an integer of 1 or 2 bytes extended with zeros;
+/// `bytes` 0: its address |
+///
+/// `Copies`, `ArgIn` and slots as bases are gone after the frame is made.
+pub enum MOp {
+	// The first eight in the order of the encoding.
+	Add
+	Or
+	Adc
+	Sbb
+	And
+	Sub
+	Xor
+	Cmp
+	Test
+	Mov
+	MovI
+	Load
+	Store
+	Movzx
+	Movsx
+	Lea
+	GotLoad
+	Imul
+	ImulI
+	MulWide
+	ImulWide
+	Div
+	Idiv
+	SignRdx
+	Neg
+	Not
+	Shl
+	Shr
+	Sar
+	Rol
+	Ror
+	Shld
+	Shrd
+	Bt
+	Bsf
+	Bsr
+	Bswap
+	Setcc
+	Cmov
+	Fmov
+	Fzero
+	Fload
+	Fstore
+	GpToX
+	XToGp
+	Fadd
+	Fsub
+	Fmul
+	Fdiv
+	Fmin
+	Fmax
+	Fsqrt
+	Fand
+	Fandn
+	For
+	Fxor
+	Fcmp
+	Fmask
+	IntToF
+	FToInt
+	Fconv
+	Fround
+	Vec
+	VecOf
+	VecShift
+	PutWord
+	TakeWord
+	TakeSigns
+	Xchg
+	Xadd
+	Cmpxchg
+	Mfence
+	Jmp
+	Jcc
+	JumpTable
+	JumpCase
+	Call
+	CallTo
+	JmpTo
+	Ret
+	Ud2
+	Int3
+	Push
+	Pop
+	Probe
+	Asm
+	Copies
+	ArgIn
+}
+
+/// Each operation's word in the rules and the text, in `MOp`'s order.
+pub const MOP_WORDS := ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp", "test", "mov", "mov.i", "load", "store", "movzx", "movsx", "lea", "got.load", "imul", "imul.i", "mul.wide", "imul.wide", "div", "idiv", "sign.rdx", "neg", "not", "shl", "shr", "sar", "rol", "ror", "shld", "shrd", "bt", "bsf", "bsr", "bswap", "setcc", "cmov", "fmov", "fzero", "fload", "fstore", "gp.to.x", "x.to.gp", "fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fsqrt", "fand", "fandn", "for", "fxor", "fcmp", "fmask", "int.to.f", "f.to.int", "fconv", "fround", "vec", "vec.of", "vec.shift", "put.word", "take.word", "take.signs", "xchg", "xadd", "cmpxchg", "mfence", "jmp", "jcc", "jump.table", "jump.case", "call", "call.to", "jmp.to", "ret", "ud2", "int3", "push", "pop", "probe", "asm", "copies", "arg.in"]
+
+/// What `Vec`, `VecOf` and `VecShift` do (SSE2): `VEC_OPS` has each one's
+/// instruction.
+pub enum VecOp {
+	AddF32
+	AddF64
+	SubF32
+	SubF64
+	MulF32
+	MulF64
+	DivF32
+	DivF64
+	// The second where either is a NaN or both are zeros.
+	MinF32
+	MinF64
+	MaxF32
+	MaxF64
+	Add8
+	Add16
+	Add32
+	Add64
+	Sub8
+	Sub16
+	Sub32
+	Sub64
+	// Past the ends of the lanes' type: the ends.
+	AddSatS8
+	AddSatS16
+	AddSatU8
+	AddSatU16
+	SubSatS8
+	SubSatS16
+	SubSatU8
+	SubSatU16
+	And
+	// `~a & n`.
+	AndNot
+	Or
+	Xor
+	// All ones or zeros; the greater by its sign.
+	Eq8
+	Eq16
+	Eq32
+	Gt8
+	Gt16
+	Gt32
+	MinU8
+	MaxU8
+	MinS16
+	MaxS16
+	// The mean, a half up.
+	Mean8
+	Mean16
+	Mul16
+	// Products of 16 bits to 32, two and two summed; lanes 0 and 2 of 32
+	// bits multiplied to 64; the bytes' distances summed in each half.
+	MulAdd16
+	MulWide32
+	SumBytes
+	// The low lanes of two vectors, in turns; the high ones.
+	Low8
+	Low16
+	Low32
+	Low64
+	High8
+	High16
+	High32
+	High64
+	// Lanes of two vectors cut to half, past the ends the ends: with a sign
+	// from 16 bits and from 32, to unsigned from 16 with a sign.
+	PackS16
+	PackS32
+	PackU16
+	// Every lane by the count in the low half of `n`.
+	ShlBy16
+	ShlBy32
+	ShlBy64
+	ShrBy16
+	ShrBy32
+	ShrBy64
+	SarBy16
+	SarBy32
+	// The low lane of `n` in `a`'s place.
+	Put32
+	Put64
+	// With a number: a compare's predicate; the lanes taken, the first half
+	// from `a`, the second from `n`.
+	Mask32
+	Mask64
+	Pick32
+	Pick64
+	// Of one vector.
+	SqrtF32
+	SqrtF64
+	ToF32
+	// Cut toward zero; what does not fit, the lowest integer.
+	CutF32
+	// The low two lanes to 64 bits; two of 64 to 32, the high half zero.
+	Widen
+	Narrow
+	// The lanes in the order of a number: all, the low four words, the high.
+	Shuffle32
+	ShuffleLow16
+	ShuffleHigh16
+	// By a constant: the opcode's extension beside it; the last two move all
+	// 128 bits by bytes.
+	Shl16
+	Shr16
+	Sar16
+	Shl32
+	Shr32
+	Sar32
+	Shl64
+	Shr64
+	ShlBytes
+	ShrBytes
+}
+
+/// The operands of a `VecOp`.
+pub enum VecKind {
+	/// `Vec`: `d = a op n`; `TwoBy` with the number `imm`.
+	Two
+	TwoBy
+	/// `VecOf`: `d = op n`; `OneBy` with the number `imm`.
+	One
+	OneBy
+	/// `VecShift`: `d = a op imm`.
+	Shift
+}
+
+/// Each `VecOp`'s word, kind, prefix (0: none), its opcode in the map 0F,
+/// and the extension of a shift's.
+pub const VEC_OPS: [92](str, VecKind, u8, u32, u32) = [
+	("addps", VecKind.Two, 0, 0x58, 0),
+	("addpd", VecKind.Two, 0x66, 0x58, 0),
+	("subps", VecKind.Two, 0, 0x5C, 0),
+	("subpd", VecKind.Two, 0x66, 0x5C, 0),
+	("mulps", VecKind.Two, 0, 0x59, 0),
+	("mulpd", VecKind.Two, 0x66, 0x59, 0),
+	("divps", VecKind.Two, 0, 0x5E, 0),
+	("divpd", VecKind.Two, 0x66, 0x5E, 0),
+	("minps", VecKind.Two, 0, 0x5D, 0),
+	("minpd", VecKind.Two, 0x66, 0x5D, 0),
+	("maxps", VecKind.Two, 0, 0x5F, 0),
+	("maxpd", VecKind.Two, 0x66, 0x5F, 0),
+	("paddb", VecKind.Two, 0x66, 0xFC, 0),
+	("paddw", VecKind.Two, 0x66, 0xFD, 0),
+	("paddd", VecKind.Two, 0x66, 0xFE, 0),
+	("paddq", VecKind.Two, 0x66, 0xD4, 0),
+	("psubb", VecKind.Two, 0x66, 0xF8, 0),
+	("psubw", VecKind.Two, 0x66, 0xF9, 0),
+	("psubd", VecKind.Two, 0x66, 0xFA, 0),
+	("psubq", VecKind.Two, 0x66, 0xFB, 0),
+	("paddsb", VecKind.Two, 0x66, 0xEC, 0),
+	("paddsw", VecKind.Two, 0x66, 0xED, 0),
+	("paddusb", VecKind.Two, 0x66, 0xDC, 0),
+	("paddusw", VecKind.Two, 0x66, 0xDD, 0),
+	("psubsb", VecKind.Two, 0x66, 0xE8, 0),
+	("psubsw", VecKind.Two, 0x66, 0xE9, 0),
+	("psubusb", VecKind.Two, 0x66, 0xD8, 0),
+	("psubusw", VecKind.Two, 0x66, 0xD9, 0),
+	("andps", VecKind.Two, 0, 0x54, 0),
+	("andnps", VecKind.Two, 0, 0x55, 0),
+	("orps", VecKind.Two, 0, 0x56, 0),
+	("xorps", VecKind.Two, 0, 0x57, 0),
+	("pcmpeqb", VecKind.Two, 0x66, 0x74, 0),
+	("pcmpeqw", VecKind.Two, 0x66, 0x75, 0),
+	("pcmpeqd", VecKind.Two, 0x66, 0x76, 0),
+	("pcmpgtb", VecKind.Two, 0x66, 0x64, 0),
+	("pcmpgtw", VecKind.Two, 0x66, 0x65, 0),
+	("pcmpgtd", VecKind.Two, 0x66, 0x66, 0),
+	("pminub", VecKind.Two, 0x66, 0xDA, 0),
+	("pmaxub", VecKind.Two, 0x66, 0xDE, 0),
+	("pminsw", VecKind.Two, 0x66, 0xEA, 0),
+	("pmaxsw", VecKind.Two, 0x66, 0xEE, 0),
+	("pavgb", VecKind.Two, 0x66, 0xE0, 0),
+	("pavgw", VecKind.Two, 0x66, 0xE3, 0),
+	("pmullw", VecKind.Two, 0x66, 0xD5, 0),
+	("pmaddwd", VecKind.Two, 0x66, 0xF5, 0),
+	("pmuludq", VecKind.Two, 0x66, 0xF4, 0),
+	("psadbw", VecKind.Two, 0x66, 0xF6, 0),
+	("punpcklbw", VecKind.Two, 0x66, 0x60, 0),
+	("punpcklwd", VecKind.Two, 0x66, 0x61, 0),
+	("punpckldq", VecKind.Two, 0x66, 0x62, 0),
+	("punpcklqdq", VecKind.Two, 0x66, 0x6C, 0),
+	("punpckhbw", VecKind.Two, 0x66, 0x68, 0),
+	("punpckhwd", VecKind.Two, 0x66, 0x69, 0),
+	("punpckhdq", VecKind.Two, 0x66, 0x6A, 0),
+	("punpckhqdq", VecKind.Two, 0x66, 0x6D, 0),
+	("packsswb", VecKind.Two, 0x66, 0x63, 0),
+	("packssdw", VecKind.Two, 0x66, 0x6B, 0),
+	("packuswb", VecKind.Two, 0x66, 0x67, 0),
+	("psllw", VecKind.Two, 0x66, 0xF1, 0),
+	("pslld", VecKind.Two, 0x66, 0xF2, 0),
+	("psllq", VecKind.Two, 0x66, 0xF3, 0),
+	("psrlw", VecKind.Two, 0x66, 0xD1, 0),
+	("psrld", VecKind.Two, 0x66, 0xD2, 0),
+	("psrlq", VecKind.Two, 0x66, 0xD3, 0),
+	("psraw", VecKind.Two, 0x66, 0xE1, 0),
+	("psrad", VecKind.Two, 0x66, 0xE2, 0),
+	("movss", VecKind.Two, 0xf3, 0x10, 0),
+	("movsd", VecKind.Two, 0xf2, 0x10, 0),
+	("cmpps", VecKind.TwoBy, 0, 0xC2, 0),
+	("cmppd", VecKind.TwoBy, 0x66, 0xC2, 0),
+	("shufps", VecKind.TwoBy, 0, 0xC6, 0),
+	("shufpd", VecKind.TwoBy, 0x66, 0xC6, 0),
+	("sqrtps", VecKind.One, 0, 0x51, 0),
+	("sqrtpd", VecKind.One, 0x66, 0x51, 0),
+	("cvtdq2ps", VecKind.One, 0, 0x5B, 0),
+	("cvttps2dq", VecKind.One, 0xf3, 0x5B, 0),
+	("cvtps2pd", VecKind.One, 0, 0x5A, 0),
+	("cvtpd2ps", VecKind.One, 0x66, 0x5A, 0),
+	("pshufd", VecKind.OneBy, 0x66, 0x70, 0),
+	("pshuflw", VecKind.OneBy, 0xf2, 0x70, 0),
+	("pshufhw", VecKind.OneBy, 0xf3, 0x70, 0),
+	("psllw", VecKind.Shift, 0x66, 0x71, 6),
+	("psrlw", VecKind.Shift, 0x66, 0x71, 2),
+	("psraw", VecKind.Shift, 0x66, 0x71, 4),
+	("pslld", VecKind.Shift, 0x66, 0x72, 6),
+	("psrld", VecKind.Shift, 0x66, 0x72, 2),
+	("psrad", VecKind.Shift, 0x66, 0x72, 4),
+	("psllq", VecKind.Shift, 0x66, 0x73, 6),
+	("psrlq", VecKind.Shift, 0x66, 0x73, 2),
+	("pslldq", VecKind.Shift, 0x66, 0x73, 7),
+	("psrldq", VecKind.Shift, 0x66, 0x73, 3),
+]
+
+/// Whether the operation has a number after its operands.
+pub fn has_number(i: MInst) -> bool {
+	VEC_OPS[i.aux as i64].1 in [VecKind.TwoBy, VecKind.OneBy]
+}
+
+/// Whether the two operands of a `Vec` may change places.
+pub fn vec_commutes(i: MInst) -> bool {
+	let word := VEC_OPS[i.aux as i64].0
+	word in ["addps", "addpd", "mulps", "mulpd", "paddb", "paddw", "paddd", "paddq", "paddsb", "paddsw", "paddusb", "paddusw", "andps", "orps", "xorps", "pcmpeqb", "pcmpeqw", "pcmpeqd", "pminub", "pmaxub", "pminsw", "pmaxsw", "pavgb", "pavgw", "pmullw", "pmaddwd", "pmuludq", "psadbw"]
+}
+
+/// An instruction of the machine form.
+pub struct MInst {
+	pub op: MOp
+	pub form: Form = Form.R
+	pub bytes: u32 = 8
+	/// The bytes of what is extended or converted.
+	pub from: u32 = 0
+	pub d: u32 = NONE
+	pub a: u32 = NONE
+	pub n: u32 = NONE
+	/// The memory operand: `[base + (index << scale) + disp]`, or with
+	/// `sym` `[symbol + disp]` (from `rip`, no base and no index).
+	pub base: u32 = NONE
+	pub index: u32 = NONE
+	pub scale: u32 = 0
+	pub disp: i64 = 0
+	pub sym: u32 = NONE
+	pub imm: i64 = 0
+	pub cond: Cond = Cond.O
+	pub aux: u32 = 0
+	/// The operation on memory (`MR`, `MI`) is atomic.
+	pub lock: bool = false
+	/// A load others must see in its place: atomic or volatile.
+	pub fixed: bool = false
+	/// Its place in the source (a text id); 0: that of the instruction before
+	/// it.
+	pub line: u32 = 0
+}
+
+/// An `@asm` assembled (`asm.mete`): its bytes, their relocations (the
+/// byte, `emit.RelocKind`'s number, the symbol, the addend), the machine
+/// registers it reads, writes and changes besides, its code for the dumps.
+pub struct MAsm {
+	pub code: str
+	pub bytes: [..]u8
+	pub relocs: [..](i64, u32, u32, i64) = []
+	pub reads: [..]u32 = []
+	pub writes: [..]u32 = []
+	pub clobbers: [..]u32 = []
+	/// khan's own code (an atomic, a thread-local's address), not the
+	/// program's `@asm`: it looks for no frame in `rbp`.
+	pub made: bool = false
+	/// `low.LAsm`'s: it moves the stack pointer for good; its output is to be
+	/// moved over the calls' arguments (`frame.mete`).
+	pub moves_sp: bool = false
+	pub over_args: bool = false
+	/// The boundary it starts at, and its labels that are symbols (the symbol,
+	/// the byte): of assembly at file scope.
+	pub align: i64 = 1
+	pub globals: [..](u32, i64) = []
+}
+
+/// A function of the machine form (the fields as the arm64 form's).
+pub struct MFunction {
+	pub name: str
+	pub symbol: u32
+	pub blocks: [..]MBlock
+	pub insts: [..]MInst
+	pub slots: [..]MSlot = []
+	/// `Copies`' pairs: (to, from).
+	pub pairs: [..](u32, u32) = []
+	/// Whether each virtual register is a float's; the ones past its end
+	/// are not.
+	pub vreg_float: [..]bool = []
+	pub asms: [..]MAsm = []
+	/// `low.LFunction.twice`: no slot is read from a register, no constant kept
+	/// out of a loop, no call a jump, the frame made at the entry.
+	pub twice: bool = false
+	/// Windows': the bytes under `rsp` are not the function's.
+	pub windows: bool = false
+	/// C on Windows may call it: it keeps `win64.KEPT` too.
+	pub foreign: bool = false
+	/// `low.LProgram.chained`: its frame is at `rbp`.
+	pub chained: bool = false
+	/// The constants made again where they are read (`MADE`).
+	pub made: [..]MInst = []
+	/// The most bytes of arguments a call passes on the stack.
+	pub out_args: i64 = 0
+	/// Whether the function calls.
+	pub calls: bool = false
+	/// Its `@asm`s and nothing else; its symbol is its object's own.
+	pub naked: bool = false
+	pub local: bool = false
+	/// What the frame's stage says of the frame (`frame.mete`): how many
+	/// instructions of the first block make it, the kept registers in the
+	/// order they are pushed, and the bytes from `rsp` up to the caller's
+	/// stack pointer before its call (0: it is found from `rbp`).
+	pub prologue: i64 = 0
+	/// The block whose first instructions make the frame (`shrink.mete`:
+	/// not always the entry).
+	pub frame_block: u32 = 0
+	pub kept: [..]u32 = []
+	pub cfa: i64 = 0
+	/// The kept register the slots are found from when an `@asm` moves the
+	/// stack pointer (`base_of`), or `NONE`: from the stack pointer. Set when
+	/// the frame is made.
+	pub base: u32 = NONE
+	/// `low.LFunction.at`.
+	pub at: u32 = 0
+	/// Once the frame is made: the bytes from `rsp` in it to each slot of
+	/// the low function (0 for one taken out).
+	pub slot_at: [..]i64 = []
+
+	/// Whether a register operand is of the float class.
+	pub fn is_float(self, r: u32) -> bool {
+		if is_vreg(r) {
+			let k := (r - VREG) as i64
+			return k < len(self.vreg_float) and self.vreg_float[k]
+		}
+		is_xmm(r)
+	}
+
+	/// The instructions of block `b`.
+	pub fn block_insts(self, b: u32) -> []MInst {
+		let bl := self.blocks[b as i64]
+		self.insts[bl.first as i64..(bl.first + bl.n) as i64]
+	}
+}
+
+/// A program of the machine form.
+pub struct MProgram {
+	pub fns: [..]MFunction
+	pub symbols: [..]Symbol
+	/// The texts `MInst.line` numbers, of a program with debug information;
+	/// else empty.
+	pub places: [..]str = []
+}
+
+/// The general registers that hold the first integer arguments, in C's
+/// order, and those a result's integers come back in (`lower/abi.mete`).
+pub const INT_ARGS: [6]u32 = [RDI, RSI, RDX, RCX, 8, 9]
+pub const INT_RESULTS: [7]u32 = [RAX, RDX, RCX, RSI, RDI, 8, 9]
+/// The float registers of arguments and of results: `xmm0` .. `xmm7`.
+pub const FLOAT_ARGS: i64 = 8
+
+/// What a call does with the registers, its `imm`: it reads the general
+/// ones of `reads` (a bit a register) and `xmm0` .. `xmm(floats - 1)`,
+/// and writes the first `ints` of `INT_RESULTS` and the first
+/// `float_results` of `xmm0` .. with its result.
+pub fn call_imm(reads: u32, floats: i64, ints: i64, float_results: i64) -> i64 {
+	reads as i64 | floats << 16 | ret_imm(ints, float_results) << 20
+}
+
+/// The general registers a call reads, a bit each.
+pub fn call_reads(imm: i64) -> u32 {
+	(imm & 0xFFFF) as u32
+}
+
+/// How many float registers a call reads, from `xmm0`.
+pub fn call_floats(imm: i64) -> i64 {
+	(imm >> 16) & 0xF
+}
+
+/// `imm` of a call on Windows: `floats` is a bit for each of `xmm0` .. `xmm3`
+/// it reads, whose places are their arguments' own.
+pub fn windows_call_imm(reads: u32, floats: u32, ints: i64, float_results: i64) -> i64 {
+	call_imm(reads, floats as i64, ints, float_results) | FLOAT_BITS
+}
+
+// Set in a call's `imm` whose count of float registers is a bit each
+// (over the 8 bits of its results).
+const FLOAT_BITS: i64 = 1 << 28
+
+/// The float registers a call reads.
+pub fn call_float_regs(imm: i64) -> [..]u32 {
+	let mut out: [..]u32
+	let n := call_floats(imm)
+	if imm & FLOAT_BITS == 0 {
+		for k in 0..n {
+			out.append(X0 + k as u32)
+		}
+		return out
+	}
+	for k in 0..4 {
+		if (n >> k) & 1 == 1 {
+			out.append(X0 + k as u32)
+		}
+	}
+	out
+}
+
+/// The registers a call writes its result to, packed as `ret_imm` does.
+pub fn call_results(imm: i64) -> i64 {
+	imm >> 20
+}
+
+/// A `ret`'s `imm`: how many of `INT_RESULTS` and of `xmm0` .. hold the
+/// result.
+pub fn ret_imm(ints: i64, floats: i64) -> i64 {
+	ints | floats << 4
+}
+
+/// The result registers `ret_imm` packed.
+pub fn result_regs(imm: i64) -> [..]u32 {
+	let mut out: [..]u32
+	for r in INT_RESULTS[..imm & 0xF] {
+		out.append(r)
+	}
+	for k in 0..(imm >> 4) & 0xF {
+		out.append(X0 + k as u32)
+	}
+	out
+}
+
+/// Whether the operation writes the register it starts as: `a` is `d`
+/// once the registers are chosen.
+pub fn is_tied(i: MInst) -> bool {
+	match i.op {
+		Add, Or, Adc, Sbb, And, Sub, Xor, Shl, Shr, Sar, Rol, Ror, Neg, Not => not writes_memory(i)
+		Imul, Shld, Shrd, Bswap, Cmov => true
+		Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fand, Fandn, For, Fxor, Fmask, Vec, VecShift, PutWord, Xchg, Xadd => true
+		_ => false
+	}
+}
+
+/// Whether the instruction's first operand is its memory operand.
+pub fn writes_memory(i: MInst) -> bool {
+	i.form == Form.MR or i.form == Form.MI
+}
+
+// --- The text ------------------------------------------------------------
+
+const NAMES64 := ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"]
+const NAMES16 := ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]
+const NAMES8 := ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"]
+
+/// A register of `bytes` bytes as the assembler names it; a virtual one
+/// `%12`, with its size after it when not 8 (`%12.4`).
+pub fn reg_name(f: MFunction, r: u32, bytes: u32) -> str {
+	if r == NONE {
+		return "?"
+	}
+	if r != NONE and r >= MADE {
+		return "made.{r - MADE}"
+	}
+	if is_slot(r) {
+		return "slot.{f.slots[(r - SLOT) as i64].name}"
+	}
+	if is_vreg(r) {
+		return if bytes == 8 { "%{r - VREG}" } else { "%{r - VREG}.{bytes}" }
+	}
+	if is_xmm(r) {
+		return "xmm{r - X0}"
+	}
+	if r < 8 {
+		let k := r as i64
+		return match bytes {
+			1 => NAMES8[k]
+			2 => NAMES16[k]
+			4 => "e{NAMES16[k]}"
+			_ => NAMES64[k]
+		}
+	}
+	match bytes {
+		1 => "r{r}b"
+		2 => "r{r}w"
+		4 => "r{r}d"
+		_ => "r{r}"
+	}
+}
+
+// The memory operand of `bytes` bytes.
+fn memory(p: MProgram, f: MFunction, i: MInst, bytes: u32) -> str {
+	let size := match bytes {
+		0 => ""
+		1 => "byte ptr "
+		2 => "word ptr "
+		4 => "dword ptr "
+		16 => "xmmword ptr "
+		_ => "qword ptr "
+	}
+	let mut parts: [..]str
+	if i.sym != NONE {
+		parts.append("rip")
+		parts.append(p.symbols[i.sym as i64].name)
+	}
+	if i.base != NONE {
+		parts.append(reg_name(f, i.base, 8))
+	}
+	if i.index != NONE {
+		parts.append("{1 << i.scale}*{reg_name(f, i.index, 8)}")
+	}
+	let sum := parts[..].join(" + ")
+	if len(parts) == 0 {
+		return "{size}[{i.disp}]"
+	}
+	if i.disp == 0 {
+		return "{size}[{sum}]"
+	}
+	"{size}[{sum} {if i.disp < 0 { "-" } else { "+" }} {if i.disp < 0 { 0 - i.disp } else { i.disp }}]"
+}
+
+// The source operand: what `form` says, of `bytes` bytes.
+fn source(p: MProgram, f: MFunction, i: MInst, bytes: u32) -> str {
+	match i.form {
+		R, MR => reg_name(f, i.n, bytes)
+		I, MI => "{i.imm}"
+		M => memory(p, f, i, bytes)
+	}
+}
+
+// The operand an operation starts as: memory, or `a`, with what it
+// becomes before it while that is another register (`%3 = %1`).
+fn first(p: MProgram, f: MFunction, i: MInst) -> str {
+	if writes_memory(i) {
+		return memory(p, f, i, i.bytes)
+	}
+	if i.d == NONE or i.d == i.a {
+		return reg_name(f, i.a, i.bytes)
+	}
+	"{reg_name(f, i.d, i.bytes)} = {reg_name(f, i.a, i.bytes)}"
+}
+
+// The suffix of a scalar float operation.
+fn scalar(bytes: u32) -> str {
+	if bytes == 4 { "ss" } else { "sd" }
+}
+
+/// One instruction as text: assembly in Intel syntax, which `asm.mete`
+/// reads back once the registers are chosen.
+pub fn inst_text(p: MProgram, f: MFunction, i: MInst) -> str {
+	let b := i.bytes
+	let d := reg_name(f, i.d, b)
+	let block := if i.aux < len(f.blocks) as u32 { f.blocks[i.aux as i64].name } else { "?" }
+	let sym := if i.sym != NONE { p.symbols[i.sym as i64].name } else { "?" }
+	let w := MOP_WORDS[i.op as i64]
+	match i.op {
+		Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Test, Imul => "{if i.lock { "lock " } else { "" }}{w} {first(p, f, i)}, {source(p, f, i, b)}"
+		Mov => "mov {d}, {reg_name(f, i.n, b)}"
+		MovI => {
+			// 32 bits are enough when the upper half is zero.
+			let small := i.imm >= 0 and i.imm <= 0xFFFFFFFF
+			"mov {reg_name(f, i.d, if small { 4 } else { 8 })}, {i.imm}"
+		}
+		Load => "mov {d}, {memory(p, f, i, b)}"
+		Store => "mov {memory(p, f, i, b)}, {source(p, f, i, b)}"
+		Movzx, Movsx => {
+			if i.from == 4 {
+				// `movzx` from 32 bits is a `mov`, whose upper half is zero.
+				return if i.op == MOp.Movzx { "mov {reg_name(f, i.d, 4)}, {source(p, f, i, 4)}" } else { "movsxd {d}, {source(p, f, i, 4)}" }
+			}
+			// The zeros above 32 bits come by themselves.
+			"{w} {reg_name(f, i.d, if i.op == MOp.Movzx { 4 } else { b })}, {source(p, f, i, i.from)}"
+		}
+		Lea => "lea {d}, {memory(p, f, i, 0)}"
+		GotLoad => "mov {reg_name(f, i.d, 8)}, qword ptr [rip + {sym}@GOTPCREL]"
+		ImulI => "imul {d}, {if i.form == Form.M { memory(p, f, i, b) } else { reg_name(f, i.n, b) }}, {i.imm}"
+		MulWide => "mul {source(p, f, i, b)}"
+		ImulWide => "imul {source(p, f, i, b)}"
+		Div, Idiv => "{w} {source(p, f, i, b)}"
+		SignRdx => if b == 8 { "cqo" } else if b == 4 { "cdq" } else { "cwd" }
+		Neg, Not, Bswap => "{w} {first(p, f, i)}"
+		Shl, Shr, Sar, Rol, Ror => "{w} {first(p, f, i)}, {if i.form == Form.I or i.form == Form.MI { "{i.imm}" } else { reg_name(f, i.n, 1) }}"
+		Shld, Shrd => "{w} {first(p, f, i)}, {reg_name(f, i.n, b)}, {if i.form == Form.I { "{i.imm}" } else { "cl" }}"
+		Bt => "bt {reg_name(f, i.a, b)}, {source(p, f, i, b)}"
+		Bsf, Bsr => "{w} {d}, {source(p, f, i, b)}"
+		Setcc => "set{cond_name(i.cond)} {reg_name(f, i.d, 1)}"
+		Cmov => "cmov{cond_name(i.cond)} {first(p, f, i)}, {source(p, f, i, b)}"
+		Fmov => "movaps {d}, {reg_name(f, i.n, b)}"
+		Fzero => "xorps {d}, {d}"
+		Fload => "{float_move(b)} {d}, {memory(p, f, i, b)}"
+		Fstore => "{float_move(b)} {memory(p, f, i, b)}, {reg_name(f, i.n, b)}"
+		GpToX, XToGp => "{if b == 8 { "movq" } else { "movd" }} {d}, {reg_name(f, i.n, b)}"
+		Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax => "{w[1..]}{scalar(b)} {first(p, f, i)}, {source(p, f, i, b)}"
+		Fsqrt => "sqrt{scalar(b)} {d}, {source(p, f, i, b)}"
+		Fand, Fandn, For, Fxor => "{w[1..]}ps {first(p, f, i)}, {source(p, f, i, 16)}"
+		Fcmp => "ucomi{scalar(b)} {first(p, f, i)}, {source(p, f, i, b)}"
+		Fmask => "cmp{scalar(b)} {first(p, f, i)}, {if i.form == Form.M { memory(p, f, i, b) } else { reg_name(f, i.n, b) }}, {i.imm}"
+		IntToF => "cvtsi2{scalar(b)} {d}, {source(p, f, i, i.from)}"
+		FToInt => "cvtt{scalar(i.from)}2si {d}, {source(p, f, i, i.from)}"
+		Fconv => "cvt{scalar(i.from)}2{scalar(b)} {d}, {source(p, f, i, i.from)}"
+		Fround => "round{scalar(b)} {d}, {if i.form == Form.M { memory(p, f, i, b) } else { reg_name(f, i.n, b) }}, {i.imm}"
+		Vec, VecOf => {
+			let to := if i.op == MOp.Vec { first(p, f, i) } else { d }
+			let from := if i.form == Form.M { memory(p, f, i, b) } else { reg_name(f, i.n, b) }
+			"{VEC_OPS[i.aux as i64].0} {to}, {from}{if has_number(i) { ", {i.imm}" } else { "" }}"
+		}
+		VecShift => "{VEC_OPS[i.aux as i64].0} {first(p, f, i)}, {i.imm}"
+		PutWord => "pinsrw {first(p, f, i)}, {reg_name(f, i.n, 4)}, {i.imm}"
+		TakeWord => "pextrw {reg_name(f, i.d, 4)}, {reg_name(f, i.n, b)}, {i.imm}"
+		TakeSigns => "{if b == 1 { "pmovmskb" } else if b == 4 { "movmskps" } else { "movmskpd" }} {reg_name(f, i.d, 4)}, {reg_name(f, i.n, 16)}"
+		Xchg, Xadd => {
+			let reg := if i.d == i.a { d } else { "{d} = {reg_name(f, i.a, b)}" }
+			"{if i.lock { "lock " } else { "" }}{w} {memory(p, f, i, b)}, {reg}"
+		}
+		Cmpxchg => "{if i.lock { "lock " } else { "" }}cmpxchg {memory(p, f, i, b)}, {reg_name(f, i.n, b)}"
+		Jmp => "jmp {block}"
+		Jcc => "j{cond_name(i.cond)} {block}"
+		JumpTable => "jump table {reg_name(f, i.n, 8)}, {i.imm} over {reg_name(f, i.d, 8)}, {reg_name(f, i.a, 8)}"
+		JumpCase => "case {block}"
+		Call => "call {sym}"
+		CallTo => "call {source(p, f, i, 8)}"
+		JmpTo => "jmp {sym}"
+		Mfence, Ret, Ud2, Int3 => w
+		Push => "push {reg_name(f, i.n, 8)}"
+		Pop => "pop {reg_name(f, i.d, 8)}"
+		Probe => "probe {i.imm}"
+		Asm => "asm \"{f.asms[i.aux as i64].code.trim().replace("\n", "; ")}\""
+		Copies => {
+			let mut parts: [..]str
+			for k in i.aux..i.aux + i.imm as u32 {
+				let pr := f.pairs[k as i64]
+				parts.append("{reg_name(f, pr.0, 8)} <- {reg_name(f, pr.1, 8)}")
+			}
+			"copies {parts[..].join(", ")}"
+		}
+		ArgIn => "{d} <- arg {i.imm}"
+	}
+}
+
+fn float_move(bytes: u32) -> str {
+	if bytes == 16 { "movups" } else if bytes == 8 { "movsd" } else { "movss" }
+}
+
+/// The program as text.
+pub fn write(p: MProgram) -> str {
+	let mut b := std.fmt.Builder.new()
+	b.write("khan 1\nmachine x86_64")
+	for f in p.fns {
+		b.write("\n\nfn {f.name}")
+		for s in f.slots {
+			b.write("\n\tslot {s.name}: {s.size} bytes, align {s.align}")
+		}
+		for k in 0..len(f.blocks) {
+			let bl := f.blocks[k]
+			b.write("\n\nblock {bl.name}{if bl.cold { " cold" } else { "" }}")
+			for i in f.block_insts(k as u32) {
+				b.write("\n\t{inst_text(p, f, i)}")
+			}
+		}
+		b.write("\nend")
+	}
+	b.write("\n")
+	b.done()
+}

@@ -1,0 +1,3616 @@
+// The `.khan` reader: text in, a high-IR program out, through the builder
+// (ir/build.mete).
+//
+// The reader goes over the file three times, each over the lines the one
+// before found:
+//
+//   1. the top-level items: which lines are a `type`, an `extern`, a
+//      `fn`, the names of the structs;
+//   2. what the items declare: the structs' fields, the externs' and the
+//      functions' types (a call may come before its callee, a field may
+//      name a struct defined below);
+//   3. the functions' bodies.
+//
+// A body is read line by line: its locals, then its blocks (all named
+// first, so a jump may go to a block below), then each block's lines.
+// A mistake is reported with its line, column, what was expected and
+// what was found; the rest of that function is skipped and the reader
+// goes on with the next one, so one run shows many mistakes.
+
+const cores := @import("../cores.mete")
+const build := @import("../ir/build.mete")
+const high := @import("../ir/high.mete")
+const types := @import("../ir/types.mete")
+const ctx := @import("ctx.mete")
+const floats := @import("float.mete")
+const lex := @import("lex.mete")
+const std := @import("std")
+const Token := lex.Token
+const TK := lex.Kind
+const Operand := high.Operand
+const Value := high.Value
+const Stmt := high.Stmt
+const Term := high.Term
+const Step := high.Step
+const FnBuilder := build.FnBuilder
+
+/// The format's version this reader reads (`khan 1`).
+pub const FORMAT: i64 = 1
+
+/// A mistake in a file.
+pub struct Diag {
+	pub line: i64
+	pub col: i64
+	pub msg: str
+
+	/// `file:line:col: message`.
+	pub fn show(self, file: str) -> str {
+		"{file}:{self.line}:{self.col}: {self.msg}"
+	}
+}
+
+// Raised by a reading function after it recorded its mistake: the caller
+// skips what it was reading.
+error Bad {
+	Stop
+}
+
+/// Words that start a value or mean something in an operand: no local may be
+/// named one (`x = neg` would not say whether `neg` is a local). The words that
+/// start a statement are here too: `store = 1` would be read as a `store`.
+pub const RESERVED := [
+	"true", "false", "fn", "mut", "own", "call", "indirect", "zero", "neg", "not",
+	"cast", "tuple", "struct", "array", "field", "read", "addr", "deref", "at", "goto", "len", "move", "block",
+	"declare", "store", "drop", "moved", "return", "if", "else", "switch", "case", "unreachable",
+	"resume", "unwind", "print", "range", "sqrt", "bits",
+	"probe", "panic", "trace", "keep", "breakpoint", "forget", "clone", "asm",
+	"variant", "tag", "some", "is_some", "unwrap", "ok", "err", "union",
+	"cfn", "box", "extern", "hash", "dyn", "global",
+]
+
+/// A name of the source from the text's: one that is a word of the format
+/// is written with `_` after it (`len_`).
+pub fn source_name(name: str) -> str {
+	let last := len(name) - 1
+	if last > 0 and name[last] == '_' and name[..last] in RESERVED { name[..last] } else { name }
+}
+
+/// Value words of the number and compare operations, and what they are.
+pub const BIN_OPS := [
+	("add.wrap", high.BinOp.AddWrap), ("add.check", high.BinOp.AddCheck),
+	("sub.wrap", high.BinOp.SubWrap), ("sub.check", high.BinOp.SubCheck),
+	("mul.wrap", high.BinOp.MulWrap), ("mul.check", high.BinOp.MulCheck),
+	("add.fuse", high.BinOp.AddFuse), ("add.exact", high.BinOp.AddExact),
+	("sub.fuse", high.BinOp.SubFuse), ("sub.exact", high.BinOp.SubExact),
+	("mul.fuse", high.BinOp.MulFuse), ("mul.exact", high.BinOp.MulExact),
+	("math.atan2", high.BinOp.Atan2),
+	("div", high.BinOp.Div), ("rem", high.BinOp.Rem), ("pow", high.BinOp.Pow),
+	("and", high.BinOp.And), ("or", high.BinOp.Or), ("xor", high.BinOp.Xor),
+	("shl", high.BinOp.Shl), ("shr", high.BinOp.Shr),
+	("eq", high.BinOp.Eq), ("ne", high.BinOp.Ne), ("lt", high.BinOp.Lt),
+	("le", high.BinOp.Le), ("gt", high.BinOp.Gt), ("ge", high.BinOp.Ge),
+	("rotl", high.BinOp.RotL), ("add.sat", high.BinOp.SatAdd),
+	("sub.sat", high.BinOp.SatSub), ("mul.sat", high.BinOp.SatMul),
+]
+
+/// `overflows.*` words.
+pub const OVER_OPS := [
+	("overflows.add", high.OverOp.Add), ("overflows.sub", high.OverOp.Sub),
+	("overflows.mul", high.OverOp.Mul), ("overflows.div", high.OverOp.Div),
+	("overflows.pow", high.OverOp.Pow),
+]
+
+/// The first words of the lines for the linker (`high.Link`).
+const LINK_WORDS := ["asm", "weak", "alias", "used", "section", "align", "constructor", "destructor", "hide"]
+
+/// The widest boundary of a function, which Mach-O's sections can have.
+const MAX_ALIGN: i64 = 32768
+
+// An operand as written, before the type it takes is known.
+enum Raw {
+	Name(text: str, col: i64)
+	Num(text: str, col: i64)
+	Bool(v: bool)
+	Char(text: str, col: i64)
+	FnRef(name: str, col: i64)
+	/// `cfn NAME`.
+	CFnRef(name: str, col: i64)
+	// A `str` literal, as written (escapes still in it).
+	Str(text: str, col: i64)
+}
+
+// A top-level item: its first word, and its lines `first ..= last`.
+struct Item {
+	word: str
+	first: i64
+	last: i64
+}
+
+/// Reads `src`: the program, and the mistakes found (none: the program
+/// is whole).
+pub fn read(src: str) -> (high.Program, [..]Diag) {
+	if let p := read_apart(src) {
+		return (p, [])
+	}
+	let all, lex_errs := lex.lines(src)
+	let mut r := Reader.new(with_tokens(all))
+	for e in lex_errs {
+		r.diags.append(Diag{line: e.line, col: e.col, msg: e.msg})
+	}
+	if len(lex_errs) == 0 {
+		r.file()
+	}
+	(mem.take(r.p), mem.take(r.diags))
+}
+
+// A program whose text is shorter is read in one go.
+const APART: i64 = 1 << 18
+
+// A part of a program's text (`read_apart`): whole functions, and other
+// items between them.
+struct Part {
+	text: str
+	r: Reader
+	// The lines of its other items and each function's first and last:
+	// what the program's declarations are read from.
+	heads: [..]lex.Line = []
+	// The texts its functions name, in order.
+	texts: [..]str = []
+	bad: bool = false
+	// Each of its functions read, and whether it needs what no
+	// declaration had made.
+	made: [..]high.Function = []
+	late: [..]bool = []
+
+	// Its lines cut, sorted into heads and functions.
+	fn cut(mut self) {
+		let all, errs := lex.lines(self.text)
+		if len(errs) > 0 {
+			self.bad = true
+			return
+		}
+		self.r.lines = with_tokens(all)
+		let mut li: i64 = 0
+		while li < len(self.r.lines) {
+			let l := &self.r.lines[li]
+			if l.indent != 0 {
+				self.bad = true
+				return
+			}
+			if l.tokens[0].text != "fn" or l.tokens[0].kind != TK.Word {
+				// (A type goes on to its `end`.)
+				self.heads.append(l.clone())
+				if l.tokens[0].text == "type" {
+					while li + 1 < len(self.r.lines) and self.r.lines[li].tokens[0].text != "end" {
+						li += 1
+						self.heads.append(self.r.lines[li].clone())
+					}
+				}
+				li += 1
+				continue
+			}
+			let first := li
+			self.heads.append(l.clone())
+			while li < len(self.r.lines) and not (self.r.lines[li].indent == 0 and self.r.lines[li].tokens[0].text == "end") {
+				for t in self.r.lines[li].tokens {
+					if t.kind == TK.Raw {
+						self.texts.append(t.text)
+					} else if t.kind == TK.Str {
+						self.texts.append(lex.unescape(t.text) else continue)
+					}
+				}
+				li += 1
+			}
+			if li == len(self.r.lines) {
+				self.bad = true
+				return
+			}
+			self.heads.append(self.r.lines[li].clone())
+			self.r.items.append(Item{word: "fn", first: first, last: li})
+			li += 1
+		}
+	}
+
+	// Its functions read, `p` being all that is declared.
+	fn functions(mut self, p: high.Program, globals: map[str]u32) {
+		let types_n := p.types.count() as u32
+		let texts_n := len(p.texts) as u32
+		self.r.p = p.clone()
+		self.r.globals = globals.clone()
+		for k in 0..len(self.r.items) {
+			self.r.p.types.top = 0
+			self.r.p.text_top = 0
+			self.r.named_symbol = false
+			self.made.append(self.r.function_of(self.r.items[k]) else {
+				self.bad = true
+				return
+			})
+			self.late.append(self.r.p.types.top >= types_n or self.r.p.text_top >= texts_n or self.r.named_symbol)
+		}
+		if len(self.r.diags) > 0 {
+			self.bad = true
+		}
+		self.r.p = high.Program.new(high.Mode.Dev)
+	}
+}
+
+// Byte `at` of `s`, or the first byte of the character it is inside of: a text
+// is not cut in the middle of one.
+fn char_start(s: str, at: i64) -> i64 {
+	let bs := s.bytes()
+	let mut i := at
+	while i > 0 and i < len(bs) and bs[i] & 0xC0 == 0x80 {
+		i -= 1
+	}
+	i
+}
+
+// `read` of a large program without mistakes, its functions on the cores;
+// `none` for any other, which `read` reads from the start, for its mistakes in
+// order.
+//
+// The text is cut after functions' ends into parts. Each part's lines are
+// cut on their own; then the program's declarations are read, of all the
+// parts, and the texts its functions name given their ids; then each part
+// reads its functions with a copy of the program declared. A function that
+// asks for a type no declaration names (or a symbol's extern) gets an id
+// only its part knows: those few are read once more at the end, in order,
+// from the one program. So what is read does not depend on the parts.
+fn read_apart(src: str) -> ?high.Program {
+	if len(src) < APART {
+		return none
+	}
+	let cpus := std.os.cpu_count()
+	let n := if cpus < 8 { cpus } else { 8 }
+	let mut parts: [..]Part
+	let mut from: i64 = 0
+	for k in 1..n + 1 {
+		let mut to := len(src)
+		if k < n {
+			let at := char_start(src, len(src) * k / n)
+			if at <= from {
+				continue
+			}
+			to = at + (src[at..].find("\nend\n") else continue) + 5
+		}
+		// (Its own text: the lines' slices of one text would count its
+		// uses on every core.)
+		parts.append(Part{text: src[from..to].clone(), r: Reader.new([])})
+		from = to
+	}
+	cores.each(parts, fn(x: mut Part) { x.cut() })
+	let mut heads: [..]lex.Line
+	for k in 0..len(parts) {
+		if parts[k].bad {
+			return none
+		}
+		heads.append_all(parts[k].heads[..])
+	}
+	let mut r := Reader.new(heads)
+	if not r.declarations() or len(r.diags) > 0 {
+		return none
+	}
+	for x in parts {
+		for t in x.texts {
+			r.p.text(t)
+		}
+	}
+	cores.each(parts, fn(x: mut Part) { x.functions(r.p, r.globals) })
+	for x in parts {
+		if x.bad {
+			return none
+		}
+	}
+	for k in 0..len(parts) {
+		parts[k].r.p = mem.take(r.p)
+		for i in 0..len(parts[k].r.items) {
+			if parts[k].late[i] {
+				parts[k].r.function(parts[k].r.items[i])
+			} else {
+				let name := parts[k].made[i].name
+				let id := parts[k].r.p.find_fn(name) else return none
+				parts[k].r.p.set_body(id, mem.take(parts[k].made[i]))
+			}
+		}
+		r.p = mem.take(parts[k].r.p)
+	}
+	r.p
+}
+
+const mem := std.mem
+
+// The lines that hold tokens.
+fn with_tokens(all: own [..]lex.Line) -> [..]lex.Line {
+	let mut out: [..]lex.Line
+	let mut lines := all
+	for k in 0..len(lines) {
+		if len(lines[k].tokens) > 0 {
+			out.append(mem.take(lines[k]))
+		}
+	}
+	out
+}
+
+// A type's `format NAME` mark, its `drop NAME` (its `destructor`), its `eq
+// NAME` (its `equal`) or its `cmp NAME` (its `order`), looked up when every
+// function is declared. A `vtable` line, its functions named before every
+// function is declared.
+struct VtableMark {
+	index: u32
+	concrete: u32
+	iface: u32
+	names: [..]str
+	cols: [..]i64
+	line: i64
+	named: bool = false
+}
+
+struct FormatMark {
+	ty: u32
+	destructor: bool = false
+	equal: bool = false
+	order: bool = false
+	hasher: bool = false
+	name: str
+	line: i64
+	col: i64
+}
+
+// A local's `flag NAME` mark, looked up when every local is declared.
+struct FlagMark {
+	local: u32
+	name: str
+	line: i64
+	col: i64
+}
+
+// `capture K` / `capture.address K` on a local's line.
+struct CaptureMark {
+	local: u32
+	k: u32
+	by_address: bool
+}
+
+struct Reader {
+	lines: [..]lex.Line
+	// Whether the function read last made or named a symbol's extern
+	// (`symbol_extern`), which another may have made first (`Part`).
+	named_symbol: bool = false
+	diags: [..]Diag
+	p: high.Program
+	items: [..]Item
+	formats: [..]FormatMark = []
+	vtables: [..]VtableMark = []
+	// The globals by their names.
+	globals: map[str]u32 = {}
+	// The marks of the function being read.
+	flags: [..]FlagMark = []
+	// Whether the last `params` read end with `...`.
+	dots: bool = false
+	// The highest number of a C type named, and where.
+	last_ctype: i64 = 0
+	last_ctype_at: (i64, i64) = (0, 0)
+	captures: [..]CaptureMark = []
+	// `align N` of its locals.
+	aligns: [..](u32, u32) = []
+	// The line being read, and its next token.
+	li: i64 = 0
+	pos: i64 = 0
+	// `RESERVED`, `BIN_OPS` and `OVER_OPS` by word (each word read was compared
+	// with each of them).
+	reserved: map[str]bool = {}
+	bin_ops: map[str]high.BinOp = {}
+	over_ops: map[str]high.OverOp = {}
+	// The other operations' words (`high.*_WORDS`), each its index.
+	op_words: [..]map[str]i64 = []
+
+	// A reader of `lines`, of an empty program.
+	fn new(lines: own [..]lex.Line) -> Reader {
+		let mut r := Reader{lines: lines, diags: [], p: high.Program.new(high.Mode.Dev), items: []}
+		for w in RESERVED {
+			r.reserved[w] = true
+		}
+		for e in BIN_OPS {
+			r.bin_ops[e.0] = e.1
+		}
+		for e in OVER_OPS {
+			r.over_ops[e.0] = e.1
+		}
+		for list in [high.UN_WORDS[..], high.ATOMIC_WORDS[..], high.RT_WORDS[..], high.TASK_WORDS[..], high.DYN_WORDS[..], high.SIMD_WORDS[..]] {
+			let mut m: map[str]i64 = {}
+			for k, w in list {
+				m[w] = k
+			}
+			r.op_words.append(m)
+		}
+		r
+	}
+
+	// --- Tokens of the current line -------------------------------------
+
+	// The `UnOp` word `w` names (`high.UN_WORDS`), found in a map.
+	fn un_op(self, w: str) -> ?high.UnOp {
+		let i := self.op_words[0].get(w) else return none
+		high.UnOp.from(i)
+	}
+
+	// The `AtomicOp` word `w` names (`high.ATOMIC_WORDS`), found in a map.
+	fn atomic_op(self, w: str) -> ?high.AtomicOp {
+		let i := self.op_words[1].get(w) else return none
+		high.AtomicOp.from(i)
+	}
+
+	// The `RtOp` word `w` names (`high.RT_WORDS`), found in a map.
+	fn rt_op(self, w: str) -> ?high.RtOp {
+		if let up := high.stack_level(w) {
+			return up.0
+		}
+		let i := self.op_words[2].get(w) else return none
+		high.RtOp.from(i)
+	}
+
+	// The `TaskOp` word `w` names (`high.TASK_WORDS`), found in a map.
+	fn task_op(self, w: str) -> ?high.TaskOp {
+		let i := self.op_words[3].get(w) else return none
+		high.TaskOp.from(i)
+	}
+
+	// The `DynOp` word `w` names (`high.DYN_WORDS`), found in a map.
+	fn dyn_op(self, w: str) -> ?high.DynOp {
+		let i := self.op_words[4].get(w) else return none
+		high.DynOp.from(i)
+	}
+
+	// The `SimdOp` word `w` names (`high.SIMD_WORDS`), found in a map.
+	fn simd_op(self, w: str) -> ?high.SimdOp {
+		let i := self.op_words[5].get(w) else return none
+		high.SimdOp.from(i)
+	}
+
+	fn at_line(mut self, li: i64) {
+		self.li = li
+		self.pos = 0
+	}
+
+	fn peek(self) -> ?Token {
+		let toks := self.lines[self.li].tokens[..]
+		if self.pos < len(toks) {
+			return toks[self.pos]
+		}
+		none
+	}
+
+	fn done(self) -> bool {
+		self.pos >= len(self.lines[self.li].tokens)
+	}
+
+	// The column of the next token, or of the line's end.
+	fn col(self) -> i64 {
+		if let t := self.peek() {
+			return t.col
+		}
+		let l := self.lines[self.li].clone()
+		l.indent + len(l.text) + 1
+	}
+
+	fn fail(mut self, col: i64, msg: str) -> Bad {
+		self.diags.append(Diag{line: self.lines[self.li].no, col: col, msg: msg})
+		Bad.Stop
+	}
+
+	// What the next token is, for "expected X, found Y".
+	fn found(self) -> str {
+		let t := self.peek() else return "the end of the line"
+		match t.kind {
+			Str => "a string"
+			Char => "a char"
+			Raw => "`{t.text}`"
+			_ => "`{t.text}`"
+		}
+	}
+
+	fn expected(mut self, what: str) -> Bad {
+		let f := self.found()
+		self.fail(self.col(), "expected {what}, found {f}")
+	}
+
+	fn next(mut self) -> Token {
+		let t := self.lines[self.li].tokens[self.pos]
+		self.pos += 1
+		t
+	}
+
+	// Whether the next token is the word or punctuation `text`; taken
+	// when it is.
+	fn eat(mut self, text: str) -> bool {
+		// (The token read in place, its length first: the reader's most called
+		// step.)
+		let toks := self.lines[self.li].tokens[..]
+		if self.pos >= len(toks) {
+			return false
+		}
+		let t := toks[self.pos].text
+		if len(t) != len(text) or not (toks[self.pos].kind == TK.Word or toks[self.pos].kind == TK.Punct) or t != text {
+			return false
+		}
+		self.pos += 1
+		true
+	}
+
+	fn expect(mut self, text: str) -> Bad! {
+		if not self.eat(text) {
+			return self.expected("`{text}`")
+		}
+	}
+
+	fn word(mut self, what: str) -> Bad!Token {
+		let t := self.peek() else return self.expected(what)
+		if t.kind != TK.Word {
+			return self.expected(what)
+		}
+		self.next()
+	}
+
+	fn end_of_line(mut self) -> Bad! {
+		if not self.done() {
+			return self.expected("the end of the line")
+		}
+	}
+
+	// `at file:line:col`, when it is next: the text's id; 0 otherwise.
+	fn location(mut self) -> u32 {
+		if let t := self.peek() {
+			if t.kind == TK.Word and t.text == "at" and self.pos + 1 < len(self.lines[self.li].tokens) and self.lines[self.li].tokens[self.pos + 1].kind == TK.Raw {
+				self.pos += 2
+				return self.p.text(self.lines[self.li].tokens[self.pos - 1].text)
+			}
+		}
+		0
+	}
+
+	// --- The file --------------------------------------------------------
+
+	fn file(mut self) {
+		if not self.declarations() {
+			return
+		}
+		for i in 0..len(self.items) {
+			let it := self.items[i]
+			match it.word {
+				"fn" => self.function(it)
+				_ => {}
+			}
+		}
+	}
+
+	// All but the functions' bodies; whether they may be
+	// read then.
+	fn declarations(mut self) -> bool {
+		if len(self.lines) == 0 {
+			self.diags.append(Diag{line: 1, col: 1, msg: "expected `khan {FORMAT}`, found an empty file"})
+			return false
+		}
+		self.at_line(0)
+		self.version() else return false
+		self.find_items() else return false
+		if self.last_ctype > len(self.p.ctypes) {
+			let line, col := self.last_ctype_at
+			self.diags.append(Diag{line: line, col: col, msg: "no C type {self.last_ctype}"})
+		}
+		self.declare_structs()
+		self.declare_items()
+		true
+	}
+
+	fn version(mut self) -> Bad! {
+		if not self.eat("khan") {
+			return self.expected("`khan {FORMAT}`")
+		}
+		let t := self.peek() else return self.expected("the format's version")
+		if t.kind != TK.Number {
+			return self.expected("the format's version")
+		}
+		self.next()
+		if t.text != "{FORMAT}" {
+			return self.fail(t.col, "this file is in format {t.text}; khan reads format {FORMAT}")
+		}
+		try self.end_of_line()
+	}
+
+	// Pass 1: which lines are which item.
+	fn find_items(mut self) -> Bad! {
+		let mut li := 1
+		while li < len(self.lines) {
+			self.at_line(li)
+			let first := self.lines[li].tokens[0]
+			if self.lines[li].indent != 0 or first.kind != TK.Word {
+				self.fail(first.col, "expected `mode`, `source`, `ctype`, `type`, `extern` or `fn`, found `{first.text}`")
+				li += 1
+				continue
+			}
+			let mut last := li
+			match first.text {
+				"mode" => self.mode_line()
+				"source" => self.source_line() else {}
+				"ctype" => self.ctype_line() else {}
+				"extern", "vtable", "global" => {}
+				"asm", "weak", "alias", "used", "section", "align", "constructor", "destructor", "hide" => {}
+				"type", "fn" => {
+					// To the `end` that closes it.
+					last = li + 1
+					while last < len(self.lines) and not (self.lines[last].indent == 0 and self.lines[last].tokens[0].text == "end") {
+						last += 1
+					}
+					if last == len(self.lines) {
+						self.fail(first.col, "`{first.text}` is not closed with `end`")
+						return Bad.Stop
+					}
+				}
+				"khan" => {
+					self.fail(first.col, "`khan` is the first line only")
+				}
+				_ => {
+					self.fail(first.col, "expected `mode`, `source`, `ctype`, `type`, `extern` or `fn`, found `{first.text}`")
+				}
+			}
+			self.items.append(Item{word: first.text, first: li, last: last})
+			li = last + 1
+		}
+	}
+
+	fn mode_line(mut self) {
+		self.pos = 1
+		let t := self.word("`dev`, `release` or `fast`") else return
+		match t.text {
+			"dev" => self.p.mode = high.Mode.Dev
+			"release" => self.p.mode = high.Mode.Release
+			"fast" => self.p.mode = high.Mode.Fast
+			_ => {
+				self.pos -= 1
+				self.expected("`dev`, `release` or `fast`")
+				return
+			}
+		}
+		self.p.green = self.eat("green")
+		self.p.runtime = self.eat("runtime")
+		self.p.whole = self.eat("whole")
+		self.p.no_libc = self.eat("nolibc")
+		self.p.no_fp = self.eat("nofp")
+		self.p.no_heap = self.eat("noheap")
+		self.p.frames = self.eat("frames")
+		self.p.alone = self.eat("alone")
+		// A pointer of 32 bits (wasm32): before any type is read.
+		if self.eat("ptr32") {
+			self.p.types.set_ptr_bits(32)
+		}
+		self.end_of_line() else return
+	}
+
+	// `source NAME "PATH"`: read with the items' first pass, so every place of
+	// the functions may name one.
+	fn source_line(mut self) -> Bad! {
+		self.pos = 1
+		let t := try self.word("the file's name")
+		for k in 0..len(self.p.sources) {
+			if self.p.sources[k].name == t.text {
+				return self.fail(t.col, "source `{t.text}` is given twice")
+			}
+		}
+		let path := try self.quoted("the file's path in quotes", "path")
+		self.p.sources.append(high.Source{name: t.text, path: self.p.texts[path as i64]})
+		try self.end_of_line()
+	}
+
+	// `ctype N KIND ...`: the types of C a debugger is told of, in the order of
+	// their numbers (`high.CType` has each kind's form). One may name a later
+	// one.
+	fn ctype_line(mut self) -> Bad! {
+		self.pos = 1
+		let col := self.col()
+		let n := try self.whole("the type's number")
+		if n != len(self.p.ctypes) + 1 {
+			return self.fail(col, "C type {len(self.p.ctypes) + 1} comes next, not {n}")
+		}
+		let kind := try self.word("the kind of the C type")
+		self.p.ctypes.append(match kind.text {
+			"number" => {
+				let name := try self.string_token("the type's name")
+				let w := try self.word("the number's encoding")
+				let mut encoding: ?i64 = none
+				for i, e in high.C_ENCODINGS {
+					if e == w.text {
+						encoding = i
+					}
+				}
+				let e := encoding else return self.fail(w.col, "a number of C is one of `{high.C_ENCODINGS[..].join("`, `")}`, not `{w.text}`")
+				high.CType.Number(name, e, try self.whole("the type's size"))
+			}
+			"pointer" => high.CType.Pointer(try self.ctype_number())
+			"const" => high.CType.Const(try self.ctype_number())
+			"typedef" => {
+				let name := try self.string_token("the type's name")
+				high.CType.Typedef(name, try self.ctype_number())
+			}
+			"array" => {
+				let of := try self.ctype_number()
+				let count: ?i64 = if self.done() { none } else { try self.whole("the array's length") }
+				high.CType.Array(of, count)
+			}
+			"struct", "union" => {
+				let name := try self.string_token("the type's name")
+				let mut size: ?i64 = none
+				let mut members: [..]high.CMember
+				if not self.done() {
+					size = try self.whole("the type's size")
+					try self.expect("(")
+					while not self.eat(")") {
+						if len(members) > 0 {
+							try self.expect(",")
+						}
+						members.append(try self.ctype_member())
+					}
+				}
+				high.CType.Record(kind.text == "union", name, size, members)
+			}
+			"enum" => {
+				let name := try self.string_token("the type's name")
+				let of := try self.ctype_number()
+				let size := try self.whole("the type's size")
+				let mut values: [..](str, i64)
+				try self.expect("(")
+				while not self.eat(")") {
+					if len(values) > 0 {
+						try self.expect(",")
+					}
+					let value := try self.string_token("the constant's name")
+					values.append((value, try self.whole("the constant's value")))
+				}
+				high.CType.Enum(name, of, size, values)
+			}
+			"function" => {
+				let ret := try self.ctype_number()
+				let mut params: [..]u32
+				try self.expect("(")
+				while not self.eat(")") {
+					if len(params) > 0 {
+						try self.expect(",")
+					}
+					params.append(try self.ctype_number())
+				}
+				high.CType.Function(ret, params)
+			}
+			_ => return self.fail(kind.col, "`{kind.text}` is no kind of a C type")
+		})
+		try self.end_of_line()
+	}
+
+	// A member: `"x" 1 at 8`, a bit-field `"kind" 2 bits 35 3`.
+	fn ctype_member(mut self) -> Bad!high.CMember {
+		let name := try self.string_token("the member's name")
+		let ty := try self.ctype_number()
+		if self.eat("bits") {
+			let at := try self.whole("the member's first bit")
+			return high.CMember{name: name, ty: ty, at: at, width: try self.whole("how many bits the member has")}
+		}
+		try self.expect("at")
+		high.CMember{name: name, ty: ty, at: try self.whole("where the member is")}
+	}
+
+	// The number of a C type (0: `void`), which a later line may give.
+	fn ctype_number(mut self) -> Bad!u32 {
+		let col := self.col()
+		let n := try self.whole("a C type's number")
+		if n < 0 or n > 0x7FFFFFFF {
+			return self.fail(col, "{n} is no C type's number")
+		}
+		if n > self.last_ctype {
+			self.last_ctype = n
+			self.last_ctype_at = (self.lines[self.li].no, col)
+		}
+		n as u32
+	}
+
+	fn whole(mut self, what: str) -> Bad!i64 {
+		let t := self.peek() else return self.expected(what)
+		if t.kind != TK.Number {
+			return self.expected(what)
+		}
+		self.next()
+		t.text.parse_int() else return self.fail(t.col, "`{t.text}` is no number")
+	}
+
+	// Pass 2a: every struct's name, so a type may name one defined below.
+	fn declare_structs(mut self) {
+		for it in self.items.clone() {
+			if it.word != "type" {
+				continue
+			}
+			self.at_line(it.first)
+			self.pos = 1
+			let name := self.word("a type's name") else continue
+			if self.p.types.plain(name.text) != none {
+				self.fail(name.col, "`{name.text}` is a type already")
+				continue
+			}
+			// `type E enum ...`, else a struct.
+			if self.at_word("enum") {
+				self.p.types.named_enum(name.text)
+			} else {
+				self.p.types.named(name.text)
+			}
+		}
+	}
+
+	// Pass 2b: the structs' fields, the externs, the functions' types.
+	fn declare_items(mut self) {
+		for it in self.items.clone() {
+			self.at_line(it.first)
+			self.pos = 1
+			match it.word {
+				"type" => {
+					if len(self.lines[it.first].tokens) > 2 and self.lines[it.first].tokens[2].text == "enum" {
+						self.enum_variants(it) else {}
+					} else {
+						self.struct_fields(it) else {}
+					}
+				}
+				"extern" => self.extern_line() else {}
+				"vtable" => self.vtable_line(it.first) else {}
+				"fn" => self.fn_line() else {}
+				_ => {}
+			}
+		}
+		// The vtables' functions.
+		for vm in self.vtables.clone() {
+			self.at_line(vm.line)
+			let mut fns: [..]u32
+			for k, n in vm.names {
+				let f := self.p.find_fn(n) else {
+					self.fail(vm.cols[k], "no function `{n}`")
+					continue
+				}
+				fns.append(f)
+			}
+			self.p.vtables[vm.index] = high.VTable{concrete: vm.concrete, iface: vm.iface, methods: fns, named: vm.named}
+		}
+		// The globals, whose data may name functions, and each other: every
+		// name first, then the data.
+		let mut data_at: [..](i64, i64)
+		for it in self.items.clone() {
+			if it.word == "global" {
+				self.at_line(it.first)
+				self.pos = 1
+				self.global_head() else continue
+				data_at.append((it.first, self.pos))
+			}
+		}
+		for g, at in data_at {
+			self.at_line(at.0)
+			self.pos = at.1
+			self.global_data(g) else {}
+		}
+		// What the linker is asked, of functions and globals by their names.
+		for it in self.items.clone() {
+			if it.word in LINK_WORDS {
+				self.at_line(it.first)
+				self.pos = 1
+				self.link_line(it.word) else {}
+			}
+		}
+		// The functions named by `format`, `drop`, `eq` and `cmp`, now that all are
+		// declared.
+		for m in self.formats.clone() {
+			self.at_line(m.line)
+			let f := self.p.find_fn(m.name) else {
+				self.fail(m.col, "no function `{m.name}`")
+				continue
+			}
+			if m.destructor {
+				self.p.types.types[m.ty as i64].destructor = f
+			} else if m.equal {
+				self.p.types.types[m.ty as i64].equal = f
+			} else if m.order {
+				self.p.types.types[m.ty as i64].order = f
+			} else if m.hasher {
+				self.p.types.types[m.ty as i64].hasher = f
+			} else {
+				self.p.formats[m.ty] = f
+			}
+		}
+	}
+
+	// `shown "NAME"`, the name a program prints when it is not the one written
+	// here; "" when the mark is not there.
+	fn shown_mark(mut self) -> Bad!str {
+		if not self.eat("shown") {
+			return ""
+		}
+		let t := self.peek() else return self.expected("the name shown")
+		if t.kind != TK.Str {
+			return self.expected("the name shown")
+		}
+		self.next()
+		lex.unescape(t.text) else return self.fail(t.col, "an unknown escape in the name shown")
+	}
+
+	// The number after `align`: a power of two.
+	fn alignment(mut self) -> Bad!u32 {
+		let n := self.peek() else return self.expected("the alignment in bytes")
+		if n.kind != TK.Number {
+			return self.expected("the alignment in bytes")
+		}
+		self.next()
+		let k := n.text.parse_int() else return self.fail(n.col, "`{n.text}` is no number")
+		if k <= 0 or k > 4096 or (k & (k - 1)) != 0 {
+			return self.fail(n.col, "an alignment is a power of two up to 4096, not {k}")
+		}
+		k as u32
+	}
+
+	fn struct_fields(mut self, it: Item) -> Bad! {
+		let name := try self.word("a type's name")
+		try self.expect("struct")
+		let shown := try self.shown_mark()
+		// `align N`: its values sit on an N-byte boundary (`mem.Aligned`), a
+		// power of two.
+		let align := if self.eat("align") { try self.alignment() } else { 0 }
+		// `unaligned`: a field is off its boundary.
+		let unaligned := self.eat("unaligned")
+		// `complex`: C's complex number, of GNU C's integers too.
+		let mark := self.col()
+		let complex := self.eat("complex")
+		// `written "SYM"`: the runtime writes it from its handle.
+		let mut writer := ""
+		if self.eat("written") {
+			writer = try self.string_token("the runtime's writer")
+		}
+		// `opaque`: a probe writes it by its `format` too.
+		let opaque := self.eat("opaque")
+		if self.eat("format") {
+			let f := try self.word("the function that writes the type")
+			self.formats.append(FormatMark{ty: self.p.types.named(name.text), name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("drop") {
+			let f := try self.word("the type's destructor")
+			self.formats.append(FormatMark{ty: self.p.types.named(name.text), destructor: true, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("eq") {
+			let f := try self.word("the type's `eq`")
+			self.formats.append(FormatMark{ty: self.p.types.named(name.text), equal: true, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("cmp") {
+			let f := try self.word("the type's `cmp`")
+			self.formats.append(FormatMark{ty: self.p.types.named(name.text), order: true, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("hash") {
+			let f := try self.word("the type's `hash`")
+			self.formats.append(FormatMark{ty: self.p.types.named(name.text), hasher: true, name: f.text, line: it.first, col: f.col})
+		}
+		try self.end_of_line()
+		let mut shown_fields: [..]str
+		let mut names: [..]str
+		let mut tys: [..]u32
+		for li in it.first + 1..it.last {
+			self.at_line(li)
+			try self.expect("field")
+			let f := try self.word("a field's name")
+			if f.text in names {
+				return self.fail(f.col, "field `{f.text}` twice")
+			}
+			try self.expect(":")
+			let ty := try self.type_()
+			shown_fields.append(try self.shown_mark())
+			try self.end_of_line()
+			names.append(f.text)
+			tys.append(ty)
+		}
+		if not self.p.types.define(name.text, names[..], tys[..]) {
+			self.at_line(it.first)
+			return self.fail(name.col, "struct `{name.text}` is defined twice")
+		}
+		self.p.types.show_as(self.p.types.named(name.text), shown, shown_fields[..])
+		self.p.types.types[self.p.types.named(name.text) as i64].writer = writer
+		self.p.types.types[self.p.types.named(name.text) as i64].opaque = opaque
+		self.p.types.types[self.p.types.named(name.text) as i64].align = align
+		self.p.types.types[self.p.types.named(name.text) as i64].unaligned = unaligned
+		if complex {
+			if len(tys) != 2 or tys[0] != tys[1] or not (self.p.types.get(tys[0]).kind in [types.Kind.Float, types.Kind.Int]) {
+				self.at_line(it.first)
+				return self.fail(mark, "a `complex` struct is two numbers of one type")
+			}
+			self.p.types.types[self.p.types.named(name.text) as i64].complex = true
+		}
+	}
+
+	// `type E enum u8 [shown "N"] [error K] [format F] [drop F]`, then a line a
+	// variant: `variant V = VALUE` in a plain enum, `variant V(f: T, g: U shown
+	// "g")` in one with data.
+	fn enum_variants(mut self, it: Item) -> Bad! {
+		let name := try self.word("a type's name")
+		try self.expect("enum")
+		let id := self.p.types.named_enum(name.text)
+		let rt := self.peek() else return self.expected("the tag's integer type")
+		let repr := try self.type_()
+		if not self.p.types.is_int(repr) {
+			return self.fail(rt.col, "an enum's tag is an integer type, not `{self.p.types.name(repr)}`")
+		}
+		let shown := try self.shown_mark()
+		if self.eat("error") {
+			let n := self.peek() else return self.expected("the error type's number")
+			if n.kind != TK.Number {
+				return self.expected("the error type's number")
+			}
+			self.next()
+			let k := n.text.parse_int() else return self.fail(n.col, "`{n.text}` is no number")
+			self.p.types.types[id as i64].error_code = k as u32
+		}
+		// `opaque`: a probe writes it by its `format` too.
+		let opaque := self.eat("opaque")
+		self.p.types.types[id as i64].opaque = opaque
+		if self.eat("format") {
+			let f := try self.word("the function that writes the type")
+			self.formats.append(FormatMark{ty: id, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("drop") {
+			let f := try self.word("the type's destructor")
+			self.formats.append(FormatMark{ty: id, destructor: true, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("eq") {
+			let f := try self.word("the type's `eq`")
+			self.formats.append(FormatMark{ty: id, equal: true, name: f.text, line: it.first, col: f.col})
+		}
+		if self.eat("cmp") {
+			let f := try self.word("the type's `cmp`")
+			self.formats.append(FormatMark{ty: id, order: true, name: f.text, line: it.first, col: f.col})
+		}
+		try self.end_of_line()
+		let mut vs: [..]types.Variant
+		let mut tys: [..]u32
+		let mut names: [..]str
+		let mut shown_fields: [..]str
+		for li in it.first + 1..it.last {
+			self.at_line(li)
+			try self.expect("variant")
+			let v := try self.word("a variant's name")
+			for w in vs {
+				if w.name == v.text {
+					return self.fail(v.col, "variant `{v.text}` twice")
+				}
+			}
+			let mut va := types.Variant{name: v.text, first: len(tys) as u32}
+			if self.eat("=") {
+				let n := self.peek() else return self.expected("the variant's value")
+				if n.kind != TK.Number {
+					return self.expected("the variant's value")
+				}
+				self.next()
+				let info := self.p.types.get(repr)
+				va.value = int_bits(n.text, info.bits, info.signed) else return self.fail(n.col, "`{n.text}` does not fit in `{self.p.types.name(repr)}`")
+			}
+			va.shown = try self.shown_mark()
+			if self.eat("(") {
+				let mut seen: [..]str
+				while true {
+					let f := try self.word("a field's name")
+					if f.text in seen {
+						return self.fail(f.col, "field `{f.text}` twice")
+					}
+					seen.append(f.text)
+					try self.expect(":")
+					tys.append(try self.type_())
+					names.append(f.text)
+					shown_fields.append(try self.shown_mark())
+					if self.eat(")") {
+						break
+					}
+					try self.expect(",")
+				}
+				va.n = len(seen) as u32
+			}
+			try self.end_of_line()
+			vs.append(va)
+		}
+		if not self.p.types.define_enum(id, repr, vs[..], tys[..], names[..], shown_fields[..]) {
+			self.at_line(it.first)
+			return self.fail(name.col, "enum `{name.text}` is defined twice")
+		}
+		self.p.types.types[id as i64].shown = shown
+		// A data enum's tag is the variant's position; only a plain enum
+		// writes values.
+		if not self.p.types.is_plain_enum(id) {
+			for va in vs {
+				if va.value != 0 {
+					self.at_line(it.first)
+					return self.fail(name.col, "a variant of an enum with data has no value of its own")
+				}
+			}
+		}
+	}
+
+	// `vtable N T as dyn I: f, g`: the functions of type `T` for interface `I`,
+	// in its order.
+	fn vtable_line(mut self, line: i64) -> Bad! {
+		let n := self.peek() else return self.expected("the vtable's number")
+		if n.kind != TK.Number {
+			return self.expected("the vtable's number")
+		}
+		self.next()
+		let index := n.text.parse_int() else return self.fail(n.col, "a vtable's number is `{n.text}`")
+		for vm in self.vtables.clone() {
+			if vm.index == index as u32 {
+				return self.fail(n.col, "vtable {index} twice")
+			}
+		}
+		let concrete := try self.type_()
+		try self.expect("as")
+		let at := self.col()
+		let iface := try self.type_()
+		if self.p.types.kind(iface) != types.Kind.Iface {
+			return self.fail(at, "a vtable of `{self.p.types.name(iface)}`, no interface")
+		}
+		// `named`: a type with no text, written by its name.
+		let named := self.eat("named")
+		try self.expect(":")
+		let mut names: [..]str
+		let mut cols: [..]i64
+		while true {
+			let f := try self.word("a function of the vtable")
+			names.append(f.text)
+			cols.append(f.col)
+			if not self.eat(",") {
+				break
+			}
+		}
+		try self.end_of_line()
+		self.vtables.append(VtableMark{index: index as u32, concrete: concrete, iface: iface, names: names, cols: cols, line: line, named: named})
+	}
+
+	// `global NAME: T [mut] [local] [export "SYM"] [section "S"] =`, up to its
+	// data.
+	fn global_head(mut self) -> Bad! {
+		let name := try self.word("a global's name")
+		try self.local_name(name)
+		if name.text in self.globals {
+			return self.fail(name.col, "global `{name.text}` twice")
+		}
+		try self.expect(":")
+		let ty := try self.type_()
+		let mut g := high.Global{name: name.text, ty: ty}
+		g.writable = self.eat("mut")
+		g.thread_local = self.eat("thread_local")
+		g.local = self.eat("local")
+		if self.eat("export") {
+			g.symbol = try self.string_token("the global's symbol")
+		}
+		if self.eat("section") {
+			g.section = try self.string_token("the global's section")
+		}
+		try self.expect("=")
+		self.globals[name.text] = len(self.p.globals) as u32
+		self.p.globals.append(g)
+	}
+
+	// A line for the linker (`high.Link`) after its first word.
+	fn link_line(mut self, word: str) -> Bad! {
+		let link := match word {
+			"asm" => high.Link.Asm(try self.string_token("the assembly"))
+			"weak" => high.Link.Weak(try self.string_token("the symbol"))
+			"hide" => high.Link.Hide
+			"alias" => {
+				let symbol := try self.string_token("the symbol")
+				try self.expect("=")
+				let of := try self.linked()
+				high.Link.Alias(symbol, of, self.eat("local"))
+			}
+			"used" => {
+				let of := try self.linked()
+				high.Link.Used(of, self.eat("retain"))
+			}
+			"section" => {
+				let of := try self.linked()
+				high.Link.Section(of, try self.string_token("the section"))
+			}
+			_ => {
+				let col := self.col()
+				let f := match try self.linked() {
+					Fn(f) => f
+					Global(_) => return self.fail(col, "`{word}` is of a function")
+				}
+				let at := self.col()
+				let n := try self.whole(if word == "align" { "the boundary in bytes" } else { "the priority" })
+				if word == "align" {
+					if n < 1 or n > MAX_ALIGN or n & (n - 1) != 0 {
+						return self.fail(at, "a boundary is a power of two, {MAX_ALIGN} at most, not {n}")
+					}
+					high.Link.Align(f, n)
+				} else {
+					if n < 0 or n > 65535 {
+						return self.fail(at, "a priority is 0 to 65535, not {n}")
+					}
+					if word == "constructor" { high.Link.Constructor(f, n) } else { high.Link.Destructor(f, n) }
+				}
+			}
+		}
+		try self.end_of_line()
+		self.p.links.append(link)
+	}
+
+	// The function or the global a line for the linker names.
+	fn linked(mut self) -> Bad!high.Linked {
+		let name := try self.word("a function's or a global's name")
+		if let f := self.p.find_fn(name.text) {
+			return high.Linked.Fn(f)
+		}
+		if let g := self.globals.get(name.text) {
+			return high.Linked.Global(g)
+		}
+		self.fail(name.col, "no function or global `{name.text}`")
+	}
+
+	// The data of global `g`, whose line is read up to it.
+	fn global_data(mut self, g: i64) -> Bad! {
+		let mut data: [..]high.Datum
+		try self.datum(self.p.globals[g].ty, data)
+		try self.end_of_line()
+		self.p.globals[g].data = data
+	}
+
+	// `+ N` after an address in data: the bytes past it, 0 without.
+	fn offset(mut self) -> Bad!i64 {
+		if not self.eat("+") {
+			return 0
+		}
+		let n := self.peek() else return self.expected("the bytes past the address")
+		if n.kind != TK.Number or not is_number(n.text) {
+			return self.expected("the bytes past the address")
+		}
+		self.next()
+		let bits := int_bits(n.text, 64, true) else return self.fail(n.col, "`{n.text}` does not fit in an address")
+		bits as u64 as i64
+	}
+
+	// A string token's text.
+	fn string_token(mut self, what: str) -> Bad!str {
+		let t := self.peek() else return self.expected(what)
+		if t.kind != TK.Str {
+			return self.expected(what)
+		}
+		self.next()
+		lex.unescape(t.text) else return self.fail(t.col, "an unknown escape in {what}")
+	}
+
+	// The extern that stands for symbol `s`, whose address is asked: made
+	// once.
+	fn symbol_extern(mut self, s: str, col: i64) -> Bad!u32 {
+		let name := "symbol.{s}"
+		self.named_symbol = true
+		if let e := self.p.find_extern(name) {
+			return e
+		}
+		let ty := self.p.types.func([], types.UNIT, false)
+		let id := self.p.declare_extern(name, ty) else return self.fail(col, "`{name}` is declared twice")
+		self.p.externs[id as i64].symbol = s
+		id
+	}
+
+	// A global's data of type `ty`, appended to `out` (`high.Datum`).
+	fn datum(mut self, ty: u32, out: mut [..]high.Datum) -> Bad! {
+		let info := self.p.types.get(ty)
+		let col := self.col()
+		let tname := self.p.types.name(ty)
+		if self.eat("zero") {
+			out.append(high.Datum.Zero)
+			return
+		}
+		if self.eat("ptr") {
+			if info.kind != types.Kind.Ptr {
+				return self.fail(col, "an address where a `{tname}` is wanted")
+			}
+			let n := self.peek() else return self.expected("an address")
+			if n.kind != TK.Number or not is_number(n.text) {
+				return self.expected("an address")
+			}
+			self.next()
+			out.append(high.Datum.Addr(int_bits(n.text, 64, false) else return self.fail(n.col, "`{n.text}` does not fit in an address")))
+			return
+		}
+		// The address of a symbol another unit or the linker defines.
+		if self.eat("symbol") {
+			if info.kind != types.Kind.Ptr {
+				return self.fail(col, "an address where a `{tname}` is wanted")
+			}
+			let s := try self.string_token("the symbol")
+			let e := try self.symbol_extern(s, col)
+			out.append(high.Datum.SymbolAddr(e, try self.offset()))
+			return
+		}
+		// The address of a global of this text, read or not yet.
+		if self.eat("addr") {
+			if info.kind != types.Kind.Ptr {
+				return self.fail(col, "an address where a `{tname}` is wanted")
+			}
+			let gn := try self.word("a global's name")
+			let g := self.globals.get(gn.text) else return self.fail(gn.col, "no global `{gn.text}`")
+			if self.p.globals[g as i64].thread_local {
+				return self.fail(gn.col, "`{gn.text}` is each thread's own, no one address")
+			}
+			out.append(high.Datum.GlobalAddr(g, try self.offset()))
+			return
+		}
+		if self.eat("some") {
+			if info.kind != types.Kind.Optional {
+				return self.fail(col, "`some` where a `{tname}` is wanted")
+			}
+			out.append(high.Datum.Some)
+			return self.datum(info.elem, out)
+		}
+		if self.eat("variant") {
+			if not (info.kind == types.Kind.Enum and self.p.types.is_plain_enum(ty)) {
+				return self.fail(col, "a variant where a `{tname}` is wanted, no plain enum")
+			}
+			let vn := try self.word("a variant's name")
+			let v := self.p.types.variant_index(ty, vn.text) else return self.fail(vn.col, "`{tname}` has no variant `{vn.text}`")
+			out.append(high.Datum.Variant(v))
+			return
+		}
+		// An embedded file's bytes, two hex digits each.
+		if self.eat("bytes") {
+			if not (info.kind == types.Kind.Slice and info.elem == types.U8) {
+				return self.fail(col, "bytes where a `{tname}` is wanted")
+			}
+			let hex := try self.string_token("the bytes in hex")
+			if high.from_hex(hex) == none {
+				return self.fail(col, "the bytes are pairs of hex digits")
+			}
+			out.append(high.Datum.Bytes(self.p.text(hex)))
+			return
+		}
+		if self.eat("map") {
+			if info.kind != types.Kind.Map {
+				return self.fail(col, "a map where a `{tname}` is wanted")
+			}
+			try self.expect("(")
+			let mut entries: [..]high.Datum
+			let mut n: u32 = 0
+			while true {
+				let mut kv: [..]high.Datum
+				try self.datum(self.p.types.part(ty, 0), kv)
+				try self.expect(":")
+				try self.datum(info.elem, kv)
+				try self.expect("hash")
+				let h := self.peek() else return self.expected("the entry's hash")
+				if h.kind != TK.Number or not is_number(h.text) {
+					return self.expected("the entry's hash")
+				}
+				self.next()
+				entries.append(high.Datum.Entry(int_bits(h.text, 64, false) else return self.fail(h.col, "`{h.text}` does not fit in a `u64`")))
+				entries.append_all(kv[..])
+				n += 1
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+			out.append(high.Datum.Map(n))
+			out.append_all(entries[..])
+			return
+		}
+		if self.eat("[") {
+			if not (info.kind == types.Kind.Dyn or info.kind == types.Kind.Slice) {
+				return self.fail(col, "items where a `{tname}` is wanted")
+			}
+			let mut items: [..]high.Datum
+			let mut n: u32 = 0
+			if not self.eat("]") {
+				while true {
+					try self.datum(info.elem, items)
+					n += 1
+					if not self.eat(",") {
+						break
+					}
+				}
+				try self.expect("]")
+			}
+			out.append(high.Datum.List(n))
+			out.append_all(items[..])
+			return
+		}
+		if self.eat("(") {
+			let n := match info.kind {
+				Struct, Tuple => self.p.types.arity(ty)
+				Array => info.count as u32
+				_ => return self.fail(col, "parts where a `{tname}` is wanted")
+			}
+			out.append(high.Datum.Parts(n))
+			for i in 0..n {
+				if i > 0 {
+					try self.expect(",")
+				}
+				let part := if info.kind == types.Kind.Array { info.elem } else { self.p.types.part(ty, i) }
+				try self.datum(part, out)
+			}
+			return self.expect(")")
+		}
+		let r := try self.raw_operand()
+		out.append(try self.datum_const(r, ty, col))
+	}
+
+	// A constant of a global's data, of type `ty`.
+	fn datum_const(mut self, r: Raw, ty: u32, col: i64) -> Bad!high.Datum {
+		let info := self.p.types.get(ty)
+		let tname := self.p.types.name(ty)
+		match r {
+			Num(text, ncol) => {
+				let digits, suffix := split_suffix(text)
+				if let sfx := suffix {
+					if sfx != tname {
+						return self.fail(ncol, "a `{sfx}` where a `{tname}` is wanted")
+					}
+				}
+				if info.kind == types.Kind.Float {
+					let fb := floats.bits(digits, info.bits) else return self.fail(ncol, "`{digits}` is no `{tname}`")
+					return high.Datum.Const(high.ConstKind.Float, fb)
+				}
+				if info.kind != types.Kind.Int or not is_number(digits) {
+					return self.fail(ncol, "the constant `{text}` where a `{tname}` is wanted")
+				}
+				let bits := int_bits(digits, info.bits, info.signed) else return self.fail(ncol, "`{digits}` does not fit in `{tname}`")
+				return high.Datum.Const(high.ConstKind.Int, bits)
+			}
+			Bool(v) => {
+				if info.kind != types.Kind.Bool {
+					return self.fail(col, "a `bool` where a `{tname}` is wanted")
+				}
+				return high.Datum.Const(high.ConstKind.Bool, if v { 1 } else { 0 })
+			}
+			Char(text, ccol) => {
+				if info.kind != types.Kind.Char {
+					return self.fail(ccol, "a `char` where a `{tname}` is wanted")
+				}
+				let s := lex.unescape(text) else return self.fail(ccol, "an unknown escape in the char")
+				if s.char_count() != 1 {
+					return self.fail(ccol, "a char holds one character")
+				}
+				let mut c := '\0'
+				for ch in s {
+					c = ch
+				}
+				return high.Datum.Const(high.ConstKind.Char, c as u32 as u128)
+			}
+			Str(text, scol) => {
+				if info.kind != types.Kind.Str {
+					return self.fail(scol, "a `str` where a `{tname}` is wanted")
+				}
+				let s := lex.unescape(text) else return self.fail(scol, "an unknown escape in the string")
+				return high.Datum.Const(high.ConstKind.Str, self.p.text(s) as u128)
+			}
+			FnRef(name, fcol) => {
+				let id := self.p.find_fn(name) else return self.fail(fcol, "no function `{name}`")
+				if self.p.fn_types[id as i64] != ty {
+					return self.fail(fcol, "`{name}` is a `{self.p.types.name(self.p.fn_types[id as i64])}`, a `{tname}` is wanted")
+				}
+				return high.Datum.Const(high.ConstKind.Fn, id as u128)
+			}
+			CFnRef(name, fcol) => {
+				if info.kind != types.Kind.CFn {
+					return self.fail(fcol, "a C function where a `{tname}` is wanted")
+				}
+				if let e := self.p.find_extern(name) {
+					return high.Datum.Const(high.ConstKind.CExtern, e as u128)
+				}
+				let id := self.p.find_fn(name) else return self.fail(fcol, "no function `{name}`")
+				return high.Datum.Const(high.ConstKind.CFn, id as u128)
+			}
+			Name(text, ncol) => return self.fail(ncol, "`{text}` in a global's data, no constant")
+		}
+	}
+
+	fn extern_line(mut self) -> Bad! {
+		let name := try self.word("an external function's name")
+		try self.expect("(")
+		let mut params: [..]u32
+		let mut variadic := false
+		if not self.eat(")") {
+			while true {
+				if self.eat("...") {
+					variadic = true
+					try self.expect(")")
+					break
+				}
+				params.append(try self.type_())
+				if self.eat(")") {
+					break
+				}
+				try self.expect(",")
+			}
+		}
+		let result := if self.eat("->") { try self.type_() } else { types.UNIT }
+		let symbol := if self.eat("as") { try self.string_token("the C symbol") } else { "" }
+		// `import "MODULE" "NAME"`: a wasm module's import.
+		let mut module := ""
+		let mut field := ""
+		if self.eat("import") {
+			module = try self.string_token("the module")
+			field = try self.string_token("the imported name")
+		}
+		let twice := self.eat("returns_twice")
+		try self.end_of_line()
+		let ty := self.p.types.func(params[..], result, variadic)
+		let e := self.p.declare_extern(name.text, ty) else return self.fail(name.col, "`{name.text}` is declared twice")
+		self.p.externs[e as i64].symbol = symbol
+		self.p.externs[e as i64].import_module = module
+		self.p.externs[e as i64].import_name = field
+		self.p.externs[e as i64].returns_twice = twice
+	}
+
+	// `fn NAME(a: T, b: mut T, c: own T) -> T [entry]`: the function is
+	// declared; its parameters are read again with its body.
+	fn fn_line(mut self) -> Bad! {
+		let name := try self.word("a function's name")
+		let mut params := try self.params()
+		let variadic := self.dots
+		if variadic {
+			// The last is made inside, no argument (`Function.variadic`).
+			params.pop()
+		}
+		let mut tys: [..]u32
+		let mut muts: u64 = 0
+		let mut owns: u64 = 0
+		for i, p in params {
+			tys.append(p.ty)
+			if p.by_ref {
+				muts |= 1 as u64 << i as u64
+			}
+			if p.owned {
+				owns |= 1 as u64 << i as u64
+			}
+		}
+		let result := if self.eat("->") { try self.type_() } else { types.UNIT }
+		if not self.eat("entry") {
+			if not self.eat("c") {
+				self.eat("cc")
+			}
+		}
+		if self.eat("naked") {
+			self.eat("own")
+		}
+		self.eat("unpreemptible")
+		if self.eat("inline") {
+			try self.inline_mark()
+		}
+		self.eat("local")
+		if self.eat("export") {
+			try self.string_token("the function's symbol")
+			self.eat("root")
+		}
+		if self.eat("closure") {
+			if not self.eat("kept") and not self.eat("borrow") {
+				return self.expected("`kept` or `borrow`")
+			}
+		}
+		if self.location() != 0 and self.eat("as") {
+			try self.string_token("the function's name in the source")
+		}
+		try self.end_of_line()
+		let ty := self.p.types.func_modes(tys[..], result, variadic, muts, owns)
+		if self.p.declare_fn(name.text, ty) == none {
+			return self.fail(name.col, "`{name.text}` is declared twice")
+		}
+	}
+
+	// The parameters; their `flag F` marks are put in `flags`, by position:
+	// a flag is a local declared below.
+	fn params(mut self) -> Bad![..]high.Local {
+		let mut out: [..]high.Local
+		self.flags = []
+		self.aligns = []
+		self.dots = false
+		try self.expect("(")
+		if self.eat(")") {
+			return out
+		}
+		while true {
+			// C's `...` after the `va_list`.
+			if len(out) > 0 and self.eat("...") {
+				self.dots = true
+				try self.expect(")")
+				break
+			}
+			let n := try self.word("a parameter's name")
+			try self.local_name(n)
+			try self.expect(":")
+			let by_ref := self.eat("mut")
+			let owned := not by_ref and self.eat("own")
+			let ty := try self.type_()
+			let marks := try self.marks(len(out) as u32)
+			out.append(high.Local{name: n.text, ty: ty, kind: high.LocalKind.Param, by_ref: by_ref, owned: owned, marks: marks})
+			if self.eat(")") {
+				break
+			}
+			try self.expect(",")
+		}
+		out
+	}
+
+	// The marks after the type of local `local`, up to the next `,` or `)` or
+	// the line's end: the `MARK_*` bits. `flag F` is looked up when every local
+	// is declared.
+	fn marks(mut self, local: u32) -> Bad!u32 {
+		let mut marks: u32 = 0
+		while not self.done() {
+			let t := self.peek() else break
+			if t.kind == TK.Punct or t.text == "at" {
+				break
+			}
+			if self.eat("flag") {
+				let f := try self.word("the local's flag")
+				self.flags.append(FlagMark{local: local, name: f.text, line: self.li, col: f.col})
+				continue
+			}
+			// C's `_Alignas` of a variable.
+			if self.eat("align") {
+				self.aligns.append((local, try self.alignment()))
+				continue
+			}
+			if t.text == "capture" or t.text == "capture.address" {
+				self.next()
+				let k := self.peek() else return self.expected("the capture's number")
+				if k.kind != TK.Number {
+					return self.expected("the capture's number")
+				}
+				self.next()
+				let n := k.text.parse_int() else return self.fail(k.col, "a capture's number, not `{k.text}`")
+				self.captures.append(CaptureMark{local: local, k: n as u32, by_address: t.text == "capture.address"})
+				continue
+			}
+			marks |= match t.text {
+				"borrowed" => high.MARK_BORROWED
+				"transferred" => high.MARK_TRANSFERRED
+				"moved_out" => high.MARK_MOVED_OUT
+				"static" => high.MARK_STATIC
+				"changed" => high.MARK_CHANGED
+				"there" => high.MARK_THERE
+				_ => return self.expected("a mark (`borrowed`, `transferred`, `moved_out`, `static`, `changed`, `there`, `flag F`, `align N`)")
+			}
+			self.next()
+		}
+		marks
+	}
+
+	fn local_name(mut self, n: Token) -> Bad! {
+		if self.reserved.get(n.text) != none or self.bin_ops.get(n.text) != none or self.over_ops.get(n.text) != none {
+			return self.fail(n.col, "`{n.text}` is a word of the format, not a name")
+		}
+	}
+
+	// --- Types -----------------------------------------------------------
+
+	fn type_(mut self) -> Bad!u32 {
+		let t := self.peek() else return self.expected("a type")
+		if self.eat("(") {
+			let mut items: [..]u32
+			if self.eat(")") {
+				return types.UNIT
+			}
+			// A tuple of one item (only `@grad` makes one) ends with a comma,
+			// `(T,)`: `(T)` would read as `T` in brackets.
+			let mut trailing := false
+			while true {
+				items.append(try self.type_())
+				if self.eat(")") {
+					break
+				}
+				try self.expect(",")
+				if self.eat(")") {
+					trailing = true
+					break
+				}
+			}
+			if len(items) == 1 and not trailing {
+				return self.fail(t.col, "a tuple of one item is written `(T,)`")
+			}
+			return self.p.types.tuple(items[..])
+		}
+		if self.eat("[") {
+			// `[]T`: a slice.
+			if self.eat("]") {
+				let elem := try self.type_()
+				return self.p.types.slice(elem)
+			}
+			// `[..]T`: a dynamic array.
+			if self.eat("..") {
+				try self.expect("]")
+				let elem := try self.type_()
+				return self.p.types.dyn_array(elem)
+			}
+			let n := self.peek() else return self.expected("an array's length")
+			if n.kind != TK.Number {
+				return self.expected("an array's length")
+			}
+			self.next()
+			let count := plain_int(n.text) else return self.fail(n.col, "`{n.text}` is no array length")
+			try self.expect("]")
+			let elem := try self.type_()
+			return self.p.types.array(elem, count)
+		}
+		if self.eat("*") {
+			let elem := try self.type_()
+			return self.p.types.ptr(elem)
+		}
+		// `?T`.
+		if self.eat("?") {
+			let elem := try self.type_()
+			return self.p.types.optional(elem)
+		}
+		// `extern fn(T) -> R`: a C function's address.
+		if self.eat("extern") {
+			try self.expect("fn")
+			try self.expect("(")
+			let mut cps: [..]u32
+			let mut dots := false
+			if not self.eat(")") {
+				while true {
+					if self.eat("...") {
+						dots = true
+						try self.expect(")")
+						break
+					}
+					cps.append(try self.type_())
+					if self.eat(")") {
+						break
+					}
+					try self.expect(",")
+				}
+			}
+			let cres := if self.eat("->") { try self.type_() } else { types.UNIT }
+			return self.p.types.cfunc(cps[..], cres, variadic: dots)
+		}
+		if self.eat("fn") {
+			try self.expect("(")
+			let mut ps: [..]u32
+			let mut variadic := false
+			let mut muts: u64 = 0
+			let mut owns: u64 = 0
+			if not self.eat(")") {
+				while true {
+					if self.eat("...") {
+						variadic = true
+						try self.expect(")")
+						break
+					}
+					// `mut T`, `own T`.
+					let bit := 1 as u64 << len(ps) as u64
+					if self.eat("mut") {
+						muts |= bit
+					} else if self.eat("own") {
+						owns |= bit
+					}
+					ps.append(try self.type_())
+					if self.eat(")") {
+						break
+					}
+					try self.expect(",")
+				}
+			}
+			let result := if self.eat("->") { try self.type_() } else { types.UNIT }
+			return self.p.types.func_modes(ps[..], result, variadic, muts, owns)
+		}
+		if t.kind != TK.Word {
+			return self.expected("a type")
+		}
+		self.next()
+		// `range[T]` of an integer type.
+		if t.text == "range" {
+			try self.expect("[")
+			let elem := try self.type_()
+			try self.expect("]")
+			if not self.p.types.is_int(elem) {
+				return self.fail(t.col, "a range of `{self.p.types.name(elem)}`, not an integer")
+			}
+			return self.p.types.range(elem)
+		}
+		// `map[K]V`.
+		if t.text == "map" {
+			try self.expect("[")
+			let key := try self.type_()
+			try self.expect("]")
+			return self.p.types.map_of(key, try self.type_())
+		}
+		// `dyn I`, an interface value.
+		if t.text == "dyn" {
+			let n := try self.word("an interface's name")
+			return self.p.types.iface(n.text)
+		}
+		// `vector[N]T`: `std.simd`'s lanes, of numbers.
+		if t.text == "vector" {
+			try self.expect("[")
+			let n := self.peek() else return self.expected("a vector's length")
+			let count := plain_int(n.text) else return self.fail(n.col, "`{n.text}` is no vector length")
+			self.next()
+			try self.expect("]")
+			let elem := try self.type_()
+			let k := self.p.types.kind(elem)
+			if k != types.Kind.Int and k != types.Kind.Float {
+				return self.fail(t.col, "a vector of `{self.p.types.name(elem)}`, not of numbers")
+			}
+			return self.p.types.vector(elem, count)
+		}
+		// `box[T]`, `shared[T]`.
+		if t.text == "box" or t.text == "shared" {
+			try self.expect("[")
+			let elem := try self.type_()
+			try self.expect("]")
+			return if t.text == "shared" { self.p.types.shared(elem) } else { self.p.types.boxed(elem) }
+		}
+		// `union[T, E1, E2]`: an error union, its value type and the error
+		// types it may hold.
+		if t.text == "union" {
+			try self.expect("[")
+			let value := try self.type_()
+			let mut errs: [..]u32
+			// An error type may be defined further down the file: that it
+			// is one (`error K` on its line) is the verifier's to check.
+			while self.eat(",") {
+				errs.append(try self.type_())
+			}
+			try self.expect("]")
+			return self.p.types.union_of(value, errs[..])
+		}
+		if let id := self.p.types.plain(t.text) {
+			return id
+		}
+		if let id := self.p.types.declared(t.text) {
+			return id
+		}
+		self.fail(t.col, "unknown type `{t.text}`")
+	}
+
+	// --- Functions -------------------------------------------------------
+
+	fn function(mut self, it: Item) {
+		// (Without one the function stays declared without a body: the
+		// program is not whole, and the mistake says why.)
+		let f := self.function_of(it) else return
+		let id := self.p.find_fn(f.name) else return
+		self.p.set_body(id, f)
+	}
+
+	// The function of item `it`, `none` when it has a mistake.
+	fn function_of(mut self, it: Item) -> ?high.Function {
+		self.at_line(it.first)
+		self.pos = 1
+		let name := self.word("") else return none
+		let id := self.p.find_fn(name.text) else return none
+		let result := self.p.types.elem(self.p.fn_types[id as i64])
+		let mut b := FnBuilder.new(name.text, result)
+		self.body(it, b) else return none
+		b.finish()
+	}
+
+	// `never`, `always` or `hint` after `inline`.
+	fn inline_mark(mut self) -> Bad!high.InlineMark {
+		if self.eat("never") {
+			return high.InlineMark.Never
+		}
+		if self.eat("always") {
+			return high.InlineMark.Always
+		}
+		if self.eat("hint") {
+			return high.InlineMark.Hint
+		}
+		self.expected("`never`, `always` or `hint`")
+	}
+
+	fn body(mut self, it: Item, b: mut FnBuilder) -> Bad! {
+		// The `fn` line again, for the parameters' names.
+		self.pos = 1
+		self.next()
+		for p in try self.params() {
+			if b.find_local(p.name) != none {
+				return self.fail(self.col(), "`{p.name}` is declared twice")
+			}
+			b.mark_local(b.param(p.name, p.ty, p.by_ref, p.owned), p.marks)
+		}
+		if self.dots {
+			b.set_variadic()
+		}
+		if self.eat("->") {
+			try self.type_()
+		}
+		// `cc`: a function cc compiled from C, C's convention too.
+		if self.eat("entry") {
+			b.set_entry()
+		} else if self.eat("c") {
+			b.set_c()
+		} else if self.eat("cc") {
+			b.set_cc()
+		}
+		if self.eat("naked") {
+			b.set_naked(self.eat("own"))
+		}
+		if self.eat("unpreemptible") {
+			b.set_unpreemptible()
+		}
+		if self.eat("inline") {
+			b.set_inline(try self.inline_mark())
+		}
+		if self.eat("local") {
+			b.set_local()
+		}
+		if self.eat("export") {
+			b.set_export(try self.string_token("the function's symbol"))
+			if self.eat("root") {
+				b.set_root()
+			}
+		}
+		if self.eat("closure") {
+			b.set_env(if self.eat("kept") { high.Env.Kept } else { high.Env.Borrow })
+		}
+		let at := self.location()
+		b.set_at(at, if self.eat("as") { try self.string_token("the function's name in the source") } else { "" })
+		self.captures = []
+		// The locals, up to the first block.
+		let mut li := it.first + 1
+		while li < it.last and self.lines[li].tokens[0].text != "block" {
+			self.at_line(li)
+			try self.local_line(b)
+			li += 1
+		}
+		for c in self.captures.clone() {
+			b.set_capture(c.local, c.k, c.by_address)
+		}
+		for a in self.aligns {
+			b.set_align(a.0, a.1)
+		}
+		for m in self.flags.clone() {
+			self.at_line(m.line)
+			let flag := b.find_local(m.name) else return self.fail(m.col, "no local `{m.name}`")
+			b.set_flag(m.local, flag)
+		}
+		if li == it.last {
+			self.at_line(it.last)
+			return self.fail(1, "a function with no block")
+		}
+		// Every block's name first: a jump may go to a block below. A
+		// block's `unwind P` names one, so it is found after the loop.
+		let mut pads: [..](u32, str, i64, i64)
+		for bl in li..it.last {
+			self.at_line(bl)
+			if self.lines[bl].tokens[0].text != "block" {
+				continue
+			}
+			self.pos = 1
+			let n := try self.word("a block's name")
+			if b.find_block(n.text) != none {
+				return self.fail(n.col, "block `{n.text}` twice")
+			}
+			let id := b.block(n.text)
+			let is_loop := self.eat("loop")
+			let landing := self.eat("landing")
+			let catches := landing and self.eat("catches")
+			let cold := self.eat("cold")
+			if self.eat("unwind") {
+				let p := try self.word("a landing block's name")
+				pads.append((id, p.text, p.col, bl))
+			}
+			// `count N`: how often the block ran in the profile.
+			if self.eat("count") {
+				let k := self.peek() else return self.expected("how often the block ran")
+				if k.kind != TK.Number {
+					return self.expected("how often the block ran")
+				}
+				self.next()
+				let n := k.text.parse_int() else return self.fail(k.col, "a block's count, not `{k.text}`")
+				b.set_count(id, n)
+			}
+			try self.end_of_line()
+			b.mark_block(id, is_loop, landing, cold)
+			if catches {
+				b.set_catches(id)
+			}
+		}
+		for p in pads {
+			self.at_line(p.3)
+			let pad := b.find_block(p.1) else return self.fail(p.2, "no block `{p.1}`")
+			b.set_unwind(p.0, pad)
+		}
+		// The blocks' lines.
+		let mut cur: u32 = 0
+		let mut first := true
+		while li < it.last {
+			self.at_line(li)
+			let w := self.lines[li].tokens[0]
+			if w.text == "block" and w.kind == TK.Word {
+				if not first and not b.is_ended(cur) {
+					return self.fail(w.col, "the block before has no end (`return`, `goto`, `if`, ...)")
+				}
+				cur = if first { 0 } else { cur + 1 }
+				first = false
+				b.switch_to(cur)
+				li += 1
+				continue
+			}
+			if b.is_ended(cur) {
+				return self.fail(w.col, "a line after the end of block `{b.block_name(cur)}`")
+			}
+			li = try self.block_line(b, li, it.last)
+		}
+		if not b.is_ended(cur) {
+			self.at_line(it.last)
+			return self.fail(1, "block `{b.block_name(cur)}` has no end")
+		}
+	}
+
+	fn local_line(mut self, b: mut FnBuilder) -> Bad! {
+		let kw := try self.word("`let`, `mut` or `temp`")
+		let kind := match kw.text {
+			"let" => high.LocalKind.Let
+			"mut" => high.LocalKind.Mut
+			"temp" => high.LocalKind.Temp
+			_ => {
+				self.pos -= 1
+				return self.expected("`let`, `mut`, `temp` or `block`")
+			}
+		}
+		let n := try self.word("a local's name")
+		try self.local_name(n)
+		if b.find_local(n.text) != none {
+			return self.fail(n.col, "`{n.text}` is declared twice")
+		}
+		try self.expect(":")
+		let ty := try self.type_()
+		let id := b.local(n.text, ty, kind)
+		b.mark_local(id, try self.marks(id))
+		// `at A to B as "x"`: what a debugger is told of it.
+		let from := self.location()
+		if from != 0 {
+			let mut until: u32 = 0
+			if self.eat("to") {
+				let t := self.peek() else return self.expected("the place the local is known up to")
+				if t.kind != TK.Raw {
+					return self.expected("the place the local is known up to")
+				}
+				self.next()
+				until = self.p.text(t.text)
+			}
+			let source := if self.eat("as") { try self.string_token("the local's name in the source") } else { "" }
+			b.show_local(id, from, until, source)
+			if self.eat("of") {
+				let ctype := try self.ctype_number()
+				b.ctype_local(id, ctype, self.eat("param"))
+			}
+		}
+		try self.end_of_line()
+	}
+
+	// One line of a block (a `switch` takes its `case` lines too): the
+	// index of the line after it.
+	fn block_line(mut self, b: mut FnBuilder, li: i64, last: i64) -> Bad!i64 {
+		let w := try self.word("a statement")
+		match w.text {
+			"declare" => {
+				let l := try self.local_ref(b)
+				b.stmt(Stmt.Declare(l))
+			}
+			"store" => {
+				let pl, ty := try self.place(b)
+				try self.expect(",")
+				let v := try self.operand(b, ty)
+				let at := self.location()
+				b.stmt(Stmt.Store(pl, v, at))
+			}
+			"drop" => {
+				let l := try self.local_ref(b)
+				let empty := self.eat("empty")
+				b.stmt(Stmt.Drop(l, empty))
+			}
+			"forget" => {
+				let l := try self.local_ref(b)
+				b.stmt(Stmt.Forget(l))
+			}
+			"take.unique" => {
+				let l := try self.local_ref(b)
+				try self.expect(",")
+				let pl, _ := try self.place(b)
+				b.stmt(Stmt.TakeUnique(l, pl))
+			}
+			"moved" => {
+				let l := try self.local_ref(b)
+				b.stmt(Stmt.Move(l))
+			}
+			"return" => {
+				if self.done() {
+					b.end(Term.Return(none))
+				} else {
+					let v := try self.operand(b, b.result())
+					b.end(Term.Return(v))
+				}
+			}
+			"goto" => {
+				let t := try self.block_ref(b)
+				b.end(Term.Goto(t))
+			}
+			"if" => {
+				let c := try self.operand(b, types.BOOL)
+				try self.expect("goto")
+				let then := try self.block_ref(b)
+				try self.expect("else")
+				let els := try self.block_ref(b)
+				b.end(Term.Branch(c, then, els))
+			}
+			"switch" => return self.switch(b, li, last)
+			"panic.if" => {
+				let c := try self.operand(b, types.BOOL)
+				try self.expect(",")
+				let msg := try self.quoted("the panic's message", "message")
+				let at := self.location()
+				try self.expect("goto")
+				let t := try self.block_ref(b)
+				b.end(Term.PanicIf(c, msg, at, t))
+			}
+			"print" => {
+				let first, n := try self.parts(b)
+				b.stmt(Stmt.Print(first, n))
+			}
+			"probe" => try self.probe(b, true)
+			"probe.text" => try self.probe(b, false)
+			"assert.failed" => {
+				let first, n := try self.parts(b)
+				let at := self.location()
+				b.stmt(Stmt.AssertFailed(first, n, at))
+			}
+			"main.failed" => b.stmt(Stmt.MainFailed(try self.operand(b, none)))
+			// Raw memory: the value's type is the pointer's.
+			"ptr.write", "ptr.write.volatile", "ptr.write.unaligned" => {
+				let p := try self.operand(b, none)
+				try self.expect(",")
+				let pt := self.p.types.get(b.operand_type(p))
+				let want: ?u32 = if pt.kind == types.Kind.Ptr { pt.elem } else { none }
+				let v := try self.operand(b, want)
+				let first, _ := b.list([p, v])
+				b.stmt(Stmt.PtrWrite(first, mem_how(w.text)))
+			}
+			"ptr.drop" => b.stmt(Stmt.PtrDrop(try self.operand(b, none)))
+			// `simd.load items, out`.
+			"simd.load" => {
+				let items := try self.operand(b, none)
+				try self.expect(",")
+				let out := try self.operand(b, none)
+				let first, _ := b.list([items, out])
+				b.stmt(Stmt.SimdLoad(first))
+			}
+			"panic" => {
+				let v := try self.operand(b, types.STR)
+				let at := self.location()
+				b.stmt(Stmt.Panic(v, at))
+			}
+			"trace" => {
+				let name := try self.quoted("the function's name in quotes", "name")
+				let origin := self.eat("origin")
+				let at := self.location()
+				b.stmt(Stmt.Trace(name, origin, at))
+			}
+			"keep" => {
+				let v := try self.operand(b, types.I64)
+				b.stmt(Stmt.Keep(v))
+			}
+			"breakpoint" => b.stmt(Stmt.Breakpoint)
+			"line.at" => {
+				let t := self.peek() else return self.expected("a place, `FILE:LINE:COL`")
+				if t.kind != TK.Raw {
+					return self.expected("a place, `FILE:LINE:COL`")
+				}
+				self.next()
+				b.stmt(Stmt.Line(self.p.text(t.text)))
+			}
+			"asm" => try self.asm(b)
+			"asm.gnu" => try self.gnu_asm(b)
+			"asm.skipped" => b.asm(high.Asm{code: self.p.text(""), inputs: [], skipped: true})
+			"unreachable" => b.end(Term.Unreachable)
+			"resume" => b.end(Term.Resume)
+			"call" => try self.call(b, none)
+			_ => {
+				if let op := self.atomic_op(w.text) {
+					if op == high.AtomicOp.Store or op == high.AtomicOp.Fence {
+						let first, n := try self.atomic_operands(b, op)
+						b.stmt(Stmt.AtomicDo(op, first, n))
+						try self.end_of_line()
+						return li + 1
+					}
+				}
+				if let op := self.rt_op(w.text) {
+					if high.rt_is_stmt(op) {
+						let first, n := try self.rt_operands(b, op)
+						b.stmt(Stmt.RuntimeDo(op, first, n))
+						try self.end_of_line()
+						return li + 1
+					}
+				}
+				// Tasks: those that give nothing, or whose value no one keeps.
+				if let op := self.task_op(w.text) {
+					if not high.task_may_be_stmt(op) {
+						return self.fail(w.col, "`{w.text}` gives a value")
+					}
+					let item, first, n := try self.task_operands(b, op)
+					b.stmt(Stmt.TaskDo(op, item, first, n))
+					try self.end_of_line()
+					return li + 1
+				}
+				if let op := self.dyn_op(w.text) {
+					try self.dyn_stmt(b, op)
+					try self.end_of_line()
+					return li + 1
+				}
+				if w.text in ["map.put", "map.remove", "map.update"] {
+					try self.map_stmt(b, w.text, w.col)
+					try self.end_of_line()
+					return li + 1
+				}
+				// `local = value`.
+				self.pos -= 1
+				let dest := try self.local_ref(b)
+				try self.expect("=")
+				if self.eat("call") {
+					try self.call(b, dest)
+				} else {
+					let v := try self.value(b, b.local_info(dest).ty)
+					let at := self.location()
+					let empty := self.eat("empty")
+					b.assign_marked(dest, v, at, empty)
+				}
+			}
+		}
+		try self.end_of_line()
+		li + 1
+	}
+
+	// `map.put P, k, v`, `map.remove P, k`, `map.update m, k, d, OP, x`.
+	fn map_stmt(mut self, b: mut FnBuilder, word: str, col: i64) -> Bad! {
+		if word == "map.update" {
+			let m := try self.local_ref(b)
+			let mty := b.local_info(m).ty
+			if self.p.types.kind(mty) != types.Kind.Map {
+				return self.fail(col, "`map.update` of `{self.p.types.name(mty)}`, no map")
+			}
+			let vty := self.p.types.elem(mty)
+			try self.expect(",")
+			let k := try self.operand(b, self.p.types.part(mty, 0))
+			try self.expect(",")
+			let d := try self.operand(b, vty)
+			try self.expect(",")
+			let w := try self.word("an operation")
+			let op := self.bin_ops.get(w.text) else return self.fail(w.col, "no operation `{w.text}`")
+			if not (op in [high.BinOp.AddWrap, high.BinOp.AddCheck, high.BinOp.SubWrap, high.BinOp.SubCheck, high.BinOp.MulWrap, high.BinOp.MulCheck, high.BinOp.AddExact, high.BinOp.SubExact, high.BinOp.MulExact]) {
+				return self.fail(w.col, "`map.update` adds, subtracts or multiplies, not `{w.text}`")
+			}
+			try self.expect(",")
+			let x := try self.operand(b, vty)
+			b.map_update(m, op, k, d, x, self.location())
+			return
+		}
+		let pl, ty := try self.place(b)
+		if self.p.types.kind(ty) != types.Kind.Map {
+			return self.fail(col, "`{word}` of `{self.p.types.name(ty)}`, no map")
+		}
+		try self.expect(",")
+		let k := try self.operand(b, self.p.types.part(ty, 0))
+		if word == "map.remove" {
+			b.stmt(Stmt.MapRemove(pl, k))
+			return
+		}
+		try self.expect(",")
+		let v := try self.operand(b, self.p.types.elem(ty))
+		let first, _ := b.list([k, v])
+		b.stmt(Stmt.MapPut(pl, first))
+	}
+
+	// `dyn.append xs, v` and the other methods of a `[..]T`.
+	fn dyn_stmt(mut self, b: mut FnBuilder, op: high.DynOp) -> Bad! {
+		let pl, ty := try self.place(b)
+		let elem := self.p.types.elem(ty)
+		let mut args: [..]Operand
+		for k in 0..high.dyn_args(op) as i64 {
+			try self.expect(",")
+			args.append(try self.operand(b, high.dyn_slot(op, elem, k)))
+		}
+		let at := self.location()
+		let first, _ := b.list(args[..])
+		b.stmt(Stmt.Dyn(op, pl, first, at))
+	}
+
+	// `switch v` and its lines: `case N goto B` ..., `else goto B`.
+	fn switch(mut self, b: mut FnBuilder, li: i64, last: i64) -> Bad!i64 {
+		let v := try self.operand(b, none)
+		try self.end_of_line()
+		// A plain enum's cases are values of its tag type.
+		let vty := if self.p.types.is_plain_enum(b.operand_type(v)) { self.p.types.elem(b.operand_type(v)) } else { b.operand_type(v) }
+		let mut cases: [..](u128, u32)
+		let mut l := li + 1
+		while l < last {
+			self.at_line(l)
+			if self.eat("case") {
+				let raw := try self.raw_operand()
+				let c := try self.resolve(b, raw, vty)
+				let bits := const_bits(b, c) else return self.fail(raw_col(raw), "a case is a constant")
+				for prev in cases {
+					if prev.0 == bits {
+						return self.fail(raw_col(raw), "this case is given twice")
+					}
+				}
+				try self.expect("goto")
+				let t := try self.block_ref(b)
+				try self.end_of_line()
+				cases.append((bits, t))
+				l += 1
+				continue
+			}
+			if self.eat("else") {
+				try self.expect("goto")
+				let t := try self.block_ref(b)
+				try self.end_of_line()
+				b.switch(v, cases[..], t)
+				return l + 1
+			}
+			break
+		}
+		self.at_line(l)
+		self.fail(1, "expected `case` or `else` after `switch`, found {self.found()}")
+	}
+
+	// `call CALLEE(args) goto B [unwind P] [at LOC] [empty]`, `dest` the local
+	// the result goes to.
+	fn call(mut self, b: mut FnBuilder, dest: ?u32) -> Bad! {
+		let mut fty: u32 = 0
+		let callee := if self.eat("dyn") {
+			// `dyn K x`: function `K` of interface value `x`; the arguments are
+			// as the interface says, unchecked here.
+			let k := self.peek() else return self.expected("the function's position")
+			if k.kind != TK.Number {
+				return self.expected("the function's position")
+			}
+			self.next()
+			let slot := k.text.parse_int() else return self.fail(k.col, "a position is `{k.text}`")
+			let xc := self.col()
+			let x := try self.operand(b, none)
+			if self.p.types.kind(b.operand_type(x)) != types.Kind.Iface {
+				return self.fail(xc, "`dyn` calls a function of an interface value")
+			}
+			fty = types.UNIT
+			high.Callee.Dyn(slot as u32, x)
+		} else if self.eat("indirect") {
+			let f := try self.operand(b, none)
+			fty = b.operand_type(f)
+			let fk := self.p.types.kind(fty)
+			if fk != types.Kind.Fn and fk != types.Kind.CFn {
+				return self.fail(self.col(), "`indirect` calls a function value")
+			}
+			high.Callee.Indirect(f)
+		} else {
+			let n := try self.word("the function called")
+			if let id := self.p.find_fn(n.text) {
+				fty = self.p.fn_types[id as i64]
+				high.Callee.Fn(id)
+			} else if let id := self.p.find_extern(n.text) {
+				fty = self.p.externs[id as i64].ty
+				high.Callee.Extern(id)
+			} else {
+				return self.fail(n.col, "no function `{n.text}`")
+			}
+		}
+		try self.expect("(")
+		let mut args: [..]high.Arg
+		let arity := self.p.types.arity(fty) as i64
+		if not self.eat(")") {
+			while true {
+				if self.eat("mut") {
+					let pl, _ := try self.place(b)
+					args.append(high.Arg.Ref(pl))
+				} else {
+					let i := len(args)
+					let want: ?u32 = if i < arity { self.p.types.part(fty, i as u32) } else { none }
+					args.append(high.Arg.Value(try self.operand(b, want)))
+				}
+				if self.eat(")") {
+					break
+				}
+				try self.expect(",")
+			}
+		}
+		try self.expect("goto")
+		let target := try self.block_ref(b)
+		let unwind: ?u32 = if self.eat("unwind") { try self.block_ref(b) } else { none }
+		let at := self.location()
+		let empty := self.eat("empty")
+		b.call(callee, args[..], dest, target, unwind, at, empty: empty)
+	}
+
+	// A vtable's number, one the file declares.
+	fn vtable_ref(mut self) -> Bad!u32 {
+		let n := self.peek() else return self.expected("a vtable's number")
+		if n.kind != TK.Number {
+			return self.expected("a vtable's number")
+		}
+		self.next()
+		let k := n.text.parse_int() else return self.fail(n.col, "a vtable's number is `{n.text}`")
+		for vm in self.vtables {
+			if vm.index == k as u32 {
+				return k as u32
+			}
+		}
+		return self.fail(n.col, "no vtable {k}")
+	}
+
+	fn local_ref(mut self, b: FnBuilder) -> Bad!u32 {
+		let n := try self.word("a local")
+		b.find_local(n.text) else return self.fail(n.col, "no local `{n.text}`")
+	}
+
+	fn block_ref(mut self, b: FnBuilder) -> Bad!u32 {
+		let n := try self.word("a block")
+		b.find_block(n.text) else return self.fail(n.col, "no block `{n.text}`")
+	}
+
+	// --- Values ----------------------------------------------------------
+
+	// The value after `dest =`, `dest` of type `dty`.
+	fn value(mut self, b: mut FnBuilder, dty: u32) -> Bad!Value {
+		let t := self.peek() else return self.expected("a value")
+		if t.kind == TK.Word {
+			if let op := self.bin_ops.get(t.text) {
+				self.next()
+				let ra, rb := try self.two_raw()
+				return self.typed2(b, Value.Binary(op, Operand.Local(0), Operand.Local(0)), dty, ra, rb)
+			}
+			if let op := self.over_ops.get(t.text) {
+				self.next()
+				let ra, rb := try self.two_raw()
+				return self.typed2(b, Value.Overflows(op, Operand.Local(0), Operand.Local(0)), dty, ra, rb)
+			}
+			if let op := self.un_op(t.text) {
+				self.next()
+				// A count's operand is any integer: a bare number an `i64`.
+				let want := if high.is_count(op) { types.I64 } else { dty }
+				return Value.Unary(op, try self.operand(b, want))
+			}
+			match t.text {
+				"shift.bad" => {
+					self.next()
+					let a := try self.operand(b, none)
+					try self.expect(",")
+					let n := self.peek() else return self.expected("a width in bits")
+					let bits := if n.kind == TK.Number { plain_int(n.text) } else { none }
+					let w := bits else return self.expected("a width in bits")
+					self.next()
+					return Value.ShiftBad(a, w as u32)
+				}
+				"char.bad" => {
+					self.next()
+					return Value.CharBad(try self.operand(b, none))
+				}
+				"bits" => {
+					self.next()
+					let a := try self.operand(b, none)
+					try self.expect(",")
+					return Value.Bits(a, try self.type_())
+				}
+				// Raw memory.
+				"ptr.read", "ptr.read.volatile", "ptr.read.unaligned" => {
+					self.next()
+					let how := mem_how(t.text)
+					return Value.PtrRead(try self.operand(b, none), how)
+				}
+				"ptr.offset" => {
+					self.next()
+					let p := try self.operand(b, none)
+					try self.expect(",")
+					return Value.PtrOffset(p, try self.operand(b, types.I64))
+				}
+				// `symbol "S"` (MIR's `Intrinsic::Symbol`): the address of data
+				// another unit defines (Linux's runtime reads C's `environ`),
+				// through its GOT slot as a C function's (`cfn`): declared once
+				// as an extern of symbol S that nothing calls.
+				"symbol" => {
+					self.next()
+					let s := try self.string_token("the symbol")
+					let e := try self.symbol_extern(s, t.col)
+					return Value.Use(b.cfn_value(e, true, self.p.types.ptr(types.UNIT)))
+				}
+				// The same of a `_Thread_local` variable.
+				"symbol.tls" => {
+					self.next()
+					let s := try self.string_token("the symbol")
+					return Value.ThreadSymbol(try self.symbol_extern(s, t.col))
+				}
+				"slice.from_ptr" => {
+					self.next()
+					let p := try self.operand(b, none)
+					try self.expect(",")
+					return Value.SliceFromPtr(p, try self.operand(b, types.I64))
+				}
+				"layout.size" => {
+					self.next()
+					return Value.LayoutSize(try self.type_())
+				}
+				"layout.align" => {
+					self.next()
+					return Value.LayoutAlign(try self.type_())
+				}
+				"layout.offset" => {
+					self.next()
+					let ty := try self.type_()
+					try self.expect(",")
+					let n := self.peek() else return self.expected("a part's number")
+					let k := if n.kind == TK.Number { plain_int(n.text) } else { none }
+					let part := k else return self.expected("a part's number")
+					self.next()
+					return Value.LayoutOffset(ty, part as u32)
+				}
+				"cast" => {
+					self.next()
+					let a := try self.operand(b, none)
+					try self.expect(",")
+					return Value.Cast(a, try self.type_())
+				}
+				// `closure.kept F, a, b`: the captures are locals.
+				"closure.kept", "closure.borrow" => {
+					self.next()
+					let name := try self.word("an anonymous function")
+					let fi := self.p.find_fn(name.text) else return self.fail(name.col, "no function `{name.text}`")
+					let mut ops: [..]Operand
+					while self.eat(",") {
+						ops.append(try self.operand(b, none))
+					}
+					return b.closure(fi, ops[..], t.text == "closure.kept")
+				}
+				"tuple", "struct", "array" => {
+					self.next()
+					let mut raws: [..]Raw
+					// A type with no parts has no items: the next word is a
+					// mark (`struct empty`), not a local of that name.
+					let info := self.p.types.get(dty)
+					// A `[..]T` with no items is `zero`.
+					let parts := match info.kind {
+						Array => info.count
+						Dyn => 1
+						_ => info.n as i64
+					}
+					let bare := parts == 0 and (self.at_word("at") or self.at_word("empty"))
+					if not self.done() and not self.at_word("at") and not bare {
+						while true {
+							raws.append(try self.raw_operand())
+							if not self.eat(",") {
+								break
+							}
+						}
+					}
+					let shape := match t.text {
+						"tuple" => Value.Tuple(0, 0)
+						"struct" => Value.Struct(0, 0)
+						_ => Value.Array(0, 0)
+					}
+					let ops := try self.typed_list(b, shape, dty, raws[..])
+					return match t.text {
+						"tuple" => b.tuple(ops[..])
+						"struct" => b.struct_of(ops[..])
+						_ => b.array(ops[..])
+					}
+				}
+				// `variant V, a, b`.
+				"variant" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.Enum {
+						return self.fail(t.col, "a variant assigned to `{self.p.types.name(dty)}`, no enum")
+					}
+					let vn := try self.word("a variant's name")
+					let v := self.p.types.variant_index(dty, vn.text) else return self.fail(vn.col, "`{self.p.types.name(dty)}` has no variant `{vn.text}`")
+					let mut raws: [..]Raw
+					while self.eat(",") {
+						raws.append(try self.raw_operand())
+					}
+					let ops := try self.typed_list(b, Value.Variant(v, 0, 0), dty, raws[..])
+					return b.variant(v, ops[..])
+				}
+				"tag" => {
+					self.next()
+					return Value.Tag(try self.operand(b, none))
+				}
+				// A `static` local's global.
+				"global" => {
+					self.next()
+					let gn := try self.word("a global's name")
+					let g := self.globals.get(gn.text) else return self.fail(gn.col, "no global `{gn.text}`")
+					let gty := self.p.globals[g as i64].ty
+					if dty != gty {
+						return self.fail(t.col, "a `{self.p.types.name(gty)}` assigned to `{self.p.types.name(dty)}`")
+					}
+					return Value.Global(g)
+				}
+				// A global's address.
+				"global.addr" => {
+					self.next()
+					let gn := try self.word("a global's name")
+					let g := self.globals.get(gn.text) else return self.fail(gn.col, "no global `{gn.text}`")
+					let want := self.p.types.ptr(self.p.globals[g as i64].ty)
+					if dty != want {
+						return self.fail(t.col, "the address of `{self.p.types.name(self.p.globals[g as i64].ty)}` assigned to `{self.p.types.name(dty)}`")
+					}
+					return Value.GlobalAddr(g)
+				}
+				// Interface values.
+				"dyn.make" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.Iface {
+						return self.fail(t.col, "`dyn.make` assigned to `{self.p.types.name(dty)}`, no interface value")
+					}
+					let pl, _ := try self.place(b)
+					try self.expect(",")
+					return Value.DynMake(pl, try self.vtable_ref())
+				}
+				"dyn.box" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.BoxDyn {
+						return self.fail(t.col, "`dyn.box` assigned to `{self.p.types.name(dty)}`, no box of an interface value")
+					}
+					let a := try self.operand(b, none)
+					try self.expect(",")
+					return Value.DynBox(a, try self.vtable_ref())
+				}
+				"dyn.view" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					return Value.DynView(pl)
+				}
+				// `hash x`: `x.hash()`, as a map key is hashed.
+				"hash" => {
+					self.next()
+					return Value.Hash(try self.operand(b, none))
+				}
+				// Optionals. `box a`, `box.stack a`, `box.reuse a, L`.
+				"box", "box.stack", "box.reuse" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.Box {
+						return self.fail(t.col, "`{t.text}` assigned to `{self.p.types.name(dty)}`, no box")
+					}
+					let a := try self.operand(b, self.p.types.elem(dty))
+					let mut reuse: ?u32 = none
+					if t.text == "box.reuse" {
+						try self.expect(",")
+						reuse = try self.local_ref(b)
+					}
+					return Value.Box(a, t.text == "box.stack", reuse)
+				}
+				"some" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.Optional {
+						return self.fail(t.col, "`some` assigned to `{self.p.types.name(dty)}`, no optional")
+					}
+					return Value.Some(try self.operand(b, self.p.types.elem(dty)))
+				}
+				"is_some", "unwrap" => {
+					self.next()
+					let a := try self.operand(b, none)
+					return if t.text == "is_some" { Value.IsSome(a) } else { Value.Unwrap(a) }
+				}
+				"enum.from" => {
+					self.next()
+					return Value.EnumFrom(try self.operand(b, types.I64))
+				}
+				// Error unions.
+				"ok" => {
+					self.next()
+					if self.p.types.kind(dty) != types.Kind.Union {
+						return self.fail(t.col, "`ok` assigned to `{self.p.types.name(dty)}`, no error union")
+					}
+					// `ok` alone (an `E!`): the line ends, or its marks follow.
+					let next := self.peek() else return Value.Ok(none)
+					if next.text in ["empty", "at", "stack", "reuse", "unique"] {
+						return Value.Ok(none)
+					}
+					return Value.Ok(try self.operand(b, self.p.types.elem(dty)))
+				}
+				"err", "union.convert", "union.error" => {
+					self.next()
+					let a := try self.operand(b, none)
+					return match t.text {
+						"err" => Value.Err(a)
+						"union.convert" => Value.UnionConvert(a)
+						_ => Value.UnionError(a)
+					}
+				}
+				"range" => {
+					self.next()
+					let ra, rb := try self.two_raw()
+					return self.typed2(b, Value.Range(Operand.Local(0), Operand.Local(0)), dty, ra, rb)
+				}
+				"field" => {
+					self.next()
+					let a := try self.operand(b, none)
+					try self.expect(",")
+					let aty := b.operand_type(a)
+					let n := try self.field_of(aty)
+					return Value.Field(a, n)
+				}
+				"read" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					return Value.Read(pl)
+				}
+				"addr" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					return Value.Addr(pl)
+				}
+				// `allocator.view x, ALLOC, FREE`.
+				"allocator.view" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					let mut fns: [2]u32 = [0, 0]
+					for k in 0..2 {
+						try self.expect(",")
+						let name := try self.word("the allocator's function")
+						fns[k] = self.p.find_fn(name.text) else return self.fail(name.col, "no function `{name.text}`")
+					}
+					return Value.AllocatorView(pl, fns[0], fns[1])
+				}
+				"deref" => {
+					self.next()
+					return Value.Deref(try self.operand(b, none))
+				}
+				"index.check" => {
+					self.next()
+					let ra, rb := try self.two_raw()
+					return self.typed2(b, Value.IndexCheck(Operand.Local(0), Operand.Local(0)), dty, ra, rb)
+				}
+				"index.known" => {
+					self.next()
+					return Value.IndexKnown(try self.operand(b, none))
+				}
+				// Slices.
+				"len" => {
+					self.next()
+					return Value.Len(try self.operand(b, none))
+				}
+				"slice.stale" => {
+					self.next()
+					return Value.SliceStale(try self.operand(b, none))
+				}
+				"slice.of", "slice.known" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					try self.expect(",")
+					let start := try self.operand(b, types.I64)
+					try self.expect(",")
+					let end := try self.operand(b, types.I64)
+					return Value.SliceOf(pl, start, end, t.text == "slice.known")
+				}
+				// Strings. A bare integer constant is an `i64`.
+				"str.len", "str.clone", "str.bytes", "char.width" => {
+					self.next()
+					let a := try self.operand(b, none)
+					return match t.text {
+						"str.len" => Value.StrLen(a)
+						"str.clone" => Value.StrClone(a)
+						"str.bytes" => Value.StrBytes(a)
+						_ => Value.CharWidth(a)
+					}
+				}
+				"str.byte.check", "str.byte.known", "str.char_at" => {
+					self.next()
+					let s := try self.operand(b, none)
+					try self.expect(",")
+					let i := try self.operand(b, types.I64)
+					return if t.text == "str.char_at" { Value.CharAt(s, i) } else { Value.StrByte(s, i, t.text == "str.byte.known") }
+				}
+				"str.slice" => {
+					self.next()
+					let s := try self.operand(b, none)
+					try self.expect(",")
+					let from := try self.operand(b, types.I64)
+					try self.expect(",")
+					let to := try self.operand(b, types.I64)
+					return Value.StrSlice(s, from, to)
+				}
+				"clone" => {
+					self.next()
+					return Value.Clone(try self.operand(b, dty))
+				}
+				"move" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					return Value.Move(pl)
+				}
+				// Maps: the map, then a key of its key type.
+				"map.lit" => {
+					self.next()
+					let info := self.p.types.get(dty)
+					if info.kind != types.Kind.Map {
+						return self.fail(t.col, "`map.lit` assigned to `{self.p.types.name(dty)}`, no map")
+					}
+					let mut items: [..]Operand
+					if not self.done() and not self.at_word("at") and not self.at_word("empty") {
+						while true {
+							items.append(try self.operand(b, self.p.types.part(dty, 0)))
+							try self.expect(":")
+							items.append(try self.operand(b, info.elem))
+							if not self.eat(",") {
+								break
+							}
+						}
+					}
+					return b.map_lit(items[..])
+				}
+				"map.get", "map.get_or", "map.get_opt", "map.has" => {
+					self.next()
+					let m := try self.operand(b, none)
+					let mty := b.operand_type(m)
+					if self.p.types.kind(mty) != types.Kind.Map {
+						return self.fail(t.col, "`{t.text}` of `{self.p.types.name(mty)}`, no map")
+					}
+					try self.expect(",")
+					let k := try self.operand(b, self.p.types.part(mty, 0))
+					return match t.text {
+						"map.get" => Value.MapGet(m, k)
+						"map.get_opt" => Value.MapGetOpt(m, k)
+						"map.has" => Value.MapHas(m, k)
+						_ => {
+							try self.expect(",")
+							let d := try self.operand(b, self.p.types.elem(mty))
+							b.map_get_or(m, k, d)
+						}
+					}
+				}
+				"map.next", "map.key_at", "map.value_at" => {
+					self.next()
+					let m := try self.operand(b, none)
+					try self.expect(",")
+					let i := try self.operand(b, types.I64)
+					return match t.text {
+						"map.next" => Value.MapNext(m, i)
+						"map.key_at" => Value.MapKeyAt(m, i)
+						_ => Value.MapValueAt(m, i)
+					}
+				}
+				"map.generation" => {
+					self.next()
+					return Value.MapGeneration(try self.operand(b, none))
+				}
+				// Dynamic arrays.
+				"dyn.pop" => {
+					self.next()
+					let pl, _ := try self.place(b)
+					return Value.DynPop(pl)
+				}
+				"dyn.from_slice" => {
+					self.next()
+					return Value.DynFrom(try self.operand(b, none))
+				}
+				// C strings.
+				"cstr.lit" => {
+					self.next()
+					let text := try self.string_token("the C string's text")
+					return Value.CStrLit(self.p.text(text))
+				}
+				"cstr.buffer" => {
+					self.next()
+					return Value.CStrBuf(try self.operand(b, types.STR))
+				}
+				"str.from_c" => {
+					self.next()
+					return Value.StrFromC(try self.operand(b, none))
+				}
+				// Formatting.
+				"str.format" => {
+					self.next()
+					let first, n := try self.parts(b)
+					return Value.Format(first, n)
+				}
+				"zero" => {
+					self.next()
+					return Value.Zero
+				}
+				_ => {
+					// `std.simd`'s lanes.
+					if let op := self.simd_op(t.text) {
+						self.next()
+						let a := try self.operand(b, none)
+						let mut ops: [..]Operand = [a]
+						if let want := high.simd_args(op) {
+							for _ in 1..want {
+								try self.expect(",")
+								ops.append(try self.operand(b, none))
+							}
+						} else {
+							while self.eat(",") {
+								ops.append(try self.operand(b, none))
+							}
+						}
+						let first, n := b.list(ops[..])
+						return Value.Simd(op, first, n)
+					}
+					// Atomics.
+					if let op := self.atomic_op(t.text) {
+						if op != high.AtomicOp.Store and op != high.AtomicOp.Fence {
+							self.next()
+							let first, n := try self.atomic_operands(b, op)
+							return Value.Atomic(op, first, n)
+						}
+					}
+					// The runtime's services.
+					if let up := high.stack_level(t.text) {
+						self.next()
+						let first, n := b.list([b.int(up.1 as u128, types.I64, self.p.types)])
+						return Value.Runtime(up.0, first, n)
+					}
+					if let op := self.rt_op(t.text) {
+						if not high.rt_is_stmt(op) {
+							self.next()
+							let first, n := try self.rt_operands(b, op)
+							return Value.Runtime(op, first, n)
+						}
+					}
+					// Tasks.
+					if let op := self.task_op(t.text) {
+						if high.task_may_be_value(op) {
+							self.next()
+							let item, first, n := try self.task_operands(b, op)
+							return Value.Task(op, item, first, n)
+						}
+					}
+				}
+			}
+		}
+		Value.Use(try self.operand(b, dty))
+	}
+
+	// The operands of an atomic: the value operands take the type the pointer
+	// points at, a bare order number a `u8`.
+	fn atomic_operands(mut self, b: mut FnBuilder, op: high.AtomicOp) -> Bad!(u32, u32) {
+		let mut ops: [..]Operand
+		let n := high.atomic_args(op) as i64
+		let mut elem: ?u32 = none
+		for k in 0..n {
+			if k > 0 {
+				try self.expect(",")
+			}
+			let want: ?u32 = if k == n - 1 { types.U8 } else if k == 0 { none } else { elem }
+			let o := try self.operand(b, want)
+			if k == 0 and op != high.AtomicOp.Fence {
+				let pt := self.p.types.get(b.operand_type(o))
+				elem = if pt.kind == types.Kind.Ptr { pt.elem } else { none }
+			}
+			ops.append(o)
+		}
+		b.list(ops[..])
+	}
+
+	// The operands of a runtime service, as many as it takes.
+	fn rt_operands(mut self, b: mut FnBuilder, op: high.RtOp) -> Bad!(u32, u32) {
+		let mut ops: [..]Operand
+		for k in 0..high.rt_args(op) as i64 {
+			if k > 0 {
+				try self.expect(",")
+			}
+			ops.append(try self.operand(b, high.rt_param(op, k)))
+		}
+		b.list(ops[..])
+	}
+
+	// The operands of a task operation, then its item type when it has one.
+	fn task_operands(mut self, b: mut FnBuilder, op: high.TaskOp) -> Bad!(u32, u32, u32) {
+		let mut ops: [..]Operand
+		for k in 0..high.task_args(op) as i64 {
+			if k > 0 {
+				try self.expect(",")
+			}
+			ops.append(try self.operand(b, high.task_param(op, k)))
+		}
+		let mut item := types.UNIT
+		if high.task_has_item(op) {
+			try self.expect(",")
+			item = try self.type_()
+		}
+		let first, n := b.list(ops[..])
+		(item, first, n)
+	}
+
+	// The parts of `print` and `str.format`, split by commas (none at
+	// the end of the line): `"text"` is text as it is; an operand is a
+	// value, `x:"spec"` with Mete's spec. A string followed by `:` is a
+	// value (a literal with a spec). A bare integer is an `i64`.
+	fn parts(mut self, b: mut FnBuilder) -> Bad!(u32, u32) {
+		let mut out: [..]high.Part
+		while not self.done() {
+			let t := self.peek() else break
+			let raw := try self.raw_operand()
+			if not self.eat(":") {
+				if t.kind == TK.Str {
+					let s := lex.unescape(t.text) else return self.fail(t.col, "an unknown escape in the text")
+					out.append(high.Part.Text(self.p.text(s)))
+				} else {
+					out.append(high.Part.Value(try self.resolve(b, raw, types.I64), high.Spec{}))
+				}
+			} else {
+				let st := self.peek() else return self.expected("a spec in quotes")
+				if st.kind != TK.Str {
+					return self.expected("a spec in quotes")
+				}
+				self.next()
+				let spec := high.parse_spec(st.text) else return self.fail(st.col, "`{st.text}` is no spec: `[<][0][width][.precision][x|b|e]`")
+				out.append(high.Part.Value(try self.resolve(b, raw, types.I64), spec))
+			}
+			if not self.eat(",") {
+				break
+			}
+		}
+		b.parts(out[..])
+	}
+
+	// A text in quotes: its id. `what` is what was expected, `word` the
+	// text's name in a mistake inside it.
+	fn quoted(mut self, what: str, word: str) -> Bad!u32 {
+		let t := self.peek() else return self.expected(what)
+		if t.kind != TK.Str {
+			return self.expected(what)
+		}
+		self.next()
+		let s := lex.unescape(t.text) else return self.fail(t.col, "an unknown escape in the {word}")
+		self.p.text(s)
+	}
+
+	fn text_after_comma(mut self, what: str) -> Bad!u32 {
+		try self.expect(",")
+		self.quoted(what, "text")
+	}
+
+	// After `probe` (`typed`) or `probe.text`: the value, its texts, then
+	// `loop n` inside a loop.
+	fn probe(mut self, b: mut FnBuilder, typed: bool) -> Bad! {
+		let v := try self.operand(b, if typed { types.I64 } else { types.STR })
+		let at := try self.text_after_comma("the probe's place in quotes")
+		let text := try self.text_after_comma("the probed text in quotes")
+		let mut ty: ?u32 = none
+		if typed {
+			ty = try self.text_after_comma("the type's name in quotes")
+		}
+		let mut count: ?u32 = none
+		if self.eat("loop") {
+			count = try self.local_ref(b)
+		}
+		b.probe(high.Probe{value: v, at: at, text: text, ty: ty, count: count})
+	}
+
+	// After `asm`: `"code" in(x1 = a, ...) out(x0 = r) clobbers(x2, ...)`,
+	// each part but the code left out when empty.
+	fn asm(mut self, b: mut FnBuilder) -> Bad! {
+		let code := try self.quoted("the assembly in quotes", "assembly")
+		let mut a := high.Asm{code: code, inputs: []}
+		if self.eat("in") {
+			try self.expect("(")
+			while true {
+				let r := try self.word("a register")
+				try self.expect("=")
+				a.inputs.append((r.text, try self.operand(b, none)))
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+		}
+		if self.eat("out") {
+			try self.expect("(")
+			a.output = (try self.word("a register")).text
+			try self.expect("=")
+			a.dest = try self.local_ref(b)
+			try self.expect(")")
+		}
+		if self.eat("clobbers") {
+			try self.expect("(")
+			while true {
+				a.clobbers.append((try self.word("a register")).text)
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+		}
+		b.asm(a)
+	}
+
+	// A C `asm`: `asm.gnu [volatile] "code" out("C": T = p, ...) in("C" = a,
+	// "C": T = p, ...) clobbers("R", ...)`.
+	fn gnu_asm(mut self, b: mut FnBuilder) -> Bad! {
+		let volatile := self.eat("volatile")
+		let code := try self.quoted("the assembly in quotes", "assembly")
+		let mut a := high.Asm{code: code, inputs: [], gnu: true, volatile: volatile}
+		if self.eat("out") {
+			try self.expect("(")
+			while true {
+				let c := try self.string_token("an output's constraint")
+				try self.expect(":")
+				let ty := try self.type_()
+				try self.expect("=")
+				a.gnu_outs.append((c, ty, try self.operand(b, none)))
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+		}
+		if self.eat("in") {
+			try self.expect("(")
+			while true {
+				let c := try self.string_token("an input's constraint")
+				let ty := if self.eat(":") { try self.type_() } else { types.UNIT }
+				try self.expect("=")
+				a.inputs.append((c, try self.operand(b, none)))
+				a.gnu_types.append(ty)
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+		}
+		if self.eat("clobbers") {
+			try self.expect("(")
+			while true {
+				a.clobbers.append(try self.string_token("a register"))
+				if not self.eat(",") {
+					break
+				}
+			}
+			try self.expect(")")
+		}
+		b.asm(a)
+	}
+
+	fn at_word(self, w: str) -> bool {
+		let t := self.peek() else return false
+		t.kind == TK.Word and t.text == w
+	}
+
+	fn two_raw(mut self) -> Bad!(Raw, Raw) {
+		let a := try self.raw_operand()
+		try self.expect(",")
+		let c := try self.raw_operand()
+		(a, c)
+	}
+
+	// A value of two operands with its operands' types found
+	// (text/ctx.mete).
+	fn typed2(mut self, b: mut FnBuilder, shape: Value, dty: u32, ra: Raw, rb: Raw) -> Bad!Value {
+		let ops := try self.typed_list(b, shape, dty, [ra, rb])
+		let a := ops[0]
+		let c := ops[1]
+		match shape {
+			Binary(op, _, _) => Value.Binary(op, a, c)
+			Overflows(op, _, _) => Value.Overflows(op, a, c)
+			IndexCheck(_, _) => Value.IndexCheck(a, c)
+			Range(_, _) => Value.Range(a, c)
+			_ => panic("typed2: a value of two operands only")
+		}
+	}
+
+	// The operands of a value: first those whose type is their own, then
+	// the number constants, with the type their place gives.
+	fn typed_list(mut self, b: mut FnBuilder, shape: Value, dty: u32, raws: []Raw) -> Bad![..]Operand {
+		let mut known: [..]?u32
+		let mut ops: [..]?Operand
+		for r in raws {
+			match r {
+				Num(_, _) => {
+					known.append(none)
+					ops.append(none)
+				}
+				_ => {
+					let o := try self.resolve(b, r, none)
+					known.append(b.operand_type(o))
+					ops.append(o)
+				}
+			}
+		}
+		let mut out: [..]Operand
+		for i, r in raws {
+			if let o := ops[i] {
+				out.append(o)
+			} else {
+				let want := ctx.value_slot(self.p.types, shape, dty, known[..], i)
+				out.append(try self.resolve(b, r, want))
+			}
+		}
+		out
+	}
+
+	// An operand that takes type `want` when it is a bare number.
+	fn operand(mut self, b: mut FnBuilder, want: ?u32) -> Bad!Operand {
+		let r := try self.raw_operand()
+		self.resolve(b, r, want)
+	}
+
+	fn raw_operand(mut self) -> Bad!Raw {
+		let t := self.peek() else return self.expected("an operand")
+		match t.kind {
+			Number => {
+				self.next()
+				return Raw.Num(t.text, t.col)
+			}
+			Char => {
+				self.next()
+				return Raw.Char(t.text, t.col)
+			}
+			Str => {
+				self.next()
+				return Raw.Str(t.text, t.col)
+			}
+			Word => {
+				self.next()
+				match t.text {
+					"true" => return Raw.Bool(true)
+					"false" => return Raw.Bool(false)
+					"fn" => {
+						let n := try self.word("a function's name")
+						return Raw.FnRef(n.text, n.col)
+					}
+					"cfn" => {
+						let n := try self.word("a function's name")
+						return Raw.CFnRef(n.text, n.col)
+					}
+					_ => return Raw.Name(t.text, t.col)
+				}
+			}
+			_ => return self.expected("an operand")
+		}
+	}
+
+	fn resolve(mut self, b: mut FnBuilder, r: Raw, want: ?u32) -> Bad!Operand {
+		match r {
+			Name(text, col) => {
+				let l := b.find_local(text) else return self.fail(col, "no local `{text}`")
+				return Operand.Local(l)
+			}
+			Bool(v) => return b.bool(v)
+			Char(text, col) => {
+				let s := lex.unescape(text) else return self.fail(col, "an unknown escape in the char")
+				if s.char_count() != 1 {
+					return self.fail(col, "a char holds one character")
+				}
+				let mut c := '\0'
+				for ch in s {
+					c = ch
+				}
+				return b.char(c)
+			}
+			FnRef(name, col) => {
+				let id := self.p.find_fn(name) else return self.fail(col, "no function `{name}`")
+				return b.fn_value(id, self.p.fn_types[id as i64])
+			}
+			// A C function's address: its type is `extern fn` of the function's
+			// parameters and result.
+			CFnRef(name, col) => {
+				let ext := self.p.find_extern(name)
+				let fty := if let e := ext { self.p.externs[e as i64].ty } else if let id := self.p.find_fn(name) { self.p.fn_types[id as i64] } else { return self.fail(col, "no function `{name}`") }
+				let mut ps: [..]u32
+				for i in 0..self.p.types.arity(fty) {
+					ps.append(self.p.types.part(fty, i))
+				}
+				let cty := self.p.types.cfunc(ps[..], self.p.types.elem(fty), variadic: self.p.types.get(fty).variadic)
+				if let e := ext {
+					return b.cfn_value(e, true, cty)
+				}
+				return b.cfn_value(self.p.find_fn(name) else 0, false, cty)
+			}
+			Str(text, col) => {
+				let s := lex.unescape(text) else return self.fail(col, "an unknown escape in the string")
+				return b.str_lit(self.p.text(s))
+			}
+			Num(text, col) => {
+				let digits, suffix := split_suffix(text)
+				let ty := if let s := suffix {
+					self.p.types.plain(s) else return self.fail(col, "`{s}` is no number type")
+				} else {
+					want else return self.fail(col, "the constant `{text}` needs its type here (`{text}_i64`)")
+				}
+				let info := self.p.types.get(ty)
+				// A float's digits, or its bits in hex.
+				if info.kind == types.Kind.Float {
+					let fb := floats.bits(digits, info.bits) else return self.fail(col, "`{digits}` is no `{self.p.types.name(ty)}`")
+					return b.float(fb, ty)
+				}
+				if not is_number(digits) {
+					return self.fail(col, "`{text}` is no number")
+				}
+				if info.kind != types.Kind.Int {
+					return self.fail(col, "the constant `{text}` where a `{self.p.types.name(ty)}` is wanted")
+				}
+				let bits := int_bits(digits, info.bits, info.signed) else return self.fail(col, "`{digits}` does not fit in `{self.p.types.name(ty)}`")
+				return b.int(bits, ty, self.p.types)
+			}
+		}
+	}
+
+	// A place: a local and its steps. Its id and type.
+	fn place(mut self, b: mut FnBuilder) -> Bad!(u32, u32) {
+		let n := try self.word("a place")
+		// The longest start of the word that is a local; the rest are
+		// fields (`ball.vel.x`; a local may be named `x.1`).
+		let mut root := n.text
+		let mut rest := ""
+		let mut local := b.find_local(root)
+		while local == none {
+			let dot := last_dot(root) else return self.fail(n.col, "no local `{n.text}`")
+			rest = if rest == "" { root[dot + 1..] } else { "{root[dot + 1..]}.{rest}" }
+			root = root[..dot]
+			local = b.find_local(root)
+		}
+		let l := local else panic("the loop ends with a local")
+		let mut ty := b.local_info(l).ty
+		let mut steps: [..]Step
+		if rest != "" {
+			ty = try self.field_steps(ty, rest, n.col, steps)
+		}
+		while true {
+			if self.eat("[") {
+				let k := self.p.types.kind(ty)
+				// `[key k at L]`: a map's value.
+				if k == types.Kind.Map and self.eat("key") {
+					let key := try self.operand(b, self.p.types.part(ty, 0))
+					let at := self.location()
+					try self.expect("]")
+					steps.append(Step.Key(key, at))
+					ty = self.p.types.elem(ty)
+					continue
+				}
+				if not (k in [types.Kind.Array, types.Kind.Slice, types.Kind.Dyn]) {
+					return self.fail(self.col(), "`{self.p.types.name(ty)}` has no items")
+				}
+				let at := try self.operand(b, types.I64)
+				try self.expect("]")
+				steps.append(Step.Index(at))
+				ty = self.p.types.elem(ty)
+				continue
+			}
+			if self.eat(".") {
+				if self.eat("*") {
+					// A box's value too.
+					let k := self.p.types.kind(ty)
+					if k != types.Kind.Ptr and k != types.Kind.Box {
+						return self.fail(self.col(), "`{self.p.types.name(ty)}` is no pointer")
+					}
+					steps.append(Step.Deref)
+					ty = self.p.types.elem(ty)
+					continue
+				}
+				let f := self.peek() else return self.expected("a field")
+				if f.kind != TK.Word and f.kind != TK.Number {
+					return self.expected("a field")
+				}
+				self.next()
+				ty = try self.field_steps(ty, f.text, f.col, steps)
+				continue
+			}
+			break
+		}
+		(b.place(l, steps[..]), ty)
+	}
+
+	// Field `part` of `ty`: a struct's or a range's by name, a tuple's by
+	// number. The steps of `a.b.c` after a place of type `ty`: fields, and an
+	// enum's `V.f` (two words: the variant, its field). The type reached.
+	fn field_steps(mut self, start: u32, text: str, col: i64, steps: mut [..]Step) -> Bad!u32 {
+		let parts := text.split(".")
+		let mut ty := start
+		let mut k := 0
+		while k < len(parts) {
+			// `u.E.V.f`: a field of error `E`'s variant `V`.
+			if self.p.types.kind(ty) == types.Kind.Union {
+				let mut e: ?u32
+				for i in 0..self.p.types.arity(ty) {
+					if self.p.types.name(self.p.types.part(ty, i)) == parts[k] {
+						e = i
+					}
+				}
+				let ei := e else return self.fail(col, "`{self.p.types.name(ty)}` holds no error `{parts[k]}`")
+				let et := self.p.types.part(ty, ei)
+				if k + 2 >= len(parts) {
+					return self.fail(col, "an error's field is `E.V.f`")
+				}
+				let v := self.p.types.variant_index(et, parts[k + 1]) else return self.fail(col, "`{parts[k]}` has no variant `{parts[k + 1]}`")
+				let fi := self.p.types.variant_field_index(et, v, parts[k + 2]) else return self.fail(col, "variant `{parts[k + 1]}` has no field `{parts[k + 2]}`")
+				steps.append(Step.ErrorField(ei, v, fi))
+				ty = self.p.types.variant_field(et, v, fi)
+				k += 3
+				continue
+			}
+			if self.p.types.kind(ty) == types.Kind.Enum {
+				let v := self.p.types.variant_index(ty, parts[k]) else return self.fail(col, "`{self.p.types.name(ty)}` has no variant `{parts[k]}`")
+				if k + 1 >= len(parts) {
+					return self.fail(col, "a variant's field is `V.f`, found `{parts[k]}` alone")
+				}
+				let fi := self.p.types.variant_field_index(ty, v, parts[k + 1]) else return self.fail(col, "variant `{parts[k]}` has no field `{parts[k + 1]}`")
+				steps.append(Step.VariantField(v, fi))
+				ty = self.p.types.variant_field(ty, v, fi)
+				k += 2
+				continue
+			}
+			let i := try self.field_named(ty, parts[k], col)
+			steps.append(Step.Field(i))
+			ty = self.p.types.part(ty, i)
+			k += 1
+		}
+		ty
+	}
+
+	fn field_named(mut self, ty: u32, part: str, col: i64) -> Bad!u32 {
+		let info := self.p.types.get(ty)
+		match info.kind {
+			Struct, Range => {
+				let i := self.p.types.field_index(ty, part) else return self.fail(col, "`{self.p.types.name(ty)}` has no field `{part}`")
+				i
+			}
+			Tuple => {
+				let i := plain_int(part) else return self.fail(col, "a tuple's item is a number, found `{part}`")
+				if i < 0 or i >= info.n as i64 {
+					return self.fail(col, "`{self.p.types.name(ty)}` has no item {i}")
+				}
+				i as u32
+			}
+			_ => self.fail(col, "`{self.p.types.name(ty)}` has no fields")
+		}
+	}
+
+	// The field after `field a,`.
+	fn field_of(mut self, ty: u32) -> Bad!u32 {
+		let f := self.peek() else return self.expected("a field")
+		if f.kind != TK.Word and f.kind != TK.Number {
+			return self.expected("a field")
+		}
+		self.next()
+		self.field_named(ty, f.text, f.col)
+	}
+}
+
+// --- Numbers ---------------------------------------------------------
+
+/// `text` without its type (`3_i32` → `3`, `i32`).
+pub fn split_suffix(text: str) -> (str, ?str) {
+	let mut i := len(text) - 1
+	while i > 0 and text[i] != '_' {
+		i -= 1
+	}
+	if i > 0 and i + 1 < len(text) and (text[i + 1] == 'i' or text[i + 1] == 'u' or text[i + 1..] in ["f16", "f32", "f64", "f80", "f128"]) {
+		let suffix: ?str = text[i + 1..]
+		return (text[..i], suffix)
+	}
+	let no: ?str = none
+	(text, no)
+}
+
+/// A number with no sign and no type, in decimal (an array's length, a
+/// width).
+pub fn plain_int(text: str) -> ?i64 {
+	if len(text) == 0 or len(text) > 18 {
+		return none
+	}
+	let mut v := 0
+	for c in text.bytes() {
+		if c < '0' or c > '9' {
+			return none
+		}
+		v = v * 10 + (c - '0') as i64
+	}
+	v
+}
+
+/// The two's-complement bits, in `width` bits, of the integer `text`
+/// (`-5`, `0xff`, `0b1010`, `0o17`, `1_000`); `none` when it does not
+/// fit the type.
+pub fn int_bits(text: str, width: u32, signed: bool) -> ?u128 {
+	let neg := len(text) > 0 and text[0] == '-'
+	let mut s := if neg { text[1..] } else { text }
+	let mut base: u128 = 10
+	if len(s) > 2 and s[0] == '0' {
+		match s[1] {
+			'x' => base = 16
+			'b' => base = 2
+			'o' => base = 8
+			_ => {}
+		}
+		if base != 10 {
+			s = s[2..]
+		}
+	}
+	if len(s) == 0 or s[0] == '_' or s[len(s) - 1] == '_' {
+		return none
+	}
+	let mut mag: u128 = 0
+	for c in s.bytes() {
+		if c == '_' {
+			continue
+		}
+		let d := digit(c) else return none
+		if d >= base {
+			return none
+		}
+		// Stops before the magnitude passes what 128 bits hold (divided only
+		// near the top: a division of 128 bits a digit was a tenth of reading a
+		// program).
+		if mag > u128.MAX >> 5 and mag > (u128.MAX - d) / base {
+			return none
+		}
+		mag = mag * base + d
+	}
+	// The largest magnitude each sign may have.
+	let limit: u128 = if signed {
+		if neg { 1 as u128 << (width - 1) as u128 } else { (1 as u128 << (width - 1) as u128) - 1 }
+	} else if neg {
+		0
+	} else if width == 128 {
+		u128.MAX
+	} else {
+		(1 as u128 << width as u128) - 1
+	}
+	if mag > limit {
+		return none
+	}
+	let bits := if neg { ~mag + 1 } else { mag }
+	if width == 128 {
+		return bits
+	}
+	bits & ((1 as u128 << width as u128) - 1)
+}
+
+/// Whether `text` is written as an integer: a sign, a base, digits of
+/// the base with `_` between them.
+pub fn is_number(text: str) -> bool {
+	int_bits(text, 128, true) != none or int_bits(text, 128, false) != none
+}
+
+fn digit(c: u8) -> ?u128 {
+	if c >= '0' and c <= '9' {
+		return (c - '0') as u128
+	}
+	if c >= 'a' and c <= 'f' {
+		return (c - 'a') as u128 + 10
+	}
+	if c >= 'A' and c <= 'F' {
+		return (c - 'A') as u128 + 10
+	}
+	none
+}
+
+fn last_dot(s: str) -> ?i64 {
+	let mut i := len(s) - 1
+	while i > 0 {
+		if s[i] == '.' {
+			return i
+		}
+		i -= 1
+	}
+	none
+}
+
+fn raw_col(r: Raw) -> i64 {
+	match r {
+		Name(_, c) => c
+		Num(_, c) => c
+		Char(_, c) => c
+		FnRef(_, c) => c
+		CFnRef(_, c) => c
+		Str(_, c) => c
+		Bool(_) => 1
+	}
+}
+
+fn const_bits(b: FnBuilder, o: Operand) -> ?u128 {
+	b.const_bits(o)
+}
+
+// The way a `ptr.read` / `ptr.write` word says.
+fn mem_how(word: str) -> high.MemHow {
+	if word.ends_with(".volatile") {
+		return high.MemHow.Volatile
+	}
+	if word.ends_with(".unaligned") {
+		return high.MemHow.Unaligned
+	}
+	high.MemHow.Plain
+}

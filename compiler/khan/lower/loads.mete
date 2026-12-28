@@ -1,0 +1,355 @@
+// Bytes loaded one by one and put together made one load (as LLVM's load
+// combining: the DAG combiner's `MatchLoadCombine`, InstCombine's
+// `foldLoadsToLoad`).
+//
+//     a = load p              b = load (p + 1)
+//     x = ext.u a | (ext.u b << 8)            =>  x = ext.u (load.i16 p)
+//
+// The `or` of pieces `ext.u (load q) << s` (or the pieces of an `or` shifted,
+// `(a | b) << s`) whose loads read neighbouring bytes from one address, each
+// piece's bytes at its shift, is the little-endian load of all of them (2, 4 or
+// 8 bytes): `std.rt.hash`'s `r4` and `r8` (a word counter, a hash map program:
+// 111 loads of a byte in `hash_with`, LLVM's 2). Each load is in the `or`'s
+// block, and nothing between the first of them and the `or` may write memory:
+// the load the `or` becomes, at its place, reads what they read. The loads are
+// left for `opt.drop_dead`.
+//
+// The other way round (LLVM's `MatchLoadCombine` too), the first byte the
+// highest, as files and networks keep numbers, it is the load with its bytes
+// turned, `bswap`: SQLite's numbers are all read so. The highest piece may be
+// sign-extended (`ext.s`), and then the whole is; pieces that share no bit may
+// be added instead of `or`ed.
+//
+// Input and output: a function in SSA form.
+
+const low := @import("../ir/low.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// The bytes one load put together reads at most.
+const MAX_BYTES: i64 = 8
+
+// A piece of the `or`: a load of `size` bytes, its value shifted to
+// byte `pos` of the result; `turned`: its first byte the highest (a
+// `bswap`ed one); `signed`: sign-extended.
+struct Piece {
+	load: u32
+	pos: i64
+	size: i64
+	turned: bool = false
+	signed: bool = false
+}
+
+// Where a load reads: `base` plus `index` (NONE: none) plus `off` bytes.
+struct Place {
+	base: u32
+	index: u32
+	off: i64
+}
+
+/// Every `or` of `f` that puts loaded bytes together made one load. Whether any
+/// was. Not in a `strict` function: the address of a byte may be no multiple of
+/// 8.
+pub fn combine(f: mut low.LFunction) -> bool {
+	if f.strict {
+		return false
+	}
+	let mut changed := false
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		// The block's code so far, the loads made in it among it (an `or`
+		// of them put together again: `r8` of two `r4`).
+		let mut cur: [..]u32
+		for v in f.block_code(b as u32).clone() {
+			if f.insts[v as i64].op == Op.Or or f.insts[v as i64].op == Op.Add {
+				if let made := combined(f, cur[..], v) {
+					cur.append_all(made[..])
+					changed = true
+				}
+			}
+			cur.append(v)
+		}
+		order.append_all(cur[..])
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	// The blocks' code was placed again either way.
+	f.order = order
+	changed
+}
+
+// The `or` `root`, after `code` in its block, made one load when it puts
+// loaded bytes together: what is put before it (nothing: the `or` became
+// the load).
+fn combined(f: mut low.LFunction, code: []u32, root: u32) -> ?[..]u32 {
+	let k := len(code)
+	let ty := f.insts[root as i64].ty
+	let width := low.bits_of(ty) as i64
+	if not (ty in [LType.I16, LType.I32, LType.I64]) {
+		return none
+	}
+	let mut pieces: [..]Piece
+	if not collect(f, root, ty, 0, pieces) or len(pieces) < 2 {
+		return none
+	}
+	// Each byte once, from byte 0 on, as many as one load reads.
+	let mut total: i64 = 0
+	let mut at: [..]i64
+	for _ in 0..MAX_BYTES {
+		at.append(-1)
+	}
+	for i, p in pieces {
+		if p.pos + p.size > MAX_BYTES or p.pos + p.size > width / 8 {
+			return none
+		}
+		for x in p.pos..p.pos + p.size {
+			if at[x] >= 0 {
+				return none
+			}
+			at[x] = i
+		}
+		total += p.size
+	}
+	if not (total in [2, 4, 8]) {
+		return none
+	}
+	for x in 0..total {
+		if at[x] < 0 {
+			return none
+		}
+	}
+	// A signed piece is the highest: its sign's copies are above all.
+	let mut signed := false
+	for p in pieces {
+		if p.signed {
+			if p.pos + p.size != total {
+				return none
+			}
+			signed = total * 8 < width
+		}
+	}
+	let turned := ordered(f, pieces[..]) else return none
+	if turned and (f.ptr_bits != 64 or ty == LType.I16) {
+		// (wasm has no `bswap`, and none is of 16 bits.)
+		return none
+	}
+	let mut kind := f.insts[pieces[0].load as i64].kind
+	let mut low_addr := NONE
+	for p in pieces {
+		if f.insts[p.load as i64].kind != kind {
+			kind = low.MEM_ANY
+		}
+		if p.pos == (if turned { total - p.size } else { 0 }) {
+			low_addr = f.insts[p.load as i64].a
+		}
+	}
+	// In this block, nothing between the first load and the `or` that
+	// writes memory.
+	let mut earliest := k
+	for p in pieces {
+		let pk := position(code, p.load) else return none
+		if pk < earliest {
+			earliest = pk
+		}
+	}
+	for x in earliest..k {
+		if not harmless(f.insts[code[x] as i64]) {
+			return none
+		}
+	}
+	let lt := low.int_type((total * 8) as u32)
+	let load := low.Inst{op: Op.Load, ty: lt, kind: kind, a: low_addr}
+	let extend := if signed { Op.ExtS } else { Op.ExtU }
+	if not turned {
+		if lt == ty {
+			f.insts[root as i64] = load
+			let mut nothing: [..]u32
+			return nothing
+		}
+		let put: [..]u32 = [new_value(f, load)]
+		f.insts[root as i64] = low.Inst{op: extend, ty: ty, a: put[0]}
+		return put
+	}
+	let x := new_value(f, load)
+	let mut put: [..]u32 = [x]
+	if total == 2 {
+		// `bswap` is of 32 bits and more: the two bytes come out on top,
+		// shifted down (with their sign).
+		let wide := new_value(f, low.Inst{op: Op.ExtU, ty: ty, a: x})
+		let all := new_value(f, low.Inst{op: Op.Bswap, ty: ty, a: wide})
+		f.consts.append((width - 16) as u128)
+		let by := new_value(f, low.Inst{op: Op.Const, ty: ty, a: (len(f.consts) - 1) as u32})
+		f.insts[root as i64] = low.Inst{op: if signed { Op.ShrS } else { Op.ShrU }, ty: ty, a: all, b: by}
+		put.append(wide)
+		put.append(all)
+		return put
+	}
+	if lt == ty {
+		f.insts[root as i64] = low.Inst{op: Op.Bswap, ty: ty, a: x}
+		return put
+	}
+	let all := new_value(f, low.Inst{op: Op.Bswap, ty: lt, a: x})
+	f.insts[root as i64] = low.Inst{op: extend, ty: ty, a: all}
+	put.append(all)
+	put
+}
+
+// Whether the bytes of `pieces` lie in memory one after another from
+// one place, the first the highest (`true`) or the lowest; `none`
+// when neither.
+fn ordered(f: low.LFunction, pieces: []Piece) -> ?bool {
+	let first := place_of(f, f.insts[pieces[0].load as i64].a)
+	let mut up := true
+	let mut down := true
+	let from := pieces[0]
+	for p in pieces {
+		let pl := place_of(f, f.insts[p.load as i64].a)
+		if pl.base != first.base or pl.index != first.index {
+			return none
+		}
+		// The byte of the whole a piece starts at, in either order.
+		up = up and (p.size == 1 or not p.turned) and pl.off - p.pos == first.off - from.pos
+		down = down and (p.size == 1 or p.turned) and pl.off + p.pos + p.size == first.off + from.pos + from.size
+	}
+	if up { false } else if down { true } else { none }
+}
+
+// Instruction `i` added to `f` (outside its code); its value.
+fn new_value(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}
+
+// The pieces of value `v` (of type `ty`), shifted left by `shift` bits,
+// added to `out`; false when `v` is not made of pieces.
+fn collect(f: low.LFunction, v: u32, ty: LType, shift: i64, out: mut [..]Piece) -> bool {
+	let i := f.insts[v as i64]
+	if shift % 8 != 0 or len(out) >= MAX_BYTES {
+		return false
+	}
+	match i.op {
+		// (Each byte is found to be one piece's alone: a sum carries
+		// nothing.)
+		Or, Add => i.ty == ty and collect(f, i.a, ty, shift, out) and collect(f, i.b, ty, shift, out)
+		Shl => {
+			let s := const_of(f, i.b) else return false
+			i.ty == ty and s > 0 and s < low.bits_of(ty) as i64 and collect(f, i.a, ty, shift + s, out)
+		}
+		ExtU, ExtS => {
+			let l := f.insts[i.a as i64]
+			if i.ty != ty {
+				return false
+			}
+			// Four bytes turned already.
+			let from := if l.op == Op.Bswap and l.ty == LType.I32 { l.a } else { i.a }
+			let ld := f.insts[from as i64]
+			if ld.op != Op.Load or ld.c != 0 or not (ld.ty in [LType.I8, LType.I16, LType.I32]) {
+				return false
+			}
+			out.append(Piece{load: from, pos: shift / 8, size: (low.bits_of(ld.ty) / 8) as i64, turned: from != i.a, signed: i.op == Op.ExtS})
+			true
+		}
+		Bswap => {
+			let l := f.insts[i.a as i64]
+			if i.ty != ty or l.op != Op.Load or l.c != 0 {
+				return false
+			}
+			out.append(Piece{load: i.a, pos: shift / 8, size: (low.bits_of(ty) / 8) as i64, turned: true})
+			true
+		}
+		// Two bytes turned already: `bswap (ext.u load) >> (width - 16)`.
+		ShrU, ShrS => {
+			let s := const_of(f, i.b) else return false
+			let all := f.insts[i.a as i64]
+			if i.ty != ty or all.op != Op.Bswap or s != low.bits_of(ty) as i64 - 16 {
+				return false
+			}
+			let x := f.insts[all.a as i64]
+			if x.op != Op.ExtU or f.insts[x.a as i64].op != Op.Load or f.insts[x.a as i64].ty != LType.I16 or f.insts[x.a as i64].c != 0 {
+				return false
+			}
+			out.append(Piece{load: x.a, pos: shift / 8, size: 2, turned: true, signed: i.op == Op.ShrS})
+			true
+		}
+		Load => {
+			if i.ty != ty or i.c != 0 {
+				return false
+			}
+			out.append(Piece{load: v, pos: shift / 8, size: (low.bits_of(ty) / 8) as i64})
+			true
+		}
+		_ => false
+	}
+}
+
+// Where address `a` points: an `offset` by a constant, or by a value
+// plus a constant, peeled off.
+fn place_of(f: low.LFunction, a: u32) -> Place {
+	let i := f.insts[a as i64]
+	if i.op != Op.Offset {
+		return Place{base: a, index: NONE, off: 0}
+	}
+	let inner := place_of(f, i.a)
+	if let k := const_of(f, i.b) {
+		return Place{base: inner.base, index: inner.index, off: inner.off + k}
+	}
+	if inner.index != NONE {
+		return Place{base: a, index: NONE, off: 0}
+	}
+	// `offset p, x + K`.
+	let mut x := i.b
+	let mut off := inner.off
+	while true {
+		let xi := f.insts[x as i64]
+		if xi.op != Op.Add {
+			break
+		}
+		let k := const_of(f, xi.b) else break
+		off += k
+		x = xi.a
+	}
+	Place{base: inner.base, index: x, off: off}
+}
+
+// An integer constant's value, read signed (none: not a constant of at
+// most 64 bits).
+fn const_of(f: low.LFunction, v: u32) -> ?i64 {
+	let i := f.insts[v as i64]
+	if i.op != Op.Const or low.is_float(i.ty) or low.bits_of(i.ty) > 64 {
+		return none
+	}
+	let bits := low.bits_of(i.ty)
+	let raw := f.consts[i.a as i64]
+	if bits == 64 {
+		return raw as u64 as i64
+	}
+	let m := ((1 as u128) << bits as u128) - 1
+	let x := (raw & m) as i64
+	if bits > 0 and (x >> (bits - 1) as i64) & 1 == 1 { x - (1 << bits as i64) } else { x }
+}
+
+// Where `v` is in `code`.
+fn position(code: []u32, v: u32) -> ?i64 {
+	for k, x in code {
+		if x == v {
+			return k
+		}
+	}
+	none
+}
+
+// Whether an instruction between the first load and the `or` lets them
+// be one load at the `or`: an operation on values, a constant, an
+// address, a load that is not volatile (none writes memory).
+fn harmless(i: low.Inst) -> bool {
+	match i.op {
+		Load => i.c == 0
+		Const, Offset, ExtU, ExtS, Trunc, Not, Bits, Bswap => true
+		_ => low.is_binary(i.op) and not low.is_check(i.op)
+	}
+}

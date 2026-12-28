@@ -1,0 +1,1678 @@
+// Small functions inlined.
+//
+// A call of a small function of the program is replaced by a copy of the
+// function's blocks: the call's block jumps to the copy of the entry with
+// the arguments, each `return` of the copy jumps to the rest of the block
+// (a new block, the result its parameter). The optimizer then sees the
+// callee's code with the caller's values: constants fold through it, a
+// slot whose address only the callee used becomes values, the call's
+// moves and frame are gone.
+//
+// The copy's blocks land in the pad of the call's block: what unwinds out of
+// the callee unwinds out of the call. A callee's own pads are copied with it
+// (as LLVM's inliner copies an `invoke`'s landing pads): its blocks with a pad
+// land in the copy of it, and its cleanup's end, the call of
+// `mete_unwind_resume` in a block of no pad, lands in the call's pad, where the
+// caller's cleanup goes on. A call that never lands in its pad (a quiet one)
+// makes the copy's calls quiet too.
+//
+// Not inlined: a function with a catching pad (a task's), an `@asm` or a naked
+// one, one taking an aggregate by value or giving one through an address
+// (the copy would change the caller's memory), an `i128` parameter or
+// result, a call of itself, and a function larger than `MAX_INSTS`.
+// Functions are taken callees first: a copy is of a callee with its own
+// small calls in it already. A call on a cycle of calls is left, but for
+// one whose callee calls back only the caller (`closes_on`).
+
+const high := @import("../ir/high.mete")
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const layout := @import("layout.mete")
+const link := @import("link.mete")
+const profile := @import("profile.mete")
+const std := @import("std")
+const mem := std.mem
+const Op := low.Op
+const LType := low.LType
+
+/// The most instructions (not counting free ones) a function inlined has.
+pub const MAX_INSTS: i64 = 60
+
+/// The most instructions of a function inlined that the program calls in more
+/// than `MAX_FEW_SITES` places: each copy is code the program carries, as
+/// LLVM's inliner, whose threshold the copies' sum does not change, is paid
+/// back by fewer (every program 1.5 to 2 KB smaller, the runtime's helpers
+/// called all over kept calls).
+pub const MAX_SHARED_INSTS: i64 = 45
+
+/// The limits of a call on no loop of its caller (`MAX_INSTS`,
+/// `MAX_SHARED_INSTS` are a loop's): run once a call, its copy is code for
+/// little time (as LLVM's threshold, which keeps the runtime's helpers of 40 to
+/// 60 instructions calls: every program 1 to 2.3 KB smaller; a loop's call,
+/// `mete_str_char_at` in a program of digits's loop over the characters, stays
+/// copied). A shared one's of 35 was measured too: SQLite's `sqlite3VdbeAddOp3`,
+/// called in hundreds of places, was in each of them (the program 5 % smaller
+/// with 25, and no slower).
+pub const MAX_FLAT_INSTS: i64 = 45
+pub const MAX_FLAT_SHARED_INSTS: i64 = 25
+
+/// The limit of a call on no loop of its caller on wasm32, shared or not: only
+/// what is no larger than the call. A wasm engine inlines too, where the
+/// program turns out to run (V8: by the calls counted), and only while the
+/// caller's bytes stay within a budget: a copy here that is seldom run takes
+/// the room of one that is. a tree rewriting program's `step`, with the
+/// allocator's and the releases' ways in it, was 1329 bytes against LLVM's 493,
+/// and V8 left its hot calls calls (1.24 times LLVM's time; 1.04 with this
+/// limit; a binary trees program 1.05, 0.92; a Fibonacci program 1.10, 0.89;
+/// every program 5 to 10 % smaller).
+pub const WASM_FLAT_INSTS: i64 = 5
+
+/// How many times `MAX_INSTS` a callee may have where the program's profile
+/// says the call is hot.
+pub const HOT_TIMES: i64 = 4
+
+/// The most places a function is called in to be inlined up to
+/// `MAX_INSTS`.
+pub const MAX_FEW_SITES: i64 = 2
+
+/// What a call in a callee adds to its cost (`inlinable_cost`), over
+/// the call's own instruction.
+pub const CALL_COST: i64 = 4
+
+/// What a panic's block adds to a callee's cost: copied with each copy,
+/// its place's address and length made and a branch to the panic.
+pub const PANIC_COST: i64 = 2
+
+/// The most blocks a function inlined has.
+pub const MAX_BLOCKS: i64 = 20
+
+/// The most blocks a function inlined has, its cold ones too.
+pub const MAX_ALL_BLOCKS: i64 = 96
+
+/// The most instructions a caller grows to by inlining.
+pub const MAX_CALLER: i64 = 4000
+
+/// The limit of a callee in a caller larger than that (SQLite's
+/// `sqlite3VdbeExec`, 9000 lines of C, called one load and a compare,
+/// `sqlite3BtreeCursorHasMoved`): about what the call itself takes.
+pub const TINY_INSTS: i64 = 8
+
+/// The functions of a program callees first, and those on a cycle of
+/// calls.
+pub struct Order {
+	/// Every function once, each after the functions it calls (but for a
+	/// call on a cycle).
+	pub order: [..]u32
+	/// A function on a cycle of calls (one calls itself, or a call goes
+	/// back to a function on the walk's path): never copied (a copy holds
+	/// the call again).
+	pub cyclic: [..]bool
+	/// A function whose slots are larger than `MAX_FRAME`: not copied
+	/// (its caller's frame would grow by them, and a stack too small for
+	/// them would overflow on the way into the caller, before the call).
+	pub big: [..]bool = []
+	/// A local function the program calls in one place, and whose address
+	/// it never takes: inlined there whatever its size (up to
+	/// `MAX_ONCE_INSTS`), and then gone (`link.prune`).
+	pub once: [..]bool = []
+	/// A function called from more than `MAX_LOOP_SITES` places in the program:
+	/// one with a loop is called there, not copied.
+	pub many: [..]bool = []
+	/// A function called from more than `MAX_FEW_SITES` places: inlined
+	/// only up to `MAX_SHARED_INSTS`.
+	pub shared: [..]bool = []
+
+	/// The place of each of `n` functions in `order`.
+	pub fn places(self, n: i64) -> [..]i64 {
+		let mut pos: [..]i64
+		for _ in 0..n {
+			pos.append(0)
+		}
+		for at, k in self.order {
+			pos[k as i64] = at
+		}
+		pos
+	}
+}
+
+/// The most places a function with a loop is copied to. Its loop runs
+/// longer than the call costs, and a copy in each place of a function
+/// called in many (the unwinder's `uleb`, 35 places) is code the program
+/// carries for little: LLVM's, which copies across its units only what
+/// is small before it is optimized, keeps such a function a call too.
+pub const MAX_LOOP_SITES: i64 = 4
+/// `MAX_LOOP_SITES` of a function of the runtime in a `green` program: a
+/// channel's `notify` (5 places), run on every `send`, is copied as LLVM's
+/// build copies it; the unwinder's `uleb` (35) is not.
+pub const MAX_RUNTIME_LOOP_SITES: i64 = 8
+/// A function with a loop this small is copied wherever it is called: a
+/// lock's loop of trying again (`mete_sched_lock`, 7) is run once as a
+/// rule, and its call would cost as much as its code.
+pub const MAX_LOOP_INSTS: i64 = 8
+/// A callee that reads and writes the caller's variables through their
+/// addresses in this many places or more is copied into a loop though `many`
+/// (as LLVM's bonus for the allocas a copy frees: stb's
+/// `stbiw__zlib_flushf(out, &bitbuf, &bitcount)`, 30 calls in a writer of PNGs
+/// whose loop had both in memory).
+pub const HELD_ACCESSES: i64 = 4
+
+/// The most bytes of slots a function inlined has.
+pub const MAX_FRAME: i64 = 16384
+
+/// The most bytes of slots a function on a cycle of calls has after a copy (as
+/// LLVM's `TotalAllocaSizeRecursiveCaller`): its frame is on the stack once for
+/// each level of the recursion, so what a call on one path needs would be paid
+/// at every level.
+pub const MAX_CYCLE_FRAME: i64 = 512
+
+/// The most instructions and blocks (not cold) of a function called from
+/// one place only (`Order.once`): its copy replaces it, so only the
+/// caller's own size bounds it (`MAX_CALLER`), as LLVM inlines a local
+/// function called once.
+pub const MAX_ONCE_INSTS: i64 = 2000
+pub const MAX_ONCE_BLOCKS: i64 = 300
+/// How many times larger a callee marked `@inline` may be (LLVM's `inlinehint`
+/// threshold is 325 against 225, khan's counts are smaller).
+pub const HINT_TIMES: i64 = 2
+
+/// A call of a function that never returns ends its block: the code after it is
+/// unreachable (as LLVM's `noreturn` calls followed by `unreachable`). Such a
+/// block is then cold (`cold_blocks`): a call of `dyn_out_of_memory` (a panic)
+/// was a hot call, the panic's body copied into every `rt_dyn_push`. A function
+/// never returns when no block of it does (a panic, an unwinding, a loop
+/// without end), its calls of such functions cut first, until nothing changes.
+/// Of the functions of other objects, C's that never return (`NEVER`).
+pub fn end_never_calls(p: mut low.LProgram) {
+	let n := len(p.fns)
+	let mut ends: [..]bool
+	for e in p.externs {
+		ends.append(low.extern_symbol(e) in NEVER)
+	}
+	// (`stops[k]`: function `k` never returns.)
+	let mut stops: [..]bool
+	for f in p.fns {
+		stops.append(len(f.blocks) > 0 and not returns(f))
+	}
+	let mut changed := true
+	while changed {
+		changed = false
+		for k in 0..n {
+			if len(p.fns[k].blocks) == 0 or not cut_never_calls(p.fns[k], stops[..], ends[..]) {
+				continue
+			}
+			if not stops[k] and not returns(p.fns[k]) {
+				stops[k] = true
+				changed = true
+			}
+		}
+	}
+}
+
+// Whether `f` may return: a block of it returns, or its code is written
+// by hand (a naked function's `ret` is in its `@asm`, which also may
+// leave a function its own way).
+fn returns(f: low.LFunction) -> bool {
+	if f.naked or len(f.asms) > 0 {
+		return true
+	}
+	for bl in f.blocks {
+		if let Return(_) := bl.term {
+			return true
+		}
+	}
+	false
+}
+
+// Each block of `f` that calls a function that never returns ended at
+// that call, unreachable after it. Whether any was.
+fn cut_never_calls(f: mut low.LFunction, stops: []bool, ends: []bool) -> bool {
+	let mut changed := false
+	for b in 0..len(f.blocks) {
+		if let Unreachable := f.blocks[b].term {
+			// (Ended so already: by an earlier round's cut, or written so.)
+			let code := f.block_code(b as u32)
+			if len(code) > 0 and is_never_call(f, code[len(code) - 1], stops, ends) {
+				continue
+			}
+		}
+		let code := f.block_code(b as u32).clone()
+		for j, v in code {
+			if is_never_call(f, v, stops, ends) {
+				f.blocks[b].n = (j + 1) as u32
+				f.blocks[b].term = low.LTerm.Unreachable
+				changed = true
+				break
+			}
+		}
+	}
+	changed
+}
+
+// The C library's functions that never return (the `noreturn` of its
+// headers; `assert`'s on macOS, glibc and musl).
+const NEVER := ["abort", "exit", "_exit", "_Exit", "quick_exit", "longjmp", "_longjmp", "siglongjmp", "__assert_rtn", "__assert_fail", "__stack_chk_fail"]
+
+// Whether instruction `v` calls a function that never returns: one of the
+// program's (`stops`) or another object's (`ends`).
+fn is_never_call(f: low.LFunction, v: u32, stops: []bool, ends: []bool) -> bool {
+	let i := f.insts[v as i64]
+	let which := match i.op {
+		Call => stops
+		CallExtern => ends
+		_ => return false
+	}
+	(i.a as i64) < len(which) and which[i.a as i64]
+}
+
+/// The functions `f` calls outside its cold blocks (`cold_blocks`), in the
+/// order of its blocks: the calls that may be copied (`inline_into` leaves a
+/// call on a cold path a call). The order functions are optimized in follows
+/// only these: the runtime's panics, heap and writers call each other only on
+/// the ways to a panic, and counted, those calls made one cycle of 70
+/// functions, done one at a time.
+pub fn hot_callees(f: low.LFunction) -> [..]u32 {
+	let cold := cold_blocks(f)
+	let mut out: [..]u32
+	for b in 0..len(f.blocks) {
+		if b < len(cold) and cold[b] {
+			continue
+		}
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Call {
+				out.append(i.a)
+			}
+		}
+	}
+	out
+}
+
+/// `p`'s functions callees first: a walk of its calls (`hot_callees`)
+/// from each function in turn, a function listed when the walk leaves it.
+pub fn callee_order(p: low.LProgram) -> Order {
+	let n := len(p.fns)
+	// 0: not seen, 1: on the walk's path, 2: listed.
+	let mut state: [..]u8
+	let mut out := Order{order: [], cyclic: []}
+	let once, many, shared := call_counts(p)
+	out.once = once
+	out.many = many
+	out.shared = shared
+	let mut ls := layout.Layouts.new()
+	let mut calls: [..][..]u32
+	for k in 0..n {
+		calls.append(hot_callees(p.fns[k]))
+		state.append(0)
+		out.cyclic.append(false)
+		out.big.append(frame_bytes(p, ls, p.fns[k]) > MAX_FRAME)
+	}
+	for root in 0..n {
+		if state[root] != 0 {
+			continue
+		}
+		// (function, next instruction to look at) frames.
+		let mut stack: [..](u32, i64) = [(root as u32, 0)]
+		state[root] = 1
+		while len(stack) > 0 {
+			let top := len(stack) - 1
+			let k, at := stack[top]
+			let mut next := at
+			let mut pushed := false
+			while next < len(calls[k as i64]) {
+				let c := calls[k as i64][next]
+				next += 1
+				if state[c as i64] == 1 {
+					// Every function on the path from the callee on.
+					let mut on := false
+					for fr in stack {
+						let g, _ := fr
+						if g == c {
+							on = true
+						}
+						if on {
+							out.cyclic[g as i64] = true
+						}
+					}
+				} else if state[c as i64] == 0 {
+					stack[top] = (k, next)
+					state[c as i64] = 1
+					stack.append((c, 0))
+					pushed = true
+					break
+				}
+			}
+			if not pushed {
+				stack.pop()
+				state[k as i64] = 2
+				out.order.append(k)
+			}
+		}
+	}
+	out
+}
+
+// Whether `f` is the program's own: local, or in a whole program one with a
+// symbol of the runtime's (`c export "mete_heap_get"`) that the back end does
+// not call by its symbol. A whole program is one object, and it already leaves
+// out such a function nothing calls (`link.prune`); one called once is copied
+// there and left out as well, as LLVM inlines the runtime's function and the
+// linker strips it.
+fn program_own(p: low.LProgram, f: low.LFunction) -> bool {
+	if f.local {
+		return true
+	}
+	p.whole and not f.root and f.symbol != "" and not low.is_start_symbol(f.symbol) and not (f.symbol in link.BACK_END_SYMBOLS)
+}
+
+// For each function: whether it is its own (`program_own`), called from one place in the
+// program's code, and its address taken nowhere (code and data); whether
+// it is called from more than `MAX_LOOP_SITES`.
+fn call_counts(p: low.LProgram) -> ([..]bool, [..]bool, [..]bool) {
+	let n := len(p.fns)
+	let mut calls: [..]i64
+	let mut taken: [..]bool
+	for _ in 0..n {
+		calls.append(0)
+		taken.append(false)
+	}
+	for f in p.fns {
+		for b in 0..len(f.blocks) {
+			for v in f.block_code(b as u32) {
+				let i := f.insts[v as i64]
+				if i.op == Op.Call {
+					calls[i.a as i64] += 1
+				} else if i.op == Op.Symbol and i.b == 0 {
+					taken[i.a as i64] = true
+				}
+			}
+		}
+	}
+	for d in p.data_relocs {
+		if d.to == low.RelocTo.Func {
+			taken[d.target as i64] = true
+		}
+	}
+	let mut once: [..]bool
+	let mut many: [..]bool
+	let mut shared: [..]bool
+	for k, f in p.fns {
+		once.append(program_own(p, f) and not f.entry and calls[k] == 1 and not taken[k])
+		many.append(calls[k] > (if f.runtime { MAX_RUNTIME_LOOP_SITES } else { MAX_LOOP_SITES }))
+		shared.append(calls[k] > MAX_FEW_SITES)
+	}
+	(once, many, shared)
+}
+
+/// The calls in function `k` of functions `done` (in their final form:
+/// their own calls inlined, optimized) that are small enough, inlined.
+/// `f` is function `k`, taken out of `p`; `pos` the place of each function
+/// in `o.order`: the callees before `k` there are done (optimized, in
+/// `opt.optimize`), the others not yet. Only callees of `k` are read
+/// (`opt.optimize` optimizes functions no call path joins at once).
+pub fn inline_into(p: low.LProgram, f: mut low.LFunction, k: u32, pos: []i64, o: Order) {
+	if f.naked {
+		return
+	}
+	let mut ls := layout.Layouts.new()
+	// A call on a cold path stays a call (its copy would only take room). A
+	// copy's blocks are cold as they were in its function (they counted as hot,
+	// and the paths to a panic a copy brought were copied whole, call after
+	// call: a word counter's `rt_dyn_push` held the runtime's panic, 18 times
+	// LLVM's).
+	let mut cold := cold_blocks(f)
+	// The blocks on a loop: a call there may be larger (`MAX_INSTS`).
+	let mut in_loop := cyclic_blocks(f)
+	// The calls a copy of a function on a cycle brought: calls of the
+	// cycle, left calls (copied again, the cycle would be written out
+	// without end).
+	let mut from_cycle: map[u32]bool = {}
+	let held_slots := slots_held(p, f, in_loop[..])
+	let mut w := Splicer.of(f)
+	// On a cycle of calls: the bytes of the frame so far.
+	let recursive := o.cyclic[k as i64]
+	let mut frame := if recursive { frame_bytes(p, ls, f) } else { 0 }
+	// The instructions in the blocks.
+	let mut size := len(f.order) as i64
+	let mut b: i64 = 0
+	while b < len(f.blocks) {
+		let full := size > MAX_CALLER
+		if b < len(cold) and cold[b] {
+			b += 1
+			continue
+		}
+		let code := w.codes[b].clone()
+		for j, v in code {
+			let i := f.insts[v as i64]
+			if i.op != Op.Call or i.a == k or o.big[i.a as i64] or from_cycle.get(v) == true {
+				continue
+			}
+			// A function with no body: none, or one being optimized now on
+			// another core (`opt.waves` keeps only the calls on hot paths
+			// apart; a callee reached by a call in a block that was cold
+			// then may be in the same wave).
+			if len(p.fns[i.a as i64].blocks) == 0 {
+				continue
+			}
+			// A callee on a cycle may come after its caller in the order:
+			// copied not yet optimized (what it calls but `k` is on no cycle,
+			// so listed before both, done). One done (optimized before this
+			// caller, on its cycle or not) is copied as any: the calls of its
+			// cycle the copy brings stay calls (as LLVM's inliner over the call
+			// graph's cycles: in a tree rewriting program, a tree's release
+			// copied into a branch's, into `step`, where the branches were
+			// taken: two tests of null, no call).
+			let closes := o.cyclic[i.a as i64] and closes_on(p.fns[i.a as i64], k, o.cyclic[..]) and code_size(p.fns[i.a as i64]) < code_size(f)
+			if pos[i.a as i64] > pos[k as i64] and not closes {
+				continue
+			}
+			// Too large as a whole, the callee may be small on the way
+			// the call's constant arguments take (as LLVM's inline cost
+			// counts what they fold away): that way is copied, the rest
+			// left out.
+			let mut narrow: ?low.LFunction = none
+			// Between the runtime's own functions a callee of many calls is
+			// copied as one of few, and one with a loop on no loop as on one: a
+			// channel's `send` walks its watchers and wakes its waiters on
+			// every call (LLVM's build copies them in, its limit the same on a
+			// loop or not).
+			let within_runtime := f.runtime and p.fns[i.a as i64].runtime
+			let shared := i.a as i64 < len(o.shared) and o.shared[i.a as i64] and not within_runtime
+			// (A call on no loop, given a variable the calls on one hold in
+			// registers once they are copied, would keep it in memory for all
+			// of them: as one on the loop.)
+			let holds := len(held_slots) > 0 and gives_slot(f, v, held_slots)
+			let looped := (b < len(in_loop) and in_loop[b]) or holds or (within_runtime and has_loop(p.fns[i.a as i64]))
+			// A call the profile says is hot is where the program's time goes:
+			// its callee may be `HOT_TIMES` larger (as LLVM's threshold of a
+			// hot call site is over its default).
+			let hot_site := p.hot >= 0 and f.blocks[b].count >= p.hot and not full
+			let limit := if full {
+				TINY_INSTS
+			} else if hot_site {
+				MAX_INSTS * HOT_TIMES
+			} else if looped {
+				if shared { MAX_SHARED_INSTS } else { MAX_INSTS }
+			} else if f.ptr_bits == 32 {
+				WASM_FLAT_INSTS
+			} else {
+				if shared { MAX_FLAT_SHARED_INSTS } else { MAX_FLAT_INSTS }
+			}
+			// (One called in this place only, however large, not in a full
+			// caller either.)
+			let once := o.once[i.a as i64] and not full
+			// In a loop, the accesses of the caller's own variables by
+			// their addresses: the copy has the variables in registers.
+			let held := if looped and not full and f.ptr_bits == 64 { slot_accesses(f, v, p.fns[i.a as i64]) } else { 0 }
+			if not inlinable_within(p.fns[i.a as i64], once, 2 * held, limit) {
+				let narrowed := narrowed_by(p.fns[i.a as i64], constant_args(f, v)) else continue
+				let fits := if let c := narrowed.f { inlinable_within(c, once, narrowed.folded, limit) } else { inlinable_within(p.fns[i.a as i64], once, narrowed.folded, limit) }
+				if not fits {
+					continue
+				}
+				narrow = narrowed.f
+			}
+			let fits := if let c := narrow { loop_fits(f, c, o.many[i.a as i64], held) } else { loop_fits(f, p.fns[i.a as i64], o.many[i.a as i64], held) }
+			if not fits {
+				continue
+			}
+			// The copy's blocks are walked too: their calls were the
+			// callee's, not inlined there (a larger function's): left.
+			let sizes := copied_sizes(p, ls, p.fns[i.a as i64]) else continue
+			// A caller on a cycle keeps a small frame.
+			if recursive {
+				let more := frame_bytes(p, ls, p.fns[i.a as i64])
+				if more > 0 and frame + more > MAX_CYCLE_FRAME {
+					continue
+				}
+				frame += more
+			}
+			let before := len(f.insts)
+			// `splice` puts the copy's blocks after the others, then the
+			// rest of block `b` (hot, as `b`).
+			let callee_cold := if let c := narrow { cold_blocks(c) } else { cold_blocks(p.fns[i.a as i64]) }
+			while len(cold) < len(f.blocks) {
+				cold.append(false)
+			}
+			while len(in_loop) < len(f.blocks) {
+				in_loop.append(false)
+			}
+			let here := in_loop[b]
+			let first_copied := len(f.blocks)
+			if let c := narrow {
+				w.splice(f, b as u32, j, v, c, sizes[..])
+			} else {
+				w.splice(f, b as u32, j, v, p.fns[i.a as i64], sizes[..])
+			}
+			// The copy's blocks ran as the callee's did, in the part of its
+			// runs that came from here; the rest of `b` as `b`.
+			let site := f.blocks[b].count
+			let ran := p.fns[i.a as i64].ran
+			for x in first_copied..len(f.blocks) - 1 {
+				f.blocks[x].count = profile.scaled(f.blocks[x].count, site, ran)
+			}
+			f.blocks[len(f.blocks) - 1].count = site
+			size = w.size()
+			cold.append_all(callee_cold[..])
+			cold.append(false)
+			// The copy and the rest of `b` are on `b`'s loops.
+			while len(in_loop) < len(f.blocks) {
+				in_loop.append(here)
+			}
+			if o.cyclic[i.a as i64] {
+				for x in before..len(f.insts) {
+					let c := f.insts[x]
+					if c.op == Op.Call and o.cyclic[c.a as i64] {
+						from_cycle[x as u32] = true
+					}
+				}
+			}
+			break
+		}
+		b += 1
+	}
+	w.finish(f)
+}
+
+// The bytes of `f`'s slots.
+fn frame_bytes(p: low.LProgram, ls: mut layout.Layouts, f: low.LFunction) -> i64 {
+	let mut size: i64 = 0
+	for sl in f.slots {
+		size += ls.of(p.types, sl.ty).size
+	}
+	size
+}
+
+// Whether a loop of `callee` does not keep it from being copied into `f`;
+// `many`: it is called in many places, `held`: `slot_accesses` of the call.
+fn loop_fits(f: low.LFunction, callee: low.LFunction, many: bool, held: i64) -> bool {
+	if many and held < HELD_ACCESSES and callee.inline == high.InlineMark.Auto and hot_size(callee) > MAX_LOOP_INSTS and has_loop(callee) {
+		return false
+	}
+	// On wasm32 a function with a loop stays one: a wasm engine compiles a
+	// function quickly first and well once it has run enough, and only a call
+	// goes to the better code. A loop copied into a function called a few times
+	// runs the first code to its end. (`main`'s own loops: `outline.mete`.)
+	if f.ptr_bits == 32 and callee.inline == high.InlineMark.Auto and has_loop(callee) {
+		return false
+	}
+	// The runtime's loops stay in the runtime's functions: in a `server`
+	// function's code its loops would get preemption checks after the optimizer
+	// (`polls.mete`), a task giving its worker up in a loop under a runtime
+	// lock, the lock held (a channel's `send` waits under its lock). As LLVM's
+	// build, whose runtime is a unit of its own, calls it. So do C's (a loop of
+	// SQLite's runs under a mutex of the thread).
+	if f.polled and not callee.polled and has_loop(callee) {
+		return false
+	}
+	true
+}
+
+// The slots of `f` a call on a loop gives a callee that reads and writes
+// them in `HELD_ACCESSES` places or more.
+fn slots_held(p: low.LProgram, f: low.LFunction, in_loop: []bool) -> map[u32]bool {
+	let mut out: map[u32]bool = {}
+	if f.ptr_bits != 64 {
+		return out
+	}
+	for b in 0..len(f.blocks) {
+		if b >= len(in_loop) or not in_loop[b] {
+			continue
+		}
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op != Op.Call or len(p.fns[i.a as i64].blocks) == 0 or slot_accesses(f, v, p.fns[i.a as i64]) < HELD_ACCESSES {
+				continue
+			}
+			for a in f.ref_list(i.b, i.c) {
+				if f.insts[a as i64].op == Op.Slot {
+					out[f.insts[a as i64].a] = true
+				}
+			}
+		}
+	}
+	out
+}
+
+// Whether call `v` of `f` is given the address of one of `slots`.
+fn gives_slot(f: low.LFunction, v: u32, slots: map[u32]bool) -> bool {
+	let call := f.insts[v as i64]
+	for a in f.ref_list(call.b, call.c) {
+		let i := f.insts[a as i64]
+		if i.op == Op.Slot and i.a in slots {
+			return true
+		}
+	}
+	false
+}
+
+// How many loads and stores of `callee`, which call `v` of `f` calls, are
+// at the address of one of `f`'s slots the call gives it.
+fn slot_accesses(f: low.LFunction, v: u32, callee: low.LFunction) -> i64 {
+	let call := f.insts[v as i64]
+	let mut n := 0
+	for k, a in f.ref_list(call.b, call.c) {
+		if f.insts[a as i64].op != Op.Slot {
+			continue
+		}
+		for x in callee.order {
+			let i := callee.insts[x as i64]
+			if (i.op == Op.Load or i.op == Op.Store) and callee.insts[i.a as i64].op == Op.Param {
+				let p := callee.insts[i.a as i64]
+				if p.a == 0 and p.b == k as u32 {
+					n += 1
+				}
+			}
+		}
+	}
+	n
+}
+
+// The constant arguments of call `v` of `f` (none: not a constant).
+fn constant_args(f: low.LFunction, v: u32) -> [..]?u128 {
+	let call := f.insts[v as i64]
+	let mut out: [..]?u128
+	for a in f.ref_list(call.b, call.c) {
+		let x := f.insts[a as i64]
+		out.append(if x.op == Op.Const and not low.is_float(x.ty) { f.consts[x.a as i64] } else { none })
+	}
+	out
+}
+
+// What a value is known to be on the walk of `narrowed_by`.
+enum Known {
+	// Not yet made on a way walked.
+	Unset
+	// Always this constant's bits.
+	Is(bits: u128)
+	// Anything.
+	Any
+}
+
+// `x` and `y` met (where two ways join, or a value made again).
+fn meet(x: Known, y: Known) -> Known {
+	match x {
+		Unset => y
+		Is(a) => match y {
+			Unset => x
+			Is(b) => if a == b { x } else { Known.Any }
+			Any => Known.Any
+		}
+		Any => Known.Any
+	}
+}
+
+/// A function narrowed by a call's constants (`narrowed_by`).
+pub struct Narrowed {
+	/// The function, its ways the constants decide taken alone (none: they
+	/// decide no way, it is as it was).
+	f: ?low.LFunction
+	/// The operations on the ways left that the constants fold: no
+	/// code once copied (the optimizer folds them in the caller).
+	folded: i64
+}
+
+/// Function `f` called with arguments `args` (constants where known): a copy of
+/// it in which an `if` or a `switch` those constants decide jumps one way, and
+/// a block no way reaches is empty and unreachable, with the count of
+/// operations they fold; `none` when the constants decide and fold nothing (as
+/// LLVM's inline cost counts only what a call's constants leave). The walk
+/// folds only the integer operations `egraph.fold` folds; any other value is
+/// anything.
+pub fn narrowed_by(f: low.LFunction, args: [..]?u128) -> ?Narrowed {
+	let ps := f.block_params(0)
+	if len(ps) != len(args) {
+		return none
+	}
+	let mut known: [..]Known
+	for _ in f.insts {
+		known.append(Known.Unset)
+	}
+	let mut any_known := false
+	for k, a in args {
+		if let bits := a {
+			known[ps[k] as i64] = Known.Is(bits)
+			any_known = true
+		} else {
+			known[ps[k] as i64] = Known.Any
+		}
+	}
+	if not any_known {
+		return none
+	}
+	let mut reached: [..]bool
+	for _ in f.blocks {
+		reached.append(false)
+	}
+	reached[0] = true
+	// Until nothing changes: a block's values, then the ways its end may
+	// take, which pass their arguments to the parameters they reach.
+	let mut changed := true
+	while changed {
+		changed = false
+		for b in 0..len(f.blocks) {
+			if not reached[b] {
+				continue
+			}
+			for v in f.block_code(b as u32) {
+				let now := meet(known[v as i64], value_known(f, v, known[..]))
+				if now != known[v as i64] {
+					known[v as i64] = now
+					changed = true
+				}
+			}
+			// A reached block's pad is reached (by unwinding, no edge).
+			let pad := f.blocks[b].pad
+			if pad != low.NO_PAD and not reached[pad as i64] {
+				reached[pad as i64] = true
+				changed = true
+			}
+			for e in taken_edges(f, f.blocks[b].term, known[..]) {
+				let ed := f.edges[e as i64]
+				if not reached[ed.target as i64] {
+					reached[ed.target as i64] = true
+					changed = true
+				}
+				let params := f.block_params(ed.target)
+				for k, a in f.edge_args(e) {
+					let now := meet(known[params[k] as i64], operand_known(f, a, known[..]))
+					if now != known[params[k] as i64] {
+						known[params[k] as i64] = now
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	// (A reached end whose value is still unset would leave its ways
+	// out: not so in SSA, where a value is made before it is read; were
+	// it so, nothing is decided.)
+	for b in 0..len(f.blocks) {
+		if reached[b] and len(taken_edges(f, f.blocks[b].term, known[..])) == 0 and len(f.term_edges(f.blocks[b].term)) > 0 {
+			return none
+		}
+	}
+	// The operations folded on the ways reached (a constant is counted
+	// as any operation: it is code where it stands).
+	let mut folded: i64 = 0
+	for b in 0..len(f.blocks) {
+		if not reached[b] {
+			continue
+		}
+		for v in f.block_code(b as u32) {
+			match known[v as i64] {
+				Is(_) => if f.insts[v as i64].op != Op.Const {
+					folded += 1
+				}
+				_ => {}
+			}
+		}
+	}
+	// The copy: the decided ends one way, the blocks not reached empty.
+	let mut decided := false in reached
+	for b in 0..len(f.blocks) {
+		decided = decided or (len(f.term_edges(f.blocks[b].term)) > 1 and len(taken_edges(f, f.blocks[b].term, known[..])) == 1)
+	}
+	if not decided {
+		return if folded > 0 { Narrowed{f: none, folded: folded} } else { none }
+	}
+	let mut out := f.clone()
+	for b in 0..len(f.blocks) {
+		if not reached[b] {
+			out.blocks[b].n = 0
+			out.blocks[b].term = low.LTerm.Unreachable
+			out.blocks[b].pad = low.NO_PAD
+			out.blocks[b].catches = false
+			out.blocks[b].cold = true
+			continue
+		}
+		let ways := taken_edges(f, f.blocks[b].term, known[..])
+		if len(ways) == 1 and len(f.term_edges(f.blocks[b].term)) > 1 {
+			out.blocks[b].term = low.LTerm.Goto(ways[0])
+		}
+	}
+	Narrowed{f: out, folded: folded}
+}
+
+// What value `v` of `f` is, from what its operands are known to be.
+fn value_known(f: low.LFunction, v: u32, known: []Known) -> Known {
+	let i := f.insts[v as i64]
+	if i.op == Op.Const {
+		return if low.is_float(i.ty) { Known.Any } else { Known.Is(f.consts[i.a as i64]) }
+	}
+	let unary := match i.op {
+		Not, Neg, Trunc, ExtU, ExtS => true
+		_ => false
+	}
+	if not unary and not (low.is_binary(i.op) and not low.is_float_arith(i.op)) {
+		return Known.Any
+	}
+	let x := operand_known(f, i.a, known)
+	let y := if unary { Known.Is(0) } else { operand_known(f, i.b, known) }
+	match x {
+		Is(a) => match y {
+			Is(b) => if let r := egraph.fold(i.op, i.ty, f.insts[i.a as i64].ty, a, b) { Known.Is(r) } else { Known.Any }
+			Unset => Known.Unset
+			Any => Known.Any
+		}
+		Unset => if y == Known.Any { Known.Any } else { Known.Unset }
+		Any => Known.Any
+	}
+}
+
+// What operand `a` is known to be: a constant is itself wherever it
+// stands (a constant may be in no block's code).
+fn operand_known(f: low.LFunction, a: u32, known: []Known) -> Known {
+	let i := f.insts[a as i64]
+	if i.op == Op.Const and not low.is_float(i.ty) {
+		return Known.Is(f.consts[i.a as i64])
+	}
+	known[a as i64]
+}
+
+// The edges block end `t` may take, as far as the values are known.
+fn taken_edges(f: low.LFunction, t: low.LTerm, known: []Known) -> [..]u32 {
+	match t {
+		If(c, a, b) => match operand_known(f, c, known) {
+			Is(x) => [if x & 1 != 0 { a } else { b }]
+			Unset => []
+			Any => [a, b]
+		}
+		Switch(x, first, n, other) => match operand_known(f, x, known) {
+			Is(k) => {
+				let bits := low.bits_of(f.insts[x as i64].ty)
+				let m := if bits >= 128 { ~(0 as u128) } else { ((1 as u128) << bits as u128) - 1 }
+				for c in f.cases[first as i64..(first + n) as i64] {
+					if c.value & m == k & m {
+						return [c.edge]
+					}
+				}
+				[other]
+			}
+			Unset => []
+			Any => f.term_edges(t)
+		}
+		_ => f.term_edges(t)
+	}
+}
+
+// Whether function `g` on a cycle of calls may be copied into function `k` (as
+// LLVM inlines a small member of a cycle): each of its calls is of `k` (the
+// copy calls `k` itself, not copied again) or of a function on no cycle. (A
+// drop of a tree is so: the drop of a box calls the drop of its node, which
+// calls the box's again.) The caller checks too that `g` is the smaller: which
+// of two such functions takes the other in is not left to the order.
+fn closes_on(g: low.LFunction, k: u32, cyclic: []bool) -> bool {
+	for b in 0..len(g.blocks) {
+		for v in g.block_code(b as u32) {
+			let i := g.insts[v as i64]
+			if i.op == Op.Call and i.a != k and cyclic[i.a as i64] {
+				return false
+			}
+		}
+	}
+	true
+}
+
+// The instructions in a function's blocks.
+fn code_size(f: low.LFunction) -> i64 {
+	let mut n: i64 = 0
+	for bl in f.blocks {
+		n += bl.n as i64
+	}
+	n
+}
+
+/// `inlinable_cost` with `limit` instructions (`MAX_INSTS`, or
+/// `MAX_SHARED_INSTS` for a callee of many calls).
+pub fn inlinable_within(f: low.LFunction, once: bool, folded: i64, limit: i64) -> bool {
+	// The program's word first (`@inline(...)`, as LLVM's `noinline` /
+	// `alwaysinline` / `inlinehint`): never; wherever it can be, whatever its
+	// size (`once`'s limits); a larger callee.
+	if f.inline == high.InlineMark.Never {
+		return false
+	}
+	let always := f.inline == high.InlineMark.Always
+	// A function the profile says never ran is copied nowhere: a copy would
+	// only take room.
+	if f.never_ran and not always {
+		return false
+	}
+	let wide := once or always
+	let max_all := if wide { MAX_ONCE_BLOCKS * 4 } else { MAX_ALL_BLOCKS }
+	// (A C `asm` that is `plain` is copied as any instruction.)
+	for a in f.asms {
+		if not a.plain {
+			return false
+		}
+	}
+	if f.naked or f.twice or len(f.blocks) == 0 or len(f.blocks) as i64 > max_all or f.entry {
+		return false
+	}
+	// (An aggregate passed or given back by value is copied as the
+	// calling convention copies it: `copied_sizes`.)
+	if f.result == LType.I128 or f.result_x8 {
+		return false
+	}
+	for t in f.param_types {
+		if t == LType.I128 {
+			return false
+		}
+	}
+	// The cost is the code on the way that does not panic: a panic's
+	// blocks are copied but not run (as LLVM counts a cold path less).
+	let cold := cold_blocks(f)
+	let pads := pad_blocks(f)
+	let mut n: i64 = -folded
+	let mut hot: i64 = 0
+	for b, bl in f.blocks {
+		if bl.catches {
+			return false
+		}
+		// A pad's cleanup is code each copy carries, run or not.
+		if pads[b] and not wide {
+			n += bl.n as i64
+		}
+		match bl.term {
+			Resume, Open => return false
+			_ => {}
+		}
+		if not cold[b] {
+			// A branch is code too, a case of a switch a compare and a branch
+			// each (as LLVM's inline cost counts them: a function of many small
+			// blocks, `bin_of`'s tests, was cheap by its instructions alone and
+			// copied into each caller).
+			n += bl.n as i64 + match bl.term {
+				If(_, _, _) => 1
+				Switch(_, _, cn, _) => cn as i64
+				_ => 0
+			}
+			hot += 1
+		} else if not wide {
+			match bl.term {
+				Panic(_, _), PanicIndex(_, _, _, _), PanicSlice(_, _, _, _) => n += PANIC_COST
+				// A block cold by the profile's count is code each copy carries
+				// (a panic's block is one call).
+				_ => if bl.count >= 0 {
+					n += bl.n as i64
+				}
+			}
+		}
+	}
+	let hint := if f.inline == high.InlineMark.Hint { HINT_TIMES } else { 1 }
+	if hot > (if wide { MAX_ONCE_BLOCKS } else { MAX_BLOCKS * hint }) {
+		return false
+	}
+	// (The blocks' code: an optimized function keeps instructions it no
+	// longer runs in its list, the landing of a pad taken away.)
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let op := f.insts[v as i64].op
+			if (op == Op.Landing and not pads[b]) or op == Op.VaWord {
+				return false
+			}
+			// A call costs more than its one instruction: the arguments moved
+			// into place, the registers saved around it (as LLVM's call
+			// penalty; a callee that calls was copied into each caller as one
+			// with none).
+			if not cold[b] and (op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect) {
+				n += CALL_COST
+			}
+		}
+	}
+	// A jump back to the entry: its parameters are the arguments only on
+	// the way in.
+	for e in f.edges {
+		if e.target == 0 {
+			return false
+		}
+	}
+	n <= (if wide { MAX_ONCE_INSTS } else { limit * hint })
+}
+
+// The instructions of `f` not in its cold blocks.
+fn hot_size(f: low.LFunction) -> i64 {
+	let cold := cold_blocks(f)
+	let mut n: i64 = 0
+	for b, bl in f.blocks {
+		if not cold[b] {
+			n += bl.n as i64
+		}
+	}
+	n
+}
+
+/// Whether each block of `f` is on a cycle of its jumps: in a strongly
+/// connected part of more than one block, or jumping to itself
+/// (Kosaraju: the blocks by when a walk leaves them, then the walk of
+/// the reversed edges from the last left).
+pub fn cyclic_blocks(f: low.LFunction) -> [..]bool {
+	let n := len(f.blocks)
+	let mut succ: [..][..]u32
+	let mut pred: [..][..]u32
+	let mut out: [..]bool
+	for _ in 0..n {
+		succ.append([])
+		pred.append([])
+		out.append(false)
+	}
+	for b in 0..n {
+		for e in f.term_edges(f.blocks[b].term) {
+			let t := f.edges[e as i64].target
+			if (t as i64) >= n {
+				continue
+			}
+			succ[b].append(t)
+			pred[t as i64].append(b as u32)
+			if t == b as u32 {
+				out[b] = true
+			}
+		}
+	}
+	let mut seen: [..]bool
+	for _ in 0..n {
+		seen.append(false)
+	}
+	let mut left: [..]u32
+	for root in 0..n {
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		let mut stack: [..](u32, i64) = [(root as u32, 0)]
+		while len(stack) > 0 {
+			let top := len(stack) - 1
+			let b, k := stack[top]
+			if k < len(succ[b as i64]) {
+				stack[top] = (b, k + 1)
+				let t := succ[b as i64][k]
+				if not seen[t as i64] {
+					seen[t as i64] = true
+					stack.append((t, 0))
+				}
+			} else {
+				stack.pop()
+				left.append(b)
+			}
+		}
+	}
+	let mut part: [..]i64
+	for _ in 0..n {
+		part.append(-1)
+	}
+	let mut size: [..]i64
+	let mut j := len(left) - 1
+	while j >= 0 {
+		let r := left[j]
+		j -= 1
+		if part[r as i64] >= 0 {
+			continue
+		}
+		let id := len(size)
+		size.append(0)
+		part[r as i64] = id
+		let mut work: [..]u32 = [r]
+		while len(work) > 0 {
+			let b := work.pop()
+			size[id] += 1
+			for q in pred[b as i64] {
+				if part[q as i64] < 0 {
+					part[q as i64] = id
+					work.append(q)
+				}
+			}
+		}
+	}
+	for b in 0..n {
+		out[b] = out[b] or size[part[b]] > 1
+	}
+	out
+}
+
+// Whether `f` has a loop of blocks that are not cold: an edge to a block
+// on the walk's path (depth first from the entry).
+fn has_loop(f: low.LFunction) -> bool {
+	let n := len(f.blocks)
+	if n == 0 {
+		return false
+	}
+	let cold := cold_blocks(f)
+	// 0: not seen, 1: on the path, 2: done.
+	let mut state: [..]u8
+	for _ in 0..n {
+		state.append(0)
+	}
+	let mut stack: [..](u32, i64) = [(0, 0)]
+	state[0] = 1
+	while len(stack) > 0 {
+		let top := len(stack) - 1
+		let b, k := stack[top]
+		let edges := f.term_edges(f.blocks[b as i64].term)
+		if k >= len(edges) {
+			state[b as i64] = 2
+			stack.pop()
+			continue
+		}
+		stack[top] = (b, k + 1)
+		let t := f.edges[edges[k] as i64].target
+		if cold[t as i64] {
+			continue
+		}
+		if state[t as i64] == 1 {
+			return true
+		}
+		if state[t as i64] == 0 {
+			state[t as i64] = 1
+			stack.append((t, 0))
+		}
+	}
+	false
+}
+
+/// Whether each block of `f` is a pad (some block's calls land in it).
+pub fn pad_blocks(f: low.LFunction) -> [..]bool {
+	let mut out: [..]bool
+	for _ in f.blocks {
+		out.append(false)
+	}
+	for bl in f.blocks {
+		if bl.pad != low.NO_PAD and (bl.pad as i64) < len(out) {
+			out[bl.pad as i64] = true
+		}
+	}
+	out
+}
+
+/// The blocks of `f` that are cold: marked so, ending in a panic or
+/// unreachable, or whose every way on is cold (the paths to a panic).
+pub fn cold_blocks(f: low.LFunction) -> [..]bool {
+	let n := len(f.blocks)
+	let mut cold: [..]bool
+	for bl in f.blocks {
+		cold.append(bl.cold or match bl.term {
+			Panic(_, _), PanicIndex(_, _, _, _), PanicSlice(_, _, _, _), Unreachable => true
+			_ => false
+		})
+	}
+	let mut changed := true
+	while changed {
+		changed = false
+		for b in 0..n {
+			if cold[b] {
+				continue
+			}
+			let edges := f.term_edges(f.blocks[b].term)
+			if len(edges) == 0 {
+				continue
+			}
+			let mut all := true
+			for e in edges {
+				let t := f.edges[e as i64].target as i64
+				if t >= n or not cold[t] {
+					all = false
+				}
+			}
+			if all {
+				cold[b] = true
+				changed = true
+			}
+		}
+	}
+	cold
+}
+
+// The copies being made into one function (`inline_into`). Its order of
+// instructions and the uses of the calls taken away are put right once, at the
+// end (`finish`): done for each call, a function many calls are copied into was
+// walked as many times.
+struct Splicer {
+	// Each block's code (`f.order` is of the blocks before the copies).
+	codes: [..][..]u32
+	// What each call copied gave: the parameter that has it now.
+	results: map[u32]u32 = {}
+	copied: bool = false
+
+	fn of(f: low.LFunction) -> Splicer {
+		let mut codes: [..][..]u32
+		for k in 0..len(f.blocks) {
+			codes.append(f.block_code(k as u32).clone())
+		}
+		Splicer{codes: codes}
+	}
+
+	// The instructions in the blocks.
+	fn size(self) -> i64 {
+		let mut n: i64 = 0
+		for c in self.codes {
+			n += len(c)
+		}
+		n
+	}
+
+	// Call `v`, the `j`th instruction of block `b`, replaced by a copy of
+	// `callee`.
+	fn splice(mut self, f: mut low.LFunction, b: u32, j: i64, v: u32, callee: low.LFunction, sizes: [](i64, bool)) {
+		self.copied = true
+		let call := f.insts[v as i64]
+		let mut args := f.ref_list(call.b, call.c).clone()
+		// As the calling convention does: an aggregate passed by value is the
+		// callee's own copy (it may write it), and one given back through an
+		// address is written to a place of its own, copied to the caller's
+		// after the body (the body may still read what that place holds).
+		// Both slots are the caller's; `promote` makes values of them.
+		let mut before: [..]u32
+		let mut after: [..]u32
+		let n := len(callee.param_types)
+		for k in 0..n {
+			if sizes[k].0 > 0 and not (k == n - 1 and sizes[n].0 > 0) {
+				let place := new_slot(f, callee.by_value_of(k), "{callee.name}.arg")
+				before.append(place)
+				copy_bytes(f, place, args[k], sizes[k].0, f.lanes and sizes[k].1, before)
+				args[k] = place
+			}
+		}
+		if sizes[n].0 > 0 {
+			let place := new_slot(f, callee.result_type, "{callee.name}.result")
+			before.append(place)
+			copy_bytes(f, args[n - 1], place, sizes[n].0, f.lanes and sizes[n].1, after)
+			args[n - 1] = place
+		}
+		let quiet := v in f.quiet
+		let code := mem.take(self.codes[b as i64])
+		let site := f.blocks[b as i64].clone()
+		let result := callee.result
+		let n_callee := len(callee.blocks)
+		// Block `b` keeps what comes before the call.
+		let mut head: [..]u32 = code[..j].clone()
+		head.append_all(before[..])
+		self.codes[b as i64] = head
+		// The copy's blocks from `base`; the rest of block `b` after them.
+		let base := len(f.blocks) as u32
+		let rest := base + n_callee as u32
+		let mut c := Copier{f: mem.take(f), base: base, rest: rest, at: [], pad: site.pad, cold: site.cold, quiet: quiet, code: []}
+		c.values(callee, args[..])
+		c.blocks(callee)
+		let into := c.edge(base, [])
+		f = mem.take(c.f)
+		f.blocks[b as i64].term = low.LTerm.Goto(into)
+		for k in 0..n_callee {
+			self.codes.append(mem.take(c.code[k]))
+		}
+		// The rest: the code after the call and the block's end; the result
+		// its parameter, the call's uses made its uses.
+		f.blocks.append(low.LBlock{name: "{site.name}.after", term: site.term, pad: site.pad, cold: site.cold})
+		let mut tail := after.clone()
+		tail.append_all(code[j + 1..])
+		self.codes.append(tail)
+		f.blocks[rest as i64].params_first = len(f.params) as u32
+		if result != LType.None {
+			let r := add_inst(f, low.Inst{op: Op.Param, ty: result, a: rest, b: 0}, f.names[v as i64])
+			f.params.append(r)
+			self.results[v] = r
+			f.blocks[rest as i64].params_n = 1
+		}
+	}
+
+	// Every block's code in one order again, each use of a call's result
+	// a use of what has it now.
+	fn finish(self, f: mut low.LFunction) {
+		if not self.copied {
+			return
+		}
+		let mut order: [..]u32
+		for k in 0..len(f.blocks) {
+			let at := len(order) as u32
+			order.append_all(self.codes[k][..])
+			f.blocks[k].first = at
+			f.blocks[k].n = len(order) as u32 - at
+		}
+		f.order = order
+		replace_many(f, self.results)
+	}
+}
+
+/// Call `v` of `f`, the `j`th of block `b`, made a copy of `callee`, which
+/// takes and gives no aggregate by value (`polls.mete`'s safepoint).
+pub fn splice_plain(f: mut low.LFunction, b: u32, j: i64, v: u32, callee: low.LFunction) {
+	let mut sizes: [..](i64, bool)
+	for _ in 0..len(callee.param_types) + 1 {
+		sizes.append((0, false))
+	}
+	let mut w := Splicer.of(f)
+	w.splice(f, b, j, v, callee, sizes[..])
+	w.finish(f)
+}
+
+/// Every use of value `old` made a use of `new` (operands, lists, ends).
+pub fn replace_uses(f: mut low.LFunction, old: u32, new: u32) {
+	for k in 0..len(f.refs) {
+		if f.refs[k] == old {
+			f.refs[k] = new
+		}
+	}
+	for v in 0..len(f.insts) {
+		let i := f.insts[v]
+		if not value_a(i.op) {
+			continue
+		}
+		if i.a == old {
+			f.insts[v].a = new
+		}
+		if low.takes_b(i.op) and i.b == old {
+			f.insts[v].b = new
+		}
+	}
+	for b in 0..len(f.blocks) {
+		f.blocks[b].term = map_term(f.blocks[b].term, old, new)
+	}
+}
+
+/// Every use of each value of `to` made a use of what it gives there (and that
+/// of what it gives, and so on), in one walk of the function: `replace_uses`
+/// for many values at once.
+pub fn replace_many(f: mut low.LFunction, to: map[u32]u32) {
+	if len(to) == 0 {
+		return
+	}
+	for k in 0..len(f.refs) {
+		f.refs[k] = last_of(to, f.refs[k])
+	}
+	for v in 0..len(f.insts) {
+		let i := f.insts[v]
+		if not value_a(i.op) {
+			continue
+		}
+		f.insts[v].a = last_of(to, i.a)
+		if low.takes_b(i.op) {
+			f.insts[v].b = last_of(to, i.b)
+		}
+	}
+	for b in 0..len(f.blocks) {
+		for v in low.term_values(f.blocks[b].term) {
+			let x := last_of(to, v)
+			if x != v {
+				f.blocks[b].term = map_term(f.blocks[b].term, v, x)
+			}
+		}
+	}
+}
+
+/// The operands of instruction `v` alone made what `to` gives for them.
+pub fn replace_in(f: mut low.LFunction, v: u32, to: map[u32]u32) {
+	if len(to) == 0 {
+		return
+	}
+	let i := f.insts[v as i64]
+	if value_a(i.op) {
+		f.insts[v as i64].a = last_of(to, i.a)
+		if low.takes_b(i.op) {
+			f.insts[v as i64].b = last_of(to, i.b)
+		}
+		return
+	}
+	let first, n := match i.op {
+		Call, CallExtern, CallIndirect, Asm => (i.b, i.c)
+		Select, SliceCheck, AtomicCas, Simd3 => (i.a, 3)
+		_ => return
+	}
+	for k in first..first + n {
+		f.refs[k as i64] = last_of(to, f.refs[k as i64])
+	}
+}
+
+/// What value `v` is in the end when each value of `to` is what it gives
+/// there (no value leads back to itself).
+pub fn last_of(to: map[u32]u32, v: u32) -> u32 {
+	let mut x := v
+	while true {
+		x = to.get(x) else break
+	}
+	x
+}
+
+/// End `t` with every read of `old` a read of `new`.
+pub fn map_term(t: low.LTerm, old: u32, new: u32) -> low.LTerm {
+	let m := fn(x: u32) -> u32 { if x == old { new } else { x } }
+	match t {
+		Return(v) => low.LTerm.Return(if let x := v { m(x) } else { none })
+		If(c, a, e) => low.LTerm.If(m(c), a, e)
+		Switch(v, first, n, other) => low.LTerm.Switch(m(v), first, n, other)
+		PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(m(i), m(n), at, bytes)
+		PanicSlice(a, e, n, at) => low.LTerm.PanicSlice(m(a), m(e), m(n), at)
+		_ => t
+	}
+}
+
+// Whether `a` (and `b`, as `low.takes_b` says) of an operation are values:
+// not an index of something else, nor the first of a list in `refs`.
+pub fn value_a(op: Op) -> bool {
+	match op {
+		Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => false
+		Call, CallExtern, CallIndirect, Asm, Select, SliceCheck, AtomicCas, Simd3 => false
+		_ => true
+	}
+}
+
+/// The most bytes of an aggregate an inlined call copies (an argument
+/// passed by value, a result given back through an address).
+pub const MAX_COPY: i64 = 64
+
+// For each parameter of `callee`, the bytes of the aggregate it passes
+// by value (0: a plain value); then those of a result written through
+// an address (0: none); whether each is of vectors alone. `none` when one is larger than `MAX_COPY`.
+fn copied_sizes(p: low.LProgram, ls: mut layout.Layouts, callee: low.LFunction) -> ?[..](i64, bool) {
+	let mut out: [..](i64, bool)
+	for k in 0..len(callee.param_types) {
+		let t := callee.by_value_of(k)
+		let size := if t == low.NO_TYPE { 0 } else { ls.of(p.types, t).size }
+		if size > MAX_COPY {
+			return none
+		}
+		out.append((size, size > 0 and p.types.all_vectors(t)))
+	}
+	let r := if callee.result_type == low.NO_TYPE { 0 } else { ls.of(p.types, callee.result_type).size }
+	if r > MAX_COPY {
+		return none
+	}
+	out.append((r, r > 0 and p.types.all_vectors(callee.result_type)))
+	out
+}
+
+// The words of `size` bytes at `src` copied to `dst` (pieces of 8, 4, 2 and 1
+// bytes; of `vectors` alone, of 16), the instructions added to `out` in order.
+fn copy_bytes(f: mut low.LFunction, dst: u32, src: u32, size: i64, vectors: bool, out: mut [..]u32) {
+	let mut off: i64 = 0
+	while off < size {
+		let mut piece: i64 = if vectors { 16 } else { 8 }
+		while piece > 1 and (off % piece != 0 or off + piece > size) {
+			piece = piece / 2
+		}
+		let ty := if piece == 16 { LType.V2F64 } else if vectors and piece == 8 { LType.F64 } else { low.int_type((piece * 8) as u32) }
+		let mut from := src
+		let mut to := dst
+		if off > 0 {
+			f.consts.append(off as u128)
+			let k := add_inst(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32}, "")
+			from = add_inst(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: src, b: k}, "")
+			to = add_inst(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: dst, b: k}, "")
+			out.append_all([from, to])
+		}
+		let x := add_inst(f, low.Inst{op: Op.Load, ty: ty, a: from}, "")
+		let st := add_inst(f, low.Inst{op: Op.Store, ty: LType.None, a: to, b: x}, "")
+		out.append_all([x, st])
+		off += piece
+	}
+}
+
+// A new slot of `f` of high type `ty` and its address.
+fn new_slot(f: mut low.LFunction, ty: u32, name: str) -> u32 {
+	f.slots.append(low.Slot{name: name, ty: ty})
+	add_inst(f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: (len(f.slots) - 1) as u32}, "")
+}
+
+fn add_inst(f: mut low.LFunction, i: low.Inst, name: str) -> u32 {
+	f.insts.append(i)
+	f.names.append(name)
+	(len(f.insts) - 1) as u32
+}
+
+// A copy of a callee's values and blocks into a caller.
+struct Copier {
+	f: low.LFunction
+	// The caller's block of the callee's block 0, and of the rest.
+	base: u32
+	rest: u32
+	// Each callee value's value in the caller.
+	at: [..]u32
+	// The call's block's pad and coldness, whether the call was quiet.
+	pad: u32
+	cold: bool
+	quiet: bool
+	// Each copied block's code.
+	code: [..][..]u32
+
+	// Every value of the callee copied (operands mapped after: a value
+	// may be used before the instruction that makes it comes in the
+	// list); a parameter of its entry is the call's argument.
+	fn values(mut self, callee: low.LFunction, args: []u32) {
+		let slot0 := len(self.f.slots) as u32
+		for sl in callee.slots {
+			self.f.slots.append(sl.clone())
+		}
+		for v, i in callee.insts {
+			let mut n := i
+			match i.op {
+				Const => {
+					n.a = len(self.f.consts) as u32
+					self.f.consts.append(callee.consts[i.a as i64])
+				}
+				Slot => n.a = slot0 + i.a
+				Asm => {
+					n.a = len(self.f.asms) as u32
+					self.f.asms.append(callee.asms[i.a as i64].clone())
+				}
+				Param => {
+					if i.a == 0 {
+						self.at.append(args[i.b as i64])
+						continue
+					}
+					n.a = self.base + i.a
+				}
+				_ => {}
+			}
+			self.at.append(add_inst(self.f, n, callee.names[v]))
+		}
+		for v in 0..len(callee.insts) {
+			let ci := callee.insts[v]
+			if ci.op == Op.Param and ci.a == 0 {
+				continue
+			}
+			let x := self.at[v] as i64
+			let i := self.f.insts[x]
+			match i.op {
+				Call, CallExtern, CallIndirect, Asm => self.f.insts[x].b = self.list(callee, i.b, i.c)
+				Select, SliceCheck, AtomicCas, Simd3 => self.f.insts[x].a = self.list(callee, i.a, 3)
+				_ => if value_a(i.op) {
+					self.f.insts[x].a = self.at[i.a as i64]
+					if low.takes_b(i.op) {
+						self.f.insts[x].b = self.at[i.b as i64]
+					}
+				}
+			}
+		}
+		for q in callee.quiet {
+			self.f.quiet.append(self.at[q as i64])
+		}
+		// The call was quiet: so is every call of its copy.
+		if self.quiet {
+			for v, i in callee.insts {
+				if i.op == Op.Call or i.op == Op.CallExtern or i.op == Op.CallIndirect {
+					self.f.quiet.append(self.at[v])
+				}
+			}
+		}
+	}
+
+	// A callee's list of `n` values from `first` of its `refs`, copied
+	// into the caller's: the first of the copy.
+	fn list(mut self, callee: low.LFunction, first: u32, n: u32) -> u32 {
+		let at := len(self.f.refs) as u32
+		for k in 0..n {
+			self.f.refs.append(self.at[callee.refs[(first + k) as i64] as i64])
+		}
+		at
+	}
+
+	// A caller's edge to block `target` with arguments `args` (caller
+	// values).
+	fn edge(mut self, target: u32, args: []u32) -> u32 {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all(args)
+		self.f.edges.append(low.Edge{target: target, args_first: first, args_n: len(args) as u32})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	// A callee's edge copied.
+	fn copy_edge(mut self, callee: low.LFunction, e: u32) -> u32 {
+		let ed := callee.edges[e as i64]
+		let mut args: [..]u32
+		for a in callee.edge_args(e) {
+			args.append(self.at[a as i64])
+		}
+		self.edge(self.base + ed.target, args[..])
+	}
+
+	// The callee's blocks copied: parameters (none for the entry's copy:
+	// its were the arguments), code, ends (a `return` a jump to the
+	// rest), in the call's block's pad.
+	fn blocks(mut self, callee: low.LFunction) {
+		for k, bl in callee.blocks {
+			let mut nb := bl.clone()
+			nb.pad = if bl.pad != low.NO_PAD { self.base + bl.pad } else { self.pad }
+			nb.cold = bl.cold or self.cold
+			nb.term = self.term(callee, bl.term)
+			let first := len(self.f.params) as u32
+			if k > 0 {
+				for p in callee.params[bl.params_first as i64..(bl.params_first + bl.params_n) as i64] {
+					self.f.params.append(self.at[p as i64])
+				}
+			}
+			nb.params_first = first
+			nb.params_n = len(self.f.params) as u32 - first
+			nb.first = 0
+			nb.n = 0
+			let mut code: [..]u32
+			for v in callee.order[bl.first as i64..(bl.first + bl.n) as i64] {
+				code.append(self.at[v as i64])
+			}
+			self.code.append(code)
+			self.f.blocks.append(nb)
+		}
+	}
+
+	fn m(self, x: u32) -> u32 {
+		self.at[x as i64]
+	}
+
+	fn term(mut self, callee: low.LFunction, t: low.LTerm) -> low.LTerm {
+		match t {
+			Return(v) => {
+				let args: [..]u32 = if let x := v { [self.m(x)] } else { [] }
+				low.LTerm.Goto(self.edge(self.rest, args[..]))
+			}
+			Goto(e) => low.LTerm.Goto(self.copy_edge(callee, e))
+			If(c, a, e) => low.LTerm.If(self.m(c), self.copy_edge(callee, a), self.copy_edge(callee, e))
+			Switch(v, first, n, other) => {
+				let at := len(self.f.cases) as u32
+				for k in 0..n {
+					let cs := callee.cases[(first + k) as i64]
+					let e := self.copy_edge(callee, cs.edge)
+					self.f.cases.append(low.LCase{value: cs.value, edge: e})
+				}
+				low.LTerm.Switch(self.m(v), at, n, self.copy_edge(callee, other))
+			}
+			PanicIndex(i, n, at, bytes) => low.LTerm.PanicIndex(self.m(i), self.m(n), at, bytes)
+			PanicSlice(a, e, n, at) => low.LTerm.PanicSlice(self.m(a), self.m(e), self.m(n), at)
+			_ => t
+		}
+	}
+}

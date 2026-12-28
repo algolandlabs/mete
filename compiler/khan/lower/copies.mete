@@ -1,0 +1,487 @@
+// Copies of memory not made.
+//
+// An aggregate passed to a function by its address (larger than 16
+// bytes: a `str`, an enum with a payload) is copied into a slot of the
+// caller first, and the slot's address passed: the callee may not see
+// the place the value came from change under it. When the callee writes
+// no memory but its own frame (`pure_functions`), and nothing writes
+// between the copy and the call, the place itself may be passed: no one
+// can change it while the callee reads it. The slot is then written and
+// never read, and `promote` takes it away with its stores.
+//
+// A slot `S` is so forwarded to a place `P` when:
+// - one block copies all of `S`'s bytes from `P` (each word a load at
+//   `P + k`, stored at `S + k`);
+// - every read of `S` (a load at `S + k`, the address given to a call of
+//   a function that writes no memory) is in that block after the copy;
+//   any other use of its address (a call of another function, a store of
+//   the address, a select of it, ...) leaves it;
+// - between the copy's first load and the last read nothing writes
+//   memory but the copy's own stores and calls of functions that write
+//   none. Stores to `S` elsewhere (its zeroing at the start) are not
+//   reads: they become dead with the slot.
+
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const egraph := @import("egraph.mete")
+const layout := @import("layout.mete")
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// For each function of `p`: whether it writes no memory but its own
+/// slots (stores at a slot's address and constant offsets from it), and
+/// calls only such functions. Volatile accesses, atomics, copies,
+/// `@asm`, calls of externs or by address all write. Its result must
+/// carry no address either (not a `ptr`, no pointer turned into bits): a
+/// function that gave back the address of the copy it read would let the
+/// caller write the copy through it. A call that goes on
+/// unwinding (`resumes`, by function) does not count: it never returns,
+/// the reads before it are done. A cycle of calls
+/// that writes nothing is such a cycle (all are taken as writing none,
+/// then those that write are taken out, until nothing changes).
+pub fn pure_functions(p: low.LProgram, resumes: []bool) -> [..]bool {
+	let n := len(p.fns)
+	let mut pure: [..]bool
+	for f in p.fns {
+		pure.append(not f.naked and len(f.asms) == 0 and len(f.blocks) > 0 and not writes_itself(f) and not gives_address(f))
+	}
+	for k in 0..n {
+		if k < len(resumes) and resumes[k] {
+			pure[k] = true
+		}
+	}
+	let mut changed := true
+	while changed {
+		changed = false
+		for k in 0..n {
+			if not pure[k] {
+				continue
+			}
+			for b in 0..len(p.fns[k].blocks) {
+				for v in p.fns[k].block_code(b as u32) {
+					let i := p.fns[k].insts[v as i64]
+					if i.op == Op.Call and pure[k] and not pure[i.a as i64] and not (k < len(resumes) and resumes[k]) {
+						pure[k] = false
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	pure
+}
+
+/// Function `k`'s entry of `pure` again, from its code as it is now (the
+/// calls inlined into it are gone; `pure_functions` saw them): it writes
+/// nothing itself and calls only functions that write none, itself among
+/// them. The callees come first in the optimizer's order: theirs are
+/// known already.
+pub fn refresh(f: low.LFunction, pure: mut [..]bool, k: i64, resumes: []bool) {
+	if k < len(resumes) and resumes[k] {
+		pure[k] = true
+		return
+	}
+	let mut ok := not f.naked and len(f.asms) == 0 and len(f.blocks) > 0 and not writes_itself(f) and not gives_address(f)
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Call and i.a as i64 != k and not pure[i.a as i64] {
+				ok = false
+			}
+		}
+	}
+	pure[k] = ok
+}
+
+// Whether `f` itself writes memory other than its slots (its calls of
+// its own program's functions aside).
+fn writes_itself(f: low.LFunction) -> bool {
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			match i.op {
+				Store => if i.c != 0 or not is_slot_address(f, i.a) {
+					return true
+				}
+				Load => if i.c != 0 {
+					return true
+				}
+				Call => {}
+				CallExtern, CallIndirect, Asm, Copy, Fill, AtomicLoad, AtomicStore, AtomicAdd, AtomicCas => return true
+				_ => {}
+			}
+		}
+	}
+	false
+}
+
+// Whether `f`'s result may carry an address: a `ptr`, a result written
+// through an address, or a pointer turned into bits anywhere in it.
+fn gives_address(f: low.LFunction) -> bool {
+	if f.result == LType.Ptr or f.result_type != low.NO_TYPE {
+		return true
+	}
+	for b in 0..len(f.blocks) {
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if i.op == Op.Bits and i.ty != LType.Ptr and f.insts[i.a as i64].ty == LType.Ptr {
+				return true
+			}
+		}
+	}
+	false
+}
+
+// Whether address `a` is a slot's, at constant offsets.
+fn is_slot_address(f: low.LFunction, a: u32) -> bool {
+	let s, _ := slot_of(f, a)
+	s != NONE
+}
+
+// The slot instruction address `a` is in and its offset (NONE: not a
+// slot's).
+fn slot_of(f: low.LFunction, a: u32) -> (u32, i128) {
+	let base, off := base_of(f, a)
+	if f.insts[base as i64].op == Op.Slot {
+		return (base, off)
+	}
+	(NONE, 0)
+}
+
+// An address as a base value and a constant offset.
+fn base_of(f: low.LFunction, a: u32) -> (u32, i128) {
+	let mut base := a
+	let mut off: i128 = 0
+	while f.insts[base as i64].op == Op.Offset and f.insts[f.insts[base as i64].b as i64].op == Op.Const {
+		let i := f.insts[base as i64]
+		off += egraph.signed(f.consts[f.insts[i.b as i64].a as i64], 64)
+		base = i.a
+	}
+	(base, off)
+}
+
+/// The copies of `f` into slots that may be read in place (see above):
+/// their reads made reads of the place copied.
+pub fn forward_copies(f: mut low.LFunction, pure: []bool, ts: types.Types, ls: mut layout.Layouts) {
+	// (Several `slot` instructions may name one slot: the work is by the
+	// slot's index.)
+	let ns := len(f.slots)
+	if ns == 0 {
+		return
+	}
+	// For each slot: its reads (instruction, block, place in the block),
+	// and whether its address goes anywhere else.
+	let mut reads: [..][..](u32, u32, i64)
+	let mut other: [..]bool
+	for _ in 0..ns {
+		reads.append([])
+		other.append(false)
+	}
+	for b in 0..len(f.blocks) {
+		for k, v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			for k4 in 0..low.operand_n(f, v) {
+				let a := low.operand_at(f, v, k4)
+				let s, _ := slot_of(f, a)
+				if s == NONE {
+					continue
+				}
+				let idx := f.insts[s as i64].a as i64
+				let ok := match i.op {
+					Load => a == i.a and i.c == 0
+					Store => a == i.a and i.b != a and i.c == 0
+					// (At a constant offset only: another is a place
+					// in the slot no one follows.)
+					Offset => a == i.a and f.insts[i.b as i64].op == Op.Const
+					Call => pure[i.a as i64]
+					_ => false
+				}
+				if not ok {
+					other[idx] = true
+				} else if i.op == Op.Load or i.op == Op.Call {
+					reads[idx].append((v, b as u32, k as i64))
+				}
+			}
+		}
+		let t := f.blocks[b].term
+		let mut ends: [..]u32 = low.term_values(t)
+		for k5 in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k5)
+			ends.append_all(f.edge_args(e))
+		}
+		for a in ends {
+			let s, _ := slot_of(f, a)
+			if s != NONE {
+				other[f.insts[s as i64].a as i64] = true
+			}
+		}
+	}
+	// Each block's one way in, when it has one: a `goto` (a call that
+	// goes on ends its block so) from a block that has no other way out
+	// (NONE: none, or more than one).
+	let only_from := single_entries(f)
+	for idx in 0..ns {
+		if other[idx] or len(reads[idx]) == 0 {
+			continue
+		}
+		let size := ls.of(ts, f.slots[idx].ty).size as i128
+		// The reads are in one straight run of blocks: the blocks that end
+		// at a read's block, each entered only from the one before it.
+		let chain := chain_of(f, only_from[..], reads[idx][..]) else continue
+		// The run's code as one list (the earlier forwards inserted code:
+		// where each read is now is looked up).
+		let mut code: [..]u32
+		for c in chain {
+			code.append_all(f.block_code(c)[..])
+		}
+		let mut first_read := len(code) as i64
+		let mut last: i64 = 0
+		let mut read: map[u32]bool = {}
+		for r in reads[idx] {
+			read[r.0] = true
+		}
+		for k, v in code {
+			// (Only a load or a call reads one: most of the code is passed
+			// without a look in the map.)
+			let op := f.insts[v as i64].op
+			if (op == Op.Load or op == Op.Call) and v in read {
+				if (k as i64) < first_read {
+					first_read = k as i64
+				}
+				last = k as i64
+			}
+		}
+		let src := copy_source(f, code[..], idx as u32, size, first_read) else continue
+		let place, delta, first, stores := src
+		if not quiet_between(f, code[..], first, last, stores[..], pure, other[..], idx as u32, place) {
+			continue
+		}
+		// The reads take the place: a call its address, a load at `S + k`
+		// a load at `P + k` (a new `offset` just before the read).
+		let mut before: map[u32][..]u32
+		for r in reads[idx] {
+			let v := r.0
+			let i := f.insts[v as i64]
+			let mut added: [..]u32
+			if i.op == Op.Load {
+				let _, off := slot_of(f, i.a)
+				f.insts[v as i64].a = offset_from(f, place, delta + off, added)
+			} else {
+				let first_ref := i.b as i64
+				for j in 0..i.c as i64 {
+					let s, off := slot_of(f, f.refs[first_ref + j])
+					if s != NONE and f.insts[s as i64].a == idx as u32 {
+						f.refs[first_ref + j] = offset_from(f, place, delta + off, added)
+					}
+				}
+			}
+			before[v] = added
+		}
+		insert_before(f, before)
+	}
+}
+
+// For each block, the block it is entered from when that is its only
+// way in and a `goto` is that block's only way out (NONE otherwise; the
+// entry and pads have none).
+fn single_entries(f: low.LFunction) -> [..]u32 {
+	let n := len(f.blocks)
+	let mut from: [..]u32
+	let mut count: [..]i64
+	for _ in 0..n {
+		from.append(NONE)
+		count.append(0)
+	}
+	for b in 0..n {
+		let t := f.blocks[b].term
+		let gone := match t {
+			Goto(_) => true
+			_ => false
+		}
+		for k6 in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k6)
+			let to := f.edges[e as i64].target as i64
+			count[to] += 1
+			from[to] = if gone { b as u32 } else { NONE }
+		}
+		// A pad is entered by unwinding too.
+		if f.blocks[b].pad != low.NO_PAD {
+			count[f.blocks[b].pad as i64] += 2
+		}
+	}
+	for b in 0..n {
+		if count[b] != 1 or b == 0 {
+			from[b] = NONE
+		}
+	}
+	from
+}
+
+// The run of blocks (first to last) that ends at one of the reads'
+// blocks, each entered only from the one before, holding every read:
+// from each read's block back while the way in is the only one.
+fn chain_of(f: low.LFunction, only_from: []u32, reads: [](u32, u32, i64)) -> ?[..]u32 {
+	for r in reads {
+		let mut chain: [..]u32 = [r.1]
+		let mut c := r.1
+		while only_from[c as i64] != NONE and len(chain) <= len(f.blocks) {
+			c = only_from[c as i64]
+			chain.append(c)
+		}
+		let mut all := true
+		for q in reads {
+			if not (q.1 in chain) {
+				all = false
+			}
+		}
+		if all {
+			let mut forward: [..]u32
+			let mut k := len(chain) - 1
+			while k >= 0 {
+				forward.append(chain[k])
+				k -= 1
+			}
+			return forward
+		}
+	}
+	none
+}
+
+// The instructions `before` each one put just before it, in every block.
+fn insert_before(f: mut low.LFunction, before: map[u32][..]u32) {
+	let mut order: [..]u32
+	for k in 0..len(f.blocks) {
+		let first := len(order) as u32
+		for v in f.block_code(k as u32) {
+			if let xs := before.get(v) {
+				order.append_all(xs[..])
+			}
+			order.append(v)
+		}
+		f.blocks[k].first = first
+		f.blocks[k].n = len(order) as u32 - first
+	}
+	f.order = order
+}
+
+// The place slot `idx` is copied from in `code` before position `at`
+// (a base and the distance from it: a payload copied out of an enum is
+// at 8 or 16 bytes from the enum), the position of the copy's first load
+// and its stores: every word of its `size` bytes stored there last from
+// a load at the same distance further on from one base.
+fn copy_source(f: low.LFunction, code: []u32, idx: u32, size: i128, at: i64) -> ?(u32, i128, i64, [..]u32) {
+	// The last store at each offset before `at`.
+	let mut words: map[i128](u32, i128)
+	let mut stores: [..]u32
+	let mut place := NONE
+	let mut delta: i128 = 0
+	let mut first := at
+	let mut covered: i128 = 0
+	let mut k := at - 1
+	while k >= 0 {
+		let v := code[k]
+		let i := f.insts[v as i64]
+		if i.op == Op.Store {
+			let s, off := slot_of(f, i.a)
+			if s != NONE and f.insts[s as i64].a == idx and not (off in words) {
+				let x := f.insts[i.b as i64]
+				if x.op != Op.Load or x.c != 0 {
+					return none
+				}
+				let base, xoff := base_of(f, x.a)
+				if place != NONE and (base != place or xoff - off != delta) {
+					return none
+				}
+				place = base
+				delta = xoff - off
+				let bytes := low.mem_bytes(x.ty, f.ptr_bits) as i128
+				words[off] = (i.b, bytes)
+				stores.append(v)
+				covered += bytes
+				// The copy's load is before its store, in the same run of
+				// blocks: what lies between it and the reads is all that is
+				// looked at (`quiet_between`). A load in a block before the run
+				// is not: a write on the way from it to the run would be missed
+				// (a moved-out tuple zeroed between them).
+				let mut found := false
+				for j in 0..k {
+					if code[j] == i.b {
+						found = true
+						if j < first {
+							first = j
+						}
+					}
+				}
+				if not found {
+					return none
+				}
+			}
+		}
+		if covered >= size {
+			break
+		}
+		k -= 1
+	}
+	if place == NONE or covered < size {
+		return none
+	}
+	// The words meet no gap: [0, size) each byte once.
+	let mut at_byte: i128 = 0
+	while at_byte < size {
+		let w := words.get(at_byte) else return none
+		at_byte += w.1
+	}
+	// Not a copy of the slot into itself.
+	if f.insts[place as i64].op == Op.Slot and f.insts[place as i64].a == idx {
+		return none
+	}
+	(place, delta, first, stores)
+}
+
+// Whether nothing between positions `first` and `last` of `code` writes
+// memory but the copy's own `stores`, calls of functions that write none
+// and stores into another slot whose address goes nowhere (`other` is
+// false: only loads and stores at it), so no address may point into it;
+// unless that slot is where the copy came from (`place`).
+fn quiet_between(f: low.LFunction, code: []u32, first: i64, last: i64, stores: []u32, pure: []bool, other: []bool, idx: u32, place: u32) -> bool {
+	for k in first..last + 1 {
+		let i := f.insts[code[k] as i64]
+		match i.op {
+			Store => if not (code[k] in stores) {
+				let s, _ := slot_of(f, i.a)
+				if s == NONE or i.c != 0 {
+					return false
+				}
+				let t := f.insts[s as i64].a
+				let from_t := f.insts[place as i64].op == Op.Slot and f.insts[place as i64].a == t
+				if t == idx or other[t as i64] or from_t {
+					return false
+				}
+			}
+			Call => if not pure[i.a as i64] {
+				return false
+			}
+			CallExtern, CallIndirect, Asm, Copy, Fill, AtomicStore, AtomicAdd, AtomicCas => return false
+			_ => {}
+		}
+	}
+	true
+}
+
+// An address `off` bytes from `place` (a new `offset` added to `added`,
+// or `place`).
+fn offset_from(f: mut low.LFunction, place: u32, off: i128, added: mut [..]u32) -> u32 {
+	if off == 0 {
+		return place
+	}
+	f.consts.append(off as u128)
+	f.insts.append(low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+	f.names.append("")
+	let k := (len(f.insts) - 1) as u32
+	f.insts.append(low.Inst{op: Op.Offset, ty: LType.Ptr, a: place, b: k})
+	f.names.append("")
+	added.append((len(f.insts) - 1) as u32)
+	(len(f.insts) - 1) as u32
+}

@@ -1,0 +1,1235 @@
+// Strength reduction: in a loop whose header parameter `i` grows by a constant
+// each turn (an induction variable), an address `base + i * C` (`offset base,
+// mul i, C`, or a shift, or `i` itself for bytes) with `base` made outside the
+// loop is a new header parameter `P` that starts at `base + init * C` in the
+// preheader and grows by `step * C` on each way back: the multiply and the add
+// of each turn are one add (LLVM's loop strength reduction). An index a
+// constant past `i` (`(i + K) * C`, `i * C + K`) is `P + K * C`, one register
+// and an immediate in a load.
+//
+// Input: a function in SSA form with its loops (`Loop`: header,
+// preheader, body), as the optimizer finds them. Output: the same
+// function with the new parameters, arguments and code; the old
+// multiplies left for `drop_dead` when nothing else reads them.
+
+const std := @import("std")
+const mem := std.mem
+const low := @import("../ir/low.mete")
+const egraph := @import("egraph.mete")
+const inline := @import("inline.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// A loop as the optimizer finds it: its header, its preheader (the one
+/// block outside that goes to the header, with a `goto`), its blocks.
+pub struct Loop {
+	pub header: u32
+	pub preheader: u32
+	pub body: [..]bool
+}
+
+// An address `offset base, idx` where `idx` is `iv * scale + extra`:
+// the induction variable (by its place among the header's parameters),
+// the scale and the constant past it.
+struct Use {
+	addr: u32
+	base: u32
+	k: i64
+	scale: i128
+	extra: i128
+	// The shift `idx` is made by (`shl`), else -1 (`mul`, or `i` itself).
+	shift: i128
+}
+
+// An index a turn counter makes (`counter_reads`): the counter itself
+// or `shl` / `mul` of it, and the `offset`s it is the index of.
+struct Index {
+	idx: u32
+	offsets: [..]u32
+	// The `add i, C` between the counter and `idx` (or `idx` itself, read
+	// as an index as it is), `NONE` when `idx` reads `i`: a copy's
+	// counter in a loop unrolled by turns (`unroll.by_turns`).
+	via: u32 = NONE
+}
+
+// The work on a function: its blocks' code (written back at the end),
+// the block each value is made in (NONE: free).
+struct Reduce {
+	f: low.LFunction
+	codes: [..][..]u32
+	at: [..]u32
+	// The blocks' dominators (`to_zero` only; empty for `reduce`, whose
+	// bases are all read in the loop).
+	idom: [..]u32 = []
+	depth: [..]i64 = []
+
+	// One loop: its induction variables, the addresses made of them,
+	// each group of one base, variable and scale given its parameter.
+	fn reduce_loop(mut self, l: Loop) -> bool {
+		let h := l.header
+		// Every way into the header is the preheader's or the loop's own.
+		let ways := self.ways_in(l) else return false
+		let pre_edge, back := ways
+		let steps := self.steps(h, back[..])
+		let split := self.split_invariant(l, steps[..])
+		let uses := self.uses(l, steps[..])
+		if len(uses) == 0 {
+			return split
+		}
+		let outside_uses := self.used_outside(l)
+		let readers := self.readers(l)
+		// One parameter for each base, variable and scale.
+		let mut done: [..]bool
+		for _ in uses {
+			done.append(false)
+		}
+		for k in 0..len(uses) {
+			if done[k] {
+				continue
+			}
+			let u := uses[k]
+			// Worth a parameter only when an address of the group is not
+			// one the access reads for free (`[base, i, lsl #s]`).
+			let mut worth := false
+			for j in k..len(uses) {
+				let w := uses[j]
+				if w.base == u.base and w.k == u.k and w.scale == u.scale and not self.free_address(w, readers) {
+					worth = true
+				}
+			}
+			if not worth {
+				continue
+			}
+			let p := self.new_param(l, pre_edge, back[..], u, steps[u.k])
+			for j in k..len(uses) {
+				let w := uses[j]
+				if done[j] or w.base != u.base or w.k != u.k or w.scale != u.scale {
+					continue
+				}
+				done[j] = true
+				// The address is the parameter itself, when nothing outside
+				// the loop reads it (there the parameter is a later turn's);
+				// else `P + extra`, made where it was (the same turn's).
+				if w.extra == 0 and not (w.addr in outside_uses) {
+					inline.replace_uses(self.f, w.addr, p)
+				} else {
+					let c := self.konst(w.extra)
+					self.f.insts[w.addr as i64].a = p
+					self.f.insts[w.addr as i64].b = c
+				}
+			}
+		}
+		true
+	}
+
+	// Loop `l`'s turn counter counting up to zero (`to_zero`): whether it
+	// was made to.
+	fn to_zero_loop(mut self, l: Loop) -> bool {
+		let h := l.header
+		let ways := self.ways_in(l) else return false
+		let pre_edge, back := ways
+		// The header's test `lt.s i, n`: `i` an induction variable of a
+		// positive step, `n` made outside the loop.
+		let c, then_e, exit_e := match self.f.blocks[h as i64].term {
+			If(c, t, e) => (c, t, e)
+			_ => return false
+		}
+		let ci := self.f.insts[c as i64]
+		if ci.op != Op.LtS or not self.outside(l, ci.b) {
+			return false
+		}
+		if not l.body[self.f.edges[then_e as i64].target as i64] or l.body[self.f.edges[exit_e as i64].target as i64] {
+			return false
+		}
+		let params := self.f.block_params(h).clone()
+		let steps := self.steps(h, back[..])
+		let mut k: i64 = -1
+		for q, p in params {
+			if p == ci.a {
+				k = q as i64
+			}
+		}
+		if k < 0 {
+			return false
+		}
+		let step := steps[k] else return false
+		if step <= 0 {
+			return false
+		}
+		let i := params[k]
+		let n := ci.b
+		let init := self.f.edge_args(pre_edge)[k]
+		// `i0 - n` must not overflow: `i0` at least 0, `n` raised to it.
+		let start := self.const_of(init)
+		if not nonneg(self.f, init, 4) {
+			return false
+		}
+		let mut back_args: [..]u32
+		for e in back {
+			back_args.append(self.f.edge_args(e)[k])
+		}
+		// The counter passed on by the way out (a loop unrolled by turns
+		// hands it to the loop as it was, for the turns left): made
+		// again there, `j + n'`.
+		let mut exit_uses: i64 = 0
+		for a in self.f.edge_args(exit_e) {
+			if a == i {
+				exit_uses += 1
+			}
+		}
+		let idxs := self.counter_reads(l, i, c, back_args[..], exit_uses) else return false
+		// `n'`: `n`, or `i0` when `n` is below it (the loop then never
+		// turns, as `i0 < n` said).
+		let pre := l.preheader
+		let mut top := n
+		if not (start == 0 and nonneg(self.f, n, 4)) {
+			let below := self.make(Op.LtS, LType.Bool, n, init, pre)
+			let refs := len(self.f.refs) as u32
+			self.f.refs.append(below)
+			self.f.refs.append(init)
+			self.f.refs.append(n)
+			top = self.value(low.Inst{op: Op.Select, ty: LType.I64, a: refs}, pre)
+			self.codes[pre as i64].append(top)
+		}
+		let first := if start == 0 { self.make(Op.Sub, LType.I64, self.konst(0), top, pre) } else { self.make(Op.Sub, LType.I64, init, top, pre) }
+		let j := self.add_param(h, LType.I64)
+		self.add_arg(pre_edge, first)
+		let step_c := self.konst(step)
+		let mut next: map[u32]u32 = {}
+		for e in back {
+			let from := self.source(e)
+			let x := next.get(from) else {
+				let y := self.make(Op.Add, LType.I64, j, step_c, from)
+				next[from] = y
+				y
+			}
+			self.add_arg(e, x)
+		}
+		// The old counter only passed round (each way back gives it as it
+		// is): unread, for `drop_unread_params`, its steps dead.
+		for e in back {
+			let first_arg := self.f.edges[e as i64].args_first
+			self.f.refs[(first_arg as i64) + k] = i
+		}
+		// The test: `j < 0` (`tbnz j, #63`).
+		self.f.insts[c as i64] = low.Inst{op: Op.LtS, ty: LType.Bool, a: j, b: self.konst(0)}
+		// The addresses: `base + X(i)` is `(base + X(n')) + X(j)`, the
+		// first part made once in the preheader for each base and `X`.
+		let mut bases: map[str]u32 = {}
+		let mut moves: map[str]u32 = {}
+		for x in idxs {
+			let xi := self.f.insts[x.idx as i64]
+			// `X` the identity: `i` itself, or `i + C` read as it is.
+			let same := x.idx == i or x.idx == x.via
+			let how := if same { "same" } else { "{xi.op as u32} {xi.b}" }
+			for o in x.offsets {
+				let base := self.f.insts[o as i64].a
+				let key := "{base} {how}"
+				let nb := bases.get(key) else {
+					// `X(n')`, once for each `X`.
+					let moved := if same { top } else {
+						moves.get(how) else {
+							let y := self.make(xi.op, LType.I64, top, xi.b, pre)
+							moves[how] = y
+							y
+						}
+					}
+					let y := self.make(Op.Offset, LType.Ptr, base, moved, pre)
+					bases[key] = y
+					y
+				}
+				self.f.insts[o as i64].a = nb
+				if x.idx == i {
+					self.f.insts[o as i64].b = j
+				}
+			}
+			// `X(i + C)` is `X(j + C)` past the new base (`X` adds or
+			// scales by a constant: `X(n' + j + C) = X(n') + X(j + C)`).
+			// (Only the operand that is `i`: several indexes may share one
+			// `i + C`, rewritten by the first already.)
+			if x.via != NONE {
+				let vi := self.f.insts[x.via as i64]
+				if vi.a == i {
+					self.f.insts[x.via as i64].a = j
+				}
+				if vi.b == i {
+					self.f.insts[x.via as i64].b = j
+				}
+			} else if x.idx != i {
+				self.f.insts[x.idx as i64].a = j
+			}
+		}
+		if exit_uses > 0 {
+			self.counter_out(h, i, j, top, then_e, exit_e)
+		}
+		true
+	}
+
+	// The way out `exit` of header `h` through a block of its own that
+	// makes counter `i` again from `j = i - top`, for its arguments.
+	fn counter_out(mut self, h: u32, i: u32, j: u32, top: u32, then_e: u32, exit: u32) {
+		let out := len(self.f.blocks) as u32
+		self.f.blocks.append(low.LBlock{name: "{self.f.blocks[h as i64].name}.out", term: low.LTerm.Unreachable})
+		self.codes.append([])
+		let again := self.make(Op.Add, LType.I64, j, top, out)
+		let mut args := self.f.edge_args(exit).clone()
+		for k in 0..len(args) {
+			if args[k] == i {
+				args[k] = again
+			}
+		}
+		let target := self.f.edges[exit as i64].target
+		let on := self.new_edge(target, args[..])
+		self.f.blocks[out as i64].term = low.LTerm.Goto(on)
+		let to_out := self.new_edge(out, [])
+		let c := match self.f.blocks[h as i64].term {
+			If(c, _, _) => c
+			_ => return
+		}
+		self.f.blocks[h as i64].term = low.LTerm.If(c, then_e, to_out)
+	}
+
+	fn new_edge(mut self, target: u32, args: []u32) -> u32 {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all(args)
+		self.f.edges.append(low.Edge{target: target, args_first: first, args_n: len(args) as u32})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	// Loop `l`'s counters of 32 bits made of 64 (`widen_counters`): whether
+	// any was.
+	fn widen_loop(mut self, l: Loop) -> bool {
+		let ways := self.ways_in(l) else return false
+		let pre_edge, back := ways
+		let h := l.header
+		// The header's test, true for another turn.
+		let c, then_e, exit_e := match self.f.blocks[h as i64].term {
+			If(c, t, e) => (c, t, e)
+			_ => return false
+		}
+		if not l.body[self.f.edges[then_e as i64].target as i64] or self.f.edges[then_e as i64].target == h or l.body[self.f.edges[exit_e as i64].target as i64] {
+			return false
+		}
+		let mut changed := false
+		for k in 0..self.f.blocks[h as i64].params_n as i64 {
+			if self.widen_param(l, k, c, pre_edge, back[..]) {
+				changed = true
+			}
+		}
+		changed
+	}
+
+	// Parameter `k` of loop `l`'s header, tested by `c`, made of 64 bits when
+	// no turn's step leaves the 32 and an index is made of it.
+	fn widen_param(mut self, l: Loop, k: i64, c: u32, pre_edge: u32, back: []u32) -> bool {
+		let h := l.header
+		let i := self.f.block_params(h)[k]
+		let ci := self.f.insts[c as i64]
+		if self.f.insts[i as i64].ty != LType.I32 or ci.a != i {
+			return false
+		}
+		let by_sign := ci.op != Op.LtU and ci.op != Op.LeU
+		let least: i128 = if by_sign { -0x8000_0000 } else { 0 }
+		let largest: i128 = if by_sign { 0x7FFF_FFFF } else { 0xFFFF_FFFF }
+		// What `i` is within in the loop's body (every block but the header):
+		// the test said so.
+		let bound := self.const_32(ci.b, by_sign)
+		let mut lo := least
+		let mut hi := largest
+		match ci.op {
+			LtS, LtU => hi = (bound else largest) - 1
+			LeS, LeU => hi = bound else largest
+			GtS => lo = (bound else least) + 1
+			GeS => lo = bound else least
+			_ => return false
+		}
+		// Its step on each way back, which stays within the 32 bits.
+		let mut steps: [..]i128
+		let mut up := true
+		for e in back {
+			let a := self.f.edge_args(e)[k]
+			let s := if a == i { 0 } else {
+				self.added_32(a, i) else return false
+			}
+			if lo + s < least or hi + s > largest {
+				return false
+			}
+			if s < 0 {
+				up = false
+			}
+			steps.append(s)
+		}
+		// Only ever growing: not below where it starts.
+		let init := self.f.edge_args(pre_edge)[k]
+		let start := self.const_32(init, by_sign) else (if nonneg(self.f, init, 4) { 0 } else { least })
+		if up {
+			lo = max(lo, start)
+		}
+		// The indexes: `i` extended (the header's value, so anywhere), or `i +
+		// K` in the body when that stays within the 32 bits. An `i` never
+		// negative is extended either way alike.
+		let ext := if by_sign { Op.ExtS } else { Op.ExtU }
+		let alike := by_sign and up and start >= 0
+		let mut whole: [..]u32
+		let mut past: [..](u32, i128)
+		// Whether an index is `i` and values from outside added up, which may
+		// wrap: extended as it is, but a loop on lanes tests it (`items.mete`).
+		let mut sums := false
+		for b in 0..len(self.f.blocks) {
+			for v in self.codes[b] {
+				let vi := self.f.insts[v as i64]
+				if vi.ty != LType.I64 or not (vi.op == ext or (alike and vi.op == Op.ExtU)) {
+					continue
+				}
+				if vi.a == i {
+					whole.append(v)
+				} else if l.body[b] and b as u32 != h {
+					let kk := self.added_32(vi.a, i) else {
+						if self.sum_of(l, vi.a, i, 4) {
+							sums = true
+						}
+						continue
+					}
+					if lo + kk >= (if vi.op == ext { least } else { 0 }) and hi + kk <= largest {
+						past.append((v, kk))
+					}
+				}
+			}
+		}
+		if len(whole) == 0 and len(past) == 0 and not sums {
+			return false
+		}
+		let w := self.add_param(h, LType.I64)
+		let first := if let x := self.const_32(init, by_sign) { self.konst(x) } else { self.make(ext, LType.I64, init, 0, l.preheader) }
+		self.add_arg(pre_edge, first)
+		for q, e in back {
+			let next := if steps[q] == 0 { w } else { self.make(Op.Add, LType.I64, w, self.konst(steps[q]), self.source(e)) }
+			self.add_arg(e, next)
+		}
+		for x in past {
+			self.f.insts[x.0 as i64] = low.Inst{op: Op.Add, ty: LType.I64, a: w, b: self.konst(x.1)}
+		}
+		// The test on 64 bits, with a bound made before the loop; and every
+		// other compare with a constant (`j < limit && j < 258`).
+		if bound == none and self.before(l, ci.b) {
+			let n := self.make(ext, LType.I64, ci.b, 0, l.preheader)
+			self.f.insts[c as i64].a = w
+			self.f.insts[c as i64].b = n
+			self.f.insts[c as i64].op = by_sign_too(ci.op)
+		}
+		for b in 0..len(self.f.blocks) {
+			for v in self.codes[b].clone() {
+				let vi := self.f.insts[v as i64]
+				let same := match vi.op {
+					Eq, Ne => true
+					LtS, LeS, GtS, GeS => by_sign
+					LtU, LeU, GtU, GeU => not by_sign
+					_ => false
+				}
+				if same and vi.a == i {
+					let x := self.const_32(vi.b, by_sign) else continue
+					self.f.insts[v as i64].a = w
+					self.f.insts[v as i64].b = self.konst(x)
+					self.f.insts[v as i64].op = by_sign_too(vi.op)
+				}
+			}
+		}
+		// What reads the 32 bits: the low half, which costs nothing. The old
+		// parameter is passed round as it is, for `drop_unread_params`.
+		let low_half := self.value(low.Inst{op: Op.Trunc, ty: LType.I32, a: w}, h)
+		let mut code: [..]u32 = [low_half]
+		code.append_all(self.codes[h as i64][..])
+		self.codes[h as i64] = code
+		for v in whole {
+			inline.replace_uses(self.f, v, w)
+		}
+		inline.replace_uses(self.f, i, low_half)
+		for e in back {
+			self.f.refs[(self.f.edges[e as i64].args_first as i64) + k] = i
+		}
+		true
+	}
+
+	// Whether `v` is `i` with values from outside loop `l` added to it or
+	// taken from it, `depth` of them at most.
+	fn sum_of(self, l: Loop, v: u32, i: u32, depth: i64) -> bool {
+		if v == i {
+			return true
+		}
+		let vi := self.f.insts[v as i64]
+		if depth == 0 or (vi.op != Op.Add and vi.op != Op.Sub) {
+			return false
+		}
+		(self.outside(l, vi.b) and self.sum_of(l, vi.a, i, depth - 1)) or (vi.op == Op.Add and self.outside(l, vi.a) and self.sum_of(l, vi.b, i, depth - 1))
+	}
+
+	// The value of `v`, a constant of 32 bits, read signed or not.
+	fn const_32(self, v: u32, by_sign: bool) -> ?i128 {
+		let i := self.f.insts[v as i64]
+		if i.op != Op.Const {
+			return none
+		}
+		let x := self.f.consts[i.a as i64]
+		if by_sign { egraph.signed(x, 32) } else { (x & 0xFFFF_FFFF) as i128 }
+	}
+
+	// The constant `v` adds to `p`, both of 32 bits (`added`); what a `sub`
+	// takes from it, below 0.
+	fn added_32(self, v: u32, p: u32) -> ?i128 {
+		let i := self.f.insts[v as i64]
+		if i.op == Op.Sub and i.a == p {
+			let c := self.const_32(i.b, true) else return none
+			return -c
+		}
+		if i.op != Op.Add {
+			return none
+		}
+		if i.a == p { self.const_32(i.b, true) } else if i.b == p { self.const_32(i.a, true) } else { none }
+	}
+
+	// The preheader's way into loop `l`'s header (a `goto`) and the
+	// loop's ways back (none: another way in, or no way back).
+	fn ways_in(self, l: Loop) -> ?(u32, [..]u32) {
+		let h := l.header
+		let pre_edge := match self.f.blocks[l.preheader as i64].term {
+			Goto(e) => e
+			_ => return none
+		}
+		if self.f.edges[pre_edge as i64].target != h {
+			return none
+		}
+		let mut back: [..]u32
+		for b in 0..len(self.f.blocks) {
+			for k11 in 0..self.f.edge_n(self.f.blocks[b].term) {
+				let e := self.f.edge_at(self.f.blocks[b].term, k11)
+				if self.f.edges[e as i64].target != h {
+					continue
+				}
+				if l.body[b] {
+					back.append(e)
+				} else if e != pre_edge {
+					return none
+				}
+			}
+		}
+		if len(back) == 0 {
+			return none
+		}
+		(pre_edge, back)
+	}
+
+	// What reads turn counter `i` of loop `l` besides test `c`, its
+	// steps `nexts` (each read only as an argument of a way back) and the
+	// header's way out (`exit_uses` of its arguments): the
+	// indexes of addresses, `i` itself, `shl i, K` or `mul i, K`, each read
+	// only as the index of `offset base, idx` with `base` made outside
+	// the loop (none: anything else reads `i` or a step).
+	fn counter_reads(self, l: Loop, i: u32, c: u32, nexts: []u32, exit_uses: i64) -> ?[..]Index {
+		// (Of these values alone, then of what reads `i`, then of the
+		// indexes made of those: a list for every value of the function was
+		// made again for each loop.)
+		let mut readers: map[u32][..]u32 = {}
+		let mut asked := nexts.clone()
+		asked.append(i)
+		self.add_readers(asked[..], c, readers)
+		for x in nexts {
+			if readers.get(x) != none {
+				return none
+			}
+		}
+		for _ in 0..2 {
+			let mut more: [..]u32
+			for a in asked {
+				for r in readers.get(a) else [] {
+					if r != NONE and r != c and not (r in more) and not (r in readers) {
+						more.append(r)
+					}
+				}
+			}
+			asked = more
+			self.add_readers(asked[..], c, readers)
+		}
+		// The steps: read by nothing but the ways back's arguments.
+		for x in nexts {
+			if readers.get(x) != none or self.edge_reads(x) != 1 {
+				return none
+			}
+		}
+		// `i` itself is an argument of no edge (its steps are) but the
+		// header's way out, `exit_uses` times.
+		if self.edge_reads(i) != exit_uses {
+			return none
+		}
+		let mut out: [..]Index
+		for r in readers.get(i) else [] {
+			if r == c or r in nexts {
+				continue
+			}
+			if r == NONE {
+				return none
+			}
+			let ri := self.f.insts[r as i64]
+			if ri.op == Op.Offset and ri.b == i and ri.a != i and self.before(l, ri.a) {
+				out.append(Index{idx: i, offsets: [r]})
+				continue
+			}
+			// `i + C`: a copy's counter (`unroll.by_turns`), read only as an
+			// index or scaled into one.
+			if ri.op == Op.Add and ((ri.a == i and self.const_of(ri.b) != none) or (ri.b == i and self.const_of(ri.a) != none)) {
+				if self.edge_reads(r) != 0 {
+					return none
+				}
+				for q in readers.get(r) else [] {
+					if q == NONE {
+						return none
+					}
+					let qi := self.f.insts[q as i64]
+					if qi.op == Op.Offset and qi.b == r and qi.a != r and self.before(l, qi.a) {
+						out.append(Index{idx: r, offsets: [q], via: r})
+						continue
+					}
+					let x := self.scaled_index(l, q, r, readers) else return none
+					out.append(Index{idx: q, offsets: x, via: r})
+				}
+				continue
+			}
+			let offsets := self.scaled_index(l, r, i, readers) else return none
+			out.append(Index{idx: r, offsets: offsets})
+		}
+		out
+	}
+
+	// The instructions that read each of `asked` put in `readers`, `NONE`
+	// for each block end that does (test `c` read by one is left out).
+	fn add_readers(self, asked: []u32, c: u32, readers: mut map[u32][..]u32) {
+		if len(asked) == 0 {
+			return
+		}
+		let mut want: [..]bool
+		want.resize(len(self.f.insts), false)
+		for a in asked {
+			want[a as i64] = true
+		}
+		for b in 0..len(self.f.blocks) {
+			for v in self.codes[b] {
+				for q in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, q)
+					if want[a as i64] {
+						let mut rs := readers.get(a) else []
+						rs.append(v)
+						readers[a] = rs
+					}
+				}
+			}
+			// A value an end reads (a branch, a return) is read by no
+			// instruction: `NONE` stands for it.
+			for a in low.term_values(self.f.blocks[b].term) {
+				if a != c and want[a as i64] {
+					let mut rs := readers.get(a) else []
+					rs.append(NONE)
+					readers[a] = rs
+				}
+			}
+		}
+	}
+
+	// The offsets reading `r`, when `r` is `shl x, K` or `mul x, K` read
+	// only as the index of `offset base, r` with `base` made outside loop
+	// `l` (none: anything else).
+	fn scaled_index(self, l: Loop, r: u32, x: u32, readers: map[u32][..]u32) -> ?[..]u32 {
+		let ri := self.f.insts[r as i64]
+		if not ((ri.op == Op.Shl or ri.op == Op.Mul) and ri.a == x and self.const_of(ri.b) != none) {
+			return none
+		}
+		let mut offsets: [..]u32
+		for o in readers.get(r) else [] {
+			if o == NONE {
+				return none
+			}
+			let oi := self.f.insts[o as i64]
+			if oi.op != Op.Offset or oi.b != r or oi.a == r or not self.before(l, oi.a) {
+				return none
+			}
+			offsets.append(o)
+		}
+		if self.edge_reads(r) != 0 {
+			return none
+		}
+		offsets
+	}
+
+	// How many edges' arguments are `v`.
+	fn edge_reads(self, v: u32) -> i64 {
+		let mut n: i64 = 0
+		for b in 0..len(self.f.blocks) {
+			let t := self.f.blocks[b].term
+			for q in 0..self.f.edge_n(t) {
+				for a in self.f.edge_args(self.f.edge_at(t, q)) {
+					if a == v {
+						n += 1
+					}
+				}
+			}
+		}
+		n
+	}
+
+	// A new parameter of type `t` of block `h`, after its own.
+	fn add_param(mut self, h: u32, t: LType) -> u32 {
+		let n := self.f.blocks[h as i64].params_n
+		let p := self.value(low.Inst{op: Op.Param, ty: t, a: h, b: n}, h)
+		let old := self.f.block_params(h).clone()
+		self.f.blocks[h as i64].params_first = len(self.f.params) as u32
+		self.f.params.append_all(old[..])
+		self.f.params.append(p)
+		self.f.blocks[h as i64].params_n = n + 1
+		p
+	}
+
+	// Each header parameter's step, when it is an induction variable: an
+	// `i64` that every way back passes as `add i, C` with one constant
+	// `C`; else none.
+	fn steps(self, h: u32, back: []u32) -> [..]?i128 {
+		let mut out: [..]?i128
+		for k, p in self.f.block_params(h) {
+			let mut step: ?i128 = none
+			let mut ok := self.f.insts[p as i64].ty == LType.I64
+			for e in back {
+				if not ok {
+					break
+				}
+				let a := self.f.edge_args(e)[k]
+				let c := self.added(a, p) else {
+					ok = false
+					break
+				}
+				if let s := step {
+					ok = s == c
+				}
+				step = c
+			}
+			out.append(if ok { step } else { none })
+		}
+		out
+	}
+
+	// An address whose index is an induction variable plus a value made
+	// outside the loop, `base + (inv + i) * C` (`c[i * n + j]` in a loop
+	// over `j`), is `base2 + i * C` with `base2 = base + inv * C` made in
+	// the preheader: the loop adds nothing to the index, and the access
+	// scales `i` itself (`[base2, j, lsl #3]`) or `uses` gives it a
+	// parameter. Whether any was split.
+	fn split_invariant(mut self, l: Loop, steps: []?i128) -> bool {
+		let params := self.f.block_params(l.header).clone()
+		let mut bases: map[str]u32 = {}
+		let mut changed := false
+		for b in 0..len(self.f.blocks) {
+			if not l.body[b] {
+				continue
+			}
+			let mut out: [..]u32
+			for v in self.codes[b].clone() {
+				let i := self.f.insts[v as i64]
+				if i.op == Op.Offset and self.outside(l, i.a) {
+					if let sp := self.invariant_sum(l, i.b, params[..], steps) {
+						let iv, inv, op, c := sp
+						// The new base, once for each base, value and scale.
+						let key := "{i.a} {inv} {op as u32} {c}"
+						let nb := bases.get(key) else {
+							let x := self.scale_by(inv, op, c, l.preheader, out, false)
+							let y := self.make(Op.Offset, LType.Ptr, i.a, x, l.preheader)
+							bases[key] = y
+							y
+						}
+						// The variable scaled, before its use: one for each
+						// address, so each access folds its own.
+						let si := self.scale_by(iv, op, c, b as u32, out, true)
+						self.f.insts[v as i64].a = nb
+						self.f.insts[v as i64].b = si
+						changed = true
+					}
+				}
+				out.append(v)
+			}
+			self.codes[b] = out
+		}
+		changed
+	}
+
+	// `idx` as `(iv + inv) op c` (`op`: `shl`, `mul`, or `add` for an
+	// unscaled sum): the variable, the value made outside the loop, the
+	// operation and its constant.
+	fn invariant_sum(self, l: Loop, idx: u32, params: []u32, steps: []?i128) -> ?(u32, u32, Op, u32) {
+		let i := self.f.insts[idx as i64]
+		let mut sum := idx
+		let mut op := Op.Add
+		let mut c := NONE
+		if (i.op == Op.Shl or i.op == Op.Mul) and self.const_of(i.b) != none {
+			sum = i.a
+			op = i.op
+			c = i.b
+		}
+		let si := self.f.insts[sum as i64]
+		if si.op != Op.Add {
+			return none
+		}
+		for k, p in params {
+			if steps[k] == none {
+				continue
+			}
+			if si.a == p and self.outside(l, si.b) and self.const_of(si.b) == none {
+				return (p, si.b, op, c)
+			}
+			if si.b == p and self.outside(l, si.a) and self.const_of(si.a) == none {
+				return (p, si.a, op, c)
+			}
+		}
+		none
+	}
+
+	// `x op c` made at the end of block `b`'s code, or into `out` (the
+	// block's code being rewritten) when `here`; `x` itself for an
+	// unscaled sum.
+	fn scale_by(mut self, x: u32, op: Op, c: u32, b: u32, out: mut [..]u32, here: bool) -> u32 {
+		if op == Op.Add {
+			return x
+		}
+		if here {
+			let v := self.value(low.Inst{op: op, ty: LType.I64, a: x, b: c}, b)
+			out.append(v)
+			return v
+		}
+		self.make(op, LType.I64, x, c, b)
+	}
+
+	// The constant `v` adds to `p` (`add p, C` or `add C, p`), if it is one.
+	fn added(self, v: u32, p: u32) -> ?i128 {
+		let i := self.f.insts[v as i64]
+		if i.op != Op.Add {
+			return none
+		}
+		if i.a == p {
+			return self.const_of(i.b)
+		}
+		if i.b == p {
+			return self.const_of(i.a)
+		}
+		none
+	}
+
+	// The signed value of a 64-bit constant, if `v` is one.
+	fn const_of(self, v: u32) -> ?i128 {
+		let i := self.f.insts[v as i64]
+		if i.op != Op.Const {
+			return none
+		}
+		egraph.signed(self.f.consts[i.a as i64], 64)
+	}
+
+	// The addresses of the loop that are `offset base, idx`, `base` made
+	// outside it and `idx` an induction variable scaled.
+	fn uses(self, l: Loop, steps: []?i128) -> [..]Use {
+		let params := self.f.block_params(l.header).clone()
+		let mut out: [..]Use
+		for b in 0..len(self.f.blocks) {
+			if not l.body[b] {
+				continue
+			}
+			for v in self.codes[b] {
+				let i := self.f.insts[v as i64]
+				if i.op != Op.Offset or not self.outside(l, i.a) {
+					continue
+				}
+				let s := self.scaled(i.b, params[..], steps) else continue
+				out.append(Use{addr: v, base: i.a, k: s.0, scale: s.1, extra: s.2, shift: s.3})
+			}
+		}
+		out
+	}
+
+	// The values read outside the loop: by the code and ends of blocks
+	// outside it, and the arguments of their edges.
+	fn used_outside(self, l: Loop) -> map[u32]bool {
+		let mut out: map[u32]bool = {}
+		for b in 0..len(self.f.blocks) {
+			if l.body[b] {
+				continue
+			}
+			for v in self.codes[b] {
+				for k12 in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, k12)
+					out[a] = true
+				}
+			}
+			let t := self.f.blocks[b].term
+			for a in low.term_values(t) {
+				out[a] = true
+			}
+			for k13 in 0..self.f.edge_n(t) {
+				let e := self.f.edge_at(t, k13)
+				for a in self.f.edge_args(e) {
+					out[a] = true
+				}
+			}
+		}
+		out
+	}
+
+	// The loop's instructions that read each value.
+	fn readers(self, l: Loop) -> map[u32][..]u32 {
+		let mut out: map[u32][..]u32 = {}
+		for b in 0..len(self.f.blocks) {
+			if not l.body[b] {
+				continue
+			}
+			for v in self.codes[b] {
+				for k14 in 0..low.operand_n(self.f, v) {
+					let a := low.operand_at(self.f, v, k14)
+					let mut rs := out.get(a) else []
+					rs.append(v)
+					out[a] = rs
+				}
+			}
+		}
+		out
+	}
+
+	// Whether address `w` costs nothing as it is: no constant past the
+	// scaled variable, and read only as the address of loads and stores
+	// of the scale's size (an index register the access scales itself,
+	// `ldr x, [base, i, lsl #3]`), so a parameter would only add a step.
+	fn free_address(self, w: Use, readers: map[u32][..]u32) -> bool {
+		if w.extra != 0 {
+			return false
+		}
+		let rs := readers.get(w.addr) else return true
+		for r in rs {
+			let i := self.f.insts[r as i64]
+			let ty := match i.op {
+				Load => i.ty
+				Store => if i.b == w.addr { return false } else { self.f.insts[i.b as i64].ty }
+				_ => return false
+			}
+			if i.a != w.addr or i.c != 0 or not (w.scale == 1 or w.scale == bytes(ty, self.f.ptr_bits)) {
+				return false
+			}
+		}
+		true
+	}
+
+	// Whether value `v` is made outside the loop (or is free).
+	fn outside(self, l: Loop, v: u32) -> bool {
+		let b := self.at[v as i64]
+		b == NONE or not l.body[b as i64]
+	}
+
+	// Whether value `v` is made before loop `l` (or is free): in a block that
+	// dominates the header, so the preheader can read it. `outside` is not
+	// enough for a base `to_zero` moves there: the counter is read past a way
+	// out of the loop too, by an address whose base is made only after it
+	// (`return v[i].clone()` in a search).
+	fn before(self, l: Loop, v: u32) -> bool {
+		let b := self.at[v as i64]
+		if b == NONE {
+			return true
+		}
+		if l.body[b as i64] or self.depth[b as i64] < 0 or self.depth[l.header as i64] < 0 {
+			return false
+		}
+		let mut x := l.header
+		while x != NONE and self.depth[x as i64] > self.depth[b as i64] {
+			x = self.idom[x as i64]
+		}
+		x == b
+	}
+
+	// `idx` as an induction variable times a scale plus a constant: the
+	// variable's place, the scale, the constant, the shift (-1: none).
+	fn scaled(self, idx: u32, params: []u32, steps: []?i128) -> ?(i64, i128, i128, i128) {
+		let i := self.f.insts[idx as i64]
+		// `i * C + K`.
+		if i.op == Op.Add {
+			if let kk := self.const_of(i.b) {
+				let s := self.scaled(i.a, params, steps) else return none
+				if s.2 == 0 and s.1 != 1 {
+					return (s.0, s.1, kk, s.3)
+				}
+			}
+			return none
+		}
+		// `(i + K) * C` or `(i + K) << S`.
+		let mut scale: i128 = 1
+		let mut shift: i128 = -1
+		let mut inner := idx
+		if i.op == Op.Mul {
+			let c := self.const_of(i.b) else return none
+			scale = c
+			inner = i.a
+		} else if i.op == Op.Shl {
+			let s := self.const_of(i.b) else return none
+			if s < 0 or s > 32 {
+				return none
+			}
+			scale = (1 as i128) << s
+			shift = s
+			inner = i.a
+		}
+		if scale <= 0 or scale > (1 as i128) << 32 {
+			return none
+		}
+		let mut extra: i128 = 0
+		let ii := self.f.insts[inner as i64]
+		if ii.op == Op.Add {
+			if let kk := self.const_of(ii.b) {
+				extra = kk * scale
+				inner = ii.a
+			}
+		}
+		for k, p in params {
+			if p == inner and steps[k] != none {
+				return (k as i64, scale, extra, shift)
+			}
+		}
+		none
+	}
+
+	// The new header parameter of `u`'s group: `base + init * scale`
+	// passed by the preheader, itself plus `step * scale` by each way back.
+	fn new_param(mut self, l: Loop, pre_edge: u32, back: []u32, u: Use, step: ?i128) -> u32 {
+		let h := l.header
+		let init := self.f.edge_args(pre_edge)[u.k]
+		let s := step else panic("khan bug: an induction variable with no step")
+		// In the preheader: the first address.
+		let start := self.const_of(init)
+		let scaled := if start == 0 {
+			NONE
+		} else if let c := start {
+			self.konst(c * u.scale)
+		} else if u.shift >= 0 {
+			self.make(Op.Shl, LType.I64, init, self.konst(u.shift), l.preheader)
+		} else if u.scale == 1 {
+			init
+		} else {
+			self.make(Op.Mul, LType.I64, init, self.konst(u.scale), l.preheader)
+		}
+		let first := if scaled == NONE { u.base } else { self.make(Op.Offset, LType.Ptr, u.base, scaled, l.preheader) }
+		// The parameter, after the header's own.
+		let p := self.add_param(h, LType.Ptr)
+		// The arguments: the first address, and on each way back the
+		// parameter one step on (made once in each block that goes back).
+		self.add_arg(pre_edge, first)
+		let step_c := self.konst(s * u.scale)
+		let mut next: map[u32]u32 = {}
+		for e in back {
+			let from := self.source(e)
+			let x := next.get(from) else {
+				let y := self.make(Op.Offset, LType.Ptr, p, step_c, from)
+				next[from] = y
+				y
+			}
+			self.add_arg(e, x)
+		}
+		p
+	}
+
+	// The block whose end has edge `e`.
+	fn source(self, e: u32) -> u32 {
+		for b in 0..len(self.f.blocks) {
+			if e in self.f.term_edges(self.f.blocks[b].term) {
+				return b as u32
+			}
+		}
+		panic("khan bug: an edge of no block")
+	}
+
+	// Edge `e` with one more argument, `x`.
+	fn add_arg(mut self, e: u32, x: u32) {
+		let old := self.f.edge_args(e).clone()
+		self.f.edges[e as i64].args_first = len(self.f.refs) as u32
+		self.f.refs.append_all(old[..])
+		self.f.refs.append(x)
+		self.f.edges[e as i64].args_n = len(old) as u32 + 1
+	}
+
+	// A new constant of type `i64`.
+	fn konst(mut self, x: i128) -> u32 {
+		self.f.consts.append(x as u128)
+		self.value(low.Inst{op: Op.Const, ty: LType.I64, a: (len(self.f.consts) - 1) as u32}, NONE)
+	}
+
+	// `op a, b` written at the end of block `b`'s code.
+	fn make(mut self, op: Op, ty: LType, a: u32, x: u32, b: u32) -> u32 {
+		let v := self.value(low.Inst{op: op, ty: ty, a: a, b: x}, b)
+		self.codes[b as i64].append(v)
+		v
+	}
+
+	// The blocks' code and the block of each value, from the function.
+	fn start(mut self) {
+		for _ in self.f.insts {
+			self.at.append(NONE)
+		}
+		for b in 0..len(self.f.blocks) {
+			for v in self.f.block_code(b as u32) {
+				self.at[v as i64] = b as u32
+			}
+			for v in self.f.block_params(b as u32) {
+				self.at[v as i64] = b as u32
+			}
+			self.codes.append(self.f.block_code(b as u32).clone())
+		}
+	}
+
+	// The blocks' code written back, when it `changed`.
+	fn finish(mut self, changed: bool) {
+		if not changed {
+			return
+		}
+		let mut order: [..]u32
+		for b in 0..len(self.f.blocks) {
+			let first := len(order) as u32
+			order.append_all(self.codes[b][..])
+			self.f.blocks[b].first = first
+			self.f.blocks[b].n = len(order) as u32 - first
+		}
+		self.f.order = order
+	}
+
+	// A new value made in block `b` (NONE: free).
+	fn value(mut self, i: low.Inst, b: u32) -> u32 {
+		self.f.insts.append(i)
+		self.f.names.append("")
+		self.at.append(b)
+		(len(self.f.insts) - 1) as u32
+	}
+}
+
+/// Strength reduction over the loops of `f` (see the head comment);
+/// whether anything changed.
+pub fn reduce(f: mut low.LFunction, loops: []Loop) -> bool {
+	let mut r := Reduce{f: mem.take(f), codes: [], at: []}
+	r.start()
+	let mut changed := false
+	for l in loops {
+		if r.reduce_loop(l) {
+			changed = true
+		}
+	}
+	r.finish(changed)
+	f = mem.take(r.f)
+	changed
+}
+
+/// Each loop's counter of 32 bits that an index is made of, one of 64 (LLVM's
+/// IndVarSimplify): C counts with `int`, so `a[i]` is `offset a, shl (ext.s i),
+/// K`, an extension each turn that no pass over loops sees through.
+///
+///     head(i: i32)  c = lt.s i, n          head(w: i64)  c = lt.s w, ext.s n
+///     body          ext.s i ...       =>   body          w ...
+///                   goto head(add i, 1)                  goto head(add w, 1)
+///
+/// `w` is `ext i` in every turn when no step wraps: the header's test lets
+/// the body run only for `i < n`, so `i + 1` is at most `n`; a larger step
+/// needs a constant `n`. What else reads `i` reads the low half of `w`.
+/// Whether any was made. (C's signed arithmetic wraps here, so nothing is taken from its being undefined.)
+pub fn widen_counters(f: mut low.LFunction, loops: []Loop, idom: []u32, depth: []i64) -> bool {
+	let mut r := Reduce{f: mem.take(f), codes: [], at: [], idom: idom.clone(), depth: depth.clone()}
+	r.start()
+	let mut changed := false
+	for l in loops {
+		if r.widen_loop(l) {
+			changed = true
+		}
+	}
+	r.finish(changed)
+	f = mem.take(r.f)
+	changed
+}
+
+// Compare `op` of two numbers of 32 bits extended to 64: an unsigned one's
+// are never negative, so its order is the signed one's (which the passes
+// over loops look for).
+fn by_sign_too(op: Op) -> Op {
+	match op {
+		LtU => Op.LtS
+		LeU => Op.LeS
+		GtU => Op.GtS
+		GeU => Op.GeS
+		_ => op
+	}
+}
+
+fn max(a: i128, b: i128) -> i128 {
+	if a > b { a } else { b }
+}
+
+/// Each loop's turn counter `i` counts up to zero (LLVM's loop strength
+/// reduction of a test against zero): a header parameter growing by a positive
+/// constant, tested `lt.s i, n` by the header's branch, `n` made outside the
+/// loop, and read by nothing else but its steps and the indexes of addresses
+/// `base + X(i)` (`X`: `i` itself, `shl i, K`, `mul i, K`, any of them of `i +
+/// C`, a copy's counter in a loop unrolled by turns; `base` made outside). It
+/// becomes `j = i - n'`, from `i0 - n'` up to 0, tested `lt.s j, 0` (a sign
+/// bit: `tbnz`), the addresses `(base + X(n')) + X(j)` with the first part made
+/// in the preheader: each turn's step and test are an `add` and a branch, not
+/// an `add`, a compare and a branch. A way out that passes `i` on (to the loop
+/// as it was, after one unrolled by turns) gets a block of its own making `j +
+/// n'`. `n'` is `n` raised to `i0` (a `select` in the preheader, left out when
+/// `i0` is 0 and `n` is known not negative, `nonneg`): `i0 < n'` is then `i0 <
+/// n`, and `i0 - n'` (with `i0` known at least 0) never overflows. The old
+/// counter is left for `drop_unread_params`. Whether any loop changed.
+pub fn to_zero(f: mut low.LFunction, loops: []Loop, idom: []u32, depth: []i64) -> bool {
+	let mut r := Reduce{f: mem.take(f), codes: [], at: [], idom: idom.clone(), depth: depth.clone()}
+	r.start()
+	let mut changed := false
+	for l in loops {
+		if r.to_zero_loop(l) {
+			changed = true
+		}
+	}
+	r.finish(changed)
+	f = mem.take(r.f)
+	changed
+}
+
+/// Whether value `v` of `f` is surely at least 0, as seen from how it is
+/// made (`depth`: how many operands deep to look): a constant, a length
+/// or a capacity loaded from an array's header (never negative), an
+/// `and` with a mask that is, a `shr.u` by more than 0, an `ext.u` or a
+/// `rem.u`.
+pub fn nonneg(f: low.LFunction, v: u32, depth: i64) -> bool {
+	if depth <= 0 {
+		return false
+	}
+	let i := f.insts[v as i64]
+	match i.op {
+		Const => {
+			let c := egraph.signed(f.consts[i.a as i64], low.bits_of(i.ty))
+			c >= 0
+		}
+		Load => {
+			let k := low.mem_class(i.kind)
+			k == low.MEM_LEN or k == low.MEM_CAP
+		}
+		And => nonneg(f, i.a, depth - 1) or nonneg(f, i.b, depth - 1)
+		ShrU => {
+			let s := f.insts[i.b as i64]
+			if s.op != Op.Const {
+				return false
+			}
+			let c := egraph.signed(f.consts[s.a as i64], 64)
+			c > 0
+		}
+		ExtU, RemU => true
+		_ => false
+	}
+}
+
+// The bytes of a value of type `t` in memory, a pointer `ptr_bits` wide (4
+// bytes on wasm32).
+fn bytes(t: LType, ptr_bits: u32) -> i128 {
+	low.mem_bytes(t, ptr_bits) as i128
+}

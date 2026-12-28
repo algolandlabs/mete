@@ -1,0 +1,2982 @@
+// The verifier of the high IR: a wrong program is refused before any stage
+// works on it, so every later stage may trust what it reads.
+//
+// It checks:
+//
+//   * structure: every block has its end, every block named exists, a
+//     function has a block, `return` gives a value exactly when the
+//     function has a result;
+//   * types: each operation's operands and result (the table below, in
+//     `value`), each call's arguments and result against the callee's
+//     type, conditions are `bool`;
+//   * places: each step fits the type so far (an index into an array, a
+//     field that exists, a pointer followed);
+//   * locals: a temporary is assigned on every path before it is read
+//     (a forward analysis over the blocks, `assigned`);
+//   * calls: a `mut` parameter gets a place, of a `mut` local, a
+//     temporary or a `mut` parameter (or a part of one), and only it.
+//
+// Every mistake is reported, not only the first, each naming its
+// function, block and statement (1-based; `end` for the block's end).
+
+const cores := @import("../cores.mete")
+const high := @import("high.mete")
+const types := @import("types.mete")
+const Function := high.Function
+const Operand := high.Operand
+const Value := high.Value
+const Kind := types.Kind
+const TaskOp := high.TaskOp
+
+/// A mistake: where it is and what it is.
+pub struct Mistake {
+	pub fn_name: str
+	pub block: str
+	/// The statement's number in its block, 1-based; 0 for the end.
+	pub stmt: i64
+	pub msg: str
+
+	/// `fn NAME, block B, statement N: message`.
+	pub fn show(self) -> str {
+		// A mistake of the whole program names no function.
+		if self.fn_name == "" {
+			return self.msg
+		}
+		let where := if self.block == "" { "" } else if self.stmt == 0 { ", block {self.block}, end" } else { ", block {self.block}, statement {self.stmt}" }
+		"fn {self.fn_name}{where}: {self.msg}"
+	}
+}
+
+// Whether a function of `p` is kept for code outside it (`root`).
+fn has_root(p: high.Program) -> bool {
+	for f in p.fns {
+		if f.root {
+			return true
+		}
+	}
+	false
+}
+
+/// The mistakes of program `p`; none: it is right.
+pub fn verify(p: high.Program) -> [..]Mistake {
+	let mut v := Verifier{p: p.without_code(), whole: &p, files: high.source_files(p.sources[..]), out: []}
+	// (A program without an OS starts in an `export fn` of its own.)
+	if p.entry() == none and not p.runtime and not has_root(p) {
+		v.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "the program has no entry (`fn main() entry`)"})
+	}
+	v.formats()
+	v.destructors()
+	v.equals()
+	v.orders()
+	v.unions()
+	// The functions in pieces of about the same number of statements, on the
+	// cores, each piece with its own copy of the program's types (a function's
+	// check may make a type, `*T` or `box[T]`, in its copy); the mistakes in
+	// the order of the functions. A few pieces a core: no core waits long for
+	// the last.
+	let cpus := std.os.cpu_count()
+	let pieces := pieces_of(p, if len(p.fns) < 200 { 1 } else { 2 * cpus })
+	let found := cores.map(pieces[..], fn(r: (i64, i64)) -> [..]Mistake {
+		let mut w := Verifier{p: p.without_code(), whole: &p, files: high.source_files(p.sources[..]), out: []}
+		for i in r.0..r.1 {
+			w.function(i)
+		}
+		mem.take(w.out)
+	}, at_once: 1)
+	for ms in found {
+		v.out.append_all(ms[..])
+	}
+	mem.take(v.out)
+}
+
+// The functions of `p` in `n` runs of about the same number of
+// statements: (first, end) each.
+fn pieces_of(p: high.Program, n: i64) -> [..](i64, i64) {
+	let mut total: i64 = 0
+	for f in p.fns {
+		total += len(f.stmts) + 1
+	}
+	let each := total / (if n > 0 { n } else { 1 }) + 1
+	let mut out: [..](i64, i64)
+	let mut first: i64 = 0
+	let mut have: i64 = 0
+	for i, f in p.fns {
+		have += len(f.stmts) + 1
+		if have >= each {
+			out.append((first, i + 1))
+			first = i + 1
+			have = 0
+		}
+	}
+	if first < len(p.fns) {
+		out.append((first, len(p.fns)))
+	}
+	out
+}
+
+const std := @import("std")
+const mem := std.mem
+
+// How many captures anonymous function `f` takes.
+fn capture_count(f: Function) -> i64 {
+	let mut n := 0
+	for l in f.locals {
+		if l.capture != none {
+			n += 1
+		}
+	}
+	n
+}
+
+fn local_of_operand(o: high.Operand) -> ?u32 {
+	match o {
+		Local(l) => l
+		Const(_) => none
+	}
+}
+
+// Whether `v` is an array of numbers, `bool`s or `char`s known now: what a
+// `static` local may be (the program's data).
+fn is_constant_array(f: Function, v: Value) -> bool {
+	match v {
+		Array(first, n) => {
+			for o in f.list(first, n) {
+				match o {
+					Local(_) => return false
+					Const(c) => if f.consts[c as i64].kind in [high.ConstKind.Fn, high.ConstKind.Str] {
+						return false
+					}
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}
+
+struct Verifier {
+	// What a check may make a type in: the program but its functions and
+	// texts, which it reads where they are (`whole`).
+	p: high.Program
+	whole: *high.Program
+	// The program's files of the source, by name.
+	files: map[str]i64
+	out: [..]Mistake
+	// Where the statement being checked is.
+	fi: i64 = 0
+	block: str = ""
+	stmt: i64 = 0
+	// The first walk of `assigned`: a read of a temporary not assigned yet
+	// is no mistake there, it is noted in `early`.
+	noting: bool = false
+	early: [..]u32 = []
+
+	fn bad(mut self, msg: str) {
+		self.out.append(Mistake{fn_name: self.whole.fns[self.fi].name, block: self.block, stmt: self.stmt, msg: msg})
+	}
+
+	fn name(self, ty: u32) -> str {
+		self.p.types.name(ty)
+	}
+
+	fn kind(self, ty: u32) -> Kind {
+		self.p.types.kind(ty)
+	}
+
+	// An error union holds error types only (`error K` on their lines).
+	fn unions(mut self) {
+		for ty in 0..self.p.types.count() as u32 {
+			if self.kind(ty) != Kind.Union {
+				continue
+			}
+			for i in 0..self.p.types.arity(ty) {
+				let e := self.p.types.part(ty, i)
+				if self.kind(e) != Kind.Enum or self.p.types.get(e).error_code == none {
+					self.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "`{self.name(ty)}` holds `{self.name(e)}`, no error type"})
+				}
+			}
+		}
+	}
+
+	// A struct's `format` function takes the struct (not `mut`) and gives a
+	// `str`.
+	fn formats(mut self) {
+		for ty in 0..self.p.types.count() as u32 {
+			let fi := self.p.formats.get(ty) else continue
+			let want := self.p.types.func([ty], types.STR, false)
+			let g := self.whole.fns[fi as i64].clone()
+			if self.p.fn_types[fi as i64] != want or g.locals[g.params[0] as i64].by_ref {
+				self.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "`{g.name}`, the `format` of `{self.name(ty)}`, is not a `{self.name(want)}`"})
+			}
+		}
+	}
+
+	// A struct's destructor takes the struct as `mut` and gives nothing.
+	fn destructors(mut self) {
+		for ty in 0..self.p.types.count() as u32 {
+			let fi := self.p.types.get(ty).destructor else continue
+			let want := self.p.types.func_modes([ty], types.UNIT, false, 1, 0)
+			let g := self.whole.fns[fi as i64].clone()
+			if self.p.fn_types[fi as i64] != want or not g.locals[g.params[0] as i64].by_ref {
+				self.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "`{g.name}`, the destructor of `{self.name(ty)}`, is not a `fn(mut {self.name(ty)})`"})
+			}
+		}
+	}
+
+	// `rt.NAME`, a runtime service: its operands as many and of the types its C
+	// function takes; a value (`dest`) only of a service that gives one, of the
+	// type it gives.
+	fn runtime(mut self, f: Function, op: high.RtOp, first: u32, n: u32, dest: ?u32) {
+		let word := high.rt_word(op)
+		if n != high.rt_args(op) or first as i64 + n as i64 > len(f.operands) {
+			self.bad("`{word}` takes {high.rt_args(op)} operands")
+			return
+		}
+		let ops := f.list(first, n)
+		for k, a in ops {
+			if let want := high.rt_param(op, k) {
+				self.expect_type(f, a, want, "operand {k + 1} of `{word}`")
+			}
+		}
+		match op {
+			StrFromBytes => self.items_of(f, ops[0], Kind.Slice, types.U8, word)
+			StrTakeBytes => self.items_of(f, ops[0], Kind.Dyn, types.U8, word)
+			ReadText => self.expect_type(f, ops[0], types.STR, "the path")
+			AllocatorFree => self.items_of(f, ops[1], Kind.Slice, types.U8, word)
+			RawFree => if self.kind(self.operand_type(f, ops[0])) != Kind.Slice {
+				self.bad("`{word}` of `{self.name(self.operand_type(f, ops[0]))}`, no slice")
+			}
+			// What tasks share: an address as its text, bytes as a slice, a
+			// guard or a C object's address as a pointer.
+			NetListen, NetConnect, NetConnectBy => self.expect_type(f, ops[0], types.STR, "the address")
+			NetRead, NetWrite => self.items_of(f, ops[1], Kind.Slice, types.U8, word)
+			NetAddr => self.items_of(f, ops[2], Kind.Slice, types.U8, word)
+			MutexUnlock, StackRestore => self.pointer_operand(f, ops[0], word)
+			HandleFromPtr => {
+				let t := self.operand_type(f, ops[0])
+				let k := self.kind(t)
+				if not (k == Kind.Ptr or (k == Kind.Optional and self.kind(self.p.types.elem(t)) == Kind.Ptr)) {
+					self.bad("`{word}` of `{self.name(t)}`, no pointer")
+				}
+			}
+			_ => {}
+		}
+		let d := dest else {
+			if not high.rt_is_stmt(op) {
+				self.bad("`{word}` gives a value")
+			}
+			return
+		}
+		if high.rt_is_stmt(op) {
+			self.bad("`{word}` gives no value, assigned to `{self.name(d)}`")
+			return
+		}
+		let fits := match op {
+			StrFromBytes, StrTakeBytes => d == types.STR
+			DynZeroed => self.kind(d) == Kind.Dyn
+			RawAlloc => self.kind(d) == Kind.Slice
+			Args => self.kind(d) == Kind.Dyn and self.p.types.elem(d) == types.STR
+			AtomicNew, NetListen, NetConnect, NetConnectBy, NetAccept, HandleFromPtr => d == types.HANDLE
+			AtomicCas, HandleValid => d == types.BOOL
+			MutexLock, RwlockRead, HandlePtr, StackAlloc, StackSave, StackFrame, StackFrameUp, StackReturn => self.kind(d) == Kind.Ptr
+			WasmMemorySize, WasmMemoryGrow => d == types.USIZE
+			ReadText => self.kind(d) == Kind.Optional and self.p.types.elem(d) == types.STR
+			AllocatorAlloc => {
+				let e := self.p.types.elem(d)
+				self.kind(d) == Kind.Optional and self.kind(e) == Kind.Slice and self.p.types.elem(e) == types.U8
+			}
+			_ => d == types.I64
+		}
+		if not fits {
+			self.bad("`{word}` assigned to `{self.name(d)}`")
+		}
+	}
+
+	// An operand that is a pointer.
+	fn pointer_operand(mut self, f: Function, a: Operand, word: str) {
+		let t := self.operand_type(f, a)
+		if self.kind(t) != Kind.Ptr {
+			self.bad("`{word}` of `{self.name(t)}`, no pointer")
+		}
+	}
+
+	// A task operation: its operands as many and of the types its runtime call
+	// takes, a function value one of no parameters; a value (`dest`) of the
+	// type it gives, none for a statement.
+	fn task(mut self, f: Function, op: high.TaskOp, item: u32, first: u32, n: u32, dest: ?u32) {
+		let word := high.task_word(op)
+		if n != high.task_args(op) or first as i64 + n as i64 > len(f.operands) {
+			self.bad("`{word}` takes {high.task_args(op)} operands")
+			return
+		}
+		let ops := f.list(first, n)
+		for k, a in ops {
+			if let want := high.task_param(op, k) {
+				self.expect_type(f, a, want, "operand {k + 1} of `{word}`")
+			}
+		}
+		if not high.task_has_item(op) and item != types.UNIT {
+			self.bad("`{word}` takes no item type")
+		}
+		// The function value's result: what `task.blocking` gives.
+		let mut result := types.UNIT
+		let fn_at: ?i64 = match op {
+			Spawn, ThreadSpawn, Blocking, Catch => 0
+			ScopeSpawn => 1
+			_ => none
+		}
+		if let k := fn_at {
+			let t := self.operand_type(f, ops[k])
+			if self.kind(t) != Kind.Fn or self.p.types.arity(t) != 0 {
+				self.bad("`{word}` of `{self.name(t)}`, no `fn()` value")
+				return
+			}
+			result = self.p.types.elem(t)
+			if (op == TaskOp.Catch or op == TaskOp.ScopeSpawn) and result != types.UNIT {
+				self.bad("`{word}` of a function with a result")
+			}
+		}
+		let d := dest else {
+			if not high.task_may_be_stmt(op) or (op == TaskOp.Blocking and result != types.UNIT) {
+				self.bad("`{word}` gives a value")
+			}
+			return
+		}
+		if not high.task_may_be_value(op) {
+			self.bad("`{word}` gives no value, assigned to `{self.name(d)}`")
+			return
+		}
+		let opt_str := self.kind(d) == Kind.Optional and self.p.types.elem(d) == types.STR
+		let fits := match op {
+			Spawn, ThreadSpawn => d == types.I64
+			Blocking => d == result
+			Wait, Catch, ScopeEnd => opt_str
+			ChanNew, MutexNew => d == types.HANDLE
+			ChanTrySend => d == types.BOOL
+			ChanRecv, ChanTryRecv => self.kind(d) == Kind.Optional
+			// The result's type is the task's, which only the program knows.
+			_ => true
+		}
+		if not fits {
+			self.bad("`{word}` assigned to `{self.name(d)}`")
+		}
+		if op == TaskOp.MutexNew {
+			self.expect_type(f, ops[0], item, "the value")
+		}
+	}
+
+	// The captures of an anonymous function: only it has them, numbered `0 ..
+	// n` once each, none a parameter; `capture.address` only in a kept
+	// environment.
+	fn captures(mut self, f: Function) {
+		for l in f.locals {
+			if l.align > 0 and (l.kind == high.LocalKind.Param or l.capture != none) {
+				self.bad("`align` of `{l.name}`, whose place is another function's")
+			}
+			// Each machine's C has its own `long double`, and no code for the
+			// other's.
+			if self.is_long(l.ty) and self.p.arch != if self.p.types.bits(l.ty) == 80 { high.Arch.X86_64 } else { high.Arch.Arm64 } {
+				self.bad("`{l.name}` is a `{self.name(l.ty)}`, no `long double` of {arch_name(self.p.arch)}")
+			}
+		}
+		let n := capture_count(f)
+		let mut seen: [..]bool
+		for _ in 0..n {
+			seen.append(false)
+		}
+		for l in f.locals {
+			let k := l.capture else continue
+			if f.env == high.Env.None {
+				self.bad("`{l.name}` is a capture of a function with no environment")
+				return
+			}
+			if l.kind == high.LocalKind.Param {
+				self.bad("parameter `{l.name}` is a capture")
+			}
+			if l.by_address and f.env != high.Env.Kept {
+				self.bad("`{l.name}` is held by address in a borrowing environment")
+			}
+			if seen[k as i64] {
+				self.bad("two captures numbered {k}")
+			}
+			seen[k as i64] = true
+		}
+		for k, s in seen {
+			if not s {
+				self.bad("no capture numbered {k}")
+			}
+		}
+	}
+
+	// `closure.kept F, ...` / `closure.borrow F, ...`: `F` is an anonymous
+	// function with that environment, one local a capture of the capture's
+	// type, the value of `F`'s type.
+	fn closure(mut self, f: Function, fi: u32, first: u32, n: u32, kept: bool, dest: u32) {
+		let word := if kept { "closure.kept" } else { "closure.borrow" }
+		if fi as i64 >= len(self.whole.fns) {
+			self.bad("`{word}` of no function")
+			return
+		}
+		let g := self.whole.fns[fi as i64].clone()
+		let want := if kept { high.Env.Kept } else { high.Env.Borrow }
+		if g.env != want {
+			self.bad("`{word}` of `{g.name}`, which is not `closure {if kept { "kept" } else { "borrow" }}`")
+			return
+		}
+		if dest != self.p.fn_types[fi as i64] {
+			self.bad("`{word} {g.name}` assigned to `{self.name(dest)}`, not `{self.name(self.p.fn_types[fi as i64])}`")
+		}
+		if n as i64 != capture_count(g) {
+			self.bad("`{word} {g.name}` gives {n} captures, it takes {capture_count(g)}")
+			return
+		}
+		for o in f.list(first, n) {
+			if local_of_operand(o) == none {
+				self.bad("a capture of `{word}` is not a local")
+			}
+		}
+		for l in g.locals {
+			let k := l.capture else continue
+			self.expect_type(f, f.operands[(first + k) as i64], l.ty, "capture {k} of `{g.name}`")
+		}
+	}
+
+	// `atomic.NAME`: a pointer to an integer (or a `bool`) the machine accesses
+	// at once, values of that type, an order last (an integer or a plain enum,
+	// `atomic.Order`); a value only of a load, an add (the pointer's type) or a
+	// compare-exchange (`bool`). `simd.OP`: operands of one array or vector
+	// type of numbers (`simd.eq`, `simd.min`: of integers); a lane-by-lane
+	// result of that type, a reduction's of its item type.
+	fn simd(mut self, f: Function, op: high.SimdOp, first: u32, n: u32, dest: ?u32) {
+		let word := high.simd_word(op)
+		if first as i64 + n as i64 > len(f.operands) {
+			self.bad("`{word}` of operands that do not exist")
+			return
+		}
+		if let want := high.simd_args(op) {
+			if n as i64 != want {
+				self.bad("`{word}` takes {want} operands")
+				return
+			}
+		} else if n < 3 {
+			self.bad("`{word}` takes two vectors and each lane's number")
+			return
+		}
+		let ops := f.list(first, n)
+		if not self.operand_ok(f, ops[0]) {
+			return
+		}
+		let at := self.operand_type(f, ops[0])
+		let elem := self.p.types.elem(at)
+		let ek := self.kind(elem)
+		let ints_only := high.simd_ints(op)
+		if self.kind(at) != Kind.Array or not ((ek == Kind.Int and not high.simd_floats(op)) or (ek == Kind.Float and not ints_only)) {
+			self.bad("`{word}` of `{self.name(at)}`")
+			return
+		}
+		if op == high.SimdOp.Shuffle {
+			self.shuffle(f, ops, at, dest)
+			return
+		}
+		if op == high.SimdOp.Convert {
+			if let d := dest {
+				let dk := self.kind(self.p.types.elem(d))
+				if self.kind(d) != Kind.Array or not (dk == Kind.Int or dk == Kind.Float) or self.p.types.get(d).count != self.p.types.get(at).count {
+					self.bad("`{word}` of `{self.name(at)}` assigned to `{self.name(d)}`")
+				}
+			}
+			return
+		}
+		// `simd.select mask, b, c`: the mask has lanes of its own type.
+		let of := if op == high.SimdOp.Select and self.operand_ok(f, ops[1]) { self.operand_type(f, ops[1]) } else { at }
+		if self.kind(of) != Kind.Array or self.p.types.get(of).count != self.p.types.get(at).count {
+			self.bad("`{word}` of `{self.name(of)}` by `{self.name(at)}`")
+			return
+		}
+		for a in ops[1..] {
+			self.expect_type(f, a, of, "the operand of `{word}`")
+		}
+		if let d := dest {
+			let gives := if op == high.SimdOp.Signs { types.I32 } else if high.simd_reduces(op) { elem } else { of }
+			// A comparison's lanes are integers of the floats' width.
+			let mask := op in [high.SimdOp.CmpEq, high.SimdOp.CmpNe, high.SimdOp.CmpLt, high.SimdOp.CmpLe, high.SimdOp.CmpGt, high.SimdOp.CmpGe] and self.masks(d, at)
+			if d != gives and not mask {
+				self.bad("`{word}` of `{self.name(at)}` assigned to `{self.name(d)}`")
+			}
+		}
+	}
+
+	// Whether `d` has an integer as wide as each lane of `of`.
+	fn masks(self, d: u32, of: u32) -> bool {
+		let a := self.p.types.get(d)
+		let b := self.p.types.get(of)
+		if a.kind != Kind.Array or a.count != b.count {
+			return false
+		}
+		let e := self.p.types.get(a.elem)
+		e.kind == Kind.Int and e.bits == self.p.types.get(b.elem).bits
+	}
+
+	// `simd.shuffle a, b, i...`: the numbers are constants, of `a`'s lanes and
+	// then `b`'s; one below 0 is any lane.
+	fn shuffle(mut self, f: Function, ops: []Operand, at: u32, dest: ?u32) {
+		self.expect_type(f, ops[1], at, "the operand of `simd.shuffle`")
+		let lanes := self.p.types.get(at).count
+		for o in ops[2..] {
+			match o {
+				Const(c) => {
+					let k := f.consts[c as i64]
+					let v := k.bits as u32 as i32
+					if self.kind(k.ty) != Kind.Int or v as i64 >= 2 * lanes {
+						self.bad("`simd.shuffle` of lane {v}, of {2 * lanes}")
+					}
+				}
+				_ => self.bad("`simd.shuffle` of a lane that is no constant")
+			}
+		}
+		if let d := dest {
+			let dt := self.p.types.get(d)
+			if dt.kind != Kind.Array or dt.elem != self.p.types.elem(at) or dt.count != len(ops) - 2 {
+				self.bad("`simd.shuffle` of `{self.name(at)}` assigned to `{self.name(d)}`")
+			}
+		}
+	}
+
+	fn atomic(mut self, f: Function, op: high.AtomicOp, first: u32, n: u32, dest: ?u32) {
+		let word := high.atomic_word(op)
+		if n != high.atomic_args(op) or first as i64 + n as i64 > len(f.operands) {
+			self.bad("`{word}` takes {high.atomic_args(op)} operands")
+			return
+		}
+		let ops := f.list(first, n)
+		let order := ops[n as i64 - 1]
+		if self.operand_ok(f, order) {
+			let ot := self.operand_type(f, order)
+			if self.kind(ot) != Kind.Int and not self.p.types.is_plain_enum(ot) {
+				self.bad("the order of `{word}` is `{self.name(ot)}`")
+			}
+		}
+		let gives := op != high.AtomicOp.Store and op != high.AtomicOp.Fence
+		if op != high.AtomicOp.Fence {
+			if let elem := self.pointee(f, ops[0], "`{word}`") {
+				let k := self.kind(elem)
+				// Only an integer is computed with.
+				let moves := op in [high.AtomicOp.Load, high.AtomicOp.Store, high.AtomicOp.Cas, high.AtomicOp.CmpXchg, high.AtomicOp.Swap]
+				if not (k == Kind.Int or k == Kind.Bool or k == Kind.Ptr) or (not moves and k != Kind.Int) {
+					self.bad("`{word}` of `{self.name(elem)}`")
+				}
+				for a in ops[1..n as i64 - 1] {
+					self.expect_type(f, a, elem, "the value of `{word}`")
+				}
+				if let d := dest {
+					let want := if op == high.AtomicOp.Cas { types.BOOL } else { elem }
+					if gives and d != want {
+						self.bad("`{word}` assigned to `{self.name(d)}`")
+					}
+				}
+			}
+		}
+		if dest == none and gives {
+			self.bad("`{word}` gives a value")
+		}
+		if dest != none and not gives {
+			self.bad("`{word}` gives no value")
+		}
+	}
+
+	// Operand `a` of `word` is a `kind` (a slice, an array) of `elem`s.
+	fn items_of(mut self, f: Function, a: Operand, kind: Kind, elem: u32, word: str) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		if self.kind(ty) != kind or self.p.types.elem(ty) != elem {
+			self.bad("`{word}` of `{self.name(ty)}`")
+		}
+	}
+
+	// Whether `ty` is C's `long double`: 80 or 128 bits.
+	fn is_long(self, ty: u32) -> bool {
+		self.kind(ty) == Kind.Float and self.p.types.bits(ty) > 64
+	}
+
+	// Whether a value of type `ty` is one number of the machine: what a
+	// volatile access reads or writes at once.
+	fn one_word(self, ty: u32) -> bool {
+		self.kind(ty) in [Kind.Int, Kind.Float, Kind.Bool, Kind.Char, Kind.Ptr, Kind.CFn] or self.p.types.is_plain_enum(ty)
+	}
+
+	// Whether `ty` is an array of integers: C's struct, as cc writes it. A
+	// volatile one is read and written an item at a time.
+	fn words(self, ty: u32) -> bool {
+		self.kind(ty) == Kind.Array and self.kind(self.p.types.elem(ty)) == Kind.Int
+	}
+
+	// The type operand `a` points at, when it is a pointer; a mistake names
+	// `what` otherwise.
+	fn pointee(mut self, f: Function, a: Operand, what: str) -> ?u32 {
+		if not self.operand_ok(f, a) {
+			return none
+		}
+		let ty := self.operand_type(f, a)
+		if self.kind(ty) != Kind.Ptr {
+			self.bad("{what} of `{self.name(ty)}`, no pointer")
+			return none
+		}
+		self.p.types.elem(ty)
+	}
+
+	// A type's own `eq` takes two values of it and gives a `bool`.
+	fn equals(mut self) {
+		for ty in 0..self.p.types.count() as u32 {
+			let fi := self.p.types.get(ty).equal else continue
+			let want := self.p.types.func([ty, ty], types.BOOL, false)
+			let g := self.whole.fns[fi as i64].clone()
+			if self.p.fn_types[fi as i64] != want or g.locals[g.params[0] as i64].by_ref or g.locals[g.params[1] as i64].by_ref {
+				self.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "`{g.name}`, the `eq` of `{self.name(ty)}`, is not a `{self.name(want)}`"})
+			}
+		}
+	}
+
+	// A type's own `cmp` takes two values of it and gives a plain enum,
+	// `Order`: its tag minus 1 is -1, 0 or 1.
+	fn orders(mut self) {
+		for ty in 0..self.p.types.count() as u32 {
+			let fi := self.p.types.get(ty).order else continue
+			let g := self.whole.fns[fi as i64].clone()
+			let fty := self.p.fn_types[fi as i64]
+			let result := self.p.types.elem(fty)
+			let two := self.p.types.arity(fty) == 2 and self.p.types.part(fty, 0) == ty and self.p.types.part(fty, 1) == ty
+			if not two or not self.p.types.is_plain_enum(result) or g.locals[g.params[0] as i64].by_ref or g.locals[g.params[1] as i64].by_ref {
+				self.out.append(Mistake{fn_name: "", block: "", stmt: 0, msg: "`{g.name}`, the `cmp` of `{self.name(ty)}`, is not a `fn({self.name(ty)}, {self.name(ty)})` giving a plain enum"})
+			}
+		}
+	}
+
+	// Whether values of type `ty` compare with `==`: scalars, strings, and what
+	// is made of them; a function, a range or a unit does not.
+	fn equatable(self, ty: u32) -> bool {
+		self.p.types.equatable(ty)
+	}
+
+	// Whether values of type `ty` can be hashed (a map key's rule, 13
+	// `Hashable`): numbers, `bool`, `char`, strings, pointers, enums, and
+	// structs, tuples and arrays of them; a struct with its own `hash`.
+	fn hashable(self, ty: u32) -> bool {
+		let info := self.p.types.get(ty)
+		if info.hasher != none {
+			return true
+		}
+		match info.kind {
+			Int, Float, Bool, Char, Ptr, Str, Enum => true
+			Array, Dyn => self.hashable(info.elem)
+			Struct, Tuple => {
+				for i in 0..info.n {
+					if not self.hashable(self.p.types.part(ty, i)) {
+						return false
+					}
+				}
+				true
+			}
+			_ => false
+		}
+	}
+
+	// Whether values of type `ty` have an order (`compare_at`; `dyn.sort` and
+	// `<` ask it): numbers, chars, strings, a plain enum's tag, and tuples of
+	// them, part by part.
+	fn ordered(self, ty: u32) -> bool {
+		if self.p.types.is_plain_enum(ty) {
+			return true
+		}
+		match self.kind(ty) {
+			Int, Float, Char, Str => true
+			Tuple => {
+				for i in 0..self.p.types.arity(ty) {
+					if not self.ordered(self.p.types.part(ty, i)) {
+						return false
+					}
+				}
+				true
+			}
+			_ => false
+		}
+	}
+
+	// The first type inside `ty` that has no text (the compiler writes no unit,
+	// pointer or function), `none` when all have. A struct with a `format` is
+	// written by it, whatever it holds, where `formats` count (not in a probe);
+	// `seen` stops at a struct that holds slices of itself.
+	fn textless(self, ty: u32, formats: bool, seen: mut [..]u32) -> ?u32 {
+		if ty in seen or (formats and ty in self.p.formats) {
+			return none
+		}
+		seen.append(ty)
+		let info := self.p.types.get(ty)
+		match info.kind {
+			Unit, Ptr, Fn => ty
+			Array, Slice, Dyn => self.textless(info.elem, formats, seen)
+			Struct, Tuple => {
+				for i in 0..info.n {
+					if let t := self.textless(self.p.types.part(ty, i), formats, seen) {
+						return t
+					}
+				}
+				none
+			}
+			_ => none
+		}
+	}
+
+	fn function(mut self, fi: i64) {
+		self.fi = fi
+		self.block = ""
+		self.stmt = 0
+		let f := self.whole.fns[fi].clone()
+		if len(f.blocks) == 0 {
+			self.bad("no block")
+			return
+		}
+		// Where a debugger shows a local.
+		for l in f.locals {
+			for at in [l.from, l.until] {
+				if at != 0 and high.source_place(self.files, self.whole.texts[at as i64]) == none {
+					self.bad("local `{l.name}` is shown at a place in no file of the program: `{self.whole.texts[at as i64]}`")
+				}
+			}
+		}
+		for l in f.locals {
+			let flag := l.flag else continue
+			if f.locals[flag as i64].ty != types.BOOL {
+				self.bad("`{f.locals[flag as i64].name}`, the flag of `{l.name}`, is `{self.name(f.locals[flag as i64].ty)}`, not `bool`")
+			}
+		}
+		self.captures(f)
+		// `...`: C's, after the address of a `va_list`.
+		if f.variadic {
+			if not f.c {
+				self.bad("`...` in a function that is not C's (`c`)")
+			}
+			let list := f.locals[f.params[len(f.params) - 1] as i64]
+			if list.by_ref or self.kind(list.ty) != Kind.Ptr {
+				self.bad("`...` after `{list.name}`, which is no pointer to a `va_list`")
+			}
+		}
+		// A naked function is its `asm` statements.
+		if f.naked {
+			for st in f.stmts {
+				match st {
+					Asm(_), Line(_) => {}
+					_ => self.bad("a naked function holds `asm` statements and nothing else")
+				}
+			}
+		}
+		for bi, b in f.blocks {
+			self.block = b.name
+			for si, s in f.block_stmts(bi as u32) {
+				self.stmt = si + 1
+				self.statement(f, s)
+			}
+			self.stmt = 0
+			self.end(f, b.term)
+			// A pad is a landing block: it is entered with the exception in
+			// hand, so no other block may be one.
+			if let u := b.unwind {
+				if u as i64 >= len(f.blocks) or not f.blocks[u as i64].landing {
+					self.bad("the block's `unwind` goes to a block that is not `landing`")
+				}
+			}
+			if let u := call_unwind(b.term) {
+				if u as i64 < len(f.blocks) and not f.blocks[u as i64].landing {
+					self.bad("the call's `unwind` goes to a block that is not `landing`")
+				}
+			}
+			for e in edges(f, b.term) {
+				if e.0 as i64 < len(f.blocks) and f.blocks[e.0 as i64].landing and call_unwind(b.term) != e.0 {
+					self.bad("a jump to `{f.blocks[e.0 as i64].name}`, which only unwinding enters")
+				}
+			}
+		}
+		self.assigned(f)
+	}
+
+	// --- Operands and places --------------------------------------------
+
+	fn operand_type(self, f: Function, a: Operand) -> u32 {
+		match a {
+			Local(id) => f.locals[id as i64].ty
+			Const(id) => f.consts[id as i64].ty
+		}
+	}
+
+	// Whether an operand's index is in its table (a builder may be given
+	// any number).
+	fn operand_ok(mut self, f: Function, a: Operand) -> bool {
+		let ok := match a {
+			Local(id) => (id as i64) < len(f.locals)
+			Const(id) => (id as i64) < len(f.consts)
+		}
+		if not ok {
+			self.bad("an operand that does not exist")
+		}
+		ok
+	}
+
+	// The type of an operand checked to be `want`.
+	fn expect_type(mut self, f: Function, a: Operand, want: u32, what: str) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		if ty != want {
+			self.bad("{what} is `{self.name(ty)}`, expected `{self.name(want)}`")
+		}
+	}
+
+	// The optional (or error union) type of `a`, the operand of `word`; `none`
+	// (reported) when it is neither.
+	fn optional_operand(mut self, f: Function, a: Operand, word: str) -> ?u32 {
+		if not self.operand_ok(f, a) {
+			return none
+		}
+		let ty := self.operand_type(f, a)
+		if self.kind(ty) != Kind.Optional and self.kind(ty) != Kind.Union {
+			self.bad("`{word}` of `{self.name(ty)}`, no optional")
+			return none
+		}
+		ty
+	}
+
+	// Whether error union `u` may hold the error type `e`.
+	fn holds_error(self, u: u32, e: u32) -> bool {
+		for i in 0..self.p.types.arity(u) {
+			if self.p.types.part(u, i) == e {
+				return true
+			}
+		}
+		false
+	}
+
+	fn is_int(self, ty: u32) -> bool {
+		self.kind(ty) == Kind.Int
+	}
+
+	// A bound of `slice.of`: an integer of 64 bits or fewer. One of 128 bits
+	// would need a check that it fits, which LLVM's build makes and khan does
+	// not yet.
+	fn slice_bound(mut self, f: Function, o: Operand, what: str) {
+		if not self.operand_ok(f, o) {
+			return
+		}
+		let ty := self.operand_type(f, o)
+		if not self.is_int(ty) or self.p.types.bits(ty) > 64 {
+			self.bad("{what} is `{self.name(ty)}`, expected an integer of 64 bits or fewer")
+		}
+	}
+
+	// The type of a place; `none` when a step does not fit (reported).
+	// Whether place `pl` reaches memory its local only views: an item of a
+	// slice or what a pointer points at. A change there leaves the local
+	// as it is (`ps[i].absorb(x)` with `ps: []mut Big`; MIR checked that
+	// the view lets it).
+	fn through_view(self, f: Function, pl: u32) -> bool {
+		let mut ty := f.locals[f.places[pl as i64].local as i64].ty
+		for s in f.place_steps(pl) {
+			match s {
+				Index(_) => {
+					if self.kind(ty) == Kind.Slice {
+						return true
+					}
+					ty = self.p.types.elem(ty)
+				}
+				Deref => return true
+				// A map's value lives in the map's memory, which the local only
+				// points at.
+				Key(_, _) => return true
+				Field(n) => ty = self.p.types.part(ty, n)
+				VariantField(v, fi) => ty = self.p.types.variant_field(ty, v, fi)
+				ErrorField(e, v, fi) => ty = self.p.types.variant_field(self.p.types.part(ty, e), v, fi)
+			}
+		}
+		false
+	}
+
+	fn place_type(mut self, f: Function, pl: u32) -> ?u32 {
+		if pl as i64 >= len(f.places) {
+			self.bad("a place that does not exist")
+			return none
+		}
+		let mut ty := f.locals[f.places[pl as i64].local as i64].ty
+		for s in f.place_steps(pl) {
+			match s {
+				Index(at) => {
+					if not (self.kind(ty) in [Kind.Array, Kind.Slice, Kind.Dyn]) {
+						self.bad("an index into `{self.name(ty)}`, which has no items")
+						return none
+					}
+					// Any integer: `@checks(false)` leaves an index of its own
+					// type, which khan widens to an `i64`.
+					if self.operand_ok(f, at) and self.kind(self.operand_type(f, at)) != Kind.Int {
+						self.bad("an index is `{self.name(self.operand_type(f, at))}`, expected an integer")
+					}
+					ty = self.p.types.elem(ty)
+				}
+				// A map's value for a key.
+				Key(k, _) => {
+					if self.kind(ty) != Kind.Map {
+						self.bad("a key of `{self.name(ty)}`, no map")
+						return none
+					}
+					self.expect_type(f, k, self.p.types.part(ty, 0), "the key")
+					ty = self.p.types.elem(ty)
+				}
+				Field(n) => {
+					if not self.p.types.has_fields(ty) {
+						self.bad("a field of `{self.name(ty)}`, which has none")
+						return none
+					}
+					if n >= self.p.types.arity(ty) {
+						self.bad("`{self.name(ty)}` has no field {n}")
+						return none
+					}
+					ty = self.p.types.part(ty, n)
+				}
+				// A box's value is at its address too.
+				Deref => {
+					if self.kind(ty) != Kind.Ptr and self.kind(ty) != Kind.Box {
+						self.bad("`{self.name(ty)}` followed as a pointer")
+						return none
+					}
+					ty = self.p.types.elem(ty)
+				}
+				VariantField(v, fi) => {
+					if self.kind(ty) != Kind.Enum {
+						self.bad("a variant's field of `{self.name(ty)}`, no enum")
+						return none
+					}
+					if v >= self.p.types.arity(ty) or fi >= self.p.types.variant(ty, v).n {
+						self.bad("`{self.name(ty)}` has no variant field {v}.{fi}")
+						return none
+					}
+					ty = self.p.types.variant_field(ty, v, fi)
+				}
+				ErrorField(e, v, fi) => {
+					if self.kind(ty) != Kind.Union {
+						self.bad("an error's field of `{self.name(ty)}`, no error union")
+						return none
+					}
+					if e >= self.p.types.arity(ty) {
+						self.bad("`{self.name(ty)}` holds no error {e}")
+						return none
+					}
+					let et := self.p.types.part(ty, e)
+					if v >= self.p.types.arity(et) or fi >= self.p.types.variant(et, v).n {
+						self.bad("`{self.name(et)}` has no variant field {v}.{fi}")
+						return none
+					}
+					ty = self.p.types.variant_field(et, v, fi)
+				}
+			}
+		}
+		ty
+	}
+
+	// --- Statements ------------------------------------------------------
+
+	fn statement(mut self, f: Function, s: high.Stmt) {
+		match s {
+			Declare(l) => self.local_ok(f, l)
+			Assign(l, v, _, _) => {
+				if not self.local_ok(f, l) {
+					return
+				}
+				if v as i64 >= len(f.values) {
+					self.bad("a value that does not exist")
+					return
+				}
+				self.value(f, f.values[v as i64], f.locals[l as i64].ty)
+				let is_static := f.locals[l as i64].marks & high.MARK_STATIC != 0
+				// `global G` is a `static` local's.
+				let of_global := match f.values[v as i64] {
+					Global(_) => true
+					_ => false
+				}
+				if of_global and not is_static {
+					self.bad("`{f.locals[l as i64].name}` is assigned a global's data, and is no `static` local")
+				}
+				if is_static and not of_global and not is_constant_array(f, f.values[v as i64]) {
+					self.bad("`{f.locals[l as i64].name}` is `static`, and its value no array of constants")
+				}
+			}
+			Store(pl, v, _) => {
+				let ty := self.place_type(f, pl) else return
+				self.expect_type(f, v, ty, "the stored value")
+			}
+			Drop(l, _) => self.local_ok(f, l)
+			Move(l) => self.local_ok(f, l)
+			Forget(l) => self.local_ok(f, l)
+			TakeUnique(l, pl) => {
+				if not self.local_ok(f, l) {
+					return
+				}
+				if self.kind(f.locals[l as i64].ty) != Kind.Box {
+					self.bad("`take.unique` of `{f.locals[l as i64].name}`, no box")
+					return
+				}
+				if self.place_type(f, pl) == none {
+					return
+				}
+				if f.places[pl as i64].local != l {
+					self.bad("`take.unique`: the field is not in `{f.locals[l as i64].name}`'s box")
+				}
+			}
+			Dyn(op, pl, first, _) => self.dyn_method(f, op, pl, first)
+			// Maps.
+			MapPut(pl, first) => {
+				if first as i64 + 2 > len(f.operands) {
+					self.bad("`map.put` of operands that do not exist")
+					return
+				}
+				let k := f.operands[first as i64]
+				let v := f.operands[first as i64 + 1]
+				let ty := self.map_place(f, pl, k) else return
+				self.expect_type(f, v, self.p.types.elem(ty), "the value")
+			}
+			MapRemove(pl, k) => {
+				self.map_place(f, pl, k)
+			}
+			MapUpdate(m, op, first, _) => {
+				if not self.local_ok(f, m) {
+					return
+				}
+				let ty := f.locals[m as i64].ty
+				if self.kind(ty) != Kind.Map {
+					self.bad("`map.update` of `{self.name(ty)}`, no map")
+					return
+				}
+				if first as i64 + 3 > len(f.operands) {
+					self.bad("`map.update` of operands that do not exist")
+					return
+				}
+				let vty := self.p.types.elem(ty)
+				let ops := f.list(first, 3)
+				self.expect_type(f, ops[0], self.p.types.part(ty, 0), "the key")
+				self.expect_type(f, ops[1], vty, "the default")
+				self.expect_type(f, ops[2], vty, "the operand")
+				let float := op in [high.BinOp.AddExact, high.BinOp.SubExact, high.BinOp.MulExact]
+				if float != (self.kind(vty) == Kind.Float) or not (self.kind(vty) in [Kind.Int, Kind.Float]) {
+					self.bad("`map.update` of `{self.name(vty)}` values with an operation of other values")
+				}
+			}
+			Print(first, n) => self.parts_ok(f, first, n)
+			Probe(n) => {
+				if n as i64 >= len(f.probes) {
+					self.bad("a probe that does not exist")
+					return
+				}
+				let pr := f.probes[n as i64]
+				if pr.ty == none {
+					self.str_operand(f, pr.value, "probe.text")
+				} else {
+					self.shown(f, pr.value)
+				}
+				self.round(f, pr.count)
+			}
+			AssertFailed(first, n, _) => self.assert_parts(f, first, n)
+			MainFailed(a) => {
+				if self.operand_ok(f, a) and self.kind(self.operand_type(f, a)) != Kind.Union {
+					self.bad("`main.failed` of `{self.name(self.operand_type(f, a))}`, no error union")
+				}
+			}
+			// `simd.load items, out`: a slice of the vector's items.
+			SimdLoad(first) => {
+				if first as i64 + 2 > len(f.operands) {
+					self.bad("`simd.load` of operands that do not exist")
+					return
+				}
+				let items := f.operands[first as i64]
+				let out := f.operands[first as i64 + 1]
+				if let v := self.pointee(f, out, "`simd.load`") {
+					let vt := self.p.types.get(v)
+					if vt.kind != Kind.Array {
+						self.bad("`simd.load` into `{self.name(v)}`, no vector")
+					} else if self.operand_ok(f, items) {
+						let it := self.operand_type(f, items)
+						if self.kind(it) != Kind.Slice or self.p.types.elem(it) != vt.elem {
+							self.bad("`simd.load` of `{self.name(it)}` into `{self.name(v)}`")
+						}
+					}
+				}
+			}
+			PtrWrite(first, how) => {
+				if first as i64 + 2 > len(f.operands) {
+					self.bad("`ptr.write` of operands that do not exist")
+					return
+				}
+				let a := f.operands[first as i64]
+				let v := f.operands[first as i64 + 1]
+				if let elem := self.pointee(f, a, "`ptr.write`") {
+					self.expect_type(f, v, elem, "the value")
+					if how == high.MemHow.Volatile and not self.one_word(elem) and not self.words(elem) {
+						self.bad("a volatile write of `{self.name(elem)}`, no scalar")
+					}
+				}
+			}
+			PtrDrop(a) => {
+				self.pointee(f, a, "`ptr.drop`")
+			}
+			RuntimeDo(op, first, n) => self.runtime(f, op, first, n, none)
+			TaskDo(op, item, first, n) => self.task(f, op, item, first, n, none)
+			AtomicDo(op, first, n) => self.atomic(f, op, first, n, none)
+			Panic(a, _) => self.str_operand(f, a, "panic")
+			Keep(a) => self.operand_ok(f, a)
+			Trace(_, _, _), Breakpoint => {}
+			Line(at) => if high.source_place(self.files, self.whole.texts[at as i64]) == none {
+				self.bad("`line.at` of no file of the program: `{self.whole.texts[at as i64]}`")
+			}
+			Asm(n) => self.asm(f, n)
+		}
+	}
+
+	// An `@asm`: each register one of the machine's, of the class of its value
+	// (a float's a `v` or `xmm` register, any other number's an `x`, `w` or
+	// `rax` one), each value a single number of the machine.
+	fn asm(mut self, f: Function, n: u32) {
+		if n as i64 >= len(f.asms) {
+			self.bad("an `asm` that does not exist")
+			return
+		}
+		let a := f.asms[n as i64].clone()
+		// wasm32 has no registers: its `@asm` is wasm's text, which khan does
+		// not assemble yet (`wasm/code.mete` says so).
+		if a.skipped or self.p.arch == high.Arch.Wasm32 {
+			return
+		}
+		// What a C `asm`'s constraints ask for is `lower/gnu.mete`'s to say.
+		if a.gnu {
+			if f.naked and (len(a.inputs) > 0 or len(a.gnu_outs) > 0) {
+				self.bad("a naked function's `asm` with registers to fill or read")
+			}
+			for k, x in a.inputs {
+				if self.operand_ok(f, x.1) and k < len(a.gnu_types) and a.gnu_types[k] != types.UNIT {
+					self.pointee(f, x.1, "an `asm` operand in memory")
+				}
+			}
+			for x in a.gnu_outs {
+				if self.operand_ok(f, x.2) {
+					self.pointee(f, x.2, "an `asm` output")
+				}
+			}
+			return
+		}
+		if f.naked and (len(a.inputs) > 0 or a.output != "") {
+			self.bad("a naked function's `asm` with registers to fill or read")
+		}
+		for x in a.inputs {
+			if self.operand_ok(f, x.1) {
+				self.asm_register(x.0, self.operand_type(f, x.1), "input")
+			}
+		}
+		if a.output != "" {
+			if a.dest as i64 >= len(f.locals) {
+				self.bad("an `asm` result into a local that does not exist")
+			} else {
+				self.asm_register(a.output, f.locals[a.dest as i64].ty, "output")
+			}
+		}
+		for c in a.clobbers {
+			let no_value := match self.p.arch {
+				X86_64 => c in ASM_NO_VALUE_X86
+				Thumb => c in ASM_NO_VALUE_THUMB
+				_ => c in ASM_NO_VALUE
+			}
+			if asm_register_of(self.p.arch, c) == none and not no_value {
+				self.bad("no register `{c}` of {arch_name(self.p.arch)}")
+			}
+		}
+	}
+
+	fn asm_register(mut self, r: str, ty: u32, what: str) {
+		let k := asm_register_of(self.p.arch, r) else {
+			self.bad("an {what} in `{r}`, no register of {arch_name(self.p.arch)} for a value")
+			return
+		}
+		if not self.one_word(ty) or self.p.types.bits(ty) > 64 {
+			self.bad("an {what} of `{self.name(ty)}`, no number of one register")
+			return
+		}
+		let float := self.kind(ty) == Kind.Float
+		if float != (k >= 32) {
+			self.bad("an {what} of `{self.name(ty)}` in `{r}`, a register of the other class")
+		}
+	}
+
+	// A method of the `[..]T` at `pl`: each operand an item, a slice of items,
+	// or an integer. `dyn.sort` also takes a fixed array, and items with an
+	// order of their own. The map at place `pl` and a key `k` of its key type;
+	// the map's type.
+	fn map_place(mut self, f: Function, pl: u32, k: Operand) -> ?u32 {
+		let ty := self.place_type(f, pl) else return none
+		if self.kind(ty) != Kind.Map {
+			self.bad("a map's method on `{self.name(ty)}`")
+			return none
+		}
+		self.expect_type(f, k, self.p.types.part(ty, 0), "the key")
+		ty
+	}
+
+	// The map `m` of a value and its key `k`: the map's type.
+	fn map_operand(mut self, f: Function, m: Operand, k: ?Operand, what: str) -> ?u32 {
+		if not self.operand_ok(f, m) {
+			return none
+		}
+		let ty := self.operand_type(f, m)
+		if self.kind(ty) != Kind.Map {
+			self.bad("`{what}` of `{self.name(ty)}`, no map")
+			return none
+		}
+		if let key := k {
+			self.expect_type(f, key, self.p.types.part(ty, 0), "the key")
+		}
+		ty
+	}
+
+	fn dyn_method(mut self, f: Function, op: high.DynOp, pl: u32, first: u32) {
+		let w := high.dyn_word(op)
+		let ty := self.place_type(f, pl) else return
+		let k := self.kind(ty)
+		let sorts := op == high.DynOp.Sort or op == high.DynOp.SortBy
+		if k != Kind.Dyn and not (sorts and k == Kind.Array) {
+			self.bad("`{w}` of `{self.name(ty)}`, not a dynamic array")
+			return
+		}
+		let elem := self.p.types.elem(ty)
+		if op == high.DynOp.Sort and not self.ordered(elem) and self.p.types.get(elem).order == none {
+			self.bad("`{w}` of `{self.name(ty)}`, whose items have no order")
+		}
+		let n := high.dyn_args(op)
+		if (first + n) as i64 > len(f.operands) {
+			self.bad("operands that do not exist")
+			return
+		}
+		for i, a in f.list(first, n) {
+			if op == high.DynOp.AppendAll {
+				self.slice_operand(f, a, w)
+				if self.operand_ok(f, a) and self.p.types.elem(self.operand_type(f, a)) != elem {
+					self.bad("items of `{self.name(self.operand_type(f, a))}` for a `{self.name(ty)}`")
+				}
+			} else if op == high.DynOp.SortBy {
+				self.sort_fn(f, a, elem)
+			} else if op == high.DynOp.Append or i == 1 {
+				self.expect_type(f, a, elem, "the item")
+			} else {
+				self.int_operand(f, a)
+			}
+		}
+	}
+
+	// The function `dyn.sort_by` orders by: it takes two items and gives an
+	// `Order`, a plain enum.
+	fn sort_fn(mut self, f: Function, a: high.Operand, elem: u32) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		let info := self.p.types.get(ty)
+		let ok := info.kind == Kind.Fn and info.n == 2 and self.p.types.part(ty, 0) == elem and self.p.types.part(ty, 1) == elem and self.p.types.is_plain_enum(info.elem)
+		if not ok {
+			self.bad("`dyn.sort_by` by `{self.name(ty)}`, not a `fn({self.name(elem)}, {self.name(elem)}) -> Order`")
+		}
+	}
+
+	// A value a probe or a failed `assert` shows: its structure, so a
+	// `format` does not stand in for a part without a text.
+	fn shown(mut self, f: Function, a: Operand) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		let mut seen: [..]u32
+		if let t := self.textless(ty, false, seen) {
+			let inside := if t == ty { "" } else { " (in `{self.name(ty)}`)" }
+			self.bad("a `{self.name(t)}` has no text to write{inside}")
+		}
+	}
+
+	// The counter of a probe inside a loop: a `u64`.
+	fn round(mut self, f: Function, count: ?u32) {
+		let l := count else return
+		if self.local_ok(f, l) and f.locals[l as i64].ty != types.U64 {
+			self.bad("the loop's counter is `{self.name(f.locals[l as i64].ty)}`, expected `u64`")
+		}
+	}
+
+	// `assert.failed`: the message, then a text and a value in turn.
+	fn assert_parts(mut self, f: Function, first: u32, n: u32) {
+		if (first + n) as i64 > len(f.parts) {
+			self.bad("parts that do not exist")
+			return
+		}
+		let mut ok := n % 2 == 1
+		for i, part in f.part_list(first, n) {
+			match part {
+				Text(_) => ok = ok and (i == 0 or i % 2 == 1)
+				Value(a, spec) => {
+					ok = ok and i > 0 and i % 2 == 0 and high.spec_text(spec) == ""
+					self.shown(f, a)
+				}
+			}
+		}
+		if not ok {
+			self.bad("`assert.failed` takes a message, then a text and a value in turn")
+		}
+	}
+
+	fn local_ok(mut self, f: Function, l: u32) -> bool {
+		if l as i64 >= len(f.locals) {
+			self.bad("a local that does not exist")
+			return false
+		}
+		true
+	}
+
+	// The rules of each value, assigned to a local of type `dest`.
+	fn value(mut self, f: Function, v: Value, dest: u32) {
+		let dn := self.name(dest)
+		match v {
+			Use(a) => self.expect_type(f, a, dest, "the value")
+			Unary(op, a) => {
+				// A count of bits gives an `i64` of any integer.
+				if high.is_count(op) {
+					self.int_operand(f, a)
+					if dest != types.I64 {
+						self.bad("`{high.un_word(op)}` assigned to `{dn}`, no `i64`")
+					}
+					return
+				}
+				self.expect_type(f, a, dest, "the operand")
+				if op != high.UnOp.Neg and self.is_long(dest) {
+					self.bad("`{high.un_word(op)}` of `{dn}`, C's `long double`")
+					return
+				}
+				if op == high.UnOp.Bswap {
+					if self.kind(dest) != Kind.Int {
+						self.bad("`bits.bswap` of `{dn}`, not an integer")
+					}
+					return
+				}
+				let k := self.kind(dest)
+				if op == high.UnOp.Neg and k != Kind.Int and k != Kind.Float {
+					self.bad("`neg` of `{dn}`, not a number")
+				}
+				if op != high.UnOp.Neg and op != high.UnOp.Not and k != Kind.Float {
+					self.bad("`{high.un_word(op)}` of `{dn}`, not a float")
+				}
+				if op == high.UnOp.Not and k != Kind.Int and k != Kind.Bool {
+					self.bad("`not` of `{dn}`, not an integer or `bool`")
+				}
+			}
+			Binary(op, a, b) => self.binary(f, op, a, b, dest)
+			Overflows(_, a, b) => {
+				self.same_ints(f, a, b)
+				self.result_bool(dest)
+			}
+			ShiftBad(a, _) => {
+				self.int_operand(f, a)
+				self.result_bool(dest)
+			}
+			CharBad(a) => {
+				self.int_operand(f, a)
+				self.result_bool(dest)
+			}
+			Runtime(op, first, n) => self.runtime(f, op, first, n, dest)
+			Task(op, item, first, n) => self.task(f, op, item, first, n, dest)
+			Atomic(op, first, n) => self.atomic(f, op, first, n, dest)
+			Simd(op, first, n) => self.simd(f, op, first, n, dest)
+			Closure(fi, first, n, kept) => self.closure(f, fi, first, n, kept, dest)
+			// Raw memory: the pointer's type says the value's.
+			PtrRead(a, how) => {
+				if let elem := self.pointee(f, a, "`ptr.read`") {
+					if elem != dest {
+						self.bad("`ptr.read` of `{self.name(self.operand_type(f, a))}` assigned to `{dn}`")
+					}
+					if how == high.MemHow.Volatile and not self.one_word(elem) and not self.words(elem) {
+						self.bad("a volatile read of `{self.name(elem)}`, no scalar")
+					}
+				}
+			}
+			PtrOffset(a, i) => {
+				self.pointee(f, a, "`ptr.offset`")
+				self.int_operand(f, i)
+				if self.operand_ok(f, a) and self.operand_type(f, a) != dest {
+					self.bad("`ptr.offset` of `{self.name(self.operand_type(f, a))}` assigned to `{dn}`")
+				}
+			}
+			SliceFromPtr(a, n) => {
+				self.int_operand(f, n)
+				if let elem := self.pointee(f, a, "`slice.from_ptr`") {
+					if self.kind(dest) != Kind.Slice or self.p.types.elem(dest) != elem {
+						self.bad("`slice.from_ptr` of `{self.name(self.operand_type(f, a))}` assigned to `{dn}`")
+					}
+				}
+			}
+			// A number of bytes, assigned to an integer.
+			LayoutSize(_), LayoutAlign(_) => {
+				if not self.is_int(dest) {
+					self.bad("a layout's fact assigned to `{dn}`, no integer")
+				}
+			}
+			LayoutOffset(ty, n) => {
+				if not self.is_int(dest) {
+					self.bad("a layout's fact assigned to `{dn}`, no integer")
+				}
+				if not (self.kind(ty) in [Kind.Struct, Kind.Tuple]) or n >= self.p.types.arity(ty) {
+					self.bad("`{self.name(ty)}` has no part {n}")
+				}
+			}
+			Bits(a, ty) => {
+				if ty != dest {
+					self.bad("`bits` as `{self.name(ty)}` assigned to `{dn}`")
+				}
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ft := self.operand_type(f, a)
+				let from := self.p.types.get(ft)
+				let to := self.p.types.get(ty)
+				let numbers := from.kind in [Kind.Int, Kind.Float] and to.kind in [Kind.Int, Kind.Float]
+				// Arrays of numbers too, as Mete's `@bitCast`, and C's structs:
+				// how C passes one is the numbers its bytes are. Their sizes
+				// are one (`lower/ssa.mete` has the layouts, and refuses
+				// others).
+				let fits := self.numeric(ft) and self.numeric(ty) or self.plain_bytes(ft) and self.plain_bytes(ty)
+				if (numbers and from.bits != to.bits) or not fits {
+					self.bad("no `bits` of `{self.name(ft)}` as `{self.name(ty)}`")
+				}
+			}
+			Cast(a, ty) => {
+				if ty != dest {
+					self.bad("a cast to `{self.name(ty)}` assigned to `{dn}`")
+				}
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let from := self.kind(self.operand_type(f, a))
+				let to := self.kind(ty)
+				// Mete's casts of the subset: between integers, `bool` and
+				// `char` to an integer, an integer to `char`, between pointers
+				// (`p as *any`: the same address), between floats, a float and
+				// an integer either way, and between a pointer and a C
+				// function's address (`f as *any`, `p as extern fn(..)`), and
+				// between a pointer and a 64-bit integer (`@ptr(addr)`,
+				// `@intFromPtr(p)`) or one of a pointer's width (wasm32's
+				// `usize`).
+				let fb := self.p.types.bits(self.operand_type(f, a))
+				let tb := self.p.types.bits(ty)
+				let word := self.p.types.ptr_bits
+				let from_64 := from == Kind.Int and (fb == 64 or fb == word)
+				let to_64 := to == Kind.Int and (tb == 64 or tb == word)
+				let address := (to in [Kind.Ptr, Kind.CFn] and from in [Kind.Ptr, Kind.CFn]) or (to in [Kind.Ptr, Kind.CFn] and from_64) or (from in [Kind.Ptr, Kind.CFn] and to_64)
+				let ok := address or (to == Kind.Int and (from == Kind.Int or from == Kind.Bool or from == Kind.Char)) or (to == Kind.Char and (from == Kind.Int or from == Kind.Char))
+				let number := (to == Kind.Float and (from == Kind.Float or from == Kind.Int)) or (to == Kind.Int and from == Kind.Float)
+				if not ok and not number {
+					self.bad("no cast from `{self.name(self.operand_type(f, a))}` to `{self.name(ty)}`")
+				}
+			}
+			Tuple(first, n) => self.items(f, Kind.Tuple, "a tuple", first, n, dest)
+			Struct(first, n) => self.items(f, Kind.Struct, "a struct", first, n, dest)
+			Array(first, n) => {
+				if self.kind(dest) != Kind.Array and self.kind(dest) != Kind.Dyn {
+					self.bad("an array assigned to `{dn}`")
+					return
+				}
+				let at := self.p.types.get(dest)
+				if at.kind == Kind.Dyn {
+					// One way to write each value.
+					if n == 0 {
+						self.bad("a `{dn}` of no items is `zero`")
+					}
+				} else if at.count != n as i64 {
+					self.bad("{n} items for `{dn}`")
+				}
+				for a in f.list(first, n) {
+					self.expect_type(f, a, at.elem, "an item")
+				}
+			}
+			Range(a, b) => {
+				if self.kind(dest) != Kind.Range {
+					self.bad("a range assigned to `{dn}`")
+					return
+				}
+				let elem := self.p.types.elem(dest)
+				self.expect_type(f, a, elem, "the start")
+				self.expect_type(f, b, elem, "the end")
+			}
+			Variant(v, first, n) => {
+				if self.kind(dest) != Kind.Enum {
+					self.bad("a variant assigned to `{dn}`")
+					return
+				}
+				if v >= self.p.types.arity(dest) {
+					self.bad("`{dn}` has no variant {v}")
+					return
+				}
+				let va := self.p.types.variant(dest, v)
+				if va.n != n {
+					self.bad("{n} fields for `{dn}.{va.name}`, which has {va.n}")
+					return
+				}
+				for i, a in f.list(first, n) {
+					self.expect_type(f, a, self.p.types.variant_field(dest, v, i as u32), "a field")
+				}
+			}
+			// Interface values.
+			DynMake(pl, vt) => {
+				let ty := self.place_type(f, pl) else return
+				let v := self.p.vtables.get(vt) else {
+					self.bad("no vtable {vt}")
+					return
+				}
+				if ty != v.concrete {
+					self.bad("a view of `{self.name(ty)}` with vtable {vt} of `{self.name(v.concrete)}`")
+				}
+				self.result_is(dest, v.iface)
+			}
+			DynBox(a, vt) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let v := self.p.vtables.get(vt) else {
+					self.bad("no vtable {vt}")
+					return
+				}
+				let ty := self.operand_type(f, a)
+				if ty != self.p.types.boxed(v.concrete) {
+					self.bad("`{self.name(ty)}` boxed with vtable {vt} of `{self.name(v.concrete)}`")
+				}
+				self.result_is(dest, self.p.types.boxed(v.iface))
+			}
+			Global(g) => {
+				if g as i64 >= len(self.p.globals) {
+					self.bad("no global {g}")
+					return
+				}
+				if self.p.globals[g as i64].thread_local {
+					self.bad("thread-local global `{self.p.globals[g as i64].name}` is reached by `global.addr`")
+				}
+				self.result_is(dest, self.p.globals[g as i64].ty)
+			}
+			// Another unit's thread-local, whatever its type.
+			ThreadSymbol(e) => {
+				if e as i64 >= len(self.p.externs) {
+					self.bad("no extern {e}")
+				} else if self.kind(dest) != Kind.Ptr {
+					self.bad("`symbol.tls` assigned to `{dn}`, no pointer")
+				}
+			}
+			// A global's address.
+			GlobalAddr(g) => {
+				if g as i64 >= len(self.p.globals) {
+					self.bad("no global {g}")
+					return
+				}
+				self.result_is(dest, self.p.types.ptr(self.p.globals[g as i64].ty))
+			}
+			DynView(pl) => {
+				let ty := self.place_type(f, pl) else return
+				if self.kind(ty) != Kind.BoxDyn {
+					self.bad("`dyn.view` of `{self.name(ty)}`, no box of an interface value")
+					return
+				}
+				self.result_is(dest, self.p.types.elem(ty))
+			}
+			Hash(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				if not self.hashable(self.operand_type(f, a)) {
+					self.bad("`hash` of `{self.name(self.operand_type(f, a))}`")
+				}
+				self.result_is(dest, types.U64)
+			}
+			Tag(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ty := self.operand_type(f, a)
+				// An error union's tag is a `u32`.
+				if self.kind(ty) == Kind.Union {
+					if dest != types.U32 {
+						self.bad("the tag is `u32`, assigned to `{dn}`")
+					}
+				} else if self.kind(ty) != Kind.Enum {
+					self.bad("the tag of `{self.name(ty)}`, no enum")
+				} else if self.p.types.elem(ty) != dest {
+					self.bad("the tag is `{self.name(self.p.types.elem(ty))}`, assigned to `{dn}`")
+				}
+			}
+			// Optionals.
+			Some(a) => {
+				if self.kind(dest) != Kind.Optional {
+					self.bad("`some` assigned to `{dn}`, no optional")
+					return
+				}
+				self.expect_type(f, a, self.p.types.elem(dest), "the value")
+			}
+			// Maps.
+			MapLit(first, n) => {
+				if self.kind(dest) != Kind.Map {
+					self.bad("`map.lit` assigned to `{dn}`, no map")
+					return
+				}
+				if first as i64 + 2 * n as i64 > len(f.operands) {
+					self.bad("`map.lit` of operands that do not exist")
+					return
+				}
+				let ops := f.list(first, 2 * n)
+				for i in 0..n as i64 {
+					self.expect_type(f, ops[2 * i], self.p.types.part(dest, 0), "key {i + 1}")
+					self.expect_type(f, ops[2 * i + 1], self.p.types.elem(dest), "value {i + 1}")
+				}
+			}
+			MapGet(m, k) => {
+				let ty := self.map_operand(f, m, k, "map.get") else return
+				self.result_is(dest, self.p.types.elem(ty))
+			}
+			MapGetOr(first) => {
+				if first as i64 + 3 > len(f.operands) {
+					self.bad("`map.get_or` of operands that do not exist")
+					return
+				}
+				let m := f.operands[first as i64]
+				let k := f.operands[first as i64 + 1]
+				let d := f.operands[first as i64 + 2]
+				let ty := self.map_operand(f, m, k, "map.get_or") else return
+				self.expect_type(f, d, self.p.types.elem(ty), "the default")
+				self.result_is(dest, self.p.types.elem(ty))
+			}
+			MapGetOpt(m, k) => {
+				let ty := self.map_operand(f, m, k, "map.get_opt") else return
+				if self.kind(dest) != Kind.Optional or self.p.types.elem(dest) != self.p.types.elem(ty) {
+					self.bad("`map.get_opt` assigned to `{dn}`, no `?{self.name(self.p.types.elem(ty))}`")
+				}
+			}
+			MapHas(m, k) => {
+				self.map_operand(f, m, k, "map.has") else return
+				self.result_is(dest, types.BOOL)
+			}
+			MapNext(m, i) => {
+				self.map_operand(f, m, none, "map.next") else return
+				self.expect_type(f, i, types.I64, "the entry")
+				self.result_is(dest, types.I64)
+			}
+			MapKeyAt(m, i) => {
+				let ty := self.map_operand(f, m, none, "map.key_at") else return
+				self.expect_type(f, i, types.I64, "the entry")
+				self.result_is(dest, self.p.types.part(ty, 0))
+			}
+			MapValueAt(m, i) => {
+				let ty := self.map_operand(f, m, none, "map.value_at") else return
+				self.expect_type(f, i, types.I64, "the entry")
+				self.result_is(dest, self.p.types.elem(ty))
+			}
+			MapGeneration(m) => {
+				self.map_operand(f, m, none, "map.generation") else return
+				self.result_is(dest, types.I64)
+			}
+			// A box holds its value; a box it reuses is one of its type.
+			Box(a, _, reuse) => {
+				if self.kind(dest) != Kind.Box {
+					self.bad("`box` assigned to `{dn}`, no box")
+					return
+				}
+				self.expect_type(f, a, self.p.types.elem(dest), "the value")
+				if let l := reuse {
+					if l as i64 >= len(f.locals) or f.locals[l as i64].ty != dest {
+						self.bad("`box.reuse` of a local that is no `{dn}`")
+					}
+				}
+			}
+			// Of an error union too: whether it holds no error, its value.
+			IsSome(a) => {
+				if let _ := self.optional_operand(f, a, "is_some") {
+					if dest != types.BOOL {
+						self.bad("`is_some` assigned to `{dn}`, not `bool`")
+					}
+				}
+			}
+			Unwrap(a) => {
+				if let ty := self.optional_operand(f, a, "unwrap") {
+					if dest != self.p.types.elem(ty) {
+						self.bad("the value of `{self.name(ty)}` assigned to `{dn}`")
+					}
+				}
+			}
+			// Error unions.
+			Ok(a) => {
+				if self.kind(dest) != Kind.Union {
+					self.bad("`ok` assigned to `{dn}`, no error union")
+					return
+				}
+				let value := self.p.types.elem(dest)
+				match a {
+					some(x) => self.expect_type(f, x, value, "the value")
+					none => if value != types.UNIT {
+						self.bad("`ok` with no value for `{dn}`")
+					}
+				}
+			}
+			Err(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let et := self.operand_type(f, a)
+				if self.kind(dest) != Kind.Union {
+					self.bad("`err` assigned to `{dn}`, no error union")
+				} else if not self.holds_error(dest, et) {
+					self.bad("`{dn}` holds no `{self.name(et)}`")
+				}
+			}
+			UnionConvert(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let from := self.operand_type(f, a)
+				if self.kind(from) != Kind.Union or self.kind(dest) != Kind.Union {
+					self.bad("`union.convert` of `{self.name(from)}` to `{dn}`, not two error unions")
+					return
+				}
+				// The values may differ: `try` converts a union that holds an
+				// error into the function's (MIR's `ConvertUnion`).
+				for i in 0..self.p.types.arity(from) {
+					if not self.holds_error(dest, self.p.types.part(from, i)) {
+						self.bad("`{dn}` holds no `{self.name(self.p.types.part(from, i))}`")
+					}
+				}
+			}
+			UnionError(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let from := self.operand_type(f, a)
+				if self.kind(from) != Kind.Union or not self.holds_error(from, dest) {
+					self.bad("`union.error` of `{self.name(from)}` as `{dn}`, not one of its errors")
+				}
+			}
+			EnumFrom(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				if not self.is_int(self.operand_type(f, a)) {
+					self.bad("`enum.from` of `{self.name(self.operand_type(f, a))}`, no integer")
+				} else if self.kind(dest) != Kind.Optional or not self.p.types.is_plain_enum(self.p.types.elem(dest)) {
+					self.bad("`enum.from` assigned to `{dn}`, not an optional plain enum")
+				}
+			}
+			Field(a, n) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ty := self.operand_type(f, a)
+				if not self.p.types.has_fields(ty) {
+					self.bad("a field of `{self.name(ty)}`, which has none")
+				} else if n >= self.p.types.arity(ty) {
+					self.bad("`{self.name(ty)}` has no field {n}")
+				} else if self.p.types.part(ty, n) != dest {
+					self.bad("the field is `{self.name(self.p.types.part(ty, n))}`, assigned to `{dn}`")
+				}
+			}
+			Read(pl) => {
+				let ty := self.place_type(f, pl) else return
+				if ty != dest {
+					self.bad("the place is `{self.name(ty)}`, read into `{dn}`")
+				}
+			}
+			IndexCheck(i, len) => {
+				self.int_operand(f, i)
+				self.expect_type(f, len, types.I64, "the length")
+				self.result_i64(dest)
+			}
+			IndexKnown(i) => {
+				self.int_operand(f, i)
+				self.result_i64(dest)
+			}
+			Zero => {}
+			AllocatorView(pl, a, fr) => {
+				let ty := self.place_type(f, pl) else return
+				// `alloc(mut self, size, align) -> ?[]mut u8` and
+				// `free(mut self, []mut u8)` of the allocator's type.
+				for fi in [a, fr] {
+					let g := self.whole.fns[fi as i64].clone()
+					if len(g.params) == 0 or g.locals[g.params[0] as i64].ty != ty {
+						self.bad("`{g.name}` is no function of the `{self.name(ty)}` at the allocator's place")
+					}
+				}
+				self.result_i64(dest)
+			}
+			Addr(pl) => {
+				let ty := self.place_type(f, pl) else return
+				if self.kind(dest) != Kind.Ptr or self.p.types.elem(dest) != ty {
+					self.bad("the address of a `{self.name(ty)}` assigned to `{dn}`")
+				}
+			}
+			Deref(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ty := self.operand_type(f, a)
+				if self.kind(ty) != Kind.Ptr {
+					self.bad("`deref` of `{self.name(ty)}`, not a pointer")
+				} else if self.p.types.elem(ty) != dest {
+					self.bad("`deref` of `{self.name(ty)}` assigned to `{dn}`")
+				}
+			}
+			Len(a) => {
+				if not self.operand_ok(f, a) or not (self.kind(self.operand_type(f, a)) in [Kind.Dyn, Kind.Map]) {
+					self.slice_operand(f, a, "len")
+				}
+				self.result_i64(dest)
+			}
+			SliceStale(a) => {
+				self.slice_operand(f, a, "slice.stale")
+				self.result_bool(dest)
+			}
+			SliceOf(pl, start, end, _) => {
+				// Any integer of 64 bits or fewer, as LLVM's build takes them
+				// (`index_i64`); the lowering widens it by its sign.
+				self.slice_bound(f, start, "the start")
+				self.slice_bound(f, end, "the end")
+				let ty := self.place_type(f, pl) else return
+				let k := self.kind(ty)
+				if not (k in [Kind.Array, Kind.Slice, Kind.Dyn]) {
+					self.bad("`slice.of` a `{self.name(ty)}`, which has no items")
+				} else if self.kind(dest) != Kind.Slice or self.p.types.elem(dest) != self.p.types.elem(ty) {
+					self.bad("a slice of `{self.name(ty)}` assigned to `{dn}`")
+				}
+			}
+			// Dynamic arrays.
+			DynPop(pl) => {
+				let ty := self.place_type(f, pl) else return
+				if self.kind(ty) != Kind.Dyn {
+					self.bad("`dyn.pop` of `{self.name(ty)}`, not a dynamic array")
+				} else if self.p.types.elem(ty) != dest {
+					self.bad("an item of `{self.name(ty)}` assigned to `{dn}`")
+				}
+			}
+			DynFrom(a) => {
+				self.slice_operand(f, a, "dyn.from_slice")
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ty := self.operand_type(f, a)
+				if self.kind(dest) != Kind.Dyn or self.p.types.elem(dest) != self.p.types.elem(ty) {
+					self.bad("a copy of `{self.name(ty)}` assigned to `{dn}`")
+				}
+			}
+			// Strings.
+			StrLen(s) => {
+				self.str_operand(f, s, "str.len")
+				self.result_i64(dest)
+			}
+			StrByte(s, i, known) => {
+				self.str_operand(f, s, if known { "str.byte.known" } else { "str.byte.check" })
+				self.int_operand(f, i)
+				self.result_is(dest, types.U8)
+			}
+			StrSlice(s, a, b) => {
+				self.str_operand(f, s, "str.slice")
+				self.same_ints(f, a, b)
+				self.result_is(dest, types.STR)
+			}
+			CharAt(s, at) => {
+				self.str_operand(f, s, "str.char_at")
+				self.expect_type(f, at, types.I64, "the offset")
+				self.result_is(dest, types.CHAR)
+			}
+			CharWidth(c) => {
+				self.expect_type(f, c, types.CHAR, "the character")
+				self.result_i64(dest)
+			}
+			StrClone(s) => {
+				self.str_operand(f, s, "str.clone")
+				self.result_is(dest, types.STR)
+			}
+			// C strings.
+			CStrLit(_) => self.result_is(dest, self.p.types.ptr(types.U8))
+			CStrBuf(s) => {
+				self.str_operand(f, s, "cstr.buffer")
+				self.result_is(dest, self.p.types.dyn_array(types.U8))
+			}
+			StrFromC(a) => {
+				if not self.operand_ok(f, a) {
+					return
+				}
+				let ty := self.operand_type(f, a)
+				if self.kind(ty) != Kind.Ptr {
+					self.bad("`str.from_c` of `{self.name(ty)}`, no address")
+				}
+				self.result_is(dest, types.STR)
+			}
+			StrBytes(s) => {
+				self.str_operand(f, s, "str.bytes")
+				if self.kind(dest) != Kind.Slice or self.p.types.elem(dest) != types.U8 {
+					self.bad("the bytes of a string assigned to `{dn}`, not `[]u8`")
+				}
+			}
+			Move(pl) => {
+				let ty := self.place_type(f, pl) else return
+				if ty != dest {
+					self.bad("the place is `{self.name(ty)}`, moved into `{dn}`")
+				}
+			}
+			Clone(a) => self.expect_type(f, a, dest, "the value cloned")
+			Format(first, n) => {
+				self.parts_ok(f, first, n)
+				self.result_is(dest, types.STR)
+			}
+		}
+	}
+
+	// The parts of a `print` or a `str.format`: texts that exist, values of a
+	// type with a text (`textless`), specs their type takes: `x` and `b` an
+	// integer's, `e` and a precision a float's, `0` a number's (sema's rules).
+	fn parts_ok(mut self, f: Function, first: u32, n: u32) {
+		if (first + n) as i64 > len(f.parts) {
+			self.bad("parts that do not exist")
+			return
+		}
+		for part in f.part_list(first, n) {
+			match part {
+				Text(id) => if id as i64 >= len(self.whole.texts) {
+					self.bad("a text that does not exist")
+				}
+				Value(a, spec) => {
+					if not self.operand_ok(f, a) {
+						continue
+					}
+					let ty := self.operand_type(f, a)
+					let k := self.kind(ty)
+					let mut seen: [..]u32
+					if let t := self.textless(ty, true, seen) {
+						let inside := if t == ty { "" } else { " (in `{self.name(ty)}`)" }
+						self.bad("a `{self.name(t)}` has no text to write{inside}")
+					} else if (spec.radix == 1 or spec.radix == 2) and k != Kind.Int {
+						self.bad("the spec `{high.spec_text(spec)}` of a `{self.name(ty)}`: `x` and `b` are for integers")
+					} else if (spec.radix == 3 or spec.precision >= 0) and k != Kind.Float {
+						self.bad("the spec `{high.spec_text(spec)}` of a `{self.name(ty)}`: `e` and a precision are for floats")
+					} else if spec.zero and k != Kind.Int and k != Kind.Float {
+						self.bad("the spec `{high.spec_text(spec)}` of a `{self.name(ty)}`: `0` pads numbers")
+					}
+				}
+			}
+		}
+	}
+
+	// An operand that must be a `str` (`what` names the value).
+	fn str_operand(mut self, f: Function, a: Operand, what: str) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		if ty != types.STR {
+			self.bad("`{what}` of `{self.name(ty)}`, not a `str`")
+		}
+	}
+
+	// An operand that must be a slice (`what` names the value).
+	fn slice_operand(mut self, f: Function, a: Operand, what: str) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		if self.kind(ty) != Kind.Slice {
+			self.bad("`{what}` of `{self.name(ty)}`, not a slice")
+		}
+	}
+
+	fn binary(mut self, f: Function, op: high.BinOp, a: Operand, b: Operand, dest: u32) {
+		if not self.operand_ok(f, a) or not self.operand_ok(f, b) {
+			return
+		}
+		let ta := self.operand_type(f, a)
+		let tb := self.operand_type(f, b)
+		// A shift's amount is any integer (MIR's rule, as Mete's: `c >> 3` with
+		// `c: i16` shifts by an `i64`); the result is the value's type. So is a
+		// rotation's.
+		if op == high.BinOp.Shl or op == high.BinOp.Shr or op == high.BinOp.RotL {
+			if not self.is_int(ta) or not self.is_int(tb) {
+				self.bad("a shift of `{self.name(ta)}` by `{self.name(tb)}`")
+				return
+			}
+			self.result_is(dest, ta)
+			return
+		}
+		if ta != tb {
+			self.bad("operands of two types, `{self.name(ta)}` and `{self.name(tb)}`")
+			return
+		}
+		// C has no operator for these on a `long double`: its library does.
+		if op in [high.BinOp.Rem, high.BinOp.Pow, high.BinOp.Atan2] and self.is_long(ta) {
+			self.bad("a remainder or a power of `{self.name(ta)}`, C's `long double`")
+			return
+		}
+		// A plain enum compares as its tag.
+		let k := if self.p.types.is_plain_enum(ta) { Kind.Int } else { self.kind(ta) }
+		match op {
+			// Composite values part by part.
+			Eq, Ne => {
+				if not self.equatable(ta) or ta == types.UNIT {
+					self.bad("`{self.name(ta)}` compared")
+				}
+				self.result_bool(dest)
+			}
+			Lt, Le, Gt, Ge => {
+				if not self.ordered(ta) {
+					self.bad("`{self.name(ta)}` ordered")
+				}
+				self.result_bool(dest)
+			}
+			And, Or, Xor => {
+				if k != Kind.Int and k != Kind.Bool {
+					self.bad("`{self.name(ta)}` in a bit operation")
+				}
+				self.result_is(dest, ta)
+			}
+			AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, Atan2 => {
+				if k != Kind.Float {
+					self.bad("a float's arithmetic on `{self.name(ta)}`")
+				}
+				self.result_is(dest, ta)
+			}
+			Div, Rem, Pow => {
+				if k != Kind.Int and k != Kind.Float {
+					self.bad("arithmetic on `{self.name(ta)}`")
+				}
+				self.result_is(dest, ta)
+			}
+			_ => {
+				if k != Kind.Int {
+					self.bad("arithmetic on `{self.name(ta)}`")
+				}
+				self.result_is(dest, ta)
+			}
+		}
+	}
+
+	fn result_is(mut self, dest: u32, ty: u32) {
+		if dest != ty {
+			self.bad("a `{self.name(ty)}` assigned to `{self.name(dest)}`")
+		}
+	}
+
+	fn result_bool(mut self, dest: u32) {
+		self.result_is(dest, types.BOOL)
+	}
+
+	fn result_i64(mut self, dest: u32) {
+		self.result_is(dest, types.I64)
+	}
+
+	fn int_operand(mut self, f: Function, a: Operand) {
+		if not self.operand_ok(f, a) {
+			return
+		}
+		let ty := self.operand_type(f, a)
+		if not self.is_int(ty) {
+			self.bad("`{self.name(ty)}` where an integer is wanted")
+		}
+	}
+
+	fn same_ints(mut self, f: Function, a: Operand, b: Operand) {
+		if not self.operand_ok(f, a) or not self.operand_ok(f, b) {
+			return
+		}
+		let ta := self.operand_type(f, a)
+		let tb := self.operand_type(f, b)
+		if ta != tb {
+			self.bad("operands of two types, `{self.name(ta)}` and `{self.name(tb)}`")
+		} else if not self.is_int(ta) {
+			self.bad("`{self.name(ta)}` where an integer is wanted")
+		}
+	}
+
+	// A tuple or struct value: as many items as `dest` has, each of its
+	// type.
+	fn items(mut self, f: Function, want: Kind, what: str, first: u32, n: u32, dest: u32) {
+		if self.kind(dest) != want {
+			self.bad("{what} assigned to `{self.name(dest)}`")
+			return
+		}
+		if self.p.types.arity(dest) != n {
+			self.bad("{n} items for `{self.name(dest)}`")
+			return
+		}
+		for i, a in f.list(first, n) {
+			self.expect_type(f, a, self.p.types.part(dest, i as u32), "item {i}")
+		}
+	}
+
+	// --- Ends of blocks --------------------------------------------------
+
+	fn block_ok(mut self, f: Function, b: u32) {
+		if b as i64 >= len(f.blocks) {
+			self.bad("a block that does not exist")
+		}
+	}
+
+	fn end(mut self, f: Function, t: high.Term) {
+		match t {
+			Return(v) => {
+				if let a := v {
+					if f.result == types.UNIT {
+						self.bad("a value returned from a function with no result")
+					} else {
+						self.expect_type(f, a, f.result, "the returned value")
+					}
+				} else if f.result != types.UNIT {
+					self.bad("no value returned from a function of `{self.name(f.result)}`")
+				}
+			}
+			Goto(b) => self.block_ok(f, b)
+			Branch(c, then, els) => {
+				self.expect_type(f, c, types.BOOL, "the condition")
+				self.block_ok(f, then)
+				self.block_ok(f, els)
+			}
+			Switch(v, first, n, other) => {
+				self.block_ok(f, other)
+				if not self.operand_ok(f, v) {
+					return
+				}
+				let ty := self.operand_type(f, v)
+				let info := self.p.types.get(ty)
+				let width: u32 = match info.kind {
+					Int => info.bits
+					Bool => 1
+					Char => 21
+					Enum => {
+						if not self.p.types.is_plain_enum(ty) {
+							self.bad("a switch on `{self.name(ty)}`, an enum with data: on its `tag`")
+							return
+						}
+						self.p.types.bits(info.elem)
+					}
+					_ => {
+						self.bad("a switch on `{self.name(ty)}`")
+						return
+					}
+				}
+				for c in f.switch_cases(first, n) {
+					self.block_ok(f, c.target)
+					if width < 128 and c.value >> width as u128 != 0 {
+						self.bad("the case {c.value} is no `{self.name(ty)}`")
+					}
+				}
+			}
+			PanicIf(c, _, _, target) => {
+				self.expect_type(f, c, types.BOOL, "the condition")
+				self.block_ok(f, target)
+			}
+			Unreachable, Resume => {}
+			Call(callee, first, n, dest, target, unwind, _, _) => {
+				self.block_ok(f, target)
+				if let u := unwind {
+					self.block_ok(f, u)
+				}
+				self.call(f, callee, f.call_args(first, n), dest)
+			}
+			Open => self.bad("the block has no end")
+		}
+	}
+
+	fn call(mut self, f: Function, callee: high.Callee, args: []high.Arg, dest: ?u32) {
+		// The callee's type, and which parameters are `mut`.
+		let mut refs: [..]bool
+		let fty := match callee {
+			Fn(i) => {
+				if i as i64 >= len(self.whole.fns) {
+					self.bad("a function that does not exist")
+					return
+				}
+				let g := self.whole.fns[i as i64].clone()
+				for pid in g.params {
+					refs.append(g.locals[pid as i64].by_ref)
+				}
+				self.p.fn_types[i as i64]
+			}
+			Extern(i) => {
+				if i as i64 >= len(self.p.externs) {
+					self.bad("an external function that does not exist")
+					return
+				}
+				self.p.externs[i as i64].ty
+			}
+			// The interface says the arguments: each is read.
+			Dyn(_, x) => {
+				if not self.operand_ok(f, x) {
+					return
+				}
+				if self.kind(self.operand_type(f, x)) != Kind.Iface {
+					self.bad("`dyn` call of `{self.name(self.operand_type(f, x))}`, no interface value")
+				}
+				for a in args {
+					match a {
+						Value(v) => {
+							self.operand_ok(f, v)
+						}
+						Ref(pl) => {
+							self.place_type(f, pl)
+						}
+					}
+				}
+				if let d := dest {
+					self.local_ok(f, d)
+				}
+				return
+			}
+			Indirect(fv) => {
+				if not self.operand_ok(f, fv) {
+					return
+				}
+				let ty := self.operand_type(f, fv)
+				// A C function's address too.
+				if self.kind(ty) != Kind.Fn and self.kind(ty) != Kind.CFn {
+					self.bad("`{self.name(ty)}` called")
+					return
+				}
+				// `fn(mut T)`: the type says which are places.
+				for i in 0..self.p.types.arity(ty) {
+					refs.append(self.p.types.is_mut_param(ty, i))
+				}
+				ty
+			}
+		}
+		let info := self.p.types.get(fty)
+		let n := info.n as i64
+		if len(args) < n or (len(args) > n and not info.variadic) {
+			self.bad("{len(args)} arguments for `{self.name(fty)}`")
+			return
+		}
+		for i, a in args {
+			let by_ref := i < len(refs) and refs[i]
+			match a {
+				Value(v) => {
+					if by_ref {
+						self.bad("argument {i + 1} is a value; the parameter is `mut`")
+					} else if i < n {
+						self.expect_type(f, v, self.p.types.part(fty, i as u32), "argument {i + 1}")
+					} else if self.operand_ok(f, v) {
+						// A variadic argument: what C takes.
+						let vt := self.operand_type(f, v)
+						let passed := match self.kind(vt) {
+							Int, Float, Bool, Ptr, CFn => true
+							// `?*T`; an enum without data, its number.
+							Optional => self.p.types.arity(vt) == 0
+							Enum => self.p.types.is_plain_enum(vt)
+							// A C struct by value.
+							Struct => self.p.types.get(vt).destructor == none
+							// A C vector.
+							Array => self.p.types.get(vt).vector
+							_ => false
+						}
+						if not passed {
+							self.bad("argument {i + 1} of a variadic call is `{self.name(self.operand_type(f, v))}`")
+						}
+					}
+				}
+				Ref(pl) => {
+					if not by_ref {
+						self.bad("argument {i + 1} is a place; the parameter is not `mut`")
+						continue
+					}
+					let ty := self.place_type(f, pl) else continue
+					if ty != self.p.types.part(fty, i as u32) {
+						self.bad("argument {i + 1} is `{self.name(ty)}`, expected `{self.name(self.p.types.part(fty, i as u32))}`")
+					}
+					let root := f.locals[f.places[pl as i64].local as i64]
+					let changeable := root.kind == high.LocalKind.Mut or root.kind == high.LocalKind.Temp or root.by_ref or root.marks & high.MARK_CHANGED != 0 or self.through_view(f, pl)
+					if not changeable {
+						self.bad("argument {i + 1} changes `{root.name}`, which is not `mut`")
+					}
+				}
+			}
+		}
+		if let d := dest {
+			if not self.local_ok(f, d) {
+				return
+			}
+			if info.elem == types.UNIT {
+				self.bad("the result of a call with none assigned")
+			} else if f.locals[d as i64].ty != info.elem {
+				self.bad("the result is `{self.name(info.elem)}`, assigned to `{self.name(f.locals[d as i64].ty)}`")
+			}
+		}
+	}
+
+	// --- Temporaries assigned before they are read -----------------------
+
+	// Every temporary is assigned on each path before it is read.
+	//
+	// Most are read only in the block that assigns them: one walk over the
+	// blocks settles these. Only the ones a block reads without assigning
+	// them first are followed along the paths, a bit each: a function can
+	// have tens of thousands of both (the tests of a whole package are one
+	// `run`), and a flag a local for each block took 17 s there.
+	fn assigned(mut self, f: Function) {
+		let nb := len(f.blocks)
+		// What the block being walked has assigned so far.
+		let mut have: [..]bool
+		for l in f.locals {
+			// Only temporaries are checked; the others count as assigned.
+			have.append(l.kind != high.LocalKind.Temp)
+		}
+		// The temporaries block `b` assigns: `writes[starts[b]..starts[b + 1]]`.
+		let mut writes: [..]u32
+		let mut starts: [..]i64 = [0]
+		// The bit of each temporary some block reads first, and whether a
+		// block reads one.
+		let mut bit: [..]i64 = filled(len(f.locals), -1 as i64)
+		let mut asks: [..]bool = filled(nb, false)
+		let mut bits := 0
+		self.early = []
+		self.noting = true
+		for b in 0..nb {
+			for s in f.block_stmts(b as u32) {
+				self.reads_stmt(f, s, have)
+				if let l := written(f, s) {
+					if not have[l as i64] {
+						have[l as i64] = true
+						writes.append(l)
+					}
+				}
+			}
+			self.reads_term(f, f.blocks[b].term, have)
+			for l in writes[starts[b]..] {
+				have[l as i64] = false
+			}
+			starts.append(len(writes))
+			asks[b] = len(self.early) > 0
+			for l in self.early {
+				if bit[l as i64] < 0 {
+					bit[l as i64] = bits
+					bits += 1
+				}
+			}
+			self.early.clear()
+		}
+		self.noting = false
+		if bits == 0 {
+			return
+		}
+		let ins := paths_assign(f, writes[..], starts[..], bit[..], bits)
+		// The reads, against the facts.
+		for b in 0..nb {
+			if not asks[b] or not ins.reached[b] {
+				continue
+			}
+			let mut now: [..]bool
+			for at in bit {
+				now.append(at < 0 or ins.has(b, at))
+			}
+			self.block = f.blocks[b].name
+			for si, s in f.block_stmts(b as u32) {
+				self.stmt = si + 1
+				self.reads_stmt(f, s, now)
+				if let l := written(f, s) {
+					now[l as i64] = true
+				}
+			}
+			self.stmt = 0
+			self.reads_term(f, f.blocks[b].term, now)
+		}
+	}
+
+	// A number, or an array of them (`@bitCast`'s types).
+	fn numeric(self, ty: u32) -> bool {
+		let t := self.p.types.get(ty)
+		match t.kind {
+			Int, Float => true
+			Array => self.numeric(t.elem)
+			_ => false
+		}
+	}
+
+	// A number, or a composite of plain data: C's struct, its bytes as numbers
+	// and back. Nothing counted, and no pointer alone: `cast` is between a
+	// pointer and a number.
+	fn plain_bytes(self, ty: u32) -> bool {
+		match self.kind(ty) {
+			Int, Float => true
+			Array, Struct, Tuple => not self.p.types.needs_drop(ty)
+			_ => false
+		}
+	}
+
+	// `need` of each operand of a list.
+	fn need_list(mut self, f: Function, first: u32, n: u32, have: []bool) {
+		if first as i64 + n as i64 <= len(f.operands) {
+			for a in f.list(first, n) {
+				self.need(f, a, have)
+			}
+		}
+	}
+
+	// The two operands `first`, `first + 1` (`ptr.write`, `simd.load`),
+	// when they exist (a missing one is reported where it is checked).
+	fn need_two(mut self, f: Function, first: u32, have: []bool) {
+		if first as i64 + 2 <= len(f.operands) {
+			for a in f.list(first, 2) {
+				self.need(f, a, have)
+			}
+		}
+	}
+
+	fn need(mut self, f: Function, a: Operand, have: []bool) {
+		if let id := local_of(a) {
+			if (id as i64) < len(have) and not have[id as i64] {
+				if self.noting {
+					self.early.append(id)
+					return
+				}
+				self.bad("`{f.locals[id as i64].name}` is read before it is assigned on every path")
+			}
+		}
+	}
+
+	fn need_place(mut self, f: Function, pl: u32, have: []bool, whole: bool) {
+		if pl as i64 >= len(f.places) {
+			return
+		}
+		if whole {
+			self.need(f, Operand.Local(f.places[pl as i64].local), have)
+		}
+		for s in f.place_steps(pl) {
+			if let at := step_operand(s) {
+				self.need(f, at, have)
+			}
+		}
+	}
+
+	fn reads_stmt(mut self, f: Function, s: high.Stmt, have: []bool) {
+		match s {
+			Assign(_, v, _, _) => {
+				if v as i64 >= len(f.values) {
+					return
+				}
+				let val := f.values[v as i64]
+				match val {
+					Read(pl) => self.need_place(f, pl, have, true)
+					// An address reads nothing; its steps' indexes are read.
+					Addr(pl) => self.need_place(f, pl, have, false)
+					AllocatorView(pl, _, _) => self.need_place(f, pl, have, false)
+					// A slice of a place reads it (its items stay where they are).
+					SliceOf(pl, start, end, _) => {
+						self.need_place(f, pl, have, true)
+						self.need(f, start, have)
+						self.need(f, end, have)
+					}
+					// A move reads the place (and leaves it empty).
+					Move(pl) => self.need_place(f, pl, have, true)
+					DynPop(pl) => self.need_place(f, pl, have, true)
+					// A view of a place takes its address; a box's view reads
+					// the box.
+					DynMake(pl, _) => self.need_place(f, pl, have, false)
+					DynView(pl) => self.need_place(f, pl, have, true)
+					_ => {
+						for a in value_operands(f, val) {
+							self.need(f, a, have)
+						}
+					}
+				}
+			}
+			Store(pl, v, _) => {
+				self.need_place(f, pl, have, false)
+				self.need(f, v, have)
+			}
+			MapPut(pl, first) => {
+				self.need_place(f, pl, have, true)
+				self.need_list(f, first, 2, have)
+			}
+			MapRemove(pl, k) => {
+				self.need_place(f, pl, have, true)
+				self.need(f, k, have)
+			}
+			MapUpdate(m, _, first, _) => {
+				self.need(f, Operand.Local(m), have)
+				self.need_list(f, first, 3, have)
+			}
+			Dyn(op, pl, first, _) => {
+				self.need_place(f, pl, have, true)
+				if (first + high.dyn_args(op)) as i64 <= len(f.operands) {
+					for a in f.list(first, high.dyn_args(op)) {
+						self.need(f, a, have)
+					}
+				}
+			}
+			Print(first, n) => self.need_parts(f, first, n, have)
+			AssertFailed(first, n, _) => self.need_parts(f, first, n, have)
+			MainFailed(a) => self.need(f, a, have)
+			PtrWrite(first, _) => self.need_two(f, first, have)
+			SimdLoad(first) => self.need_two(f, first, have)
+			PtrDrop(a) => self.need(f, a, have)
+			RuntimeDo(_, first, n) => self.need_list(f, first, n, have)
+			TaskDo(_, _, first, n) => self.need_list(f, first, n, have)
+			AtomicDo(_, first, n) => self.need_list(f, first, n, have)
+			// A probe reads the value and the loop's counter.
+			Probe(n) => {
+				let pr := f.probes[n as i64]
+				self.need(f, pr.value, have)
+				if let l := pr.count {
+					self.need(f, Operand.Local(l), have)
+				}
+			}
+			Panic(a, _) => self.need(f, a, have)
+			Keep(a) => self.need(f, a, have)
+			_ => {}
+		}
+	}
+
+	fn need_parts(mut self, f: Function, first: u32, n: u32, have: []bool) {
+		for a in part_operands(f, first, n) {
+			self.need(f, a, have)
+		}
+	}
+
+	fn reads_term(mut self, f: Function, t: high.Term, have: []bool) {
+		match t {
+			Return(v) => if let a := v { self.need(f, a, have) }
+			Branch(c, _, _) => self.need(f, c, have)
+			Switch(v, _, _, _) => self.need(f, v, have)
+			PanicIf(c, _, _, _) => self.need(f, c, have)
+			Call(callee, first, n, _, _, _, _, _) => {
+				if let fv := indirect_of(callee) {
+					self.need(f, fv, have)
+				}
+				for a in f.call_args(first, n) {
+					match a {
+						Value(v) => self.need(f, v, have)
+						// A `mut` argument is read through.
+						Ref(pl) => self.need_place(f, pl, have, true)
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+}
+
+// The local a statement assigns: an assignment's, or the root of a stored
+// place (a temporary filled part by part is assigned).
+fn written(f: Function, s: high.Stmt) -> ?u32 {
+	let l := match s {
+		Asm(n) => {
+			if n as i64 >= len(f.asms) or f.asms[n as i64].output == "" {
+				return none
+			}
+			f.asms[n as i64].dest
+		}
+		Assign(l, _, _, _) => l
+		Store(pl, _, _) => {
+			if pl as i64 >= len(f.places) {
+				return none
+			}
+			f.places[pl as i64].local
+		}
+		_ => return none
+	}
+	if l as i64 < len(f.locals) { l } else { none }
+}
+
+// `n` copies of `x`.
+fn filled[T](n: i64, x: T) -> [..]T {
+	let mut out: [..]T
+	for _ in 0..n {
+		out.append(x)
+	}
+	out
+}
+
+// What `paths_assign` found: for each block a bit a followed temporary,
+// set when every path to the block's start assigns it.
+struct Assigned {
+	// 64-bit words a block.
+	words: i64
+	bits: [..]u64
+	// Whether a path reaches the block at all.
+	reached: [..]bool
+
+	fn has(self, b: i64, at: i64) -> bool {
+		self.bits[b * self.words + at / 64] >> (at % 64) as u64 & 1 == 1
+	}
+
+	// What flows into block `t` along one more edge: the bits both have;
+	// whether that is news.
+	fn meet(mut self, t: i64, flowing: []u64) -> bool {
+		let first := not self.reached[t]
+		let mut news := first
+		self.reached[t] = true
+		for w in 0..self.words {
+			let at := t * self.words + w
+			let now := if first { flowing[w] } else { self.bits[at] & flowing[w] }
+			if now != self.bits[at] {
+				self.bits[at] = now
+				news = true
+			}
+		}
+		news
+	}
+}
+
+// The temporaries with a `bit` (of `bits`) that are assigned at the start
+// of each block on every path to it. `writes[starts[b]..starts[b + 1]]` are
+// those block `b` assigns. A block is looked at again only when what flows
+// into it has changed.
+fn paths_assign(f: Function, writes: []u32, starts: []i64, bit: []i64, bits: i64) -> Assigned {
+	let nb := len(f.blocks)
+	let words := (bits + 63) / 64
+	let mut ins := Assigned{words: words, bits: filled(nb * words, 0 as u64), reached: filled(nb, false)}
+	let set := fn(to: mut [..]u64, l: u32) {
+		let at := bit[l as i64]
+		if at >= 0 {
+			to[at / 64] |= 1 as u64 << (at % 64) as u64
+		}
+	}
+	ins.reached[0] = true
+	let mut waiting: [..]bool = filled(nb, false)
+	let mut work: [..]i64 = [0]
+	while len(work) > 0 {
+		let b := work.pop()
+		waiting[b] = false
+		let mut into: [..]u64
+		into.append_all(ins.bits[b * words..(b + 1) * words])
+		let mut out := into.clone()
+		for l in writes[starts[b]..starts[b + 1]] {
+			set(out, l)
+		}
+		for e in edges(f, f.blocks[b].term) {
+			let t := e.0 as i64
+			if t >= nb {
+				continue
+			}
+			let mut flowing := out.clone()
+			if e.1 {
+				// The call's normal edge: its result is assigned.
+				if let d := call_dest(f.blocks[b].term) {
+					set(flowing, d)
+				}
+			}
+			if ins.meet(t, flowing[..]) and not waiting[t] {
+				waiting[t] = true
+				work.append(t)
+			}
+		}
+		// A panic in the block lands in its pad with what was assigned
+		// when the block started: no later write is sure.
+		if let u := f.blocks[b].unwind {
+			if u as i64 < nb and ins.meet(u as i64, into[..]) and not waiting[u as i64] {
+				waiting[u as i64] = true
+				work.append(u as i64)
+			}
+		}
+	}
+	ins
+}
+
+// The blocks an end goes to, and whether the edge is a call's normal one.
+fn edges(f: Function, t: high.Term) -> [..](u32, bool) {
+	let mut out: [..](u32, bool)
+	match t {
+		Goto(b) => out.append((b, false))
+		Branch(_, a, b) => {
+			out.append((a, false))
+			out.append((b, false))
+		}
+		Switch(_, first, n, other) => {
+			for c in f.switch_cases(first, n) {
+				out.append((c.target, false))
+			}
+			out.append((other, false))
+		}
+		PanicIf(_, _, _, target) => out.append((target, false))
+		Call(_, _, _, _, target, unwind, _, _) => {
+			out.append((target, true))
+			if let u := unwind {
+				out.append((u, false))
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+/// The registers an `@asm` may name that hold no value: the stack
+/// pointer, the zero registers, the flags, memory (a clobber only).
+pub const ASM_NO_VALUE := ["sp", "xzr", "wzr", "nzcv", "memory"]
+
+/// The same on x86-64.
+pub const ASM_NO_VALUE_X86 := ["rsp", "esp", "sp", "spl", "flags", "memory"]
+
+/// The same on a Cortex-M.
+pub const ASM_NO_VALUE_THUMB := ["sp", "r13", "pc", "r15", "cc", "flags", "apsr", "memory"]
+
+fn arch_name(a: high.Arch) -> str {
+	match a {
+		X86_64 => "x86-64"
+		Wasm32 => "wasm32"
+		Thumb => "a Cortex-M"
+		_ => "arm64"
+	}
+}
+
+/// The number of the register an `@asm` names for a value on `arch`: an
+/// integer's under 32, a float's 32 more.
+pub fn asm_register_of(arch: high.Arch, r: str) -> ?u32 {
+	match arch {
+		X86_64 => asm_register_x86(r)
+		Thumb => asm_register_thumb(r)
+		_ => asm_register_number(r)
+	}
+}
+
+/// The number of the register an `@asm` names on a Cortex-M: `r0` ..
+/// `r12`, `lr`; `s0` .. `s31` as 32 to 63 and `d0` .. `d15` as the first
+/// of their two. Not `sp` and `pc`, which hold no value.
+pub fn asm_register_thumb(r: str) -> ?u32 {
+	if r == "lr" or r == "r14" {
+		return 14
+	}
+	if r == "ip" {
+		return 12
+	}
+	if len(r) < 2 {
+		return none
+	}
+	let k := r[1..].parse_int() else return none
+	if k < 0 or "{k}" != r[1..] {
+		return none
+	}
+	match r[..1] {
+		"r" => if k <= 12 { k as u32 } else { none }
+		"s" => if k < 32 { 32 + k as u32 } else { none }
+		"d" => if k < 16 { 32 + 2 * k as u32 } else { none }
+		_ => none
+	}
+}
+
+/// The registers of x86-64 with names of their own, by their numbers, in
+/// 8, 4, 2 and 1 bytes.
+const X86_REGISTERS := [
+	["rax", "eax", "ax", "al"],
+	["rcx", "ecx", "cx", "cl"],
+	["rdx", "edx", "dx", "dl"],
+	["rbx", "ebx", "bx", "bl"],
+	["rsp", "esp", "sp", "spl"],
+	["rbp", "ebp", "bp", "bpl"],
+	["rsi", "esi", "si", "sil"],
+	["rdi", "edi", "di", "dil"],
+]
+
+/// The number of an x86-64 register an `@asm` names for a value (as `the
+/// compiler's lists them, by any of its sizes' names: the value's type says the
+/// size), as the encoding numbers it: `rax` 0 .. `rdi` 7 (not `rsp`), `r8` ..
+/// `r15`, and `xmm0` .. `xmm15` from 32.
+pub fn asm_register_x86(r: str) -> ?u32 {
+	for k, names in X86_REGISTERS {
+		if r in names {
+			return if k == 4 { none } else { k as u32 }
+		}
+	}
+	// (`ymm3`, a clobber: the register `xmm3` is the low half of.)
+	let xmm := r.starts_with("xmm") or r.starts_with("ymm")
+	if not xmm and not r.starts_with("r") {
+		return none
+	}
+	let mut digits := if xmm { r[3..] } else { r[1..] }
+	if not xmm and (digits.ends_with("d") or digits.ends_with("w") or digits.ends_with("b")) {
+		digits = digits[..len(digits) - 1]
+	}
+	let n := digits.parse_int() else return none
+	// `r08`, `xmm+1` are no names.
+	if "{n}" != digits or n < 0 or n > 15 or (not xmm and n < 8) {
+		return none
+	}
+	if xmm { 32 + n as u32 } else { n as u32 }
+}
+
+/// The number of an arm64 register an `@asm` names for a value: `x0` .. `x30`
+/// and their `w` halves, `lr` (30) and `fp` (29) are 0 .. 30, `v0` .. `v31` are
+/// 32 .. 63.
+pub fn asm_register_number(r: str) -> ?u32 {
+	if r == "lr" {
+		return 30
+	}
+	if r == "fp" {
+		return 29
+	}
+	if len(r) < 2 or len(r) > 3 {
+		return none
+	}
+	let mut n: u32 = 0
+	for c in r[1..].bytes() {
+		if c < '0' as u8 or c > '9' as u8 {
+			return none
+		}
+		n = n * 10 + (c - '0' as u8) as u32
+	}
+	if len(r) == 3 and r[1] == '0' {
+		return none
+	}
+	match r[0] {
+		'x', 'w' => if n <= 30 { n } else { none }
+		'v' => if n <= 31 { 32 + n } else { none }
+		_ => none
+	}
+}
+
+// A call's own `unwind` block.
+fn call_unwind(t: high.Term) -> ?u32 {
+	match t {
+		Call(_, _, _, _, _, unwind, _, _) => unwind
+		_ => none
+	}
+}
+
+fn call_dest(t: high.Term) -> ?u32 {
+	match t {
+		Call(_, _, _, dest, _, _, _, _) => dest
+		_ => none
+	}
+}
+
+fn local_of(a: Operand) -> ?u32 {
+	match a {
+		Local(id) => id
+		Const(_) => none
+	}
+}
+
+fn step_operand(s: high.Step) -> ?Operand {
+	match s {
+		Index(at) => at
+		Key(k, _) => k
+		_ => none
+	}
+}
+
+fn indirect_of(c: high.Callee) -> ?Operand {
+	match c {
+		Indirect(fv) => fv
+		Dyn(_, x) => x
+		_ => none
+	}
+}
+
+/// The operands a value reads (a place's are its own).
+// The operands `first .. first + n` of `f.operands` into `out`, when they are
+// there.
+fn list_into(f: Function, first: u32, n: u32, out: mut [..]Operand) {
+	if first as i64 + n as i64 <= len(f.operands) {
+		out.append_all(f.list(first, n))
+	}
+}
+
+pub fn value_operands(f: Function, v: Value) -> [..]Operand {
+	let mut out: [..]Operand
+	match v {
+		Tuple(first, n) => out.append_all(f.list(first, n))
+		Struct(first, n) => out.append_all(f.list(first, n))
+		Array(first, n) => out.append_all(f.list(first, n))
+		Use(a) => out.append(a)
+		Unary(_, a) => out.append(a)
+		Binary(_, a, b) => {
+			out.append(a)
+			out.append(b)
+		}
+		Overflows(_, a, b) => {
+			out.append(a)
+			out.append(b)
+		}
+		Range(a, b) => out.append_all([a, b])
+		Variant(_, first, n) => out.append_all(f.list(first, n))
+		Tag(a) => out.append(a)
+		Hash(a) => out.append(a)
+		DynBox(a, _) => out.append(a)
+		Some(a) => out.append(a)
+		Box(a, _, _) => out.append(a)
+		MapLit(first, n) => list_into(f, first, 2 * n, out)
+		MapGet(m, k) => out.append_all([m, k])
+		MapGetOr(first) => list_into(f, first, 3, out)
+		MapGetOpt(m, k) => out.append_all([m, k])
+		MapHas(m, k) => out.append_all([m, k])
+		MapNext(m, i) => out.append_all([m, i])
+		MapKeyAt(m, i) => out.append_all([m, i])
+		MapValueAt(m, i) => out.append_all([m, i])
+		MapGeneration(m) => out.append(m)
+		IsSome(a) => out.append(a)
+		Unwrap(a) => out.append(a)
+		EnumFrom(a) => out.append(a)
+		Ok(a) => if let x := a {
+			out.append(x)
+		}
+		Err(a) => out.append(a)
+		UnionConvert(a) => out.append(a)
+		UnionError(a) => out.append(a)
+		ShiftBad(a, _) => out.append(a)
+		CharBad(a) => out.append(a)
+		Cast(a, _) => out.append(a)
+		Bits(a, _) => out.append(a)
+		PtrRead(a, _) => out.append(a)
+		Runtime(_, first, n) => list_into(f, first, n, out)
+		Task(_, _, first, n) => list_into(f, first, n, out)
+		Atomic(_, first, n) => list_into(f, first, n, out)
+		Simd(_, first, n) => list_into(f, first, n, out)
+		Closure(_, first, n, _) => list_into(f, first, n, out)
+		PtrOffset(a, i) => {
+			out.append(a)
+			out.append(i)
+		}
+		SliceFromPtr(a, n) => {
+			out.append(a)
+			out.append(n)
+		}
+		Field(a, _) => out.append(a)
+		IndexCheck(i, len) => {
+			out.append(i)
+			out.append(len)
+		}
+		IndexKnown(i) => out.append(i)
+		Deref(a) => out.append(a)
+		Len(a) => out.append(a)
+		SliceStale(a) => out.append(a)
+		DynFrom(a) => out.append(a)
+		CStrBuf(a) => out.append(a)
+		StrFromC(a) => out.append(a)
+		SliceOf(_, start, end, _) => {
+			out.append(start)
+			out.append(end)
+		}
+		StrLen(a) => out.append(a)
+		StrClone(a) => out.append(a)
+		Clone(a) => out.append(a)
+		StrBytes(a) => out.append(a)
+		CharWidth(a) => out.append(a)
+		StrByte(a, b, _) => out.append_all([a, b])
+		CharAt(a, b) => out.append_all([a, b])
+		StrSlice(s, a, b) => out.append_all([s, a, b])
+		Format(first, n) => out.append_all(part_operands(f, first, n))
+		_ => {}
+	}
+	out
+}
+
+/// The values among parts `first .. first + n`.
+pub fn part_operands(f: Function, first: u32, n: u32) -> [..]Operand {
+	let mut out: [..]Operand
+	for part in f.part_list(first, n) {
+		match part {
+			Value(a, _) => out.append(a)
+			_ => {}
+		}
+	}
+	out
+}

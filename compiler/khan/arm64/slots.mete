@@ -1,0 +1,393 @@
+// A slot's value read back from the register stored to it, before the registers
+// are chosen.
+//
+// A slot whose address goes nowhere (each mention of it the base of an `ldr.i`
+// or `str.i`) is written only by those stores: a call cannot change it. A load
+// of 4 or 8 bytes of it, where every way there last stored the same register at
+// that place (or loaded it into one), is a `mov` from that register (a struct a
+// call gave in `x0`, `x1`, stored and read back by the next block). Not across
+// a call, but a zero: the register would live on in a kept one, which costs a
+// save and a restore in each call of the function, more than the load (a binary
+// trees program's `make`, whose tree halves stored for the cleanup are read
+// back after an allocation, took one more pair of kept registers, 1.11 -> 1.17;
+// the store just before makes the load cheap).
+//
+// The stores stay (a pad reads the slot). What is known at each block's
+// start is what the ways into it agree on, found as the available
+// values are: first all a block's ways in that were walked agree on
+// (those not walked yet left out), walked again until nothing changes,
+// each time knowing less; then the loads changed, in a last walk.
+//
+// The code a pad leads to (the unwinding's) may pass a slot's address
+// on, to a drop: before that no call has it, so the slot is still one
+// whose address goes nowhere on the other ways (as LLVM's capture
+// tracking sees an address escape only where it does). That code is
+// left as it is: no way from it leads back out of it.
+
+const m := @import("machine.mete")
+const regs := @import("regs.mete")
+
+const MOp := m.MOp
+
+// A value known to be at a place of a slot: the register holding it
+// (`m.ZR`: zero) and the access's size.
+struct Known {
+	slot: u32
+	at: i64
+	size: u32
+	reg: u32
+}
+
+/// Loads of slots whose value a register already holds made moves from
+/// that register.
+pub fn forward(f: mut m.MFunction) {
+	if len(f.blocks) == 0 or len(f.slots) == 0 {
+		return
+	}
+	let succ := regs.successors(f)
+	let unwinding := unwinding_blocks(f, succ[..])
+	let private, lent := private_slots(f, unwinding[..])
+	let mut any := false
+	for p in private {
+		any = any or p
+	}
+	if not any {
+		return
+	}
+	let preds := regs.predecessors(succ[..])
+	let n := len(f.blocks)
+	let mut outs: [..][..]Known
+	let mut walked: [..]bool
+	// What each block was last walked from: the same again, its end is too.
+	let mut starts: [..][..]Known
+	for _ in 0..n {
+		outs.append([])
+		starts.append([])
+		walked.append(false)
+	}
+	let mut ws: [..]u32
+	// What a block knows at its end only shrinks from walk to walk (its
+	// ways in agree on less): a change is a shorter list.
+	let mut changed := true
+	while changed {
+		changed = false
+		for b in 0..n {
+			if unwinding[b] {
+				continue
+			}
+			let mut known := start_of(b, preds[b][..], outs[..], walked[..])
+			if walked[b] and known == starts[b] {
+				continue
+			}
+			starts[b] = known.clone()
+			walk(f, b, private[..], known, ws, false)
+			if not walked[b] or len(known) < len(outs[b]) {
+				outs[b] = known
+				walked[b] = true
+				changed = true
+			}
+		}
+	}
+	for b in 0..n {
+		if not unwinding[b] {
+			let mut known := start_of(b, preds[b][..], outs[..], walked[..])
+			walk(f, b, private[..], known, ws, true)
+		}
+	}
+	drop_unread(f, private[..], lent[..])
+}
+
+// Block `b` walked from what is known at its start to what is known at
+// its end; `change`: its loads of known values made moves. `ws` is
+// `step`'s.
+fn walk(f: mut m.MFunction, b: i64, private: []bool, known: mut [..]Known, ws: mut [..]u32, change: bool) {
+	let first := f.blocks[b].first as i64
+	for k in first..first + f.blocks[b].n as i64 {
+		step(f, k, private, known, ws, change)
+	}
+}
+
+/// Copies of two neighbouring places through registers, `ldr a, [p, #k]`, `str
+/// a, [q, #j]`, `ldr b, [p, #k + s]`, `str b, [q, #j + s]`: the second load
+/// moved before the first store when one of `p`, `q` is a slot whose address
+/// goes nowhere and the other is not that slot (the store cannot write what the
+/// load reads). The loads and the stores are then neighbours, a pair each once
+/// the registers are chosen (`pair.pair`; a binary trees program's `make`
+/// copied its tree's halves from the cleanup's slot into the box, `ldr`, `str`
+/// twice where LLVM has one `stp`).
+pub fn group_copies(f: mut m.MFunction) {
+	if len(f.blocks) == 0 or len(f.slots) == 0 {
+		return
+	}
+	let succ := regs.successors(f)
+	let unwinding := unwinding_blocks(f, succ[..])
+	let private, _ := private_slots(f, unwinding[..])
+	for b in 0..len(f.blocks) {
+		if unwinding[b] {
+			continue
+		}
+		let first := f.blocks[b].first as i64
+		let end := first + f.blocks[b].n as i64
+		let mut k := first
+		while k + 3 < end {
+			if two_copies(f.insts[k], f.insts[k + 1], f.insts[k + 2], f.insts[k + 3], private[..]) {
+				let t := f.insts[k + 1]
+				f.insts[k + 1] = f.insts[k + 2]
+				f.insts[k + 2] = t
+				k += 4
+			} else {
+				k += 1
+			}
+		}
+	}
+}
+
+// Whether `l1`, `s1`, `l2`, `s2` copy two neighbouring places of one
+// size through two registers, and `l2` may go before `s1`
+// (`group_copies`).
+fn two_copies(l1: m.MInst, s1: m.MInst, l2: m.MInst, s2: m.MInst, private: []bool) -> bool {
+	if l1.op != MOp.LdrI or l2.op != MOp.LdrI or s1.op != MOp.StrI or s2.op != MOp.StrI {
+		return false
+	}
+	let size := l1.aux
+	if l2.aux != size or s1.aux != size or s2.aux != size or l1.wide != l2.wide {
+		return false
+	}
+	if l1.n != l2.n or s1.n != s2.n or l2.imm != l1.imm + size as i64 or s2.imm != s1.imm + size as i64 {
+		return false
+	}
+	// Two registers, each stored as it was loaded; the second load
+	// changes neither the first store's base nor what it stores.
+	if s1.d != l1.d or s2.d != l2.d or l1.d == l2.d or l2.d == s1.n or l1.d == l1.n {
+		return false
+	}
+	if l1.n == s1.n {
+		return false
+	}
+	private_base(l1.n, private) or private_base(s1.n, private)
+}
+
+// Whether base `r` is a slot whose address goes nowhere.
+fn private_base(r: u32, private: []bool) -> bool {
+	m.is_slot(r) and ((r - m.SLOT) as i64) < len(private) and private[(r - m.SLOT) as i64]
+}
+
+// The blocks a pad leads to, the pads among them.
+fn unwinding_blocks(f: m.MFunction, succ: [][..]u32) -> [..]bool {
+	let mut out: [..]bool
+	for _ in f.blocks {
+		out.append(false)
+	}
+	let mut work: [..]u32
+	for b in f.blocks {
+		if b.pad != m.NONE and (b.pad as i64) < len(f.blocks) and not out[b.pad as i64] {
+			out[b.pad as i64] = true
+			work.append(b.pad)
+		}
+	}
+	while len(work) > 0 {
+		let b := work.pop()
+		for t in succ[b as i64] {
+			if not out[t as i64] {
+				out[t as i64] = true
+				work.append(t)
+			}
+		}
+	}
+	out
+}
+
+// The stores to a slot of `private` that nothing loads any more, and
+// whose address nothing takes (`lent`), taken out, and the slot made
+// empty.
+fn drop_unread(f: mut m.MFunction, private: []bool, lent: []bool) {
+	let mut read: [..]bool
+	for s in f.slots {
+		read.append(s.shown)
+	}
+	for i in f.insts {
+		let s := slot_of(i)
+		if s != m.NONE and i.op == MOp.LdrI {
+			read[s as i64] = true
+		}
+	}
+	let mut gone := false
+	for k in 0..len(f.slots) {
+		read[k] = read[k] or lent[k]
+		if private[k] and not read[k] {
+			gone = true
+		}
+	}
+	if not gone {
+		return
+	}
+	let mut insts: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let code := f.block_insts(b as u32).clone()
+		let first := len(insts) as u32
+		for i in code {
+			let s := slot_of(i)
+			if s != m.NONE and private[s as i64] and not read[s as i64] {
+				continue
+			}
+			insts.append(i)
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(insts) as u32 - first
+	}
+	f.insts = insts
+	for k in 0..len(f.slots) {
+		if private[k] and not read[k] {
+			f.slots[k].size = 0
+		}
+	}
+}
+
+// What the walked blocks that go to `b` agree on (nothing for the
+// first block, entered from the caller).
+fn start_of(b: i64, preds: []u32, outs: [][..]Known, walked: []bool) -> [..]Known {
+	if b == 0 {
+		return []
+	}
+	let mut first := true
+	let mut known: [..]Known
+	for p in preds {
+		if not walked[p as i64] {
+			continue
+		}
+		if first {
+			known = outs[p as i64].clone()
+			first = false
+			continue
+		}
+		let mut kept: [..]Known
+		for x in known {
+			for y in outs[p as i64] {
+				if x == y {
+					kept.append(x)
+					break
+				}
+			}
+		}
+		known = kept
+	}
+	known
+}
+
+// Instruction `k` of `f` walked: what it changes of what is known; with
+// `change`, a load of a known value made a move first (what is known
+// after it the same: its register holds the slot's value either way).
+// `ws` is a list to write in.
+fn step(f: mut m.MFunction, k: i64, private: []bool, known: mut [..]Known, ws: mut [..]u32, change: bool) {
+	let now := f.insts[k]
+	let slot := slot_of(now)
+	let ours := slot != m.NONE and private[slot as i64]
+	if change and ours and now.op == MOp.LdrI and plain(f, now) {
+		for x in known {
+			if x.slot == slot and x.at == now.imm and x.size == now.aux {
+				f.insts[k] = m.MInst{op: MOp.Mov, wide: now.aux == 8, d: now.d, n: x.reg}
+				break
+			}
+		}
+	}
+	// A call: only zeros are known on (see above).
+	if now.op == MOp.Bl or now.op == MOp.Blr {
+		let mut zeros: [..]Known
+		for x in known {
+			if x.reg == m.ZR {
+				zeros.append(x)
+			}
+		}
+		known = zeros
+	}
+	// A register written: what it held is gone.
+	if len(known) > 0 {
+		regs.writes_into(f, now, ws)
+		for r in ws {
+			forget_reg(known, r)
+		}
+	}
+	if not ours {
+		return
+	}
+	if now.op == MOp.StrI {
+		// The bytes stored over: what was known of them is gone; the
+		// store's register holds them now.
+		let mut n: i64 = 0
+		for j in 0..len(known) {
+			let x := known[j]
+			if x.slot != slot or x.at + x.size as i64 <= now.imm or now.imm + now.aux as i64 <= x.at {
+				known[n] = x
+				n += 1
+			}
+		}
+		known.truncate(n)
+		if plain(f, now) and (m.is_vreg(now.d) or now.d == m.ZR) {
+			known.append(Known{slot: slot, at: now.imm, size: now.aux, reg: now.d})
+		}
+	} else if now.op == MOp.LdrI and plain(f, now) and m.is_vreg(now.d) {
+		known.append(Known{slot: slot, at: now.imm, size: now.aux, reg: now.d})
+	}
+}
+
+// Whether access `i` is of 4 or 8 bytes of an integer register (a load
+// of fewer extends, which a move would not).
+fn plain(f: m.MFunction, i: m.MInst) -> bool {
+	(i.aux == 4 or i.aux == 8) and not f.is_float(i.d)
+}
+
+// What is known that register `r` held, forgotten.
+fn forget_reg(known: mut [..]Known, r: u32) {
+	let mut n: i64 = 0
+	for k in 0..len(known) {
+		if known[k].reg != r {
+			known[n] = known[k]
+			n += 1
+		}
+	}
+	known.truncate(n)
+}
+
+// The slot instruction `i` loads from or stores to (`m.NONE`: none).
+fn slot_of(i: m.MInst) -> u32 {
+	if (i.op == MOp.LdrI or i.op == MOp.StrI) and m.is_slot(i.n) {
+		return i.n - m.SLOT
+	}
+	m.NONE
+}
+
+// The slots each mention of which outside the unwinding's code is the
+// base of an `ldr.i` or `str.i`; and those mentioned otherwise anywhere
+// (their address taken).
+fn private_slots(f: m.MFunction, unwinding: []bool) -> ([..]bool, [..]bool) {
+	let mut private: [..]bool
+	let mut lent: [..]bool
+	for _ in f.slots {
+		private.append(true)
+		lent.append(false)
+	}
+	for b in 0..len(f.blocks) {
+		for i in f.block_insts(b as u32) {
+			let base := slot_of(i)
+			for r in [i.d, i.n, i.m, i.a] {
+				if m.is_slot(r) and (r - m.SLOT) as i64 < len(private) and not (r == i.n and base != m.NONE) {
+					take(private, lent, (r - m.SLOT) as i64, unwinding[b])
+				}
+			}
+			// `slot.addr` names its slot in `aux`.
+			if i.op == MOp.SlotAddr and (i.aux as i64) < len(private) {
+				take(private, lent, i.aux as i64, unwinding[b])
+			}
+		}
+	}
+	(private, lent)
+}
+
+// The address of slot `k` taken, in the unwinding's code or not
+// (`private_slots`).
+fn take(private: mut [..]bool, lent: mut [..]bool, k: i64, unwinding: bool) {
+	lent[k] = true
+	if not unwinding {
+		private[k] = false
+	}
+}

@@ -1,0 +1,1124 @@
+// The machine form after registers and frames as x86-64 bytes.
+//
+// Instructions have 1 to 15 bytes and jumps to blocks two sizes (2 bytes
+// within ±127 of their end, else 5 or 6), so a function is encoded once
+// into bytes with the jumps left out (`Enc.code`), then the jumps are
+// sized: all short, again with the ones that do not reach long, until
+// none changes (a jump only ever grows, so it ends). At last the bytes
+// are copied with the jumps between them and every noted place moved.
+//
+// Symbols are left to the linker as relocations (`emit.RelocKind`): calls
+// `Plt32`, addresses `Pc32`, a function from elsewhere through its GOT
+// slot `GotPcRel`.
+//
+// What it cannot encode (a virtual register, an operand whose tie does
+// not hold, an immediate past its field) is a khan bug, reported with the
+// instruction.
+
+const dwarf := @import("../mach/dwarf.mete")
+const pads := @import("../mach/pads.mete")
+const emit := @import("emit.mete")
+const m := @import("machine.mete")
+
+const MOp := m.MOp
+const Form := m.Form
+const Op := emit.Op
+const RelocKind := emit.RelocKind
+
+/// A relocation: the 32 bits at byte `at` hold `symbol + addend - at`.
+pub struct Reloc {
+	pub at: i64
+	pub kind: RelocKind
+	pub symbol: u32
+	pub addend: i64
+}
+
+/// A call: its first byte, the byte after it, and the block it lands in
+/// when it panics (`m.NONE`: none). The table of the function's pads is
+/// made of them (step d).
+pub struct CallAt {
+	pub at: i64
+	pub end: i64
+	pub pad: u32
+}
+
+/// A function's code.
+pub struct Code {
+	pub bytes: [..]u8
+	pub relocs: [..]Reloc = []
+	/// The byte offset of each block.
+	pub block_at: [..]i64 = []
+	pub calls: [..]CallAt = []
+	/// Its landing pads (`pads.call_sites`).
+	pub sites: [..](i64, i64, i64, bool) = []
+	/// The DWARF call frame instructions of its frame (`cfi`); empty for a
+	/// naked function and one whose caller is found as at its entry.
+	pub cfi: [..]u8 = []
+	/// The symbols that are places in it (`MAsm.globals`).
+	pub labels: [..](u32, i64) = []
+	/// The places in the source: from this byte on, the code is of this one (a
+	/// text id); empty without debug information.
+	pub lines: [..](i64, u32) = []
+	/// From this byte on the caller's stack pointer is so many bytes over `rsp`
+	/// (`exact_cfi`).
+	pub rows: [..](i64, i64) = []
+	/// Each instruction's byte offset and text (only when asked).
+	pub texts: [..](i64, str) = []
+}
+
+/// The boundary the assembly of `f` asks for; 0: none.
+pub fn asm_align(f: m.MFunction) -> i64 {
+	let mut to: i64 = 0
+	for a in f.asms {
+		if f.naked and a.align > to {
+			to = a.align
+		}
+	}
+	to
+}
+
+/// The code of every function, and the mistakes.
+pub fn program(p: m.MProgram, texts: bool) -> ([..]Code, [..]str) {
+	let mut out: [..]Code
+	let mut errs: [..]str
+	for f in p.fns {
+		let c, es := function(p, f, texts)
+		out.append(c)
+		errs.append_all(es[..])
+	}
+	(out, errs)
+}
+
+/// The program's code as text (`khan dump asm`): each instruction's byte
+/// offset, its bytes and its assembly; a jump table's bytes follow its
+/// jump. `codes` were made with their texts.
+pub fn write(p: m.MProgram, codes: []Code) -> str {
+	let mut out: [..]str = ["khan 1\nasm x86_64"]
+	for fi, f in p.fns {
+		let c := codes[fi].clone()
+		out.append("\nfn {f.name}")
+		let mut b := 0
+		let mut l := 0
+		for k, x in c.texts {
+			while b < len(f.blocks) and c.block_at[b] <= x.0 {
+				out.append("block {f.blocks[b].name}")
+				b += 1
+			}
+			// The places in the source, each where its code starts.
+			while l < len(c.lines) and c.lines[l].0 <= x.0 {
+				let place := c.lines[l].1 as i64
+				out.append("\tline {if place < len(p.places) { p.places[place] } else { "none" }}")
+				l += 1
+			}
+			let end := if k + 1 < len(c.texts) { c.texts[k + 1].0 } else { len(c.bytes) }
+			let mut hex: [..]str
+			for y in c.bytes[x.0..end] {
+				hex.append("{y:02x}")
+			}
+			out.append("\t{x.0:06x}  {hex[..].join(" ")}  {x.1}")
+		}
+		for r in c.relocs {
+			out.append("\treloc {r.at:06x} {RELOC_NAMES[r.kind as i64]} {p.symbols[r.symbol as i64].name} {r.addend}")
+		}
+		out.append("end")
+	}
+	"{out[..].join("\n")}\n"
+}
+
+const RELOC_NAMES := ["pc32", "plt32", "got.pc32"]
+
+/// The code of one function, and its mistakes. `texts`: keep each
+/// instruction's text.
+pub fn function(p: m.MProgram, f: m.MFunction, texts: bool) -> (Code, [..]str) {
+	let mut e := Enc{code: [], bad: ""}
+	let mut errs: [..]str
+	let mut frame_end: i64 = 0
+	for b in 0..len(f.blocks) {
+		let bl := f.blocks[b]
+		e.block_at.append((len(e.code), len(e.jumps)))
+		// A block is in the frame, but for the entry, which makes it: each
+		// way back is of its own block (`exact_cfi`).
+		if f.at != 0 and bl.n > 0 {
+			e.row(if b == 0 { 8 } else { f.cfa })
+		}
+		let mut table := false
+		for k in 0..bl.n {
+			let x := (bl.first + k) as i64
+			let i := f.insts[x]
+			// The entries are written with their table.
+			if i.op == MOp.JumpCase and table {
+				continue
+			}
+			if texts {
+				e.texts.append((len(e.code), len(e.jumps), m.inst_text(p, f, i)))
+			}
+			if f.at != 0 and i.line != 0 {
+				e.of_line(i.line)
+			}
+			if i.op == MOp.JumpTable {
+				table = true
+				e.jump_table(f, x, bl.first as i64 + bl.n as i64)
+			} else {
+				e.inst(f, i, bl.pad)
+			}
+			if f.at != 0 and len(e.rows) > 0 {
+				e.row(e.rows[len(e.rows) - 1].2 + rsp_change(i))
+			}
+			if e.bad != "" {
+				errs.append("khan bug: fn {f.name}: cannot encode `{m.inst_text(p, f, i)}`: {e.bad}")
+				e.bad = ""
+			}
+			// (No jump is in the prologue: its bytes from its block's start
+			// are in their place.)
+			if b as u32 == f.frame_block and k as i64 + 1 == f.prologue {
+				frame_end = len(e.code) - e.block_at[b].0
+			}
+		}
+	}
+	let mut c := e.finish()
+	if f.prologue > 0 {
+		c.cfi = if f.at != 0 and f.cfa > 0 and f.frame_block == 0 {
+			exact_cfi(f, frame_end, c.rows[..], len(c.bytes))
+		} else {
+			cfi(f, c.block_at[f.frame_block as i64] + frame_end)
+		}
+	}
+	let mut calls: [..](i64, i64, u32)
+	for x in c.calls {
+		calls.append((x.at, x.end, x.pad))
+	}
+	let mut catches: [..]bool
+	for bl in f.blocks {
+		catches.append(bl.catches)
+	}
+	c.sites = pads.call_sites(calls[..], c.block_at[..], catches[..])
+	(c, errs)
+}
+
+/// The DWARF call frame instructions of `f`'s frame, one row from byte
+/// `from` where its prologue ends (rows are exact at calls, all the
+/// unwinder reads them at): the caller's stack pointer at `rsp + f.cfa`,
+/// or at `rbp + 16`; each kept register under the return address. The
+/// row before it is the object's (`rsp + 8`), whose data factor is -8.
+pub fn cfi(f: m.MFunction, from: i64) -> [..]u8 {
+	let mut b: [..]u8
+	dwarf.advance(b, from)
+	if f.cfa > 0 {
+		b.append(0x0e)
+		dwarf.uleb(b, f.cfa as u64)
+	} else {
+		b.append(0x0c)
+		dwarf.uleb(b, dwarf_reg(m.RBP) as u64)
+		dwarf.uleb(b, 16)
+	}
+	saves_of(b, f)
+	b
+}
+
+// Where the frame keeps the caller's registers.
+fn saves_of(b: mut [..]u8, f: m.MFunction) {
+	for k, r in f.kept {
+		dwarf.saved_at(b, dwarf_reg(r), k as u64 + 2)
+	}
+}
+
+// The bytes instruction `i` moves `rsp` down by (up: below 0).
+fn rsp_change(i: m.MInst) -> i64 {
+	match i.op {
+		Push => 8
+		Pop => -8
+		Sub => if i.d == m.RSP and i.form == Form.I { i.imm } else { 0 }
+		Add => if i.d == m.RSP and i.form == Form.I { -i.imm } else { 0 }
+		Probe => 4096 * i.imm
+		_ => 0
+	}
+}
+
+// `cfi` with a row for each move of `rsp`: a debugger asks for the caller at
+// any instruction, the unwinder at calls alone. The frame is made at the
+// function's start, its last push or move ends at byte `made`; `rows` say how
+// far the caller's stack pointer is from each byte on, `end` is the function's
+// bytes. (A register popped has its value in the frame still, under `rsp`,
+// where nothing writes before the return.)
+fn exact_cfi(f: m.MFunction, made: i64, rows: [](i64, i64), end: i64) -> [..]u8 {
+	let mut b: [..]u8
+	let mut pos: i64 = 0
+	let mut size: i64 = 8
+	let mut saves := false
+	for r in rows {
+		if not saves and r.0 > made {
+			if made > pos {
+				dwarf.advance(b, made - pos)
+			}
+			pos = made
+			saves_of(b, f)
+			saves = true
+		}
+		if r.1 == size or r.0 >= end {
+			continue
+		}
+		if r.0 > pos {
+			dwarf.advance(b, r.0 - pos)
+		}
+		pos = r.0
+		b.append(0x0e)
+		dwarf.uleb(b, r.1 as u64)
+		size = r.1
+	}
+	if not saves {
+		if made > pos {
+			dwarf.advance(b, made - pos)
+		}
+		saves_of(b, f)
+	}
+	b
+}
+
+// DWARF's number of a general register: its own order for the first
+// eight (System V's `rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp`).
+fn dwarf_reg(r: u32) -> u32 {
+	const NUMBERS: [8]u32 = [0, 2, 1, 3, 7, 6, 4, 5]
+	if r < 8 { NUMBERS[r as i64] } else { r }
+}
+
+// A jump to a block, left out of `Enc.code` at byte `at`.
+struct Jump {
+	at: i64
+	block: u32
+	// The condition's code, or -1 for `jmp`.
+	cond: i64
+	far: bool = false
+
+	fn size(self) -> i64 {
+		if not self.far {
+			return 2
+		}
+		if self.cond < 0 { 5 } else { 6 }
+	}
+}
+
+// The encoder of one function. A place in it is a byte of `code` and the
+// number of jumps before it: `finish` adds their sizes.
+struct Enc {
+	code: [..]u8
+	jumps: [..]Jump = []
+	block_at: [..](i64, i64) = []
+	relocs: [..](i64, i64, Reloc) = []
+	// `Code.labels`.
+	labels: [..](i64, i64, u32) = []
+	calls: [..](i64, i64, i64, u32) = []
+	texts: [..](i64, i64, str) = []
+	// `Code.lines` and `Code.rows` at their places.
+	lines: [..](i64, i64, u32) = []
+	rows: [..](i64, i64, i64) = []
+	// The jump tables' entries: the place, the table's start in `code`
+	// (no jump is between them), the block.
+	cases: [..](i64, i64, i64, u32) = []
+	// Why the instruction cannot be encoded, "": it can.
+	bad: str
+
+	// The code from here on is of place `line` in the source.
+	fn of_line(mut self, line: u32) {
+		let n := len(self.lines)
+		if n == 0 or self.lines[n - 1].2 != line {
+			self.lines.append((len(self.code), len(self.jumps), line))
+		}
+	}
+
+	// From here on the caller's stack pointer is `over` bytes over `rsp`.
+	fn row(mut self, over: i64) {
+		let n := len(self.rows)
+		if n == 0 or self.rows[n - 1].2 != over {
+			self.rows.append((len(self.code), len(self.jumps), over))
+		}
+	}
+
+	// --- Operands --------------------------------------------------------
+
+	fn mistake(mut self, why: str) {
+		if self.bad == "" {
+			self.bad = why
+		}
+	}
+
+	// A general register's number.
+	fn gp(mut self, r: u32) -> u32 {
+		if r < 16 {
+			return r
+		}
+		self.mistake(if r == m.NONE { "an operand is missing" } else { "not a general register" })
+		0
+	}
+
+	// A float register's number.
+	fn xmm(mut self, r: u32) -> u32 {
+		if m.is_xmm(r) {
+			return r - m.X0
+		}
+		self.mistake(if r == m.NONE { "an operand is missing" } else { "not a float register" })
+		0
+	}
+
+	// The register an operation starts as and, when it writes one, ends
+	// in: the two are one.
+	fn left(mut self, i: m.MInst) -> u32 {
+		if i.d != i.a and (i.d != m.NONE or m.is_tied(i)) {
+			self.mistake("`d` and `a` are two registers")
+		}
+		i.a
+	}
+
+	fn mem(mut self, i: m.MInst) -> emit.Rm {
+		if i.sym != m.NONE {
+			if i.base != m.NONE or i.index != m.NONE {
+				self.mistake("a symbol's address with a register")
+			}
+			return emit.Rm.At(emit.Mem{base: emit.RIP})
+		}
+		let base := if i.base == m.NONE { emit.NO } else { self.gp(i.base) }
+		let index := if i.index == m.NONE { emit.NO } else { self.gp(i.index) }
+		let x := emit.Mem{base: base, index: index, scale: i.scale, disp: i.disp}
+		let why := emit.mem_mistake(x)
+		if why != "" {
+			self.mistake(why)
+		}
+		emit.Rm.At(x)
+	}
+
+	// --- Output ----------------------------------------------------------
+
+	// An instruction with ModRM and an immediate of `size` bytes; the
+	// relocation of a memory operand that is a symbol.
+	fn put(mut self, o: Op, reg: u32, rm: emit.Rm, i: m.MInst, value: i64, size: i64) {
+		let at := emit.modrm(self.code, o, reg, rm)
+		emit.number(self.code, value, size)
+		if at >= 0 {
+			self.reloc(at, RelocKind.Pc32, i.sym, i.disp - 4 - size)
+		}
+	}
+
+	fn reloc(mut self, at: i64, kind: RelocKind, symbol: u32, addend: i64) {
+		if symbol == m.NONE {
+			self.mistake("no symbol")
+		}
+		self.relocs.append((at, len(self.jumps), Reloc{at: 0, kind: kind, symbol: symbol, addend: addend}))
+	}
+
+	// An operation of `bytes` bytes on general registers whose byte form is
+	// `code` and whose other sizes' is `code + 1`; `low` the byte
+	// registers it names (`sil` and kin take a REX).
+	fn sized(mut self, code: u32, map: u32, i: m.MInst, low: []u32) -> Op {
+		let mut rex := false
+		if i.bytes == 1 {
+			for r in low {
+				rex = rex or (r >= 4 and r < 8)
+			}
+		}
+		Op{code: if i.bytes == 1 { code } else { code | 1 }, map: map, wide: i.bytes == 8, p66: i.bytes == 2, rex: rex, lock: i.lock}
+	}
+
+	// The immediate as the operation's size reads it: its sign-extended
+	// value.
+	fn immediate(mut self, i: m.MInst) -> i64 {
+		let bits := if i.bytes >= 4 { 32 } else { i.bytes as i64 * 8 }
+		let half: i64 = 1 << (bits - 1)
+		if i.imm >= 0 - half and i.imm < half {
+			return i.imm
+		}
+		if i.bytes != 8 and i.imm >= half and i.imm < half * 2 {
+			return i.imm - half * 2
+		}
+		self.mistake("the immediate is past {bits} bits")
+		0
+	}
+
+	// The source of a one-way operation (`R` or `M`): a general register or
+	// memory.
+	fn src(mut self, i: m.MInst) -> emit.Rm {
+		match i.form {
+			R => emit.Rm.Reg(self.gp(i.n))
+			M => self.mem(i)
+			_ => {
+				self.mistake("no such form")
+				emit.Rm.Reg(0)
+			}
+		}
+	}
+
+	// The same of a float register or memory.
+	fn xsrc(mut self, i: m.MInst) -> emit.Rm {
+		match i.form {
+			R => emit.Rm.Reg(self.xmm(i.n))
+			M => self.mem(i)
+			_ => {
+				self.mistake("no such form")
+				emit.Rm.Reg(0)
+			}
+		}
+	}
+
+	// What an operation in place works on: its register or its memory.
+	fn place(mut self, i: m.MInst) -> emit.Rm {
+		if m.writes_memory(i) {
+			return self.mem(i)
+		}
+		let r := self.left(i)
+		emit.Rm.Reg(self.gp(r))
+	}
+
+	// --- Instructions ----------------------------------------------------
+
+	fn inst(mut self, f: m.MFunction, i: m.MInst, pad: u32) {
+		if i.lock and not m.writes_memory(i) and not (i.op in [MOp.Xadd, MOp.Cmpxchg]) {
+			self.mistake("`lock` of an operation not on memory")
+		}
+		if not (i.bytes as i64 in [1, 2, 4, 8]) and not (i.op in [MOp.Fload, MOp.Fstore, MOp.Fmov, MOp.Fzero, MOp.Vec, MOp.VecOf, MOp.VecShift, MOp.PutWord, MOp.TakeWord] and i.bytes == 16) {
+			self.mistake("an operation of {i.bytes} bytes")
+		}
+		match i.op {
+			Add, Or, Adc, Sbb, And, Sub, Xor, Cmp => self.alu(i)
+			Test => self.test_bits(i)
+			Mov => {
+				let d := self.gp(i.d)
+				let n := self.gp(i.n)
+				let o := self.sized(0x88, emit.MAP_ONE, i, [d, n][..])
+				self.put(o, n, emit.Rm.Reg(d), i, 0, 0)
+			}
+			MovI => self.mov_imm(i)
+			Load => {
+				let d := self.gp(i.d)
+				let o := self.sized(0x8A, emit.MAP_ONE, i, [d][..])
+				let x := self.mem(i)
+				self.put(o, d, x, i, 0, 0)
+			}
+			Store => {
+				let x := self.mem(i)
+				if i.form == Form.MI {
+					let v := self.immediate(i)
+					let o := self.sized(0xC6, emit.MAP_ONE, i, [m.NONE][..])
+					self.put(o, 0, x, i, v, if i.bytes == 8 { 4 } else { i.bytes as i64 })
+				} else {
+					let n := self.gp(i.n)
+					let o := self.sized(0x88, emit.MAP_ONE, i, [n][..])
+					self.put(o, n, x, i, 0, 0)
+				}
+			}
+			Movzx, Movsx => self.extend(i)
+			Lea => {
+				let d := self.gp(i.d)
+				let x := self.mem(i)
+				if i.bytes < 4 {
+					self.mistake("an address of fewer than 4 bytes")
+				}
+				self.put(Op{code: 0x8D, wide: i.bytes == 8}, d, x, i, 0, 0)
+			}
+			GotLoad => {
+				let d := self.gp(i.d)
+				let at := emit.modrm(self.code, Op{code: 0x8B, wide: true}, d, emit.Rm.At(emit.Mem{base: emit.RIP}))
+				self.reloc(at, RelocKind.GotPcRel, i.sym, -4)
+			}
+			Imul => {
+				let r := self.left(i)
+				self.reg_rm(0xAF, i, r)
+			}
+			ImulI => {
+				let d := self.gp(i.d)
+				// The immediate is this operation's third operand: the second
+				// is `n` with the form `I`.
+				let x := if i.form == Form.M { self.mem(i) } else { emit.Rm.Reg(self.gp(i.n)) }
+				let v := self.immediate(i)
+				self.not_byte(i)
+				let small := fits8(v)
+				let o := Op{code: if small { 0x6B } else { 0x69 }, wide: i.bytes == 8, p66: i.bytes == 2}
+				self.put(o, d, x, i, v, if small { 1 } else if i.bytes == 2 { 2 } else { 4 })
+			}
+			MulWide, ImulWide, Div, Idiv => {
+				self.not_byte(i)
+				let k: u32 = match i.op {
+					MulWide => 4
+					ImulWide => 5
+					Div => 6
+					_ => 7
+				}
+				let x := self.src(i)
+				let o := self.sized(0xF6, emit.MAP_ONE, i, [m.NONE][..])
+				self.put(o, k, x, i, 0, 0)
+			}
+			SignRdx => {
+				self.not_byte(i)
+				emit.plain(self.code, Op{code: 0x99, wide: i.bytes == 8, p66: i.bytes == 2})
+			}
+			Neg, Not => {
+				let x := self.place(i)
+				let o := self.sized(0xF6, emit.MAP_ONE, i, [i.a][..])
+				self.put(o, if i.op == MOp.Neg { 3 } else { 2 }, x, i, 0, 0)
+			}
+			Shl, Shr, Sar, Rol, Ror => self.shift(i)
+			Shld, Shrd => {
+				self.not_byte(i)
+				let r := self.left(i)
+				let d := self.gp(r)
+				let n := self.gp(i.n)
+				let by_imm := i.form == Form.I
+				let code: u32 = if i.op == MOp.Shld { 0xA4 } else { 0xAC }
+				if by_imm {
+					self.amount(i)
+				}
+				let o := Op{code: if by_imm { code } else { code | 1 }, map: emit.MAP_0F, wide: i.bytes == 8, p66: i.bytes == 2}
+				self.put(o, n, emit.Rm.Reg(d), i, i.imm, if by_imm { 1 } else { 0 })
+			}
+			Bt => {
+				self.not_byte(i)
+				let a := self.gp(i.a)
+				let mut o := Op{code: 0xA3, map: emit.MAP_0F, wide: i.bytes == 8, p66: i.bytes == 2}
+				if i.form == Form.I {
+					self.amount(i)
+					o.code = 0xBA
+					self.put(o, 4, emit.Rm.Reg(a), i, i.imm, 1)
+				} else {
+					let n := self.gp(i.n)
+					self.put(o, n, emit.Rm.Reg(a), i, 0, 0)
+				}
+			}
+			Bsf => self.reg_rm(0xBC, i, i.d)
+			Bsr => self.reg_rm(0xBD, i, i.d)
+			Bswap => {
+				let r := self.left(i)
+				let d := self.gp(r)
+				if i.bytes < 4 {
+					self.mistake("`bswap` of fewer than 4 bytes")
+				}
+				emit.short(self.code, Op{code: 0xC8, map: emit.MAP_0F, wide: i.bytes == 8}, d)
+			}
+			Setcc => {
+				let d := self.gp(i.d)
+				self.put(Op{code: 0x90 | i.cond as u32, map: emit.MAP_0F, rex: d >= 4 and d < 8}, 0, emit.Rm.Reg(d), i, 0, 0)
+			}
+			Cmov => {
+				let r := self.left(i)
+				self.reg_rm(0x40 | i.cond as u32, i, r)
+			}
+			Fmov, Fzero, Fload, Fstore, GpToX, XToGp, Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax, Fsqrt, Fand, Fandn, For, Fxor, Fcmp, Fmask, IntToF, FToInt, Fconv, Fround => self.float(i)
+			Vec, VecOf, VecShift => self.vector(i)
+			PutWord, TakeWord, TakeSigns => self.between(i)
+			Xchg, Xadd => {
+				let r := self.left(i)
+				let n := self.gp(r)
+				let x := self.mem(i)
+				let o := if i.op == MOp.Xchg { self.sized(0x86, emit.MAP_ONE, i, [n][..]) } else { self.sized(0xC0, emit.MAP_0F, i, [n][..]) }
+				self.put(o, n, x, i, 0, 0)
+			}
+			Cmpxchg => {
+				let n := self.gp(i.n)
+				let x := self.mem(i)
+				let o := self.sized(0xB0, emit.MAP_0F, i, [n][..])
+				self.put(o, n, x, i, 0, 0)
+			}
+			Mfence => self.raw([0x0F, 0xAE, 0xF0][..])
+			Jmp, Jcc => {
+				if i.aux as i64 >= len(f.blocks) {
+					self.mistake("no such block")
+				}
+				self.jumps.append(Jump{at: len(self.code), block: i.aux, cond: if i.op == MOp.Jmp { -1 } else { i.cond as i64 }})
+			}
+			JumpTable => self.mistake("a jump table not at its block's end")
+			JumpCase => self.mistake("an entry of no jump table")
+			Call, JmpTo => {
+				let start := len(self.code)
+				self.raw([if i.op == MOp.Call { 0xE8 } else { 0xE9 }, 0, 0, 0, 0][..])
+				self.reloc(start + 1, RelocKind.Plt32, i.sym, -4)
+				if i.op == MOp.Call {
+					self.call(start, i, pad)
+				}
+			}
+			CallTo => {
+				let start := len(self.code)
+				let x := self.src(i)
+				self.put(Op{code: 0xFF}, 2, x, i, 0, 0)
+				self.call(start, i, pad)
+			}
+			Ret => self.raw([0xC3][..])
+			Ud2 => self.raw([0x0F, 0x0B][..])
+			Int3 => self.raw([0xCC][..])
+			Push, Pop => {
+				let r := self.gp(if i.op == MOp.Push { i.n } else { i.d })
+				emit.short(self.code, Op{code: if i.op == MOp.Push { 0x50 } else { 0x58 }}, r)
+			}
+			Probe => self.probe(i)
+			Asm => {
+				let a := f.asms[i.aux as i64].clone()
+				let start := len(self.code)
+				self.code.append_all(a.bytes[..])
+				for g in a.globals {
+					self.labels.append((start + g.1, len(self.jumps), g.0))
+				}
+				for r in a.relocs {
+					self.reloc(start + r.0, emit.reloc_kind(r.1), r.2, r.3)
+				}
+			}
+			Copies, ArgIn => self.mistake("left after the frame")
+		}
+	}
+
+	fn raw(mut self, b: []i64) {
+		for x in b {
+			self.code.append(x as u8)
+		}
+	}
+
+	fn call(mut self, start: i64, i: m.MInst, pad: u32) {
+		self.calls.append((start, len(self.code), len(self.jumps), if i.aux == m.CALL_QUIET { m.NONE } else { pad }))
+	}
+
+	fn not_byte(mut self, i: m.MInst) {
+		if i.bytes == 1 {
+			self.mistake("no form of 1 byte")
+		}
+	}
+
+	// A shift's amount in an immediate: below the operand's bits.
+	fn amount(mut self, i: m.MInst) {
+		if i.imm < 0 or i.imm >= i.bytes as i64 * 8 {
+			self.mistake("an amount of {i.imm}")
+		}
+	}
+
+	// `reg, rm` in the map `0F`.
+	fn reg_rm(mut self, code: u32, i: m.MInst, r: u32) {
+		self.not_byte(i)
+		let d := self.gp(r)
+		let x := self.src(i)
+		self.put(Op{code: code, map: emit.MAP_0F, wide: i.bytes == 8, p66: i.bytes == 2}, d, x, i, 0, 0)
+	}
+
+	// `add` to `cmp`: the operation's place in `MOp` is its number in the
+	// encoding.
+	fn alu(mut self, i: m.MInst) {
+		let k := i.op as u32
+		let code := k << 3
+		match i.form {
+			I, MI => {
+				let x := self.place(i)
+				let v := self.immediate(i)
+				let mut o := self.sized(0x80, emit.MAP_ONE, i, [if i.form == Form.I { i.a } else { 0 }][..])
+				if i.bytes > 1 and fits8(v) {
+					o.code = 0x83
+					self.put(o, k, x, i, v, 1)
+					return
+				}
+				let size := if i.bytes == 8 { 4 } else { i.bytes as i64 }
+				if i.form == Form.I and i.a == m.RAX {
+					// The accumulator's form has no ModRM.
+					o.code = if i.bytes == 1 { code | 4 } else { code | 5 }
+					emit.plain(self.code, o)
+					emit.number(self.code, v, size)
+					return
+				}
+				self.put(o, k, x, i, v, size)
+			}
+			M => {
+				let r := self.left(i)
+				let d := self.gp(r)
+				let x := self.mem(i)
+				let o := self.sized(code | 2, emit.MAP_ONE, i, [d][..])
+				self.put(o, d, x, i, 0, 0)
+			}
+			R, MR => {
+				let x := self.place(i)
+				let n := self.gp(i.n)
+				let o := self.sized(code, emit.MAP_ONE, i, [n, if i.form == Form.R { i.a } else { 0 }][..])
+				self.put(o, n, x, i, 0, 0)
+			}
+		}
+	}
+
+	fn test_bits(mut self, i: m.MInst) {
+		match i.form {
+			I, MI => {
+				let x := self.place(i)
+				let v := self.immediate(i)
+				let size := if i.bytes == 8 { 4 } else { i.bytes as i64 }
+				if i.form == Form.I and i.a == m.RAX {
+					let o := self.sized(0xA8, emit.MAP_ONE, i, [m.NONE][..])
+					emit.plain(self.code, o)
+					emit.number(self.code, v, size)
+					return
+				}
+				let o := self.sized(0xF6, emit.MAP_ONE, i, [if i.form == Form.I { i.a } else { 0 }][..])
+				self.put(o, 0, x, i, v, size)
+			}
+			M => self.mistake("`test` has its memory first")
+			R, MR => {
+				let x := self.place(i)
+				let n := self.gp(i.n)
+				let o := self.sized(0x84, emit.MAP_ONE, i, [n, if i.form == Form.R { i.a } else { 0 }][..])
+				self.put(o, n, x, i, 0, 0)
+			}
+		}
+	}
+
+	// All 64 bits of `d` = `imm`, in the fewest bytes: 5 for a value of 32
+	// bits (writing 32 clears the rest), 7 for a negative one of 32, 10.
+	fn mov_imm(mut self, i: m.MInst) {
+		let d := self.gp(i.d)
+		if i.imm >= 0 and i.imm <= 0xFFFFFFFF {
+			emit.short(self.code, Op{code: 0xB8}, d)
+			emit.number(self.code, i.imm, 4)
+		} else if i.imm >= -2147483648 and i.imm < 0 {
+			self.put(Op{code: 0xC7, wide: true}, 0, emit.Rm.Reg(d), i, i.imm, 4)
+		} else {
+			emit.short(self.code, Op{code: 0xB8, wide: true}, d)
+			emit.number(self.code, i.imm, 8)
+		}
+	}
+
+	fn extend(mut self, i: m.MInst) {
+		let d := self.gp(i.d)
+		let x := self.src(i)
+		let zero := i.op == MOp.Movzx
+		// Zeros over 4 bytes are the move of 32 bits: `bytes` 4 or 8.
+		let same := zero and i.from == 4 and i.bytes == 4
+		if (i.bytes <= i.from and not same) or not (i.from as i64 in [1, 2, 4]) {
+			self.mistake("from {i.from} bytes to {i.bytes}")
+		}
+		// Zeros above 32 bits come by themselves; so `movzx` to 2 bytes is
+		// one to 4 too.
+		let wide := i.bytes == 8 and not zero
+		let p66 := i.bytes == 2 and not zero
+		if i.from == 4 and zero and i.form == Form.R {
+			// The move of 32 bits, as `Mov` writes it.
+			self.put(Op{code: 0x89}, i.n, emit.Rm.Reg(d), i, 0, 0)
+			return
+		}
+		if i.from == 4 {
+			self.put(Op{code: if zero { 0x8B } else { 0x63 }, wide: wide}, d, x, i, 0, 0)
+			return
+		}
+		let low := i.from == 1 and i.form == Form.R and i.n >= 4 and i.n < 8
+		let code: u32 = (if zero { 0xB6 } else { 0xBE }) | (if i.from == 2 { 1 } else { 0 })
+		self.put(Op{code: code, map: emit.MAP_0F, wide: wide, p66: p66, rex: low}, d, x, i, 0, 0)
+	}
+
+	fn shift(mut self, i: m.MInst) {
+		let k: u32 = match i.op {
+			Rol => 0
+			Ror => 1
+			Shl => 4
+			Shr => 5
+			_ => 7
+		}
+		let x := self.place(i)
+		let low := [if m.writes_memory(i) { 0 } else { i.a }]
+		if i.form == Form.I or i.form == Form.MI {
+			self.amount(i)
+			if i.imm == 1 {
+				let o := self.sized(0xD0, emit.MAP_ONE, i, low[..])
+				self.put(o, k, x, i, 0, 0)
+				return
+			}
+			let o := self.sized(0xC0, emit.MAP_ONE, i, low[..])
+			self.put(o, k, x, i, i.imm, 1)
+			return
+		}
+		if i.n != m.RCX {
+			self.mistake("a shift by a register that is not `cl`")
+		}
+		let o := self.sized(0xD2, emit.MAP_ONE, i, low[..])
+		self.put(o, k, x, i, 0, 0)
+	}
+
+	// --- Floats ----------------------------------------------------------
+
+	fn float(mut self, i: m.MInst) {
+		let size := if i.op in [MOp.FToInt, MOp.Fconv] { i.from } else { i.bytes }
+		let scalar: u8 = if size == 4 { 0xF3 } else { 0xF2 }
+		let whole := i.op in [MOp.Fload, MOp.Fstore, MOp.Fmov, MOp.Fzero]
+		if size != 4 and size != 8 and not (whole and size == 16) {
+			self.mistake("a float of {size} bytes")
+		}
+		match i.op {
+			Fmov => {
+				let d := self.xmm(i.d)
+				let n := self.xmm(i.n)
+				self.put(Op{code: 0x28, map: emit.MAP_0F}, d, emit.Rm.Reg(n), i, 0, 0)
+			}
+			Fload, Fstore => {
+				let r := self.xmm(if i.op == MOp.Fload { i.d } else { i.n })
+				let x := self.mem(i)
+				self.put(Op{code: if i.op == MOp.Fload { 0x10 } else { 0x11 }, map: emit.MAP_0F, rep: if i.bytes == 16 { 0 } else { scalar }}, r, x, i, 0, 0)
+			}
+			GpToX => {
+				let d := self.xmm(i.d)
+				let n := self.gp(i.n)
+				self.put(Op{code: 0x6E, map: emit.MAP_0F, p66: true, wide: i.bytes == 8}, d, emit.Rm.Reg(n), i, 0, 0)
+			}
+			XToGp => {
+				let d := self.gp(i.d)
+				let n := self.xmm(i.n)
+				self.put(Op{code: 0x7E, map: emit.MAP_0F, p66: true, wide: i.bytes == 8}, n, emit.Rm.Reg(d), i, 0, 0)
+			}
+			Fadd => self.xop(0x58, scalar, i)
+			Fmul => self.xop(0x59, scalar, i)
+			Fsub => self.xop(0x5C, scalar, i)
+			Fmin => self.xop(0x5D, scalar, i)
+			Fdiv => self.xop(0x5E, scalar, i)
+			Fmax => self.xop(0x5F, scalar, i)
+			Fand => self.xop(0x54, 0, i)
+			Fandn => self.xop(0x55, 0, i)
+			For => self.xop(0x56, 0, i)
+			Fxor => self.xop(0x57, 0, i)
+			Fzero => self.xop(0x57, 0, m.MInst{op: MOp.Fxor, d: i.d, a: i.d, n: i.d})
+			Fsqrt => {
+				let d := self.xmm(i.d)
+				let x := self.xsrc(i)
+				self.put(Op{code: 0x51, map: emit.MAP_0F, rep: scalar}, d, x, i, 0, 0)
+			}
+			Fcmp => {
+				let a := self.xmm(i.a)
+				let x := self.xsrc(i)
+				self.put(Op{code: 0x2E, map: emit.MAP_0F, p66: i.bytes == 8}, a, x, i, 0, 0)
+			}
+			Fmask => {
+				if i.imm < 0 or i.imm > 7 {
+					self.mistake("no such predicate")
+				}
+				let r := self.left(i)
+				let d := self.xmm(r)
+				let x := self.xsrc(i)
+				self.put(Op{code: 0xC2, map: emit.MAP_0F, rep: scalar}, d, x, i, i.imm, 1)
+			}
+			IntToF => {
+				if i.from != 4 and i.from != 8 {
+					self.mistake("an integer of {i.from} bytes")
+				}
+				let d := self.xmm(i.d)
+				let x := self.src(i)
+				self.put(Op{code: 0x2A, map: emit.MAP_0F, rep: scalar, wide: i.from == 8}, d, x, i, 0, 0)
+			}
+			FToInt => {
+				if i.bytes < 4 {
+					self.mistake("to an integer of {i.bytes} bytes")
+				}
+				let d := self.gp(i.d)
+				let x := self.xsrc(i)
+				self.put(Op{code: 0x2C, map: emit.MAP_0F, rep: scalar, wide: i.bytes == 8}, d, x, i, 0, 0)
+			}
+			Fconv => {
+				if i.bytes + i.from != 12 {
+					self.mistake("from {i.from} bytes to {i.bytes}")
+				}
+				let d := self.xmm(i.d)
+				let x := self.xsrc(i)
+				self.put(Op{code: 0x5A, map: emit.MAP_0F, rep: scalar}, d, x, i, 0, 0)
+			}
+			_ => {
+				// `Fround`.
+				if i.imm < 0 or i.imm > 15 {
+					self.mistake("no such rounding")
+				}
+				let d := self.xmm(i.d)
+				let x := self.xsrc(i)
+				self.put(Op{code: if i.bytes == 4 { 0x0A } else { 0x0B }, map: emit.MAP_0F3A, p66: true}, d, x, i, i.imm, 1)
+			}
+		}
+	}
+
+	// An operation of vectors (`m.VEC_OPS`).
+	fn vector(mut self, i: m.MInst) {
+		let _, _, prefix, code, ext := m.VEC_OPS[i.aux as i64]
+		let o := Op{code: code, map: emit.MAP_0F, p66: prefix == 0x66, rep: if prefix == 0x66 { 0 } else { prefix }}
+		if i.bytes != 16 {
+			self.mistake("a vector of {i.bytes} bytes")
+		}
+		if i.op == MOp.VecShift {
+			if i.imm < 0 or i.imm > 64 {
+				self.mistake("a shift by {i.imm}")
+			}
+			let r := self.left(i)
+			let d := self.xmm(r)
+			self.put(o, ext, emit.Rm.Reg(d), i, i.imm, 1)
+			return
+		}
+		let r := if i.op == MOp.Vec { self.left(i) } else { i.d }
+		let d := self.xmm(r)
+		let x := self.xsrc(i)
+		let numbered := m.has_number(i)
+		self.put(o, d, x, i, if numbered { i.imm } else { 0 }, if numbered { 1 } else { 0 })
+	}
+
+	// The moves between a vector and a general register.
+	fn between(mut self, i: m.MInst) {
+		match i.op {
+			PutWord => {
+				let r := self.left(i)
+				let d := self.xmm(r)
+				let n := self.gp(i.n)
+				self.put(Op{code: 0xC4, map: emit.MAP_0F, p66: true}, d, emit.Rm.Reg(n), i, i.imm & 7, 1)
+			}
+			TakeWord => {
+				let d := self.gp(i.d)
+				let n := self.xmm(i.n)
+				self.put(Op{code: 0xC5, map: emit.MAP_0F, p66: true}, d, emit.Rm.Reg(n), i, i.imm & 7, 1)
+			}
+			_ => {
+				// `TakeSigns`.
+				let d := self.gp(i.d)
+				let n := self.xmm(i.n)
+				self.put(Op{code: if i.bytes == 1 { 0xD7 } else { 0x50 }, map: emit.MAP_0F, p66: i.bytes != 4}, d, emit.Rm.Reg(n), i, 0, 0)
+			}
+		}
+	}
+
+	// A tied operation of two float registers.
+	fn xop(mut self, code: u32, prefix: u8, i: m.MInst) {
+		let r := self.left(i)
+		let d := self.xmm(r)
+		let x := self.xsrc(i)
+		self.put(Op{code: code, map: emit.MAP_0F, rep: prefix}, d, x, i, 0, 0)
+	}
+
+	// --- Longer ones -----------------------------------------------------
+
+	// `rsp` moved down `imm` pages, each touched as it is reached (the
+	// system's guard page is met in order):
+	//
+	//     mov  r11d, N
+	//     1: sub rsp, 4096
+	//     mov  qword ptr [rsp], 0
+	//     dec  r11d
+	//     jne  1b
+	fn probe(mut self, i: m.MInst) {
+		if i.imm < 1 or i.imm > 0x7FFFFFFF {
+			self.mistake("the pages are not 1 .. 2147483647")
+		}
+		self.raw([0x41, 0xBB][..])
+		emit.number(self.code, i.imm, 4)
+		self.raw([0x48, 0x81, 0xEC, 0, 0x10, 0, 0, 0x48, 0xC7, 0x04, 0x24, 0, 0, 0, 0, 0x41, 0xFF, 0xCB, 0x75, 0xEC][..])
+	}
+
+	// The jump through the table whose instruction is `at`; its entries are
+	// the block's last instructions, up to `end`:
+	//
+	//     lea    d, [rip + table]
+	//     movsxd a, dword ptr [d + 4*n]
+	//     add    a, d
+	//     jmp    a
+	//     table: each block's distance from the table, 32 bits
+	fn jump_table(mut self, f: m.MFunction, at: i64, end: i64) {
+		let i := f.insts[at]
+		let d := self.gp(i.d)
+		let a := self.gp(i.a)
+		let n := self.gp(i.n)
+		if d == a or d == n {
+			self.mistake("the table's register is another operand's")
+		}
+		if at + 1 + i.imm != end or n == m.RSP {
+			self.mistake("{end - at - 1} entries after it")
+			return
+		}
+		// What is between the `lea` and the table: the three instructions.
+		let lea := emit.modrm(self.code, Op{code: 0x8D, wide: true}, d, emit.Rm.At(emit.Mem{base: emit.RIP}))
+		emit.modrm(self.code, Op{code: 0x63, wide: true}, a, emit.Rm.At(emit.Mem{base: d, index: n, scale: 2}))
+		emit.modrm(self.code, Op{code: 0x01, wide: true}, d, emit.Rm.Reg(a))
+		emit.modrm(self.code, Op{code: 0xFF}, 4, emit.Rm.Reg(a))
+		let table := len(self.code)
+		self.code[lea] = (table - lea - 4) as u8
+		for k in at + 1..end {
+			let c := f.insts[k]
+			if c.op != MOp.JumpCase or c.aux as i64 >= len(f.blocks) {
+				self.mistake("an entry is no block")
+				return
+			}
+			self.cases.append((len(self.code), table, len(self.jumps), c.aux))
+			emit.number(self.code, 0, 4)
+		}
+	}
+
+	// --- The jumps -------------------------------------------------------
+
+	// The jumps sized and written, every place moved by those before it.
+	fn finish(mut self) -> Code {
+		// `before[k]`: the bytes of the first `k` jumps.
+		let mut before: [..]i64
+		let mut changed := true
+		while changed {
+			changed = false
+			before = sums(self.jumps[..])
+			for k in 0..len(self.jumps) {
+				let j := self.jumps[k]
+				if j.far or j.block as i64 >= len(self.block_at) {
+					continue
+				}
+				let to := self.block_at[j.block as i64]
+				let dist := to.0 + before[to.1] - (j.at + before[k + 1])
+				if dist < -128 or dist > 127 {
+					self.jumps[k].far = true
+					changed = true
+				}
+			}
+		}
+		let mut out := Code{bytes: []}
+		for b in self.block_at {
+			out.block_at.append(b.0 + before[b.1])
+		}
+		let mut from: i64 = 0
+		for k, j in self.jumps {
+			out.bytes.append_all(self.code[from..j.at])
+			from = j.at
+			let dist := if j.block as i64 < len(out.block_at) { out.block_at[j.block as i64] - (j.at + before[k + 1]) } else { 0 }
+			if j.cond < 0 {
+				out.bytes.append(if j.far { 0xE9 } else { 0xEB })
+			} else if j.far {
+				out.bytes.append(0x0F)
+				out.bytes.append((0x80 | j.cond) as u8)
+			} else {
+				out.bytes.append((0x70 | j.cond) as u8)
+			}
+			emit.number(out.bytes, dist, if j.far { 4 } else { 1 })
+		}
+		out.bytes.append_all(self.code[from..])
+		for c in self.cases {
+			let at := c.0 + before[c.2]
+			let dist := out.block_at[c.3 as i64] - (c.1 + before[c.2])
+			for s in 0..4 {
+				out.bytes[at + s] = ((dist >> (8 * s)) & 0xFF) as u8
+			}
+		}
+		for l in self.labels {
+			out.labels.append((l.2, l.0 + before[l.1]))
+		}
+		for r in self.relocs {
+			let mut x := r.2
+			x.at = r.0 + before[r.1]
+			out.relocs.append(x)
+		}
+		for c in self.calls {
+			out.calls.append(CallAt{at: c.0 + before[c.2], end: c.1 + before[c.2], pad: c.3})
+		}
+		for l in self.lines {
+			out.lines.append((l.0 + before[l.1], l.2))
+		}
+		for r in self.rows {
+			out.rows.append((r.0 + before[r.1], r.2))
+		}
+		for t in self.texts {
+			out.texts.append((t.0 + before[t.1], t.2))
+		}
+		out
+	}
+}
+
+// The bytes of the first 0, 1, 2 ... jumps.
+fn sums(jumps: []Jump) -> [..]i64 {
+	let mut out: [..]i64 = [0]
+	let mut sum: i64 = 0
+	for j in jumps {
+		sum += j.size()
+		out.append(sum)
+	}
+	out
+}
+
+fn fits8(v: i64) -> bool {
+	v >= -128 and v <= 127
+}

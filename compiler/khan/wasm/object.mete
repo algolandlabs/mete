@@ -1,0 +1,235 @@
+// A relocatable WebAssembly object of a program's low IR, as LLVM writes one:
+// what `ld` links into a module.
+//
+// Input: an expanded (maybe optimized) low program of 32-bit pointers,
+// the whole program with its runtime (khan's own convention inside it).
+// Output: the object's bytes, or what khan cannot write yet.
+//
+// The object:
+//
+//   * imports `env.__linear_memory`, the global `env.__stack_pointer`
+//     and, when a function's address is taken, the table
+//     `env.__indirect_function_table` (the linker's);
+//   * imports every function it calls and does not define: WASI's with
+//     their own module and name (an extern's `import "m" "n"`, flagged
+//     EXPLICIT_NAME so the linker makes it the module's import);
+//   * defines a function a low function, a data segment a text, a
+//     `static` array or a global (`.rodata.NAME`, `.data.NAME` when it
+//     may change), each with a symbol: local unless it is exported (a
+//     function's own symbol, `_start`, `__main_argc_argv`, a global's);
+//   * defines the panics' tag, `__cpp_exception` (one `i32`), when a
+//     body throws or catches;
+//   * a function's pointer in data is its table index, data's its address
+//     (4 bytes, `R_TABLE_INDEX_I32`, `R_MEMORY_ADDR_I32`).
+
+const bytes := @import("../../objfile/bytes.mete")
+const wasm := @import("../../objfile/wasm.mete")
+const m := @import("../arm64/machine.mete")
+const low := @import("../ir/low.mete")
+const syms := @import("../mach/symbols.mete")
+const code := @import("code.mete")
+const ops := @import("ops.mete")
+
+/// The object of `p`, and the functions khan could not write (with why).
+pub fn write(p: low.LProgram) -> ([..]u8, [..]str) {
+	let mut md := code.Module.new(p)
+	let mut bodies: [..]code.Body
+	let mut errors: [..]str
+	for k in 0..len(p.fns) {
+		let b, why := code.body(md, k as u32)
+		if why != "" {
+			errors.append("khan: not yet: {why} (fn {p.fns[k].name})")
+		}
+		bodies.append(b)
+	}
+	md.syms.exported_data()
+	if len(errors) > 0 {
+		return ([], errors)
+	}
+	// The types of the externs' imports, among the module's.
+	let mut ext_types: [..]u32
+	for e in p.externs {
+		ext_types.append(md.type_index(code.param_types(e.params[..])[..], ops.value_types(e.result)[..]))
+	}
+	let unit := md.type_index([], [])
+	// The panics' tag: `(i32) -> ()`, the exception's address.
+	let tag_ty := md.type_index([wasm.I32], [])
+	let mut obj := Object{ext_types: ext_types, unit: unit, tag_ty: tag_ty}
+	let out := obj.module(md, bodies[..])
+	(wasm.write(out), [])
+}
+
+// What the object's symbols become: for each symbol of `Symbols`, its
+// index in the object's symbol table (NONE: not in it, nothing names it).
+struct Object {
+	of: [..]u32 = []
+	// The symbols' table index of the two the linker defines.
+	stack_pointer: u32 = 0
+	table: u32 = 0
+	tag: u32 = 0
+	tag_ty: u32
+	// Each extern's type; `() -> ()`'s.
+	ext_types: [..]u32
+	unit: u32
+
+	// The object's module.
+	fn module(mut self, md: code.Module, bodies: []code.Body) -> wasm.Module {
+		let list := md.syms.list[..]
+		let mut out := wasm.Module{relocatable: true, types: md.types.clone()}
+		out.imports.append(wasm.Import{module: "env", name: "__linear_memory", kind: wasm.EXT_MEMORY})
+		out.imports.append(wasm.Import{module: "env", name: "__stack_pointer", kind: wasm.EXT_GLOBAL, ty: wasm.I32, mutable: true})
+		if md.uses_table {
+			out.imports.append(wasm.Import{module: "env", name: "__indirect_function_table", kind: wasm.EXT_TABLE, ty: wasm.FUNCREF})
+		}
+		// The symbols named: by a body, by data.
+		let mut named: [..]bool
+		for _ in list {
+			named.append(false)
+		}
+		for b in bodies {
+			for r in b.relocs {
+				if r.kind != wasm.R_TYPE_INDEX_LEB and r.index < len(list) as u32 {
+					named[r.index as i64] = true
+				}
+			}
+		}
+		for s in list {
+			for r in s.relocs {
+				named[r.1 as i64] = true
+			}
+		}
+		// Each extern's symbol, to find its type.
+		let mut extern_of: map[u32]i64
+		for k, s in md.syms.externs {
+			if not s in extern_of {
+				extern_of[s] = k as i64
+			}
+		}
+		// The functions defined: their symbols and indexes after the
+		// imported ones, which come first; then the imports.
+		let mut fn_of: map[u32]i64
+		for k, s in md.syms.fns {
+			fn_of[s] = k as i64
+		}
+		for _ in list {
+			self.of.append(code.NONE)
+		}
+		for j, s in list {
+			if s.kind != m.SymKind.Extern or not named[j] or j as u32 in md.data_externs {
+				continue
+			}
+			let k := extern_of.get(j as u32) else {
+				// A runtime function called by name (`mete_panic`) and not
+				// in the program: the linker says so.
+				self.import_fn(out, s.name, "env", s.name, 0, code.NONE)
+				self.of[j] = (len(out.symbols) - 1) as u32
+				continue
+			}
+			let e := md.syms.p.externs[k].clone()
+			let module := if e.import_module != "" { e.import_module } else { "env" }
+			let name := if e.import_name != "" { e.import_name } else { s.name }
+			let flags := if e.import_module != "" { wasm.EXPLICIT_NAME } else { 0 }
+			self.import_fn(out, s.name, module, name, flags, k as u32)
+			self.of[j] = (len(out.symbols) - 1) as u32
+		}
+		let first_fn := out.imported(wasm.EXT_FUNC)
+		for j, s in list {
+			if s.kind != m.SymKind.Code {
+				continue
+			}
+			let k := fn_of.get(j as u32) else continue
+			let flags := if s.exported { 0 } else { wasm.LOCAL | wasm.HIDDEN }
+			out.symbols.append(wasm.Symbol{kind: wasm.SYM_FUNCTION, flags: flags, name: s.name, index: first_fn + k as u32})
+			self.of[j] = (len(out.symbols) - 1) as u32
+		}
+		// Data: a segment a symbol; an extern of data (`symbol
+		// "__heap_base"`) undefined.
+		for j, s in list {
+			if s.kind == m.SymKind.Extern and j as u32 in md.data_externs {
+				out.symbols.append(wasm.Symbol{kind: wasm.SYM_DATA, flags: wasm.UNDEFINED, name: s.name})
+				self.of[j] = (len(out.symbols) - 1) as u32
+			}
+			if s.kind != m.SymKind.Data {
+				continue
+			}
+			let seg := len(out.data) as u32
+			let group := if s.writable { ".data" } else { ".rodata" }
+			out.data.append(wasm.Segment{flags: 0, offset: [ops.I32_CONST, 0, ops.END], data: s.data.clone()})
+			out.segment_info.append(wasm.SegmentInfo{name: "{group}.{s.name}", align: log2(s.align), flags: 0})
+			let flags := if s.exported { 0 } else { wasm.LOCAL | wasm.HIDDEN }
+			out.symbols.append(wasm.Symbol{kind: wasm.SYM_DATA, flags: flags, name: s.name, segment: seg, size: len(s.data) as u64})
+			self.of[j] = (len(out.symbols) - 1) as u32
+		}
+		out.symbols.append(wasm.Symbol{kind: wasm.SYM_GLOBAL, flags: wasm.UNDEFINED, name: "__stack_pointer", index: 0})
+		self.stack_pointer = (len(out.symbols) - 1) as u32
+		if md.uses_table {
+			out.symbols.append(wasm.Symbol{kind: wasm.SYM_TABLE, flags: wasm.UNDEFINED, name: "__indirect_function_table", index: 0})
+			self.table = (len(out.symbols) - 1) as u32
+		}
+		// The panics' tag, defined here as in each of LLVM's objects that
+		// throws (weak: one is kept; the web glue finds it by its name).
+		if md.uses_tag {
+			out.tags.append(self.tag_ty)
+			out.symbols.append(wasm.Symbol{kind: wasm.SYM_TAG, flags: wasm.WEAK, name: "__cpp_exception", index: 0})
+			self.tag = (len(out.symbols) - 1) as u32
+		}
+		// The bodies, their relocations' symbols renumbered.
+		for b in bodies {
+			let mut relocs: [..]wasm.Reloc
+			for r in b.relocs {
+				relocs.append(wasm.Reloc{kind: r.kind, offset: r.offset, index: self.index(r.kind, r.index), addend: r.addend})
+			}
+			out.funcs.append(wasm.Func{ty: b.ty, body: b.bytes.clone(), relocs: relocs})
+		}
+		// The data's relocations: 4 bytes each.
+		let mut seg: i64 = 0
+		for s in list {
+			if s.kind != m.SymKind.Data {
+				continue
+			}
+			for r in s.relocs {
+				let target := list[r.1 as i64].kind
+				let is_fn := target == m.SymKind.Code or (target == m.SymKind.Extern and not r.1 in md.data_externs)
+				let kind := if is_fn { wasm.R_TABLE_INDEX_I32 } else { wasm.R_MEMORY_ADDR_I32 }
+				out.data[seg].relocs.append(wasm.Reloc{kind: kind, offset: r.0 as u32, index: self.of[r.1 as i64], addend: bytes.u32_le(s.data[..], r.0) as i32 as i64})
+			}
+			seg += 1
+		}
+		out
+	}
+
+	// An imported function and its symbol (undefined): its type from
+	// extern `k` (NONE: `() -> ()`, an error of the link's anyway).
+	fn import_fn(self, out: mut wasm.Module, symbol: str, module: str, name: str, flags: u32, k: u32) {
+		let index := out.imported(wasm.EXT_FUNC)
+		let ty := if k == code.NONE { self.unit } else { self.ext_types[k as i64] }
+		out.imports.append(wasm.Import{module: module, name: name, kind: wasm.EXT_FUNC, index: ty})
+		out.symbols.append(wasm.Symbol{kind: wasm.SYM_FUNCTION, flags: wasm.UNDEFINED | flags, name: symbol, index: index})
+	}
+
+	// The object's symbol a body's relocation names.
+	fn index(self, kind: u8, s: u32) -> u32 {
+		if kind == wasm.R_TYPE_INDEX_LEB {
+			return s
+		}
+		if s == code.SYM_STACK_POINTER {
+			return self.stack_pointer
+		}
+		if s == code.SYM_TABLE {
+			return self.table
+		}
+		if s == code.SYM_TAG {
+			return self.tag
+		}
+		self.of[s as i64]
+	}
+}
+
+// The power of two of an alignment.
+fn log2(align: i64) -> u32 {
+	let mut k: u32 = 0
+	while (1 as i64 << k as i64) < align {
+		k += 1
+	}
+	k
+}

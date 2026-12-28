@@ -1,0 +1,929 @@
+// The low IR's verifier: the rules every stage after SSA relies on. A mistake
+// here is khan's own (the input was verified as high IR), so the messages are
+// for khan's developers: `fn F, block B: ...`.
+//
+// The rules:
+//
+//   * every block ends (`open` is only seen while building);
+//   * a jump gives exactly the values its target's parameters take, of
+//     their types;
+//   * every value is made before each use, on every path: its block
+//     dominates the using block, and in one block it comes first (a
+//     jump's arguments are used at the end of the block they leave);
+//   * each value made by code is placed in one block, once; a parameter
+//     says the block and position it has;
+//   * types: arithmetic on two values of its own type, a compare of two
+//     values of one type giving `bool`, addresses of type `ptr`, a
+//     condition of type `bool`, `return` of the function's type, a call
+//     with the callee's number and types of arguments.
+
+const lanes := @import("lanes.mete")
+const low := @import("low.mete")
+const types := @import("types.mete")
+const Op := low.Op
+const LType := low.LType
+
+/// The mistakes of `p`, as text.
+pub fn verify(p: low.LProgram) -> [..]str {
+	let mut out: [..]str
+	for f in p.fns {
+		let mut v := Verifier{out: [], where_: [], idom: []}
+		v.function(p, f)
+		for m in v.out {
+			out.append(m)
+		}
+	}
+	out
+}
+
+// Where a value is made: its block and its position there (-1: a block's
+// parameter; -2: free, written in place; -3: nowhere).
+struct Where {
+	block: u32 = 0
+	pos: i64 = -3
+}
+
+struct Verifier {
+	out: [..]str
+	where_: [..]Where
+	// Each block's immediate dominator (block 0: itself; -1: not reached).
+	idom: [..]i64
+	pre: [..]i64 = []
+	last: [..]i64 = []
+	// The blocks each pad reaches, asked for when a value made after a
+	// call is read in another block (`made_after_landing`).
+	reach: map[u32][..]bool = {}
+
+	fn bad(mut self, f: low.LFunction, b: u32, msg: str) {
+		self.out.append("fn {f.name}, block {f.blocks[b as i64].name}: {msg}")
+	}
+
+	fn function(mut self, p: low.LProgram, f: low.LFunction) {
+		// One SSA left out (no way reaches it): `link.prune` takes it away, or
+		// says it is reached.
+		if f.unlowered {
+			return
+		}
+		let n := len(f.blocks)
+		if n == 0 {
+			self.out.append("fn {f.name}: no block")
+			return
+		}
+		// Its pointers as wide as the program's: a function made without the
+		// width would move 8 bytes for each on wasm32.
+		if f.ptr_bits != p.types.ptr_bits {
+			self.out.append("fn {f.name}: pointers of {f.ptr_bits} bits in a program of {p.types.ptr_bits}")
+		}
+		if not self.places(f) {
+			return
+		}
+		self.dominators(f)
+		self.number_tree()
+		self.pads_ok(f)
+		// Block 0's parameters are the function's.
+		let ps := f.block_params(0)
+		if len(ps) != len(f.param_types) {
+			self.bad(f, 0, "the first block takes {len(ps)} values, the function {len(f.param_types)}")
+		} else {
+			for i, v in ps {
+				if f.insts[v as i64].ty != f.param_types[i] {
+					self.bad(f, 0, "parameter {i} is `{low.type_name(f.insts[v as i64].ty)}`, the function's `{low.type_name(f.param_types[i])}`")
+				}
+			}
+		}
+		for b in 0..n {
+			for v in f.block_code(b as u32) {
+				self.inst(p, f, b as u32, v)
+			}
+			self.term(f, b as u32)
+		}
+	}
+
+	// The landing blocks: a block's pad exists, takes nothing (no code runs
+	// between the call and it), starts with `landing`, and no jump enters it.
+	fn pads_ok(mut self, f: low.LFunction) {
+		let n := len(f.blocks)
+		for b, bl in f.blocks {
+			if bl.pad != low.NO_PAD and bl.pad as i64 >= n {
+				self.bad(f, b as u32, "a pad that does not exist")
+			}
+		}
+		let pad_blocks := pads(f)
+		for pad in pad_blocks {
+			let pb := f.blocks[pad as i64]
+			if pb.params_n != 0 {
+				self.bad(f, pad, "a landing block that takes values")
+			}
+			let code := f.block_code(pad)
+			if len(code) == 0 or f.insts[code[0] as i64].op != Op.Landing {
+				self.bad(f, pad, "a landing block that does not start with `landing`")
+			}
+		}
+		for b in 0..n {
+			for k68 in 0..f.edge_n(f.blocks[b].term) {
+				let e := f.edge_at(f.blocks[b].term, k68)
+				let t := f.edges[e as i64].target
+				if t in pad_blocks {
+					self.bad(f, b as u32, "a jump to `{f.blocks[t as i64].name}`, which only a panic enters")
+				}
+			}
+			// Catching is a pad's: the call sites say it.
+			if f.blocks[b].catches and not (b as u32 in pad_blocks) {
+				self.bad(f, b as u32, "a block that catches but no block lands in")
+			}
+		}
+	}
+
+	// Where each value is made; a value placed twice, or a parameter that
+	// names another block or position, is a mistake (and stops the
+	// function's check: the other rules need places).
+	fn places(mut self, f: low.LFunction) -> bool {
+		for i in f.insts {
+			self.where_.append(Where{pos: if low.is_free(i.op) { -2 } else { -3 }})
+		}
+		let mut ok := true
+		for b in 0..len(f.blocks) {
+			for k, v in f.block_params(b as u32) {
+				let i := f.insts[v as i64]
+				if i.op != Op.Param or i.a != b as u32 or i.b != k as u32 {
+					self.bad(f, b as u32, "parameter {k} says it is not that")
+					ok = false
+				}
+				self.where_[v as i64] = Where{block: b as u32, pos: -1}
+			}
+			for k, v in f.block_code(b as u32) {
+				let op := f.insts[v as i64].op
+				if low.is_free(op) or op == Op.Param {
+					self.bad(f, b as u32, "a `{low.op_word(op)}` placed in the code")
+					ok = false
+				}
+				if self.where_[v as i64].pos != -3 {
+					self.bad(f, b as u32, "a value is placed twice")
+					ok = false
+				}
+				self.where_[v as i64] = Where{block: b as u32, pos: k}
+			}
+		}
+		ok
+	}
+
+	// Immediate dominators by Cooper, Harvey and Kennedy's iteration over
+	// the blocks in reverse postorder.
+	//
+	// The entry hangs from a root above it (number `n`). A landing block is
+	// reached from the blocks whose calls land in it: what dominates them all
+	// dominates it (an environment's address made at the entry, read by a
+	// cleanup), as the registers' liveness (`arm64/regs.mete`) takes the same
+	// way. A pad no call lands in hangs from the root.
+	fn dominators(mut self, f: low.LFunction) {
+		let n := len(f.blocks)
+		let order := rpo(f)
+		let mut num: [..]i64
+		for _ in 0..n + 1 {
+			num.append(-1)
+			self.idom.append(-1)
+		}
+		for i, b in order {
+			num[b as i64] = i
+		}
+		let mut preds: [..][..]u32
+		for _ in 0..n {
+			preds.append([])
+		}
+		for b in 0..n {
+			for k69 in 0..f.edge_n(f.blocks[b].term) {
+				let e := f.edge_at(f.blocks[b].term, k69)
+				let t := f.edges[e as i64].target
+				if (t as i64) < n {
+					preds[t as i64].append(b as u32)
+				}
+			}
+		}
+		preds[0].append(n as u32)
+		for b in 0..n {
+			let pad := f.blocks[b].pad
+			if pad != low.NO_PAD and (pad as i64) < n {
+				preds[pad as i64].append(b as u32)
+			}
+		}
+		for pad in pads(f) {
+			if len(preds[pad as i64]) == 0 {
+				preds[pad as i64].append(n as u32)
+			}
+		}
+		self.idom[n] = n
+		let mut changed := true
+		while changed {
+			changed = false
+			for b in order {
+				let mut new: i64 = -1
+				for q in preds[b as i64] {
+					if self.idom[q as i64] < 0 {
+						continue
+					}
+					new = if new < 0 { q as i64 } else { intersect(self.idom[..], num[..], new, q as i64) }
+				}
+				if new >= 0 and self.idom[b as i64] != new {
+					self.idom[b as i64] = new
+					changed = true
+				}
+			}
+		}
+	}
+
+	// Whether block `a` dominates block `b`: `a` is `b`'s ancestor in the
+	// dominator tree, so its walk's number comes first and its subtree's
+	// last number comes last (one compare, however deep the tree).
+	fn dominates(self, a: u32, b: u32) -> bool {
+		let pa := self.pre[a as i64]
+		let pb := self.pre[b as i64]
+		pa >= 0 and pb >= 0 and pa <= pb and self.last[b as i64] <= self.last[a as i64]
+	}
+
+	// The dominator tree's walk numbers: `pre` when a block is entered,
+	// `last` the largest number inside its subtree (-1: not reached).
+	fn number_tree(mut self) {
+		let n := len(self.idom)
+		let mut kids: [..][..]u32
+		for _ in 0..n {
+			kids.append([])
+			self.pre.append(-1)
+			self.last.append(-1)
+		}
+		for b in 0..n {
+			let d := self.idom[b]
+			if d >= 0 and d != b {
+				kids[d].append(b as u32)
+			}
+		}
+		// From the root above the entry and the pads (the last number).
+		let top := (n - 1) as u32
+		let mut stack: [..](u32, i64)
+		let mut next := 0
+		stack.append((top, 0))
+		self.pre[top as i64] = 0
+		next = 1
+		while len(stack) > 0 {
+			let top := len(stack) - 1
+			let b, k := stack[top]
+			if k < len(kids[b as i64]) {
+				stack[top] = (b, k + 1)
+				let c := kids[b as i64][k]
+				self.pre[c as i64] = next
+				next += 1
+				stack.append((c, 0))
+			} else {
+				self.last[b as i64] = next - 1
+				stack.pop()
+			}
+		}
+	}
+
+	// Whether value `v` is made before position `pos` of block `b` on
+	// every path (`pos` = the block's length: at its end).
+	fn made_before(mut self, f: low.LFunction, v: u32, b: u32, pos: i64) -> bool {
+		let w := self.where_[v as i64]
+		if w.pos == -2 {
+			return true
+		}
+		// The function's parameters are there before anything runs: in a
+		// landing block too, which the entry does not dominate.
+		if w.pos == -1 and w.block == 0 {
+			return true
+		}
+		if w.pos == -3 {
+			return false
+		}
+		if w.block == b {
+			return w.pos < pos
+		}
+		self.dominates(w.block, b) and not self.made_after_landing(f, w, b)
+	}
+
+	// Whether a value made at `w`, in a block whose calls land in a pad,
+	// is made at or after the first call that lands there and block `b`
+	// is reached from the pad: a panic of that call reaches `b` without
+	// it (the blocks' dominators see a block's calls at its start).
+	fn made_after_landing(mut self, f: low.LFunction, w: Where, b: u32) -> bool {
+		let pad := f.blocks[w.block as i64].pad
+		if pad == low.NO_PAD {
+			return false
+		}
+		let mut first: i64 = -1
+		for k, i in f.block_code(w.block) {
+			let op := f.insts[i as i64].op
+			if (op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect) and not (i in f.quiet) {
+				first = k
+				break
+			}
+		}
+		if first < 0 or w.pos < first {
+			return false
+		}
+		if not (pad in self.reach) {
+			self.reach[pad] = reached_from(f, pad)
+		}
+		self.reach[pad][b as i64]
+	}
+
+	fn use_(mut self, f: low.LFunction, b: u32, pos: i64, v: u32) {
+		if v as i64 >= len(f.insts) {
+			self.bad(f, b, "no value {v}")
+			return
+		}
+		if not self.made_before(f, v, b, pos) {
+			self.bad(f, b, "`{show(f, v)}` is used where it may not be made yet")
+		}
+	}
+
+	// An atomic's value is an integer of the machine's accesses (a `bool` a
+	// byte) and its order one of five.
+	fn atomic(mut self, f: low.LFunction, b: u32, w: str, t: LType, order: u32) {
+		if not (t in [LType.Bool, LType.I8, LType.I16, LType.I32, LType.I64, LType.Ptr]) {
+			self.bad(f, b, "`{w}` of `{low.type_name(t)}`")
+		}
+		if order > 4 {
+			self.bad(f, b, "`{w}` with order {order}, no `atomic.Order`")
+		}
+	}
+
+	fn want(mut self, f: low.LFunction, b: u32, v: u32, t: LType, what: str) {
+		let got := f.insts[v as i64].ty
+		if got != t {
+			self.bad(f, b, "{what} `{show(f, v)}` is `{low.type_name(got)}`, expected `{low.type_name(t)}`")
+		}
+	}
+
+	fn inst(mut self, p: low.LProgram, f: low.LFunction, b: u32, v: u32) {
+		let i := f.insts[v as i64]
+		let pos := self.where_[v as i64].pos
+		let w := low.op_word(i.op)
+		match i.op {
+			Call, CallExtern, CallIndirect, Asm, Select, SliceCheck, AtomicCas, Simd3 => {
+				let first, n := if i.op == Op.Select or i.op == Op.SliceCheck or i.op == Op.AtomicCas or i.op == Op.Simd3 { (i.a, 3 as u32) } else { (i.b, i.c) }
+				for a in f.ref_list(first, n) {
+					self.use_(f, b, pos, a)
+				}
+			}
+			Fill, Retain, Release, Clone => self.use_(f, b, pos, i.a)
+			Breakpoint, Fence, Landing, VaWord => {}
+			FieldAddr => self.use_(f, b, pos, i.a)
+			_ => {
+				self.use_(f, b, pos, i.a)
+				if low.takes_b(i.op) {
+					self.use_(f, b, pos, i.b)
+				}
+			}
+		}
+		match i.op {
+			Load => self.want(f, b, i.a, LType.Ptr, "the address")
+			Store, Copy => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				if i.op == Op.Copy {
+					self.want(f, b, i.b, LType.Ptr, "the address")
+				}
+			}
+			Fill, FieldAddr, Retain, Release, Clone => self.want(f, b, i.a, LType.Ptr, "the address")
+			RetainItems, ReleaseItems, CloneItems => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				self.want(f, b, i.b, LType.I64, "the number of items")
+			}
+			DynPush => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				if i.ty != LType.Ptr {
+					self.bad(f, b, "`{w}` gives `ptr`")
+				}
+			}
+			PopCheck => self.want(f, b, i.a, LType.I64, "the length")
+			ReleaseIf => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				self.want(f, b, i.b, LType.Bool, "the flag")
+			}
+			IndexAddr => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				self.want(f, b, i.b, LType.I64, "the index")
+			}
+			Offset => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				self.want(f, b, i.b, word_of(f), "the offset")
+				if i.ty != LType.Ptr {
+					self.bad(f, b, "`offset` gives `ptr`")
+				}
+			}
+			Flag => {
+				let from := f.insts[i.a as i64].op
+				if not is_flag_op(from) {
+					self.bad(f, b, "`flag` of `{low.op_word(from)}`, not of an operation with a flag")
+				}
+				if i.ty != LType.Bool {
+					self.bad(f, b, "`flag` gives `bool`")
+				}
+			}
+			Neg, Not => self.want(f, b, i.a, i.ty, "the operand of `{w}`")
+			MulWideS => {
+				self.want(f, b, i.a, LType.I32, "the left operand of `{w}`")
+				self.want(f, b, i.b, LType.I32, "the right operand of `{w}`")
+				if i.ty != LType.I64 {
+					self.bad(f, b, "`{w}` gives `i64`")
+				}
+			}
+			Pair => {
+				self.want(f, b, i.a, word_of(f), "the low word of `pair`")
+				self.want(f, b, i.b, word_of(f), "the high word of `pair`")
+				if i.ty != whole_of(f) {
+					self.bad(f, b, "`pair` gives `{low.type_name(whole_of(f))}`")
+				}
+			}
+			Lo, Hi => {
+				self.want(f, b, i.a, whole_of(f), "the operand of `{w}`")
+				if i.ty != word_of(f) {
+					self.bad(f, b, "`{w}` gives `{low.type_name(word_of(f))}`")
+				}
+			}
+			Trunc, ExtS, ExtU => {
+				let from := low.bits_of(ty_of(f, i.a))
+				let to := low.bits_of(i.ty)
+				if low.is_float(ty_of(f, i.a)) or low.is_float(i.ty) or (i.op == Op.Trunc and to >= from) or (i.op != Op.Trunc and to <= from) {
+					self.bad(f, b, "`{w}` from `{low.type_name(ty_of(f, i.a))}` to `{low.type_name(i.ty)}`")
+				}
+			}
+			Call => self.call(f, b, p.fns[i.a as i64].param_types[..], false, p.fns[i.a as i64].result, i, p.fns[i.a as i64].name)
+			CallExtern => {
+				let e := p.externs[i.a as i64].clone()
+				self.call(f, b, e.params[..], e.variadic, e.result, i, e.name)
+			}
+			CallIndirect => {
+				// `code(env, args...)`: two addresses first; a C function's
+				// address only the code.
+				if p.types.kind(i.a) == types.Kind.CFn {
+					if i.c < 1 {
+						self.bad(f, b, "`call.indirect` without the code")
+					} else {
+						self.want(f, b, f.refs[i.b as i64], LType.Ptr, "the function")
+					}
+				} else if i.c < 2 {
+					self.bad(f, b, "`call.indirect` without the code and the environment")
+				} else {
+					let rs := f.ref_list(i.b, 2)
+					self.want(f, b, rs[0], LType.Ptr, "the function")
+					self.want(f, b, rs[1], LType.Ptr, "the environment")
+				}
+			}
+			IndexCheckS, IndexCheckU => {
+				if i.ty != LType.I64 {
+					self.bad(f, b, "`{w}` gives `i64`")
+				}
+			}
+			// Slices.
+			SliceCheck => {
+				for k, what in ["the start", "the end", "the length"] {
+					self.want(f, b, f.refs[(i.a + k as u32) as i64], LType.I64, what)
+				}
+			}
+			SliceStale => {
+				self.want(f, b, i.a, LType.Ptr, "the array behind")
+				self.want(f, b, i.b, LType.I64, "the generation")
+				if i.ty != LType.Bool {
+					self.bad(f, b, "`{w}` gives `bool`")
+				}
+			}
+			Shl, ShrS, ShrU => self.want(f, b, i.a, i.ty, "the operand of `{w}`")
+			// Atomics: an integer (or a `bool`) at an address, the order one of
+			// `atomic.Order`'s five.
+			AtomicLoad, AtomicStore, AtomicAdd => {
+				self.want(f, b, i.a, LType.Ptr, "the address")
+				let vt := if i.op == Op.AtomicStore { ty_of(f, i.b) } else { i.ty }
+				if i.op != Op.AtomicLoad {
+					self.want(f, b, i.b, vt, "the value of `{w}`")
+				}
+				if i.op == Op.AtomicAdd {
+					if i.c > low.RMW_NAND + 4 or (low.rmw_of(i.c) != low.RMW_ADD and low.is_vector(vt)) {
+						self.bad(f, b, "`{w}` of no operation, {i.c}")
+					}
+					self.atomic(f, b, low.rmw_word(if i.c > low.RMW_NAND + 4 { 0 } else { i.c }), vt, low.atomic_order(i.c))
+					return
+				}
+				self.atomic(f, b, w, vt, i.c)
+			}
+			AtomicCas => {
+				let refs := f.ref_list(i.a, 3)
+				self.want(f, b, refs[0], LType.Ptr, "the address")
+				self.want(f, b, refs[2], ty_of(f, refs[1]), "the new value")
+				let old := i.b & low.CAS_OLD != 0
+				if old and i.ty != ty_of(f, refs[1]) {
+					self.bad(f, b, "`{w}` gives the value found")
+				}
+				if not old and i.ty != LType.Bool {
+					self.bad(f, b, "`{w}` gives `bool`")
+				}
+				self.atomic(f, b, w, ty_of(f, refs[1]), i.b & ~low.CAS_OLD)
+			}
+			Fence => self.atomic(f, b, w, LType.I64, i.c)
+			// The exception a landing block starts with.
+			Landing => {
+				if i.ty != LType.Ptr {
+					self.bad(f, b, "`landing` gives `ptr`")
+				}
+				if pos != 0 or not b in pads(f) {
+					self.bad(f, b, "`landing` other than first in a block a pad names")
+				}
+			}
+			// A word of a `va_list`.
+			VaWord => {
+				if i.ty != LType.Ptr and i.ty != LType.I32 {
+					self.bad(f, b, "`va.word` gives `ptr` or `i32`")
+				}
+				if not f.variadic or b != 0 {
+					self.bad(f, b, "`va.word` outside the first block of a variadic function")
+				}
+			}
+			// Bits.
+			Popcount, Clz, Ctz, Bswap, Rbit => {
+				self.want(f, b, i.a, i.ty, "the operand of `{w}`")
+				// An `i128`'s until `lower/wide.mete` writes it in words.
+				if i.ty != LType.I32 and i.ty != LType.I64 and i.ty != LType.I128 {
+					self.bad(f, b, "`{w}` of `{low.type_name(i.ty)}`, no `i32`, `i64` or `i128`")
+				}
+			}
+			// An output of a C `asm` that has it.
+			AsmOut => {
+				let of := if (i.a as i64) < len(f.insts) { f.insts[i.a as i64] } else { low.Inst{op: Op.Const, ty: LType.I64} }
+				if of.op != Op.Asm or of.a as i64 >= len(f.asms) or i.b == 0 or i.b as i64 > len(f.asms[of.a as i64].more) {
+					self.bad(f, b, "`asm.out` of no output")
+				}
+			}
+			// A thread-local's address: of one the code names.
+			ThreadAddr => {
+				let of := if (i.a as i64) < len(f.insts) { f.insts[i.a as i64] } else { low.Inst{op: Op.Const, ty: LType.I64} }
+				if i.ty != LType.Ptr or not (of.op == Op.Data or (of.op == Op.Symbol and of.b == 1)) {
+					self.bad(f, b, "`thread.addr` gives the `ptr` of data or of an extern")
+				}
+			}
+			// Vectors: a lane's type in, a vector of them out; a vector in, one
+			// of its lanes out.
+			Splat => {
+				if not low.is_vector(i.ty) {
+					self.bad(f, b, "`splat` gives a vector, not `{low.type_name(i.ty)}`")
+				} else {
+					self.want(f, b, i.a, low.lane_type(i.ty), "the operand of `splat`")
+				}
+			}
+			Lane => {
+				let v := ty_of(f, i.a)
+				if not low.is_vector(v) {
+					self.bad(f, b, "`lane` of `{low.type_name(v)}`, not a vector")
+				} else if i.ty != low.lane_type(v) or i.c >= low.lanes(v) {
+					self.bad(f, b, "`lane {i.c}` of `{low.type_name(v)}` gives `{low.type_name(i.ty)}`")
+				}
+			}
+			SumLanes => {
+				let v := ty_of(f, i.a)
+				if v != LType.V16I8 or not (i.ty == LType.I16 or i.ty == LType.I32 or i.ty == LType.I64) {
+					self.bad(f, b, "`sum.lanes` of `{low.type_name(v)}` gives `{low.type_name(i.ty)}`")
+				}
+			}
+			// NEON's lanes: registers in, a register or a scalar out.
+			Simd, Simd3 => {
+				let c := if i.op == Op.Simd { i.c } else { i.b }
+				let one := lanes.scalar_bytes(c)
+				let gives := if one > 0 { low.bits_of(i.ty) >= one * 8 } else { i.ty == LType.V2F64 or i.ty == LType.F64 }
+				if not gives or (i.op == Op.Simd3) != (lanes.form(c) in [lanes.Form.Acc, lanes.Form.AccBytes]) {
+					self.bad(f, b, "`{w} {lanes.show(c)}` gives `{low.type_name(i.ty)}`")
+				}
+			}
+			Insert => {
+				if not low.is_vector(i.ty) or i.c >= low.lanes(i.ty) {
+					self.bad(f, b, "`insert` into `{low.type_name(i.ty)}`, lane {i.c}")
+				} else {
+					self.want(f, b, i.a, i.ty, "the vector of `insert`")
+					self.want(f, b, i.b, low.lane_type(i.ty), "the lane of `insert`")
+				}
+			}
+			// Floats.
+			NegF, Sqrt, Floor, Ceil, RoundF, TruncF => {
+				self.want(f, b, i.a, i.ty, "the operand of `{w}`")
+				if not low.is_float(low.lane_type(i.ty)) {
+					self.bad(f, b, "`{w}` of `{low.type_name(i.ty)}`, not a float")
+				}
+			}
+			ToFloatS, ToFloatU, ToIntSatS, ToIntSatU, ToIntLow => {
+				let to_float := i.op == Op.ToFloatS or i.op == Op.ToFloatU
+				// Lane by lane between vectors of as many lanes.
+				let int_v := if to_float { ty_of(f, i.a) } else { i.ty }
+				let float_v := if to_float { i.ty } else { ty_of(f, i.a) }
+				let int := low.lane_type(int_v)
+				let float := low.lane_type(float_v)
+				if not low.is_float(float) or (int != LType.I32 and int != LType.I64 and int != LType.I128) or low.lanes(int_v) != low.lanes(float_v) {
+					self.bad(f, b, "`{w}` from `{low.type_name(ty_of(f, i.a))}` to `{low.type_name(i.ty)}`")
+				}
+			}
+			Bits => {
+				let from := ty_of(f, i.a)
+				// A float's bits as an integer or back; a pointer's as a 64-bit
+				// integer or back.
+				let address := (from == LType.Ptr and i.ty == word_of(f)) or (from == word_of(f) and i.ty == LType.Ptr)
+				if not address and (low.is_float(from) == low.is_float(i.ty) or low.bits_of(from) != low.bits_of(i.ty)) {
+					self.bad(f, b, "`{w}` from `{low.type_name(from)}` to `{low.type_name(i.ty)}`")
+				}
+			}
+			// Between floats (a half's too): to more bits, or fewer.
+			FloatWiden, FloatNarrow => {
+				let from := ty_of(f, i.a)
+				let wider := low.bits_of(i.ty) > low.bits_of(from)
+				// (A half is its bits where the FPU has only conversions of
+				// it, `thumb/soften.mete`.)
+				let float := fn(t: LType) -> bool { low.is_float(t) or (f.narrow and t == LType.I16) }
+				if not float(from) or not float(i.ty) or wider != (i.op == Op.FloatWiden) {
+					self.bad(f, b, "`{w}` from `{low.type_name(from)}` to `{low.type_name(i.ty)}`")
+				}
+			}
+			_ => {
+				if low.is_binary(i.op) {
+					// An integer's operation never takes a float, nor the other
+					// way round: `lt.s` of two floats would compare their bits.
+					let floats := low.is_float_arith(i.op) or low.is_float_compare(i.op)
+					if floats != low.is_float(low.lane_type(ty_of(f, i.a))) {
+						self.bad(f, b, "`{w}` of `{low.type_name(ty_of(f, i.a))}`")
+					}
+					// (A whole's shift takes its amount as a word.)
+					let by_word := f.narrow and i.ty == LType.I64 and (i.op == Op.Shl or i.op == Op.ShrS or i.op == Op.ShrU)
+					self.want(f, b, i.b, if by_word { LType.I32 } else { ty_of(f, i.a) }, "the right operand of `{w}`")
+					let result := if low.is_compare(i.op) { LType.Bool } else { ty_of(f, i.a) }
+					if i.ty != result {
+						self.bad(f, b, "`{w}` gives `{low.type_name(result)}`, not `{low.type_name(i.ty)}`")
+					}
+				}
+			}
+		}
+	}
+
+	fn call(mut self, f: low.LFunction, b: u32, params: []LType, variadic: bool, result: LType, i: low.Inst, name: str) {
+		let args := f.ref_list(i.b, i.c)
+		if len(args) < len(params) or (len(args) > len(params) and not variadic) {
+			self.bad(f, b, "`{name}` takes {len(params)} values, given {len(args)}")
+			return
+		}
+		for k, t in params {
+			self.want(f, b, args[k], t, "argument {k} of `{name}`")
+		}
+		if i.ty != result {
+			self.bad(f, b, "`{name}` gives `{low.type_name(result)}`, not `{low.type_name(i.ty)}`")
+		}
+	}
+
+	fn edge(mut self, f: low.LFunction, b: u32, e: u32) {
+		let ed := f.edges[e as i64]
+		if ed.target as i64 >= len(f.blocks) {
+			self.bad(f, b, "a jump to no block")
+			return
+		}
+		let target := f.blocks[ed.target as i64]
+		let ps := f.block_params(ed.target)
+		let args := f.edge_args(e)
+		if len(args) != len(ps) {
+			self.bad(f, b, "the jump to {target.name} gives {len(args)} values, the block takes {len(ps)}")
+			return
+		}
+		let end := f.blocks[b as i64].n as i64
+		for k, a in args {
+			self.use_(f, b, end, a)
+			if ty_of(f, a) != ty_of(f, ps[k]) {
+				self.bad(f, b, "value {k} of the jump to {target.name} is `{low.type_name(ty_of(f, a))}`, the block takes `{low.type_name(ty_of(f, ps[k]))}`")
+			}
+		}
+	}
+
+	fn term(mut self, f: low.LFunction, b: u32) {
+		let t := f.blocks[b as i64].term
+		let end := f.blocks[b as i64].n as i64
+		for k70 in 0..f.edge_n(t) {
+			let e := f.edge_at(t, k70)
+			self.edge(f, b, e)
+		}
+		match t {
+			Open => self.bad(f, b, "the block has no end")
+			Return(v) => {
+				if let x := v {
+					self.use_(f, b, end, x)
+					if f.result == LType.None {
+						self.bad(f, b, "`return` of a value from a function with no result")
+					} else {
+						self.want(f, b, x, f.result, "the result")
+					}
+				} else if f.result != LType.None {
+					self.bad(f, b, "`return` with no value from a function of `{low.type_name(f.result)}`")
+				}
+			}
+			If(c, _, _) => {
+				self.use_(f, b, end, c)
+				self.want(f, b, c, LType.Bool, "the condition")
+			}
+			Switch(v, _, _, _) => self.use_(f, b, end, v)
+			PanicIndex(i, n, _, _) => {
+				self.use_(f, b, end, i)
+				self.use_(f, b, end, n)
+				self.want(f, b, i, LType.I64, "the index")
+				self.want(f, b, n, LType.I64, "the length")
+			}
+			PanicSlice(s, e, n, _) => {
+				for x in [s, e, n] {
+					self.use_(f, b, end, x)
+					self.want(f, b, x, LType.I64, "a bound")
+				}
+			}
+			_ => {}
+		}
+	}
+}
+
+// The type of half an integer too wide for a register, and that of the
+// whole: `i64` and `i128`, in a narrow function `i32` and `i64`.
+fn word_of(f: low.LFunction) -> LType {
+	if f.narrow { LType.I32 } else { LType.I64 }
+}
+
+fn whole_of(f: low.LFunction) -> LType {
+	if f.narrow { LType.I64 } else { LType.I128 }
+}
+
+fn ty_of(f: low.LFunction, v: u32) -> LType {
+	f.insts[v as i64].ty
+}
+
+fn is_flag_op(op: Op) -> bool {
+	match op {
+		AddFlagS, AddFlagU, SubFlagS, SubFlagU, MulFlagS, MulFlagU => true
+		_ => false
+	}
+}
+
+/// The mistakes of an expanded program: `verify`'s, and any of Mete's
+/// operations left (expansion replaces them all).
+pub fn verify_expanded(p: low.LProgram) -> [..]str {
+	let mut out := verify(p)
+	for f in p.fns {
+		for b in 0..len(f.blocks) {
+			for v in f.block_code(b as u32) {
+				let op := f.insts[v as i64].op
+				if low.is_mete_op(op) {
+					out.append("fn {f.name}, block {f.blocks[b].name}: `{low.op_word(op)}` is left after expansion")
+				}
+				// An `i128` is in words now, but where it crosses a call: a
+				// call's result, a `pair`.
+				let whole := op == Op.Pair or op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect
+				if f.insts[v as i64].ty == LType.I128 and not whole {
+					out.append("fn {f.name}, block {f.blocks[b].name}: `{low.op_word(op)}` of `i128` is left after expansion")
+				}
+			}
+			if b > 0 {
+				for q in f.block_params(b as u32) {
+					if f.insts[q as i64].ty == LType.I128 {
+						out.append("fn {f.name}, block {f.blocks[b].name}: a parameter of `i128` is left after expansion")
+					}
+				}
+			}
+		}
+	}
+	out
+}
+
+fn intersect(idom: []i64, num: []i64, a: i64, b: i64) -> i64 {
+	let mut x := a
+	let mut y := b
+	while x != y {
+		while num[x] > num[y] {
+			x = idom[x]
+		}
+		while num[y] > num[x] {
+			y = idom[y]
+		}
+	}
+	x
+}
+
+/// The blocks reached from block 0 in reverse postorder, a block's pad among
+/// the blocks it leads to.
+///
+/// A landing block no call reaches is a root of its own after the entry's
+/// walk, and what it reaches is walked from it.
+pub fn rpo(f: low.LFunction) -> [..]u32 {
+	let n := len(f.blocks)
+	// Every block's ends, then its pad (a call lands there), found once:
+	// block `b`'s are `succ[starts[b]..starts[b + 1]]`.
+	let mut succ: [..]u32
+	let mut starts: [..]i64
+	for bl in f.blocks {
+		starts.append(len(succ))
+		match bl.term {
+			Goto(e) => succ.append(f.edges[e as i64].target)
+			If(_, x, y) => {
+				succ.append(f.edges[x as i64].target)
+				succ.append(f.edges[y as i64].target)
+			}
+			Switch(_, first, cn, other) => {
+				for c in f.cases[first as i64..(first + cn) as i64] {
+					succ.append(f.edges[c.edge as i64].target)
+				}
+				succ.append(f.edges[other as i64].target)
+			}
+			_ => {}
+		}
+		if bl.pad != low.NO_PAD {
+			succ.append(bl.pad)
+		}
+	}
+	starts.append(len(succ))
+	let mut seen: [..]bool
+	for _ in 0..n {
+		seen.append(false)
+	}
+	let mut out: [..]u32
+	let mut roots: [..]u32 = [0]
+	roots.append_all(pads(f)[..])
+	for root in roots {
+		if seen[root as i64] {
+			continue
+		}
+		let mut post: [..]u32
+		let mut stack: [..](u32, i64)
+		stack.append((root, 0))
+		seen[root as i64] = true
+		while len(stack) > 0 {
+			let top := len(stack) - 1
+			let b, k := stack[top]
+			let bk := b as i64
+			if k < starts[bk + 1] - starts[bk] {
+				stack[top] = (b, k + 1)
+				let s := succ[starts[bk] + k]
+				if (s as i64) < n and not seen[s as i64] {
+					seen[s as i64] = true
+					stack.append((s, 0))
+				}
+			} else {
+				post.append(b)
+				stack.pop()
+			}
+		}
+		// This root's walk, reversed, after the roots before it.
+		let mut i := len(post) - 1
+		while i >= 0 {
+			out.append(post[i])
+			i -= 1
+		}
+	}
+	out
+}
+
+/// The blocks block `root` leads to, itself and the pads of their calls
+/// among them.
+pub fn reached_from(f: low.LFunction, root: u32) -> [..]bool {
+	let mut seen: [..]bool
+	for _ in f.blocks {
+		seen.append(false)
+	}
+	let mut work: [..]u32 = [root]
+	seen[root as i64] = true
+	while len(work) > 0 {
+		let b := work.pop()
+		let mut next: [..]u32
+		for k71 in 0..f.edge_n(f.blocks[b as i64].term) {
+			let e := f.edge_at(f.blocks[b as i64].term, k71)
+			next.append(f.edges[e as i64].target)
+		}
+		if f.blocks[b as i64].pad != low.NO_PAD {
+			next.append(f.blocks[b as i64].pad)
+		}
+		for t in next {
+			if (t as i64) < len(seen) and not seen[t as i64] {
+				seen[t as i64] = true
+				work.append(t)
+			}
+		}
+	}
+	seen
+}
+
+/// The blocks some block names as its pad, each once, in block order.
+pub fn pads(f: low.LFunction) -> [..]u32 {
+	let mut is_pad: [..]bool
+	for _ in f.blocks {
+		is_pad.append(false)
+	}
+	for bl in f.blocks {
+		if bl.pad != low.NO_PAD and (bl.pad as i64) < len(f.blocks) {
+			is_pad[bl.pad as i64] = true
+		}
+	}
+	let mut out: [..]u32
+	for b, p in is_pad {
+		if p {
+			out.append(b as u32)
+		}
+	}
+	out
+}
+
+// A value as a message shows it: its name, or its number.
+fn show(f: low.LFunction, v: u32) -> str {
+	if f.names[v as i64] != "" { f.names[v as i64] } else { "v{v}" }
+}

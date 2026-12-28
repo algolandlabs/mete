@@ -1,0 +1,1235 @@
+// The low IR: SSA, each value written once; a block takes parameters where
+// paths meet and a jump gives them (no phi).
+//
+// A value is an index into `LFunction.insts`: an instruction, a block's
+// parameter, or a value with no place in the code (a constant, a function's
+// address, a frame slot's address), which an operand names directly. An
+// instruction holds its operation, its type and three numbers (`a`, `b`, `c`)
+// whose meaning the operation gives (the table at `Op`); a list (a call's
+// arguments) is a range of `refs`. So an instruction is a fixed 16 bytes and
+// nothing is allocated per instruction.
+//
+// Before expansion the low IR still holds Mete's operations whole where a later
+// stage may use what they mean (`add.check`, `index.check`, the address of a
+// field or an item by its type); after it, only the machine's (`add`,
+// `add.flag.s`, a compare and a branch).
+
+const high := @import("high.mete")
+const types := @import("types.mete")
+
+/// A low value's type: the machine's kinds of value.
+pub enum LType {
+	/// No value (a store, a call with no result).
+	None
+	Bool
+	I8
+	I16
+	I32
+	I64
+	I128
+	Ptr
+	/// Floats: in the machine's float registers.
+	F32
+	F64
+	/// A half float: the low 16 bits of a float register.
+	F16
+	/// Vectors: 128 bits of lanes in a float register (NEON's `q`), 2 of `f64`,
+	/// 4 of `f32`, 2 of `i64`, 4 of `i32`; 16 bytes, only loaded and summed
+	/// (`sum.lanes`). Only the vectorizer makes them, after the optimizer.
+	V2F64
+	V4F32
+	V2I64
+	V4I32
+	V16I8
+}
+
+/// The bits of a type (bool: 1, ptr: 64).
+pub fn bits_of(t: LType) -> u32 {
+	match t {
+		None => 0
+		Bool => 1
+		I8 => 8
+		I16 => 16
+		I32 => 32
+		I64 => 64
+		I128 => 128
+		Ptr => 64
+		F32 => 32
+		F64 => 64
+		F16 => 16
+		V2F64, V4F32, V2I64, V4I32, V16I8 => 128
+	}
+}
+
+/// The bytes a load or a store of `t` moves, in a program whose pointers are
+/// `ptr_bits` wide: a pointer is 64 bits as a value (`bits_of`, its `bits` to
+/// and from `i64`), 4 bytes in the memory of wasm32; `bool` takes a byte.
+pub fn mem_bytes(t: LType, ptr_bits: u32) -> i64 {
+	match t {
+		Bool => 1
+		Ptr => (ptr_bits / 8) as i64
+		_ => (bits_of(t) / 8) as i64
+	}
+}
+
+/// C's `size_t` in a program whose pointers are `ptr_bits` wide: the count
+/// `memcpy` and `memset` take (`i32` on wasm32, whose functions are called by
+/// their exact types).
+pub fn size_type(ptr_bits: u32) -> LType {
+	if ptr_bits == 32 { LType.I32 } else { LType.I64 }
+}
+
+/// The type's name in the text.
+pub fn type_name(t: LType) -> str {
+	match t {
+		None => "()"
+		Bool => "bool"
+		I8 => "i8"
+		I16 => "i16"
+		I32 => "i32"
+		I64 => "i64"
+		I128 => "i128"
+		Ptr => "ptr"
+		F32 => "f32"
+		F64 => "f64"
+		F16 => "f16"
+		V2F64 => "v2f64"
+		V4F32 => "v4f32"
+		V2I64 => "v2i64"
+		V4I32 => "v4i32"
+		V16I8 => "v16i8"
+	}
+}
+
+/// Whether a type is a float.
+pub fn is_float(t: LType) -> bool {
+	t == LType.F32 or t == LType.F64 or t == LType.F16
+}
+
+/// Whether a type is a vector.
+pub fn is_vector(t: LType) -> bool {
+	t == LType.V2F64 or t == LType.V4F32 or t == LType.V2I64 or t == LType.V4I32 or t == LType.V16I8
+}
+
+/// A vector type's lanes' type (a scalar's: itself).
+pub fn lane_type(t: LType) -> LType {
+	match t {
+		V2F64 => LType.F64
+		V4F32 => LType.F32
+		V2I64 => LType.I64
+		V4I32 => LType.I32
+		V16I8 => LType.I8
+		_ => t
+	}
+}
+
+/// A vector type's lanes (a scalar's: 1).
+pub fn lanes(t: LType) -> u32 {
+	if is_vector(t) { 128 / bits_of(lane_type(t)) } else { 1 }
+}
+
+/// The vector of 128 bits whose lanes are of type `t`, if there is one.
+pub fn vector_of(t: LType) -> ?LType {
+	match t {
+		F64 => LType.V2F64
+		F32 => LType.V4F32
+		I64 => LType.V2I64
+		I32 => LType.V4I32
+		_ => none
+	}
+}
+
+/// The integer type of `bits` bits.
+pub fn int_type(bits: u32) -> LType {
+	match bits {
+		1 => LType.Bool
+		8 => LType.I8
+		16 => LType.I16
+		32 => LType.I32
+		128 => LType.I128
+		_ => LType.I64
+	}
+}
+
+/// An operation. What `a`, `b`, `c` of its instruction hold:
+///
+/// | Operation | a | b | c |
+/// |-----------|---|---|---|
+/// | `Const` | index in `consts` | | |
+/// | `Symbol` | function index (an extern's when `b` is 1) | 1: extern | |
+/// | `Slot` | slot index | | |
+/// | `Param` | block | position | |
+/// | two operands (`Add` …, compares, flags) | left | right | |
+/// | one operand (`Neg`, `Not`, `NegF`, `Sqrt`, `Floor` …, conversions, `Load`, `Flag`) | operand | | |
+/// | `Store` | address | value | |
+/// | `Copy` | to | from | type id |
+/// | `Fill` | address | | type id |
+/// | `FieldAddr` | address | field | struct or tuple type id |
+/// | `IndexAddr` | address | index (i64) | array type id |
+/// | `Offset` | address | bytes (i64) | |
+/// | checks (`AddCheckS` …) | left | right | text id of the place |
+/// | `IndexCheckS/U` | index | length | text id of the place |
+/// | `Call` | function index | first of `refs` | count |
+/// | `CallExtern` | extern index | first of `refs` | count |
+/// | `CallIndirect` | the high `fn` type called | first of `refs` (the code's address, the environment, then the arguments) | count |
+/// | `Select` | first of `refs` (c, a, b) | | |
+/// | `SliceCheck` | first of `refs` (start, end, length; `i64`s) | | text id of the place |
+/// | `SliceStale` | the slice's `ctrl` | its generation | |
+/// | `Text` | text id (its bytes' address: a free value) | | |
+/// | `StrIndexCheck` | index (`i64`) | length | text id of the place |
+/// | `Data` | index of `LProgram.data` (its address: a free value) | | |
+/// | `Retain`, `Release`, `Clone` | address | | type id |
+/// | `ReleaseIf` | address | flag (bool) | type id |
+/// | `RetainItems`, `ReleaseItems`, `CloneItems` | the first item's address | how many (`i64`) | a type with such items (`[..]T`, `[]T`) |
+/// | `DynPush` | the address of a `[..]T` | | its type id |
+/// | `PopCheck` | the length (`i64`) | | text id of the place |
+/// | `Breakpoint` | | | |
+/// | `Asm` (its output's type, or none) | index into `asms` | first of `refs` (the inputs) | count |
+/// | `Landing` (`ptr`: the exception) | | | |
+/// | `VaWord` (a word of C's `va_list`) | which | | |
+/// | `AtomicLoad` | address | | order |
+/// | `AtomicStore`, `AtomicAdd` (the old value) | address | value, addend | order; `AtomicAdd`'s with what is done (`RMW_*`) |
+/// | `AtomicCas` (`bool`: stored; with `CAS_OLD`, the value found) | first of `refs` (address, expected, new) | order | |
+/// | `Fence` | | | order |
+/// | `Pair` (`i128`) | low word (`i64`) | high word | |
+/// | `Lo`, `Hi` (`i64`) | an `i128` parameter or call | | |
+pub enum Op {
+	Const
+	Symbol
+	Slot
+	Param
+	Add
+	Sub
+	Mul
+	DivS
+	DivU
+	RemS
+	RemU
+	Neg
+	And
+	Or
+	Xor
+	Not
+	Shl
+	ShrS
+	ShrU
+	Eq
+	Ne
+	LtS
+	LtU
+	LeS
+	LeU
+	GtS
+	GtU
+	GeS
+	GeU
+	Trunc
+	ExtS
+	ExtU
+	Select
+	// `load a` / `store a, v`: `c` is 1 for a volatile access (a hardware
+	// register): no pass may remove, merge or move it.
+	Load
+	Store
+	Copy
+	Fill
+	// The machine's operations with an overflow flag: the value; `Flag` of it
+	// is the `bool` ("with a flag").
+	AddFlagS
+	AddFlagU
+	SubFlagS
+	SubFlagU
+	MulFlagS
+	MulFlagU
+	Flag
+	Call
+	CallExtern
+	CallIndirect
+	// Mete's operations, kept whole until expansion.
+	AddCheckS
+	AddCheckU
+	SubCheckS
+	SubCheckU
+	MulCheckS
+	MulCheckU
+	OverAddS
+	OverAddU
+	OverSubS
+	OverSubU
+	OverMulS
+	OverMulU
+	OverDivS
+	OverPowS
+	OverPowU
+	Pow
+	CharBad
+	IndexCheckS
+	IndexCheckU
+	FieldAddr
+	IndexAddr
+	// An address `a` moved by `b` bytes (`b` an `i64`): what expansion
+	// makes of `field.addr` and `index.addr`.
+	Offset
+	// Slices, kept whole until expansion.
+	SliceCheck
+	SliceStale
+	// Strings: the address of a text's bytes (`text "..."`, free as a
+	// function's address is), and `0 <= i < len` of a string's byte
+	// (`mete_panic_str_index` otherwise; `index.check` names items).
+	Text
+	StrIndexCheck
+	// Floats. `.fuse` may become part of a fused multiply-add, `.exact` never
+	// does. `rem.f` and `pow.f` are libm's `fmod` and `pow`: expansion makes
+	// them calls. A compare with a NaN is false, `ne.f` true.
+	AddFuse
+	AddExact
+	SubFuse
+	SubExact
+	MulFuse
+	MulExact
+	DivF
+	RemF
+	PowF
+	NegF
+	Sqrt
+	Floor
+	Ceil
+	RoundF
+	TruncF
+	EqF
+	NeF
+	LtF
+	LeF
+	GtF
+	GeF
+	// Conversions: an integer of 32 or 64 bits to the nearest float; a
+	// float to one, cut toward zero, the nearest value when it does not
+	// fit, 0 for a NaN; between the two floats.
+	ToFloatS
+	ToFloatU
+	ToIntSatS
+	ToIntSatU
+	// A float cut toward zero to a signed integer, the lowest one when it
+	// does not fit or is a NaN: x86-64's instruction, for C's code there.
+	ToIntLow
+	FloatWiden
+	FloatNarrow
+	// The bits of a float as an integer of its width, or the other way.
+	Bits
+	// Bits of an `i32` or an `i64` (`ssa.mete` widens a narrower one): how many
+	// are set, the zeros above the highest set one and below the lowest (the
+	// width for 0), the bytes in reverse order.
+	Popcount
+	Clz
+	Ctz
+	Bswap
+	// The bits of an `i32` in reverse order (arm64's; for the others
+	// `lower/turned.mete` writes it out).
+	Rbit
+	// `thread.addr d`: the running thread's copy of thread-local `d`, which is
+	// `data N` (the program's own) or an extern's symbol. The same all through
+	// a function: C's code does not change threads.
+	ThreadAddr
+	// Atomics (`std.atomic`'s `*_at`): the order in `c` (or `b`) as
+	// `atomic.Order` numbers it, 0 relaxed .. 4 sequentially consistent; an
+	// access of 1, 2, 4 or 8 bytes at its own alignment.
+	AtomicLoad
+	AtomicStore
+	AtomicAdd
+	AtomicCas
+	Fence
+	// The address of bytes of the program (`LProgram.data`): free, as a text's
+	// is.
+	Data
+	// Mete's counts, whole until expansion (decision 6): the value of a type at
+	// an address takes one more reference to each counted part; gives them up
+	// (its destructor first); gives them up if a flag is set; becomes a deep
+	// copy of the value its bytes were copied from.
+	Retain
+	Release
+	ReleaseIf
+	Clone
+	// The same of `b` items one after another.
+	RetainItems
+	ReleaseItems
+	CloneItems
+	// Dynamic arrays: the array at `a` has one item more, whose address is the
+	// value (the caller writes it); a panic when the length `a` is 0.
+	DynPush
+	PopCheck
+	// `breakpoint()`: no operands, no value.
+	Breakpoint
+	// The first instruction of a block a panic lands in: the exception the
+	// unwinder hands over (`x0` on arm64).
+	Landing
+	// Word `a` of the `va_list` C's `va_start` makes, in the first block of a
+	// variadic function only: the machine's choice knows what the named
+	// arguments left free.
+	VaWord
+	// 128-bit integers in words (`lower/wide.mete`): `pair lo, hi` is an `i128`
+	// made of two `i64` words, only as a call's argument or a returned value;
+	// `lo x`, `hi x` are the words of an `i128` a parameter or a call gives.
+	// The high 64 bits of the 128-bit product of two `i64`s, unsigned or
+	// signed.
+	Pair
+	Lo
+	Hi
+	MulHiU
+	MulHiS
+	/// The `i64` product of two `i32`s, signed (a Cortex-M's).
+	MulWideS
+	// Vectors: `splat x` is a vector with `x` in every lane; `lane v, k` (`k`
+	// in `c`, no operand) is lane `k` of vector `v`; `insert v, x, k` is `v`
+	// with lane `k` (`c`) `x` (`b`); `sum.lanes v` the sum of the lanes of `v`
+	// (bytes), unsigned, as an integer wide enough (a count of a loop's bools).
+	Splat
+	Lane
+	Insert
+	SumLanes
+	// NEON's instructions on lanes (`lanes.mete`): `simd W a, b` (`W` the code
+	// in `c`; one of a single operand has it in `b` too), `simd3 W a, b, c`
+	// (three values of `refs` from `a`, `W` in `b`).
+	Simd
+	Simd3
+	// `asm "code"` (`@asm`): `LFunction.asms[a]`, its inputs' values `c` of
+	// `refs` from `b`; the value is its output register's (or none).
+	Asm
+	// `asm.out a, k`: output `k` (1 ..) of `Asm` `a`, a C statement's with
+	// several; the first is the `Asm`'s own value.
+	AsmOut
+}
+
+/// The words of the operations in the text, in `Op`'s order.
+pub const OP_WORDS := [
+	"const", "symbol", "slot", "param",
+	"add", "sub", "mul", "div.s", "div.u", "rem.s", "rem.u", "neg", "and", "or", "xor", "not",
+	"shl", "shr.s", "shr.u",
+	"eq", "ne", "lt.s", "lt.u", "le.s", "le.u", "gt.s", "gt.u", "ge.s", "ge.u",
+	"trunc", "ext.s", "ext.u", "select", "load", "store", "copy", "fill",
+	"add.flag.s", "add.flag.u", "sub.flag.s", "sub.flag.u", "mul.flag.s", "mul.flag.u", "flag",
+	"call", "call", "call.indirect",
+	"add.check.s", "add.check.u", "sub.check.s", "sub.check.u", "mul.check.s", "mul.check.u",
+	"overflows.add.s", "overflows.add.u", "overflows.sub.s", "overflows.sub.u",
+	"overflows.mul.s", "overflows.mul.u", "overflows.div.s", "overflows.pow.s", "overflows.pow.u",
+	"pow", "char.bad", "index.check.s", "index.check.u", "field.addr", "index.addr", "offset",
+	"slice.check", "slice.stale",
+	"text", "str.index.check",
+	"add.fuse", "add.exact", "sub.fuse", "sub.exact", "mul.fuse", "mul.exact",
+	"div.f", "rem.f", "pow.f", "neg.f", "sqrt", "floor", "ceil", "round.f", "trunc.f",
+	"eq.f", "ne.f", "lt.f", "le.f", "gt.f", "ge.f",
+	"to_float.s", "to_float.u", "to_int.sat.s", "to_int.sat.u", "to_int.low", "float.widen", "float.narrow", "bits",
+	"popcount", "clz", "ctz", "bswap", "rbit", "thread.addr",
+	"atomic.load", "atomic.store", "atomic.add", "atomic.cas", "fence",
+	"data", "retain", "release", "release.if", "clone",
+	"retain.items", "release.items", "clone.items", "dyn.push", "pop.check", "breakpoint",
+	"landing", "va.word", "pair", "lo", "hi", "mul.hi.u", "mul.hi.s", "mul.wide.s", "splat", "lane", "insert", "sum.lanes", "simd", "simd3", "asm", "asm.out",
+]
+
+/// The word of an operation.
+pub fn op_word(op: Op) -> str {
+	OP_WORDS[op as i64]
+}
+
+/// Whether an operation's value has no place in the code: an operand
+/// names it directly (`3_i64`, `fn add`, `slot xs`).
+pub fn is_free(op: Op) -> bool {
+	op == Op.Const or op == Op.Symbol or op == Op.Slot or op == Op.Text or op == Op.Data
+}
+
+/// Whether an operation is one of Mete's that expansion replaces: none is left
+/// after it.
+pub fn is_mete_op(op: Op) -> bool {
+	match op {
+		Copy, Fill, Pow, CharBad, FieldAddr, IndexAddr, SliceCheck, SliceStale, StrIndexCheck, RemF, PowF => true
+		Retain, Release, ReleaseIf, Clone, RetainItems, ReleaseItems, CloneItems, DynPush, PopCheck => true
+		AddCheckS, AddCheckU, SubCheckS, SubCheckU, MulCheckS, MulCheckU, IndexCheckS, IndexCheckU => true
+		OverAddS, OverAddU, OverSubS, OverSubU, OverMulS, OverMulU, OverDivS, OverPowS, OverPowU => true
+		_ => false
+	}
+}
+
+/// Whether an operation's two operands are of the result's type
+/// (arithmetic) rather than giving a `bool` (compares, overflow asks).
+pub fn is_compare(op: Op) -> bool {
+	match op {
+		Eq, Ne, LtS, LtU, LeS, LeU, GtS, GtU, GeS, GeU => true
+		EqF, NeF, LtF, LeF, GtF, GeF => true
+		OverAddS, OverAddU, OverSubS, OverSubU, OverMulS, OverMulU, OverDivS, OverPowS, OverPowU => true
+		_ => false
+	}
+}
+
+/// Whether an operation compares two floats.
+pub fn is_float_compare(op: Op) -> bool {
+	op in [Op.EqF, Op.NeF, Op.LtF, Op.LeF, Op.GtF, Op.GeF]
+}
+
+/// Whether an operation works on two floats and gives one.
+pub fn is_float_arith(op: Op) -> bool {
+	match op {
+		AddFuse, AddExact, SubFuse, SubExact, MulFuse, MulExact, DivF, RemF, PowF => true
+		_ => false
+	}
+}
+
+/// Whether an operation takes two value operands `a` and `b`.
+pub fn is_binary(op: Op) -> bool {
+	match op {
+		Add, Sub, Mul, DivS, DivU, RemS, RemU, And, Or, Xor, Shl, ShrS, ShrU, Pow => true
+		AddFlagS, AddFlagU, SubFlagS, SubFlagU, MulFlagS, MulFlagU, MulHiU, MulHiS => true
+		AddCheckS, AddCheckU, SubCheckS, SubCheckU, MulCheckS, MulCheckU => true
+		_ => is_float_arith(op) or is_compare(op)
+	}
+}
+
+/// Whether the operation is a check that panics (its `c` is a place).
+pub fn is_check(op: Op) -> bool {
+	match op {
+		AddCheckS, AddCheckU, SubCheckS, SubCheckU, MulCheckS, MulCheckU, IndexCheckS, IndexCheckU, StrIndexCheck, PopCheck => true
+		_ => false
+	}
+}
+
+/// Whether an operation's `b` is a value (not a field number, nor a list). One
+/// answer for every stage.
+pub fn takes_b(op: Op) -> bool {
+	match op {
+		Store, Copy, IndexAddr, Offset, SliceStale, ReleaseIf, AtomicStore, AtomicAdd, Pair, MulWideS, Insert, Simd => true
+		RetainItems, ReleaseItems, CloneItems => true
+		// A check of an index: `b` is the length (it was left out, and a length
+		// read before a loop stayed a removed parameter).
+		IndexCheckS, IndexCheckU, StrIndexCheck => true
+		_ => is_binary(op)
+	}
+}
+
+/// The values instruction `v` of `f` reads.
+pub fn operands(f: LFunction, v: u32) -> [..]u32 {
+	let i := f.insts[v as i64]
+	let mut out: [..]u32
+	match i.op {
+		Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => {}
+		Call, CallExtern, CallIndirect, Asm => {
+			for a in f.ref_list(i.b, i.c) {
+				out.append(a)
+			}
+		}
+		Select, SliceCheck, AtomicCas, Simd3 => {
+			for a in f.ref_list(i.a, 3) {
+				out.append(a)
+			}
+		}
+		_ => {
+			out.append(i.a)
+			if takes_b(i.op) {
+				out.append(i.b)
+			}
+		}
+	}
+	out
+}
+
+/// How many values instruction `v` of `f` reads: `operand_at` gives each, as
+/// `operands` lists them, without making a list (the passes ask this for every
+/// instruction, many times).
+pub fn operand_n(f: LFunction, v: u32) -> i64 {
+	let i := f.insts[v as i64]
+	match i.op {
+		Const, Symbol, Slot, Param, Text, Data, Breakpoint, Fence, Landing, VaWord => 0
+		Call, CallExtern, CallIndirect, Asm => i.c as i64
+		Select, SliceCheck, AtomicCas, Simd3 => 3
+		_ => if takes_b(i.op) { 2 } else { 1 }
+	}
+}
+
+/// Operand `k` of instruction `v` (as `operand_at` counts) made `new`.
+pub fn set_operand(f: mut LFunction, v: u32, k: i64, new: u32) {
+	let i := f.insts[v as i64]
+	match i.op {
+		Call, CallExtern, CallIndirect, Asm => f.refs[i.b as i64 + k] = new
+		Select, SliceCheck, AtomicCas, Simd3 => f.refs[i.a as i64 + k] = new
+		_ => if k == 0 {
+			f.insts[v as i64].a = new
+		} else {
+			f.insts[v as i64].b = new
+		}
+	}
+}
+
+/// The `k`-th value instruction `v` of `f` reads (`k < operand_n`).
+pub fn operand_at(f: LFunction, v: u32, k: i64) -> u32 {
+	let i := f.insts[v as i64]
+	match i.op {
+		Call, CallExtern, CallIndirect, Asm => f.refs[i.b as i64 + k]
+		Select, SliceCheck, AtomicCas, Simd3 => f.refs[i.a as i64 + k]
+		_ => if k == 0 { i.a } else { i.b }
+	}
+}
+
+/// The values block end `t` reads (not its edges' arguments).
+pub fn term_values(t: LTerm) -> [..]u32 {
+	match t {
+		Return(v) => if let x := v { [x] } else { [] }
+		If(c, _, _) => [c]
+		Switch(v, _, _, _) => [v]
+		PanicIndex(i, n, _, _) => [i, n]
+		PanicSlice(a, b, n, _) => [a, b, n]
+		_ => []
+	}
+}
+
+/// An instruction: 16 bytes.
+pub struct Inst {
+	pub op: Op
+	pub ty: LType
+	/// A load's or a store's memory (`MEM_*`); what a `CallExtern` is to the
+	/// heap (`HEAP_*`); 0 for the rest.
+	pub kind: u8 = 0
+	pub a: u32 = 0
+	pub b: u32 = 0
+	pub c: u32 = 0
+}
+
+/// What an `AtomicAdd` does with the value at the address and its own (C's
+/// atomics), over the order in its `c`: added, taken in its place, `and`, `or`,
+/// `xor`, `not (old and new)`.
+pub const RMW_ADD: u32 = 0
+pub const RMW_SWAP: u32 = 8
+pub const RMW_AND: u32 = 16
+pub const RMW_OR: u32 = 24
+pub const RMW_XOR: u32 = 32
+pub const RMW_NAND: u32 = 40
+
+/// Over the order in an `AtomicCas`'s `b`: it gives the value found.
+pub const CAS_OLD: u32 = 8
+
+/// The order in such a field.
+pub fn atomic_order(x: u32) -> u32 {
+	x & 7
+}
+
+/// The `RMW_*` in an `AtomicAdd`'s `c`.
+pub fn rmw_of(c: u32) -> u32 {
+	c & ~7
+}
+
+/// The word of an `AtomicAdd` of `c`.
+pub fn rmw_word(c: u32) -> str {
+	["atomic.add", "atomic.swap", "atomic.and", "atomic.or", "atomic.xor", "atomic.nand"][(c / 8) as i64]
+}
+
+/// The memory a load or a store touches (`Inst.kind`): each field of a `[..]T`
+/// header is its own memory, and an item of a slice or a dynamic array lives in
+/// the items' memory, never in a header. Two accesses of different kinds,
+/// neither `MEM_ANY`, never touch the same bytes; an access of `MEM_ANY` (raw
+/// memory, a slot, the prelude's `*DynHeader`) may touch anything.
+pub const MEM_ANY: u8 = 0
+pub const MEM_GENERATION: u8 = 1
+pub const MEM_LEN: u8 = 2
+pub const MEM_CAP: u8 = 3
+pub const MEM_DATA: u8 = 4
+pub const MEM_ITEM: u8 = 5
+/// Added to a header field's kind when the header is `or_empty`'s,
+/// never null: the load may be made earlier, on a way that did not make
+/// it, without a fault.
+pub const MEM_EARLY: u8 = 16
+
+/// A call of the C library that gives memory no other address reaches
+/// (`malloc`), and one that takes it back (`free`).
+pub const HEAP_NEW: u8 = 1
+pub const HEAP_FREE: u8 = 2
+
+/// The kind of memory of `kind`, without `MEM_EARLY`.
+pub fn mem_class(kind: u8) -> u8 {
+	kind & 15
+}
+
+/// The word of a memory kind in the text (`load p len`).
+pub fn mem_word(kind: u8) -> str {
+	let w := match mem_class(kind) {
+		1 => "generation"
+		2 => "len"
+		3 => "cap"
+		4 => "data"
+		5 => "item"
+		_ => ""
+	}
+	if kind & MEM_EARLY != 0 { "{w} early" } else { w }
+}
+
+/// A jump to a block with arguments for its parameters (`args_n` values
+/// from `args_first` of `refs`).
+pub struct Edge {
+	pub target: u32
+	pub args_first: u32 = 0
+	pub args_n: u32 = 0
+}
+
+/// A switch's case.
+pub struct LCase {
+	pub value: u128
+	pub edge: u32
+}
+
+/// The fewest cases a jump table holds (as LLVM's).
+pub const JUMP_TABLE_MIN: i64 = 4
+
+/// The cases of a switch that a jump table takes (as LLVM's switch lowering):
+/// of the case values `values` (sorted, unsigned), the run `i ..= j` whose
+/// table saves the most code over a compare and a branch a case, or none when
+/// no run of `JUMP_TABLE_MIN` or more saves any (a tie keeps the compares, each
+/// a branch the processor guesses). A table costs the 7 instructions around it
+/// (`sub`, compare, branch, `adr`, `ldrsb`, `add`, `br`) and a byte an entry of
+/// its span, a gap's entry too (a half where its blocks are far:
+/// `arm64/encode.mete`).
+pub fn jump_window(values: []u64) -> ?(i64, i64) {
+	let n := len(values)
+	let mut best: ?(i64, i64) = none
+	let mut saved: i64 = 0
+	for i in 0..n {
+		for j in i + JUMP_TABLE_MIN - 1..n {
+			let span := values[j] - values[i]
+			if span >= 4096 {
+				break
+			}
+			let s := 2 * (j - i + 1) - (7 + (span as i64 + 4) / 4)
+			if s > saved {
+				saved = s
+				best = (i, j)
+			}
+		}
+	}
+	best
+}
+
+/// The end of a block. Edges are indexes into `LFunction.edges`.
+pub enum LTerm {
+	Return(value: ?u32)
+	Goto(edge: u32)
+	If(cond: u32, then: u32, els: u32)
+	/// Cases `first .. first + n` of `LFunction.cases`.
+	Switch(value: u32, first: u32, n: u32, otherwise: u32)
+	/// A panic with a message and a place (text ids).
+	Panic(message: u32, at: u32)
+	/// The panic of an index out of bounds: the index and the length
+	/// (values) and the place (a text id); the runtime's message names
+	/// both numbers. `bytes`: an index into a string's bytes
+	/// (`mete_panic_str_index`), else into items (`mete_panic_index`).
+	PanicIndex(index: u32, len: u32, at: u32, bytes: bool)
+	/// The panic of a slice out of bounds (`mete_panic_slice`): the start,
+	/// the end and the length (values), and the place (a text id).
+	PanicSlice(start: u32, end: u32, len: u32, at: u32)
+	Unreachable
+	Resume
+	Open
+}
+
+/// A block: its parameters (`params_first .. + params_n` of `params`) and
+/// its instructions (`first .. + n` of `order`), each a value id.
+pub struct LBlock {
+	pub name: str
+	pub params_first: u32 = 0
+	pub params_n: u32 = 0
+	pub first: u32 = 0
+	pub n: u32 = 0
+	pub term: LTerm = LTerm.Open
+	pub is_loop: bool = false
+	pub cold: bool = false
+	/// How often the block ran in the program's profile (`lower/profile.mete`);
+	/// -1 when it is not known: no profile, or a block a later stage made
+	/// without one to take it from.
+	pub count: i64 = -1
+	/// The block a call of this block lands in when it panics, or `NO_PAD`.
+	/// That block has no parameters and starts with `Landing`: no code runs on
+	/// the way, so nothing can be passed.
+	pub pad: u32 = NO_PAD
+	/// A landing block that catches: the unwinding stops here, the function
+	/// goes on (only the functions khan makes for tasks and `task.catch` have
+	/// one).
+	pub catches: bool = false
+	/// A loop header whose loop is not to be unrolled by turns
+	/// (`unroll.by_turns`): a vector loop and the plain loop taking its turns
+	/// left, and a loop already unrolled and its rest (as LLVM's
+	/// `llvm.loop.isvectorized` and `llvm.loop.unroll.disable`).
+	pub no_unroll: bool = false
+	/// The place in the source of the block's end (`LFunction.lines`).
+	pub line: u32 = 0
+}
+
+/// The place in the source (`LFunction.lines`, a machine instruction's `line`)
+/// of code several places share, such as the end of every panic with one
+/// message: a debugger is told it is of none of them.
+pub const NO_PLACE: u32 = 0xFFFFFFFF
+
+/// No landing block.
+pub const NO_PAD: u32 = 0xFFFFFFFF
+
+/// A slot in the frame: a local kept in memory, of a high type.
+pub struct Slot {
+	pub name: str
+	pub ty: u32
+	/// A debugger reads it: a source variable's value, so every write to it
+	/// stays, read by the code or not.
+	pub shown: bool = false
+}
+
+/// A source variable a debugger shows: its value is in slot `slot` (an index of
+/// `LFunction.slots`), or (`by_address`) the slot has its address: a `mut`
+/// parameter's, one passed by address, a capture's.
+pub struct Shown {
+	pub name: str
+	pub ty: u32
+	pub slot: u32
+	pub by_address: bool = false
+	pub param: bool = false
+	/// `high.Local.from` and `until`.
+	pub from: u32 = 0
+	pub until: u32 = 0
+	/// `high.Local.ctype`.
+	pub ctype: u32 = 0
+}
+
+/// No high type: a parameter passed as itself, a result that is not
+/// written through an address.
+pub const NO_TYPE: u32 = 0xFFFFFFFF
+
+/// An `@asm` of the low IR: its code, the register of each input (its value
+/// among the instruction's `refs`), the register of its output ("" for none)
+/// and the ones it changes besides. A skipped one (MIR's `AsmCode::skipped`) is
+/// `brk #1`, LLVM's trap.
+pub struct LAsm {
+	pub code: str
+	pub inputs: [..]str
+	pub output: str = ""
+	/// The registers of its outputs after the first (`AsmOut`).
+	pub more: [..]str = []
+	pub clobbers: [..]str = []
+	/// A C statement that leaves the stack and the frame alone and calls
+	/// nothing (`lower/gnu.mete`): its function may be copied into others
+	/// and needs no frame for it.
+	pub plain: bool = false
+	/// It moves the stack pointer for the rest of the function (C's `alloca`):
+	/// the frame is found from another register.
+	pub moves_sp: bool = false
+	/// Its output is where the frame ends now: the memory it stands for
+	/// starts above the arguments of the calls, whose place moves along.
+	pub over_args: bool = false
+	/// Assembly at file scope: its labels are the object's symbols.
+	pub file: bool = false
+}
+
+/// What the linker is asked of a function or a global (`lower/links.mete`).
+pub struct Asked {
+	/// Another file's definition of the symbol wins.
+	pub weak: bool = false
+	/// Kept though nothing seen uses it; `retain`: by an ELF linker too.
+	pub keep: bool = false
+	pub retain: bool = false
+	/// A function's section and boundary ("", 0: the usual).
+	pub section: str = ""
+	pub align: i64 = 0
+	/// Seen by the objects it is linked with, not past them (`hide`): a
+	/// library's own, which the library does not export.
+	pub hidden: bool = false
+}
+
+/// A second symbol of a function, or (`data`) of data of the program.
+pub struct LAlias {
+	pub symbol: str
+	pub target: u32
+	pub data: bool = false
+	pub local: bool = false
+	pub weak: bool = false
+}
+
+/// A function of the low IR.
+pub struct LFunction {
+	pub name: str
+	pub entry: bool = false
+	/// The parameters' types; their values are block 0's parameters.
+	pub param_types: [..]LType
+	pub result: LType
+	/// Per parameter (empty: none): the high type of the aggregate an
+	/// address parameter stands for when the value is passed by value
+	/// (its leaves in registers, `lower/abi.mete`); `NO_TYPE` for a
+	/// parameter passed as itself.
+	pub by_value: [..]u32 = []
+	/// Per parameter (empty: none): whether it is the address of an aggregate
+	/// passed by value (not `mut`), a copy made for this call (or, for a
+	/// function that writes no memory, the place itself): good to read for the
+	/// whole call, and reached by no address the function did not make from it.
+	pub copied: [..]bool = []
+	/// What the program says of inlining it (`@inline(...)`).
+	pub inline: high.InlineMark = high.InlineMark.Auto
+	/// Of C's convention (`high.Function.c`): its aggregates stay
+	/// addresses on wasm32 (`lower/spread.mete`).
+	pub c: bool = false
+	/// A C function with `...` after its parameters. It is called as an extern
+	/// of its symbol is (`ssa.mete`, `variadic_externs`), so no `Call` of it
+	/// has more arguments than it has parameters.
+	pub variadic: bool = false
+	/// The high type of the result when it is written through an address
+	/// (the last parameter; `abi.way` says where the caller puts it), else
+	/// `NO_TYPE`.
+	pub result_type: u32 = NO_TYPE
+	/// A C struct result in memory: `result_type` is written to the address in
+	/// `x8`, as C gives it, whatever its size.
+	pub result_x8: bool = false
+	/// How a result narrower than 32 bits is left in its register when C may
+	/// call the function.
+	pub widen: Widen = Widen.Keep
+	/// A 32-bit Arm with an FPU: C's convention passes floats in its registers,
+	/// and these types had the parameters and the result before their floats
+	/// became bits (`thumb/soften.mete`).
+	pub vfp: bool = false
+	pub was: [..]LType = []
+	pub result_was: LType = LType.None
+	pub slots: [..]Slot
+	pub blocks: [..]LBlock
+	pub insts: [..]Inst
+	/// Each value's name in the text ("" for one that takes a made name).
+	pub names: [..]str
+	/// Every block's parameters, then every block's instructions.
+	pub params: [..]u32
+	pub order: [..]u32
+	pub edges: [..]Edge
+	pub cases: [..]LCase
+	/// Call arguments, jump arguments, `select`'s operands.
+	pub refs: [..]u32
+	pub consts: [..]u128
+	/// The calls that never land in their block's pad: those a retain, release
+	/// or clone became. A destructor's panic leaves the frame without its
+	/// cleanups(not `invoke`).
+	pub quiet: [..]u32 = []
+	/// The `@asm`s.
+	pub asms: [..]LAsm = []
+	/// A naked function: its code is its `asm`s' and nothing else.
+	pub naked: bool = false
+	/// `high.Function.naked_own`.
+	pub naked_own: bool = false
+	/// It calls a function that returns twice (`lower/twice.mete`).
+	pub twice: bool = false
+	/// Its symbol is its object's own (`high.Function.local`).
+	pub local: bool = false
+	/// Its symbol as it is (`high.Function.export`); "": none.
+	pub symbol: str = ""
+	/// Called from outside the object (`high.Function.root`).
+	pub root: bool = false
+	pub asked: Asked = Asked{}
+	/// A `server` function of the program (not the runtime's, nor one compiled
+	/// from C): after the optimizer each of its loops with no call and no check
+	/// in it gets one (`lower/polls.mete`).
+	pub polled: bool = false
+	/// How often the function ran in the program's profile
+	/// (`lower/profile.mete`); -1 without one.
+	pub ran: i64 = -1
+	/// The profile has the function and it never ran: it is copied into
+	/// no other function.
+	pub never_ran: bool = false
+	/// A function of the runtime in a `green` program (`high.Function.
+	/// unpreemptible`): the scheduler's and the channels' code.
+	pub runtime: bool = false
+	/// Not lowered: a whole program's function SSA found no way to
+	/// (`ssa.lower_reached`), left out by `link.prune`.
+	pub unlowered: bool = false
+	/// The width of a pointer in memory, the program's
+	/// (`types.Types.ptr_bits`): what a load or a store of `ptr` moves
+	/// (`mem_bytes`). The verifier checks it is the program's.
+	pub ptr_bits: u32 = 64
+	/// Its `i64`s are in 32-bit words (`wide.narrow`): `pair`, `lo` and `hi`
+	/// are of an `i64`, an address moves by an `i32`.
+	pub narrow: bool = false
+	/// The program's `strict`: no pass may make an access wider than the ones
+	/// it stands for unless its address is known to be aligned to it.
+	pub strict: bool = false
+	/// Its vectors are in the machine's vector registers (`lower/neon.mete`).
+	pub lanes: bool = false
+	/// Those are SSE2's: of `ir/lanes.mete`'s words the ones `lower/sse.mete`
+	/// says it has.
+	pub sse: bool = false
+	/// Where the function is in the source (`high.Function.at`); 0: a debugger
+	/// is told nothing of it.
+	pub at: u32 = 0
+	/// `high.Function.source`.
+	pub source: str = ""
+	/// Per value (empty, or shorter than the values: 0): the text id of its
+	/// place in the source, for the line table; 0: none of its own. Beside
+	/// the instructions, which stay 16 bytes; only a program with debug
+	/// information (a `--dev` build) has any.
+	pub lines: [..]u32 = []
+	/// The variables a debugger shows.
+	pub shown: [..]Shown = []
+
+	/// The place in the source of value `v`, 0 for none.
+	pub fn line_of(self, v: u32) -> u32 {
+		if (v as i64) < len(self.lines) { self.lines[v as i64] } else { 0 }
+	}
+
+	/// Gives the value made last its place in the source, in a function with
+	/// debug information. Values made by a stage that knows no places before it
+	/// get 0.
+	pub fn set_last_line(mut self, line: u32) {
+		if self.at == 0 {
+			return
+		}
+		while len(self.lines) < len(self.insts) - 1 {
+			self.lines.append(0)
+		}
+		self.lines.append(line)
+	}
+
+	/// An empty function.
+	pub fn new(name: str, result: LType) -> LFunction {
+		LFunction{name: name, param_types: [], result: result, slots: [], blocks: [], insts: [], names: [], params: [], order: [], edges: [], cases: [], refs: [], consts: []}
+	}
+
+	/// The parameters of block `b`.
+	pub fn block_params(self, b: u32) -> []u32 {
+		let bl := self.blocks[b as i64]
+		self.params[bl.params_first as i64..(bl.params_first + bl.params_n) as i64]
+	}
+
+	/// The aggregate parameter `k` stands for when passed by value, or
+	/// `NO_TYPE`.
+	pub fn by_value_of(self, k: i64) -> u32 {
+		if k < len(self.by_value) { self.by_value[k] } else { NO_TYPE }
+	}
+
+	/// Whether parameter `k` is a copy of an aggregate (`copied`, or
+	/// `by_value`).
+	pub fn is_copied(self, k: i64) -> bool {
+		(k < len(self.copied) and self.copied[k]) or self.by_value_of(k) != NO_TYPE
+	}
+
+	/// The instructions of block `b`, in order.
+	pub fn block_code(self, b: u32) -> []u32 {
+		let bl := self.blocks[b as i64]
+		self.order[bl.first as i64..(bl.first + bl.n) as i64]
+	}
+
+	/// The arguments an edge gives.
+	pub fn edge_args(self, e: u32) -> []u32 {
+		let ed := self.edges[e as i64]
+		self.refs[ed.args_first as i64..(ed.args_first + ed.args_n) as i64]
+	}
+
+	/// A range of `refs`.
+	pub fn ref_list(self, first: u32, n: u32) -> []u32 {
+		self.refs[first as i64..(first + n) as i64]
+	}
+
+	/// How many edges end `t` goes along: `edge_at` gives each, as `term_edges`
+	/// lists them, without making a list.
+	pub fn edge_n(self, t: LTerm) -> i64 {
+		match t {
+			Goto(_) => 1
+			If(_, _, _) => 2
+			Switch(_, _, n, _) => n as i64 + 1
+			_ => 0
+		}
+	}
+
+	/// The `k`-th edge end `t` goes along (`k < edge_n`).
+	pub fn edge_at(self, t: LTerm, k: i64) -> u32 {
+		match t {
+			Goto(e) => e
+			If(_, a, b) => if k == 0 { a } else { b }
+			Switch(_, first, n, other) => if k < n as i64 { self.cases[first as i64 + k].edge } else { other }
+			_ => panic("khan bug: an end without edges")
+		}
+	}
+
+	/// The edges an end goes along.
+	pub fn term_edges(self, t: LTerm) -> [..]u32 {
+		let mut out: [..]u32
+		match t {
+			Goto(e) => out.append(e)
+			If(_, a, b) => {
+				out.append(a)
+				out.append(b)
+			}
+			Switch(_, first, n, other) => {
+				for c in self.cases[first as i64..(first + n) as i64] {
+					out.append(c.edge)
+				}
+				out.append(other)
+			}
+			_ => {}
+		}
+		out
+	}
+
+	/// The bytes the function's arrays hold.
+	pub fn bytes(self) -> i64 {
+		len(self.insts) * @sizeOf(Inst) + len(self.order) * 4 + len(self.params) * 4 + len(self.refs) * 4 +
+			len(self.edges) * @sizeOf(Edge) + len(self.blocks) * @sizeOf(LBlock) + len(self.consts) * 16 +
+			len(self.names) * @sizeOf(str)
+	}
+}
+
+/// What is done to a value narrower than 32 bits that goes to C, as an argument
+/// or a result: clang's code counts on all 32 of its register (Apple's arm64
+/// convention says so; on x86-64 clang alone does), where khan leaves the upper
+/// ones undefined.
+pub enum Widen {
+	Keep
+	Zero
+	Sign
+}
+
+/// An external function at the low level.
+pub struct LExtern {
+	pub name: str
+	pub params: [..]LType
+	pub result: LType
+	pub variadic: bool = false
+	/// The C symbol when it is not the name.
+	pub symbol: str = ""
+	/// For each parameter, the type whose leaves its address stands for (a C
+	/// struct as its class's floats or words, `abi.c_type`), or `NO_TYPE`.
+	/// `LFunction`'s `by_value` is the same for a function C calls.
+	pub by_value: [..]u32 = []
+	/// A C struct result: the type whose leaves come back in registers,
+	/// or the struct written to the address in `x8` (`result_x8`); its
+	/// address is the call's last argument. `NO_TYPE`: none.
+	pub result_type: u32 = NO_TYPE
+	pub result_x8: bool = false
+	/// Per parameter (empty: none): how a narrow one is passed.
+	pub widen: [..]Widen = []
+	/// `LFunction`'s `vfp`, `was` and `result_was`.
+	pub vfp: bool = false
+	pub was: [..]LType = []
+	pub result_was: LType = LType.None
+	/// What a wasm module imports for it (`high.Extern.import_module`); "" for
+	/// none: a symbol the linker finds.
+	pub import_module: str = ""
+	pub import_name: str = ""
+	/// `high.Extern.returns_twice`.
+	pub returns_twice: bool = false
+	/// C's `weak` of what is only declared: address 0 when nothing defines it.
+	pub weak: bool = false
+}
+
+/// Whether `symbol` is a program's start, kept with what it reaches: C's
+/// `main`, or on wasm32 WASI's `_start` and the `main` it calls
+/// (`__main_argc_argv`).
+pub fn is_start_symbol(symbol: str) -> bool {
+	symbol == "main" or symbol == "_start" or symbol == "__main_argc_argv"
+}
+
+/// The externs whose calls wasm32's code makes its instructions `memory.size`
+/// and `memory.grow` (`rt.wasm_memory_*`): no function behind them.
+pub const WASM_MEMORY_SIZE := "khan.wasm.memory.size"
+pub const WASM_MEMORY_GROW := "khan.wasm.memory.grow"
+/// wasm32's `throw` of a panic's exception (`rt.wasm_throw`).
+pub const WASM_THROW := "khan.wasm.throw"
+
+/// The symbol of external function `e`.
+pub fn extern_symbol(e: LExtern) -> str {
+	if e.symbol != "" { e.symbol } else { e.name }
+}
+
+/// A program of the low IR. Types (of slots and addresses) and texts are
+/// the high program's.
+pub struct LProgram {
+	/// `high.Program.arch`.
+	pub arch: high.Arch = high.Arch.Arm64
+	pub mode: high.Mode
+	/// `high.Program.whole`.
+	pub whole: bool = false
+	/// A block that ran this often in the program's profile is hot: the blocks
+	/// that ran at least so often are 99 % of all that ran
+	/// (`lower/profile.mete`). -1 without a profile.
+	pub hot: i64 = -1
+	pub types: types.Types
+	pub texts: [..]str
+	pub fns: [..]LFunction
+	pub externs: [..]LExtern
+	/// Constant bytes the code reads in place (a `static` array): never
+	/// written, they live as long as the program.
+	pub data: [..][..]u8 = []
+	/// The addresses in the data (a vtable, a `KeyOps`, a global's strings and
+	/// functions): the linker writes them.
+	pub data_relocs: [..]DataReloc = []
+	/// How the data that is a global lies, by the data's index: other data is
+	/// read-only and the program's own.
+	pub data_places: map[u32]DataPlace = {}
+	/// C's `alias`.
+	pub aliases: [..]LAlias = []
+	/// `high.Program.aapcs`.
+	pub aapcs: bool = false
+	/// `high.Program.windows`.
+	pub windows: bool = false
+	/// `high.Program.half_bits`.
+	pub half_bits: bool = false
+	/// `high.Program.no_fp` and `strict`.
+	pub no_fp: bool = false
+	/// `high.Program.no_heap`.
+	pub no_heap: bool = false
+	pub strict: bool = false
+	/// `high.Program.lse`.
+	pub lse: bool = true
+	/// `high.Program.cortex`.
+	pub cortex: high.Cortex = high.Cortex{}
+	/// `high.Program.sources`.
+	pub sources: [..]high.Source = []
+	/// A function of it goes up the frames of its callers (`stack.frame_1`), or
+	/// a profiler may (`high.Program.frames`): each keeps its frame where the
+	/// next one looks for it.
+	pub chained: bool = false
+	/// `high.Program.ctypes`.
+	pub ctypes: [..]high.CType = []
+}
+
+/// What a data address points at.
+pub enum RelocTo {
+	/// Function `target` of `LProgram.fns`.
+	Func
+	/// The bytes of text `target` (a string's).
+	Text
+	/// External function `target` of `LProgram.externs`.
+	Extern
+	/// Data `target` (a static dynamic array's header or items).
+	Data
+}
+
+/// The address of `target`, a pointer's bytes (8; 4 on wasm32) at byte `at` of
+/// data `data`. The bytes there are the number added to it, 0 but for C's
+/// `&x[3]`.
+pub struct DataReloc {
+	pub data: u32
+	pub at: u32
+	pub target: u32
+	pub to: RelocTo = RelocTo.Func
+}
+
+/// Where a global's data lies (`global_of` of the compiler).
+pub struct DataPlace {
+	/// A top-level `let`: in writable data.
+	pub writable: bool = false
+	/// The symbol others know it by; "" for none.
+	pub symbol: str = ""
+	/// `@section`'s name; "" for the usual.
+	pub section: str = ""
+	/// Its alignment in bytes.
+	pub align: i64 = 8
+	/// C's `_Thread_local`: the bytes are what each thread's own starts as.
+	pub thread_local: bool = false
+	/// `symbol` is the object's own (`high.Global.local`).
+	pub local: bool = false
+	pub asked: Asked = Asked{}
+}
+
+/// Whether data `d` is never shared with other data of the same bytes: it holds
+/// addresses, or it is a global (which may change).
+pub fn has_relocs(p: LProgram, d: u32) -> bool {
+	if d in p.data_places {
+		return true
+	}
+	for r in p.data_relocs {
+		if r.data == d {
+			return true
+		}
+	}
+	false
+}

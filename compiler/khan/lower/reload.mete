@@ -1,0 +1,264 @@
+// A slot read each turn of a loop that only a rare call may change kept in a
+// register (as LLVM's GVN-PRE and scalar promotion: a program of array pushes's
+// loop of `xs.append(..)` loaded `xs`'s header address from its slot each turn,
+// as the grow call, on the cold way, takes the slot's address; LLVM keeps it in
+// a register and loads it again after that call only).
+//
+// In a loop with a preheader, a slot whose address goes nowhere
+// (`alias.free_slots`) read by loads at constant offsets, in a block
+// that is not cold, and written in the loop by nothing but calls on its
+// cold blocks (given its address), gets a copy: a new slot of the same
+// type that the preheader fills with the bytes read, and each such call
+// right after it. The loop's loads read the copy, which no one else
+// writes, and `promote` makes its words values. The slot itself is
+// written as before, so what reads it after the loop, or in a pad, sees
+// what it always did.
+//
+// Input and output: a function in SSA form, with its loops; the copies
+// are left for `promote.promote` to make values.
+
+const low := @import("../ir/low.mete")
+const alias := @import("alias.mete")
+const induction := @import("induction.mete")
+
+const Op := low.Op
+const LType := low.LType
+
+// A part of the slot the loop reads: its offset, type and memory.
+struct Field {
+	off: i128
+	ty: LType
+	kind: u8
+}
+
+// What a loop does with a slot: the loads that read it (each with its
+// field), the calls that may write it, whether a load is on a way not
+// cold.
+struct Uses {
+	loads: [..](u32, i64) = []
+	fields: [..]Field = []
+	writers: [..](u32, u32) = []
+	hot: bool = false
+}
+
+/// Each loop of `loops` (with a preheader) that reads a free slot
+/// (`free`: `alias.free_slots`) a rare call may change reads a copy of it
+/// instead (the header's comment). Whether any did.
+pub fn keep_loaded(f: mut low.LFunction, loops: []induction.Loop, free: map[u32]bool) -> bool {
+	let mut codes: [..][..]u32
+	for b in 0..len(f.blocks) {
+		codes.append(f.block_code(b as u32).clone())
+	}
+	// Inner loops first: an outer loop then reads the inner one's copy
+	// where it is filled (its preheader), and fills its own after the
+	// same calls, before the inner one's.
+	let mut by_size: [..](i64, i64)
+	for k, l in loops {
+		let mut size: i64 = 0
+		for x in l.body {
+			if x {
+				size += 1
+			}
+		}
+		by_size.append((size, k))
+	}
+	by_size.sort_by(fn(x: (i64, i64), y: (i64, i64)) -> Order { x.0.cmp(y.0) })
+	let mut changed := false
+	for sk in by_size {
+		let l := loops[sk.1].clone()
+		for s in read_slots(f, codes[..], l, free) {
+			if let u := slot_uses(f, codes[..], l, s) {
+				copy_slot(f, codes, l, s, u)
+				changed = true
+			}
+		}
+	}
+	if not changed {
+		return false
+	}
+	let mut order: [..]u32
+	for b in 0..len(f.blocks) {
+		let first := len(order) as u32
+		order.append_all(codes[b][..])
+		f.blocks[b].first = first
+		f.blocks[b].n = len(order) as u32 - first
+	}
+	f.order = order
+	true
+}
+
+// The free slots loop `l` loads from, each once.
+fn read_slots(f: low.LFunction, codes: [][..]u32, l: induction.Loop, free: map[u32]bool) -> [..]u32 {
+	let mut out: [..]u32
+	for b, on in l.body {
+		if not on {
+			continue
+		}
+		for v in codes[b] {
+			let i := f.insts[v as i64]
+			if i.op != Op.Load {
+				continue
+			}
+			let root, _ := alias.root_of(f, i.a)
+			let r := f.insts[root as i64]
+			if r.op == Op.Slot and r.a in free and not (r.a in out) {
+				out.append(r.a)
+			}
+		}
+	}
+	out
+}
+
+// What loop `l` does with slot `s`, when it reads it a copy may stand
+// for: loads at constant offsets (not volatile, one on a way not cold),
+// calls on cold blocks given its address; nothing else takes it. `none`
+// else.
+fn slot_uses(f: low.LFunction, codes: [][..]u32, l: induction.Loop, s: u32) -> ?Uses {
+	let mut u := Uses{}
+	for b, on in l.body {
+		if not on {
+			continue
+		}
+		let cold := f.blocks[b].cold
+		for v in codes[b] {
+			let i := f.insts[v as i64]
+			if i.op == Op.Load and on_slot(f, i.a, s) {
+				let _, off := alias.root_of(f, i.a)
+				let o := off else return none
+				if i.c != 0 or i.ty == LType.I128 or low.is_vector(i.ty) {
+					return none
+				}
+				u.loads.append((v, field_of(u.fields, Field{off: o, ty: i.ty, kind: i.kind})))
+				u.hot = u.hot or not cold
+				continue
+			}
+			// (An address made of the slot's is no use of its bytes.)
+			if i.op == Op.Offset {
+				continue
+			}
+			let mut takes := false
+			for k in 0..low.operand_n(f, v) {
+				if on_slot(f, low.operand_at(f, v, k), s) {
+					takes = true
+				}
+			}
+			if not takes {
+				continue
+			}
+			let call := i.op == Op.Call or i.op == Op.CallExtern or i.op == Op.CallIndirect
+			if not (call and cold) {
+				return none
+			}
+			u.writers.append((b as u32, v))
+		}
+		// A terminator given its address (a return of it, an argument
+		// of a jump): it goes where the loop no longer sees it.
+		let t := f.blocks[b].term
+		for a in low.term_values(t) {
+			if on_slot(f, a, s) {
+				return none
+			}
+		}
+		for k in 0..f.edge_n(t) {
+			for a in f.edge_args(f.edge_at(t, k)) {
+				if on_slot(f, a, s) {
+					return none
+				}
+			}
+		}
+	}
+	// Parts that overlap, of two types: a word and its bytes stay in
+	// memory (`promote` keeps them apart only where they do not).
+	for x in u.fields {
+		for y in u.fields {
+			let apart := x.off + alias.size_of(x.ty, f.ptr_bits) <= y.off or y.off + alias.size_of(y.ty, f.ptr_bits) <= x.off
+			if (x.off != y.off or x.ty != y.ty) and not apart {
+				return none
+			}
+		}
+	}
+	if not u.hot or len(u.loads) == 0 {
+		return none
+	}
+	u
+}
+
+// Whether address `a` points into slot `s`.
+fn on_slot(f: low.LFunction, a: u32, s: u32) -> bool {
+	let root, _ := alias.root_of(f, a)
+	let r := f.insts[root as i64]
+	r.op == Op.Slot and r.a == s
+}
+
+// The place of field `x` among `fields`, added when new.
+fn field_of(fields: mut [..]Field, x: Field) -> i64 {
+	for k, y in fields {
+		if y.off == x.off and y.ty == x.ty {
+			return k
+		}
+	}
+	fields.append(x)
+	len(fields) - 1
+}
+
+// The copy of slot `s` for loop `l` (`u`: what the loop does with it):
+// filled in the preheader and after each call that may write the slot,
+// read by the loop's loads.
+fn copy_slot(f: mut low.LFunction, codes: mut [..][..]u32, l: induction.Loop, s: u32, u: Uses) {
+	f.slots.append(low.Slot{name: "{f.slots[s as i64].name}.kept", ty: f.slots[s as i64].ty})
+	let from := new_value(f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: s})
+	let to := new_value(f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: (len(f.slots) - 1) as u32})
+	// The fields' addresses in both, made once in the preheader (it
+	// comes before every block of the loop).
+	let ph := l.preheader as i64
+	let mut at_from: [..]u32
+	let mut at_to: [..]u32
+	for x in u.fields {
+		if x.off == 0 {
+			at_from.append(from)
+			at_to.append(to)
+			continue
+		}
+		f.consts.append(x.off as u128 & 0xFFFFFFFFFFFFFFFF)
+		let c := new_value(f, low.Inst{op: Op.Const, ty: LType.I64, a: (len(f.consts) - 1) as u32})
+		let a := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: from, b: c})
+		let b := new_value(f, low.Inst{op: Op.Offset, ty: LType.Ptr, a: to, b: c})
+		codes[ph].append_all([a, b])
+		at_from.append(a)
+		at_to.append(b)
+	}
+	codes[ph].append_all(fill(f, u.fields[..], at_from[..], at_to[..])[..])
+	// After each call that may write the slot.
+	for w in u.writers {
+		let b, call := w
+		let mut code: [..]u32
+		for v in codes[b as i64] {
+			code.append(v)
+			if v == call {
+				code.append_all(fill(f, u.fields[..], at_from[..], at_to[..])[..])
+			}
+		}
+		codes[b as i64] = code
+	}
+	for ld in u.loads {
+		let v, k := ld
+		f.insts[v as i64].a = at_to[k]
+	}
+}
+
+// The loads of each field of the slot and their stores into the copy.
+fn fill(f: mut low.LFunction, fields: []Field, at_from: []u32, at_to: []u32) -> [..]u32 {
+	let mut out: [..]u32
+	for k, x in fields {
+		let v := new_value(f, low.Inst{op: Op.Load, ty: x.ty, kind: x.kind, a: at_from[k]})
+		out.append(v)
+		out.append(new_value(f, low.Inst{op: Op.Store, ty: LType.None, kind: x.kind, a: at_to[k], b: v}))
+	}
+	out
+}
+
+fn new_value(f: mut low.LFunction, i: low.Inst) -> u32 {
+	f.insts.append(i)
+	f.names.append("")
+	(len(f.insts) - 1) as u32
+}

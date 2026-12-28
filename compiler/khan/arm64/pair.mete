@@ -1,0 +1,198 @@
+// Two loads or two stores of neighbouring memory made one `ldp` / `stp`.
+//
+// After the registers and the frame: `ldr a, [b, #k]` followed by `ldr c, [b,
+// #k + s]` (`s` the size, 4, 8 or 16 bytes, of one class of register) is `ldp
+// a, c, [b, #k]`, as LLVM's load/store optimizer makes it; the same for `str`.
+// The vectorizer puts the copies of an access next to each other, so a vector
+// loop's loads come in pairs; a struct's fields read one after another pair
+// too. An access with no neighbour to pair with is moved down to one a few
+// instructions on, over code that only computes in registers and leaves the
+// access's registers alone (LLVM's "merge forward": a matrix product's matrix
+// loop, its copy in `main` optimized again, wrote each sum just after its
+// `fmla`, four `str q` a turn where `stp` takes two).
+//
+// A load of what a store a little before wrote, and that store, stay on their
+// own: an Apple core gives the loaded register the stored one at once when one
+// `ldr` reads what one `str` wrote, and takes the bytes from its store queue
+// when either is a pair (measured on an M2: two values through memory 1.1 ns a
+// turn by `str`, `ldr`, 1.5 to 1.8 ns with an `stp` or an `ldp`). SQLite's
+// `dekkerMul2`, whose C keeps each step in a `volatile`, is a chain of such
+// loads.
+//
+// Input: a function with machine registers. Output: the same, pairs
+// joined.
+
+const m := @import("machine.mete")
+const regs := @import("regs.mete")
+const MOp := m.MOp
+
+// How far on an access looks for the one it pairs with (LLVM's
+// `LdStLimit` is 20).
+const WINDOW: i64 = 16
+
+// How many instructions after a store a load of it counts as near: the
+// store is still on its way to the cache.
+const NEAR: i64 = 64
+
+/// Each pair of neighbouring accesses of `f` joined.
+pub fn pair(f: mut m.MFunction) {
+	let mut changed := false
+	let mut insts: [..]m.MInst
+	for b in 0..len(f.blocks) {
+		let mut code := f.block_insts(b as u32).clone()
+		let mut apart := forwarded(f, code[..])
+		changed = moved_together(f, code, apart) or changed
+		let first := len(insts) as u32
+		let mut k: i64 = 0
+		while k < len(code) {
+			if k + 1 < len(code) and not apart[k] and not apart[k + 1] {
+				if let p := joined(code[k], code[k + 1]) {
+					insts.append(p)
+					changed = true
+					k += 2
+					continue
+				}
+			}
+			insts.append(code[k])
+			k += 1
+		}
+		f.blocks[b].first = first
+		f.blocks[b].n = len(insts) as u32 - first
+	}
+	if changed {
+		f.insts = insts
+	} else {
+		// Nothing joined: the blocks' places are as they were.
+		let mut at: u32 = 0
+		for b in 0..len(f.blocks) {
+			f.blocks[b].first = at
+			at += f.blocks[b].n
+		}
+	}
+}
+
+// Which of a block's accesses are a store and a load of what it wrote
+// near each other.
+fn forwarded(f: m.MFunction, code: []m.MInst) -> [..]bool {
+	let mut apart: [..]bool
+	for _ in code {
+		apart.append(false)
+	}
+	for j, l in code {
+		if l.op != MOp.LdrI {
+			continue
+		}
+		let mut k := j - 1
+		while k >= 0 and j - k <= NEAR {
+			let s := code[k]
+			if s.op == MOp.StrI and s.n == l.n and s.imm < l.imm + l.aux as i64 and l.imm < s.imm + s.aux as i64 {
+				apart[k] = true
+				apart[j] = true
+				break
+			}
+			// (Another base from here up, or memory written by others.)
+			if l.n in regs.writes(f, s) or s.op == MOp.Bl or s.op == MOp.Blr {
+				break
+			}
+			k -= 1
+		}
+	}
+	apart
+}
+
+// Each access of `code` that pairs with neither neighbour moved down to
+// the first access on (within `WINDOW`) it pairs with, when what lies
+// between may run before it (`passable`). Whether any was.
+fn moved_together(f: m.MFunction, code: mut [..]m.MInst, apart: mut [..]bool) -> bool {
+	let mut any := false
+	let mut k: i64 = 0
+	while k + 2 < len(code) {
+		let x := code[k]
+		let alone := (x.op == MOp.LdrI or x.op == MOp.StrI) and joined(x, code[k + 1]) == none and (k == 0 or joined(code[k - 1], x) == none)
+		if not alone or apart[k] {
+			k += 1
+			continue
+		}
+		let last := if k + WINDOW < len(code) { k + WINDOW } else { len(code) - 1 }
+		let mut j := k + 2
+		let mut to: i64 = -1
+		while j <= last and passable(f, x, code[j - 1]) {
+			if not apart[j] and joined(x, code[j]) != none {
+				to = j
+				break
+			}
+			j += 1
+		}
+		if to < 0 {
+			k += 1
+			continue
+		}
+		// `x` goes just before `code[to]`; what was between moves up.
+		for t in k..to - 1 {
+			code[t] = code[t + 1]
+			apart[t] = apart[t + 1]
+		}
+		code[to - 1] = x
+		apart[to - 1] = false
+		any = true
+		// The instruction now at `k` is looked at in its turn.
+	}
+	any
+}
+
+// Whether access `x` may move down over `y`: `y` computes in registers
+// only (no memory, no branch, no flags), writes none of `x`'s registers
+// and, `x` a load, reads not the one it writes.
+fn passable(f: m.MFunction, x: m.MInst, y: m.MInst) -> bool {
+	let in_registers := match y.op {
+		Mov, MovZ, MovN, MovK, AddR, SubR, AndR, OrrR, EorR, OrnR, AddRs, SubRs, AndRs, OrrRs, EorRs, AddI, SubI, AndI, OrrI, EorI => true
+		AddExt, Smaddl, Umaddl, Mul, Smulh, Umulh, Smull, Umull, Msub, Madd, Lslv, Lsrv, Asrv, LslI, LsrI, AsrI, Extr, Sxtb, Sxth, Sxtw, Uxtb, Uxth => true
+		Fadd, Fsub, Fmul, Fdiv, Fneg, Fabs, Fsqrt, Fmadd, Fmsub, Fnmsub, FmovI, Scvtf, Ucvtf, Fcvt, Vec, VecAcc => true
+		_ => false
+	}
+	if not in_registers {
+		return false
+	}
+	let ws := regs.writes(f, y)
+	if x.d in ws or x.n in ws {
+		return false
+	}
+	x.op != MOp.LdrI or not (x.d in regs.reads(f, y))
+}
+
+// `x` and `y` as one `ldp` / `stp`, when they are two accesses of one
+// size and class at neighbouring places of one base, in either order.
+fn joined(x: m.MInst, y: m.MInst) -> ?m.MInst {
+	// Each volatile access is one of its own: a device's register is not to be
+	// read by an access of two.
+	if x.volatile or y.volatile {
+		return none
+	}
+	if x.op != y.op or (x.op != MOp.LdrI and x.op != MOp.StrI) or x.aux != y.aux or x.n != y.n {
+		return none
+	}
+	// Two stores of two lines of the source stay apart: a debugger stopped on
+	// the second line reads what the first stored.
+	if x.op == MOp.StrI and x.line != y.line {
+		return none
+	}
+	let s := x.aux as i64
+	if s != 4 and s != 8 and s != 16 {
+		return none
+	}
+	// One class: both `v` registers, or both `x` / `w` of the width.
+	if m.is_v(x.d) != m.is_v(y.d) or (not m.is_v(x.d) and (s == 16 or x.wide != y.wide or x.wide != (s == 8))) {
+		return none
+	}
+	let load := x.op == MOp.LdrI
+	// The first load must leave the base and the second's register
+	// alone, and two loads write two registers.
+	if load and (x.d == x.n or x.d == y.d) {
+		return none
+	}
+	let lo, hi := if y.imm == x.imm + s { (x, y) } else if x.imm == y.imm + s { (y, x) } else { return none }
+	if lo.imm % s != 0 or lo.imm / s < -64 or lo.imm / s > 63 {
+		return none
+	}
+	m.MInst{op: if load { MOp.Ldp } else { MOp.Stp }, d: lo.d, n: hi.d, m: x.n, imm: lo.imm, aux: x.aux as u32, wide: x.wide, line: x.line}
+}

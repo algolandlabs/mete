@@ -1,0 +1,1688 @@
+// Khan's A64 assembler, for `@asm`: text in LLVM's syntax for arm64 on Apple's
+// systems to the words the system assembler writes, labels resolved, a symbol's
+// relocations kept.
+//
+// Each line is one instruction (A64's are all 4 bytes), so a label's
+// place is known in a first pass and the second encodes. This file has
+// the integer instructions, branches, system instructions and memory;
+// `asm_simd.mete` the floats and SIMD. The families and their fields are
+// the Arm ARM's (DDI 0487, C4 "A64 instruction set encoding").
+
+const ops := @import("asm_ops.mete")
+const simd := @import("asm_simd.mete")
+const system := @import("asm_system.mete")
+const directives := @import("directives.mete")
+const enc := @import("encode.mete")
+const imm := @import("imm.mete")
+const std := @import("std")
+
+/// Assembles file-scope assembly, which may end in any section.
+pub fn assemble_file(text: str, elf: bool) -> Assembled {
+	assemble_for("{text}\n.text", elf)
+}
+
+const Opnd := ops.Opnd
+const AsmError := ops.AsmError
+const Mode := ops.Mode
+
+/// A relocation the assembled words need: the word at byte `at`, the
+/// symbol it names.
+pub struct AsmReloc {
+	pub at: i64
+	pub kind: enc.RelocKind
+	pub symbol: str
+}
+
+/// `@asm`'s text assembled: its words, their relocations and the
+/// mistakes (`line N: TEXT: what`), none when it assembled.
+///
+/// What its directives say besides (`directives.mete`): the boundary the code
+/// must start at (`.balign`), the labels other code may name (`.global`) and
+/// the code or data it puts in another section (`.pushsection`).
+pub struct Assembled {
+	pub words: [..]u32
+	pub relocs: [..]AsmReloc
+	pub errors: [..]str
+	pub align: i64 = 4
+	/// A label's name and the byte it is before.
+	pub globals: [..](str, i64) = []
+	/// Its other labels, which assembly at file scope gives the object as
+	/// symbols of its own; what it says is `.weak`.
+	pub locals: [..](str, i64) = []
+	pub weak: [..]str = []
+	pub pieces: [..]Piece = []
+
+	/// Whether it has what only the ELF writer places.
+	pub fn needs_elf(self) -> bool {
+		if len(self.pieces) > 0 {
+			return true
+		}
+		for x in self.relocs {
+			if x.kind == enc.RelocKind.Abs64 {
+				return true
+			}
+		}
+		false
+	}
+}
+
+/// What a text puts in one section other than its own place.
+pub struct Piece {
+	pub section: str
+	/// `.section`'s letters: `a`, `w`, `x`.
+	pub flags: str
+	pub words: [..]u32 = []
+	pub relocs: [..]AsmReloc = []
+	pub globals: [..](str, i64) = []
+	pub align: i64 = 4
+}
+
+// A label: its name, the piece it is in (0: the text's own place) and
+// the index of the word it is before.
+struct Label {
+	name: str
+	at: i64
+	piece: i64 = 0
+}
+
+// The assembler's state over one text.
+struct Asm {
+	labels: [..]Label
+	out: Assembled
+	// The index of the word being encoded.
+	pc: i64 = 0
+	// The piece it is in.
+	piece: i64 = 0
+
+	fn mistake(mut self, k: i64, l: ops.Line, e: AsmError) {
+		let msg := match e {
+			Bad(m) => m
+		}
+		self.out.errors.append("line {k + 1}: `{l.mnemonic} {l.operands[..].join(", ")}`: {msg}")
+	}
+
+	// The word of one instruction.
+	fn instruction(mut self, mn: str, o: []Opnd) -> AsmError!u32 {
+		// A SIMD register first (but a load or store of one): `asm_simd`'s,
+		// `orr` / `bic` of vectors too.
+		if len(o) > 0 and is_simd(o[0]) and not is_memory(mn) {
+			if mn == "orr" or mn == "bic" {
+				return simd.vector_logical(mn, o)
+			}
+			return simd.instruction(mn, o)
+		}
+		match mn {
+			"add" => self.add(o)
+			"adds", "sub", "subs" => add_sub(o, mn.starts_with("sub"), mn.ends_with("s"))
+			"cmp", "cmn" => {
+				try ops.count(o, 2, 3)
+				let mut full: [..]Opnd = [Opnd.Gp(31, try ops.width_of(o[0]))]
+				full.append_all(o)
+				add_sub(full[..], mn == "cmp", true)
+			}
+			"neg", "negs" => {
+				try ops.count(o, 2, 3)
+				let mut full: [..]Opnd = [o[0], Opnd.Gp(31, try ops.width_of(o[0]))]
+				full.append_all(o[1..])
+				add_sub(full[..], true, mn == "negs")
+			}
+			"adc", "adcs", "sbc", "sbcs" => carry(o, mn.starts_with("sbc"), mn.ends_with("s"))
+			"ngc", "ngcs" => {
+				try ops.count(o, 2, 2)
+				carry([o[0], Opnd.Gp(31, try ops.width_of(o[0])), o[1]][..], true, mn == "ngcs")
+			}
+			"and", "orr", "eor", "ands", "bic", "orn", "eon", "bics" => logical(mn, o)
+			"tst" => {
+				try ops.count(o, 2, 3)
+				let mut full: [..]Opnd = [Opnd.Gp(31, try ops.width_of(o[0]))]
+				full.append_all(o)
+				logical("ands", full[..])
+			}
+			"mvn" => {
+				try ops.count(o, 2, 3)
+				let mut full: [..]Opnd = [o[0], Opnd.Gp(31, try ops.width_of(o[0]))]
+				full.append_all(o[1..])
+				logical("orn", full[..])
+			}
+			"mov" => mov(o)
+			"movz", "movn", "movk" => move_wide(mn, o)
+			"sbfm", "bfm", "ubfm" => bitfield_raw(mn, o)
+			"asr", "lsr", "lsl", "ror" => shift(mn, o)
+			"sxtb", "sxth", "sxtw", "uxtb", "uxth" => extend(mn, o)
+			"sbfx", "ubfx", "sbfiz", "ubfiz", "bfi", "bfxil", "bfc" => bitfield_alias(mn, o)
+			"extr" => extract(o)
+			"udiv", "sdiv", "lslv", "lsrv", "asrv", "rorv" => two_source(mn, o)
+			"crc32b", "crc32h", "crc32w", "crc32x", "crc32cb", "crc32ch", "crc32cw", "crc32cx" => crc(mn, o)
+			"rbit", "rev16", "rev32", "rev", "rev64", "clz", "cls" => one_source(mn, o)
+			"madd", "msub", "smaddl", "smsubl", "umaddl", "umsubl", "smulh", "umulh", "mul", "mneg", "smull", "umull", "smnegl", "umnegl" => three_source(mn, o)
+			"csel", "csinc", "csinv", "csneg" => cond_select(mn, o)
+			"cset", "csetm", "cinc", "cinv", "cneg" => cond_alias(mn, o)
+			"ccmp", "ccmn" => cond_compare(mn == "ccmp", o)
+			"adr", "adrp" => self.adr(mn == "adrp", o)
+			"b", "bl" => self.branch(mn == "bl", o)
+			"cbz", "cbnz" => self.compare_branch(mn == "cbnz", o)
+			"tbz", "tbnz" => self.test_branch(mn == "tbnz", o)
+			"eret", "drps" => {
+				try ops.count(o, 0, 0)
+				if mn == "eret" { 0xD69F03E0 } else { 0xD6BF03E0 }
+			}
+			"br", "blr", "ret" => branch_reg(mn, o)
+			"svc", "hvc", "smc", "brk", "hlt", "udf" => exception(mn, o)
+			"dsb", "dmb", "isb", "clrex" => barrier(mn, o)
+			"mrs" => mrs(o)
+			"msr" => msr(o)
+			"sys" => sys(o)
+			"dc", "ic", "tlbi", "at" => sys_alias(mn, o)
+			"ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh", "ldrsw", "ldur", "stur", "ldurb", "sturb", "ldurh", "sturh", "ldursb", "ldursh", "ldursw", "prfm", "prfum", "ldtr", "sttr", "ldtrb", "sttrb", "ldtrh", "sttrh", "ldtrsb", "ldtrsh", "ldtrsw" => self.load_store(mn, o)
+			"ldp", "stp", "ldnp", "stnp", "ldpsw" => pair(mn, o)
+			"ldxr", "ldxrb", "ldxrh", "ldaxr", "ldaxrb", "ldaxrh", "stxr", "stxrb", "stxrh", "stlxr", "stlxrb", "stlxrh", "ldar", "ldarb", "ldarh", "stlr", "stlrb", "stlrh", "ldlar", "ldlarb", "ldlarh", "stllr", "stllrb", "stllrh", "ldxp", "ldaxp", "stxp", "stlxp" => exclusive(mn, o)
+			"ldapr", "ldaprb", "ldaprh" => load_acquire_pc(mn, o)
+			"inst", ".inst", ".word", ".long" => {
+				try ops.count(o, 1, 1)
+				let v := try ops.int_of(o[0])
+				if v < 0 or v > 0xFFFFFFFF {
+					return AsmError.Bad("a word of 32 bits")
+				}
+				v as u32
+			}
+			_ => {
+				if let w := try hint(mn, o) {
+					return w
+				}
+				if let w := try atomic(mn, o) {
+					return w
+				}
+				if mn.starts_with("b.") {
+					return self.cond_branch(mn[2..], o)
+				}
+				try simd.instruction(mn, o)
+			}
+		}
+	}
+
+	// The byte offset from this instruction to label `name` (`1f`: the
+	// next `1:` after it, `1b`: the last at or before it).
+	fn label(self, name: str) -> ?i64 {
+		// `.`, this instruction, and `.+8`, `. - 4`.
+		if name.starts_with(".") {
+			let rest := name[1..].replace(" ", "")
+			if rest == "" {
+				return 0
+			}
+			if rest[0] == '+' or rest[0] == '-' {
+				return ops.integer(rest)
+			}
+		}
+		let n := len(name)
+		if n >= 2 and (name[n - 1] == 'f' or name[n - 1] == 'b') and ops.integer(name[..n - 1]) != none {
+			let base := name[..n - 1]
+			let forward := name[n - 1] == 'f'
+			let mut found: ?i64 = none
+			for l in self.labels {
+				if l.name != base or l.piece != self.piece {
+					continue
+				}
+				if forward and l.at > self.pc {
+					return (l.at - self.pc) * 4
+				}
+				if not forward and l.at <= self.pc {
+					found = (l.at - self.pc) * 4
+				}
+			}
+			return found
+		}
+		for l in self.labels {
+			if l.name == name and l.piece == self.piece {
+				return (l.at - self.pc) * 4
+			}
+		}
+		none
+	}
+
+	// A label's offset in a field of `bits` bits of words, or a symbol's
+	// relocation (`kind`, field 0); `none` with no relocation for one.
+	fn target(mut self, o: Opnd, bits: u32, kind: ?enc.RelocKind) -> AsmError!u32 {
+		let name := match o {
+			Name(s) => s
+			Imm(v) => {
+				// A byte offset written as a number.
+				return try field(v, 4, bits)
+			}
+			_ => return AsmError.Bad("expected a label")
+		}
+		if let off := self.label(name) {
+			return try field(off, 4, bits)
+		}
+		let k := kind else return AsmError.Bad("no label `{name}`")
+		self.out.relocs.append(AsmReloc{at: self.pc * 4, kind: k, symbol: name})
+		0
+	}
+
+	fn branch(mut self, link: bool, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 1, 1)
+		let f := try self.target(o[0], 26, enc.RelocKind.Branch26)
+		(if link { 0x94000000 as u32 } else { 0x14000000 }) | f
+	}
+
+	fn cond_branch(mut self, c: str, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 1, 1)
+		let cc := try ops.cond_code(c)
+		0x54000000 | try self.target(o[0], 19, none) << 5 | cc
+	}
+
+	fn compare_branch(mut self, nonzero: bool, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 2, 2)
+		let rt, wide := try ops.gp(o[0])
+		let base: u32 = if nonzero { 0x35000000 } else { 0x34000000 }
+		base | ops.sf(wide) | try self.target(o[1], 19, none) << 5 | rt
+	}
+
+	fn test_branch(mut self, nonzero: bool, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 3, 3)
+		let rt, wide := try ops.gp(o[0])
+		let bit := try ops.int_of(o[1])
+		if bit < 0 or bit >= (if wide { 64 } else { 32 }) {
+			return AsmError.Bad("bit {bit} of a register of {if wide { 64 } else { 32 }}")
+		}
+		let base: u32 = if nonzero { 0x37000000 } else { 0x36000000 }
+		base | ((bit >> 5) as u32) << 31 | ((bit & 31) as u32) << 19 | try self.target(o[2], 14, none) << 5 | rt
+	}
+
+	// `add`, its immediate the low 12 bits of a symbol's address too:
+	// `add xd, xn, sym@PAGEOFF` (Mach-O), `add xd, xn, :lo12:sym` (ELF).
+	fn add(mut self, o: []Opnd) -> AsmError!u32 {
+		if len(o) == 3 {
+			match o[2] {
+				Name(s) => {
+					let sym := low_part(s) else return add_sub(o, false, false)
+					self.out.relocs.append(AsmReloc{at: self.pc * 4, kind: enc.RelocKind.PageOff12, symbol: sym})
+					return add_sub([o[0], o[1], Opnd.Imm(0)][..], false, false)
+				}
+				_ => {}
+			}
+		}
+		add_sub(o, false, false)
+	}
+
+	// `adr xd, label`; `adrp xd, label`, or a symbol's page: `adrp xd,
+	// sym@PAGE` (Mach-O), `adrp xd, sym` (ELF).
+	fn adr(mut self, page: bool, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 2, 2)
+		let rd, wide := try ops.gp(o[0])
+		if not wide {
+			return AsmError.Bad("`adr` gives an `x` register")
+		}
+		let mut v: i64 = 0
+		match o[1] {
+			Name(s) => {
+				if page {
+					// A label of this text too: where its page is, only the
+					// linker knows. (The numbered ones have no symbol.)
+					let sym := strip_suffix_ci(s, "@page") else s
+					if not (is_symbol(sym)) {
+						return AsmError.Bad("no symbol `{s}`")
+					}
+					self.out.relocs.append(AsmReloc{at: self.pc * 4, kind: enc.RelocKind.Page21, symbol: sym})
+					return adr_word(true, 0, rd)
+				}
+				v = self.label(s) else return AsmError.Bad("no label `{s}`")
+			}
+			Imm(x) => v = if page { x >> 12 } else { x }
+			_ => return AsmError.Bad("expected a label")
+		}
+		adr_word(page, v, rd)
+	}
+
+	// A load or store of one register: an unsigned offset, an unscaled
+	// one, pre- or post-index, a register index, a literal.
+	fn load_store(mut self, mn: str, o: []Opnd) -> AsmError!u32 {
+		try ops.count(o, 2, 3)
+		// `prfm op, [...]`.
+		if mn == "prfm" or mn == "prfum" {
+			let op := try prefetch_op(o[0])
+			return mem_word(mn == "prfum", 3, false, 2, op, try self.addr_of(o, 1, 8, 3))
+		}
+		let size, v, opc := try ls_kind(mn, o[0])
+		let rt := try data_reg(o[0])
+		let unscaled := mn.starts_with("ldu") or mn.starts_with("stu")
+		let unpriv := mn.starts_with("ldt") or mn.starts_with("stt")
+		let q := v and size == 0 and opc >= 2
+		let bytes: i64 = if q { 16 } else { (1 as i64) << (size as i64) }
+		// A literal: `ldr x0, label`.
+		if is_name(o[1]) {
+			if mn != "ldr" and mn != "ldrsw" {
+				return AsmError.Bad("only `ldr` and `ldrsw` load a literal")
+			}
+			let f := try self.target(o[1], 19, none)
+			if q {
+				return 0x9C000000 | f << 5 | rt
+			}
+			if v and size < 2 {
+				return AsmError.Bad("a literal of `s`, `d` or `q`")
+			}
+			let lopc: u32 = if mn == "ldrsw" { 2 } else if v { size - 2 } else if size == 3 { 1 } else { 0 }
+			return 0x18000000 | lopc << 30 | (if v { 1 as u32 } else { 0 }) << 26 | f << 5 | rt
+		}
+		let mut p := try self.addr_of(o, 1, bytes, if q { 4 } else { size })
+		// `[xn, sym@PAGEOFF]`, `[xn, :lo12:sym]`.
+		if p.a.sym != "" {
+			if let sym := low_part(p.a.sym) {
+				self.out.relocs.append(AsmReloc{at: self.pc * 4, kind: enc.RelocKind.PageOff12, symbol: sym})
+				p.a.sym = ""
+			}
+		}
+		if unpriv {
+			let a := p.a
+			if a.mode != Mode.Offset or a.has_index {
+				return AsmError.Bad("`{mn}` takes `[xn, #imm]`")
+			}
+			return 0x38000800 | size << 30 | opc << 22 | try ops.simm(a.off, 9) << 12 | a.base << 5 | rt
+		}
+		mem_word(unscaled, size, v, opc, rt, p)
+	}
+
+	// The address of operand `k` (a post-index from operand `k + 1`),
+	// checked for an access of `bytes` bytes (`log` their log2).
+	fn addr_of(mut self, o: []Opnd, k: i64, bytes: i64, log: u32) -> AsmError!Placed {
+		let mut a := match o[k] {
+			Mem(x) => x
+			_ => return AsmError.Bad("expected an address")
+		}
+		if len(o) > k + 1 {
+			if a.mode != Mode.Offset or a.off != 0 or a.has_index {
+				return AsmError.Bad("a post-index after an address with an offset")
+			}
+			a.mode = Mode.Post
+			a.off = try ops.int_of(o[k + 1])
+		}
+		Placed{a: a, bytes: bytes, log: log}
+	}
+}
+
+// The symbol whose low 12 bits operand text `s` is: `sym@PAGEOFF`,
+// `:lo12:sym`.
+fn low_part(s: str) -> ?str {
+	if s.starts_with(":lo12:") {
+		return s[6..]
+	}
+	strip_suffix_ci(s, "@pageoff")
+}
+
+// Whether `s` is a symbol's name, not a numbered label (`1f`).
+fn is_symbol(s: str) -> bool {
+	ops.is_label_text(s) and not (s[0] >= '0' and s[0] <= '9')
+}
+
+/// Assembles a program's `text` for an ELF (`elf`) or a Mach-O object: a `;` is
+/// the end of an instruction in the first, a comment in the second (as LLVM
+/// reads them).
+pub fn assemble_for(text: str, elf: bool) -> Assembled {
+	if not elf or text.find(";") == none {
+		return assemble(text)
+	}
+	let mut lines: [..]str
+	for l in text.split("\n") {
+		let end := l.find("//") else len(l)
+		lines.append(l[..end].replace(";", "\n"))
+	}
+	assemble(lines.join("\n"))
+}
+
+/// Assembles `text`.
+pub fn assemble(text: str) -> Assembled {
+	let mut a := Asm{labels: [], out: Assembled{words: [], relocs: [], errors: []}}
+	let mut lines: [..]ops.Line
+	for raw in text.split("\n") {
+		lines.append(ops.split_line(raw))
+	}
+	// 1. Labels: each instruction is one word, each directive as many as
+	// it says; each in its piece.
+	let mut place := directives.Place.new()
+	for l in lines {
+		for name in l.labels {
+			a.labels.append(Label{name: name, at: place.words(), piece: place.piece})
+		}
+		if directives.is_one(l.mnemonic) {
+			// (Its mistake is told in the second pass.)
+			let _ := directives.take(place, l) else continue
+		} else if l.mnemonic != "" {
+			place.advance(1)
+		}
+	}
+	// 2. The words, gathered a piece at a time: `a.out` holds the ones of
+	// the piece being written, `done` the others'.
+	let mut done: [..]Piece = [Piece{section: "", flags: ""}]
+	let mut globals: [..]str
+	place = directives.Place.new()
+	for k, l in lines {
+		if l.mnemonic == "" {
+			continue
+		}
+		if directives.is_one(l.mnemonic) {
+			let made := directives.take(place, l) else |e| {
+				a.mistake(k as i64, l, e)
+				continue
+			}
+			if made.global != "" {
+				globals.append(made.global)
+			}
+			if made.weak != "" {
+				a.out.weak.append(made.weak)
+				globals.append(made.weak)
+			}
+			// Symbols' addresses among the words, each two of them.
+			for r in made.addresses {
+				a.out.relocs.append(AsmReloc{at: 4 * (len(a.out.words) + r.0), kind: enc.RelocKind.Abs64, symbol: r.1})
+			}
+			a.out.words.append_all(made.words[..])
+			if made.align > done[a.piece].align {
+				done[a.piece].align = made.align
+			}
+			if place.piece != a.piece {
+				// Into another section (a new piece, or one left before).
+				done[a.piece].words = std.mem.take(a.out.words)
+				done[a.piece].relocs = std.mem.take(a.out.relocs)
+				a.piece = place.piece
+				if a.piece == len(done) {
+					done.append(Piece{section: made.section, flags: made.flags})
+				}
+				a.out.words = std.mem.take(done[a.piece].words)
+				a.out.relocs = std.mem.take(done[a.piece].relocs)
+			}
+			continue
+		}
+		a.pc = len(a.out.words) as i64
+		let mut operands: [..]Opnd
+		let mut ok := true
+		for t in l.operands {
+			let o := ops.operand(t) else |e| {
+				a.mistake(k, l, e)
+				ok = false
+				break
+			}
+			operands.append(o)
+		}
+		let mut w: u32 = 0
+		if ok {
+			w = a.instruction(l.mnemonic, operands[..]) else |e| {
+				a.mistake(k, l, e)
+				0
+			}
+		}
+		place.advance(1)
+		a.out.words.append(w)
+	}
+	if a.piece != 0 {
+		a.out.errors.append("`.pushsection` without its `.popsection`")
+		return a.out
+	}
+	a.out.align = done[0].align
+	for l in a.labels {
+		// (`Lx` of Mach-O, `.Lx` of ELF and `1` are the assembler's alone.)
+		if l.piece == 0 and not (l.name in globals) and is_symbol(l.name) and not (l.name[0] == 'L' or l.name[0] == '.') {
+			a.out.locals.append((l.name, 4 * l.at))
+		}
+	}
+	for name in globals {
+		for l in a.labels {
+			if l.name == name {
+				if l.piece == 0 {
+					a.out.globals.append((name, 4 * l.at))
+				} else {
+					done[l.piece].globals.append((name, 4 * l.at))
+				}
+			}
+		}
+	}
+	for k in 1..len(done) {
+		a.out.pieces.append(std.mem.take(done[k]))
+	}
+	a.out
+}
+
+// An address with the access's size.
+struct Placed {
+	a: ops.Addr
+	bytes: i64
+	log: u32
+}
+
+// A load or store's word: `size` and `opc` of its kind, `v` a SIMD
+// register; the scaled unsigned offset when it fits (unless `unscaled`),
+// else 9 bits; a register index.
+fn mem_word(unscaled: bool, size: u32, v: bool, opc: u32, rt: u32, p: Placed) -> AsmError!u32 {
+	let a := p.a
+	let base: u32 = (size << 30) | (if v { 1 as u32 } else { 0 }) << 26 | opc << 22 | a.base << 5 | rt
+	if a.sym != "" {
+		return AsmError.Bad("a symbol's offset is not assembled here (`{a.sym}`)")
+	}
+	if a.has_index {
+		if a.mode != Mode.Offset {
+			return AsmError.Bad("an index with `!`")
+		}
+		if not a.index_wide and a.ext != 2 and a.ext != 6 {
+			return AsmError.Bad("a `w` index is `uxtw` or `sxtw`")
+		}
+		if a.index_wide and a.ext != 3 and a.ext != 7 {
+			return AsmError.Bad("an `x` index is `lsl` or `sxtx`")
+		}
+		let mut s: u32 = 0
+		if a.amount_given {
+			if a.amount == p.log as i64 {
+				s = 1
+			} else if a.amount != 0 {
+				return AsmError.Bad("an index shifted by {a.amount}, not 0 or {p.log}")
+			}
+		}
+		return 0x38200800 | base | a.index << 16 | a.ext << 13 | s << 12
+	}
+	match a.mode {
+		Pre => return 0x38000C00 | base | try ops.simm(a.off, 9) << 12
+		Post => return 0x38000400 | base | try ops.simm(a.off, 9) << 12
+		Offset => {}
+	}
+	if not unscaled and a.off >= 0 and a.off % p.bytes == 0 and a.off / p.bytes < 4096 {
+		return 0x39000000 | base | (a.off / p.bytes) as u32 << 10
+	}
+	// The unscaled form (`ldur`), which LLVM picks for `ldr` too.
+	0x38000000 | base | try ops.simm(a.off, 9) << 12
+}
+
+// A load or store's `size`, whether of a SIMD register and its `opc`.
+fn ls_kind(mn: str, rt: Opnd) -> AsmError!(u32, bool, u32) {
+	let load := mn.starts_with("ld")
+	let l: u32 = if load { 1 } else { 0 }
+	// The kind is the mnemonic's suffix past `ldr` / `ldur` / `ldtr`.
+	let mut tail := mn[3..]
+	if tail.starts_with("r") {
+		tail = tail[1..]
+	}
+	match rt {
+		Fp(_, bytes) => {
+			if tail != "" {
+				return AsmError.Bad("`{mn}` of a SIMD register")
+			}
+			return match bytes {
+				1 => (0 as u32, true, l)
+				2 => (1 as u32, true, l)
+				4 => (2 as u32, true, l)
+				8 => (3 as u32, true, l)
+				_ => (0 as u32, true, 2 + l)
+			}
+		}
+		Gp(_, wide) => {
+			return match tail {
+				"" => (if wide { 3 as u32 } else { 2 }, false, l)
+				"b" => {
+					if wide {
+						return AsmError.Bad("`{mn}` of an `x` register")
+					}
+					(0 as u32, false, l)
+				}
+				"h" => {
+					if wide {
+						return AsmError.Bad("`{mn}` of an `x` register")
+					}
+					(1 as u32, false, l)
+				}
+				"sb" => (0 as u32, false, if wide { 2 as u32 } else { 3 })
+				"sh" => (1 as u32, false, if wide { 2 as u32 } else { 3 })
+				"sw" => {
+					if not wide {
+						return AsmError.Bad("`{mn}` gives an `x` register")
+					}
+					(2 as u32, false, 2)
+				}
+				_ => AsmError.Bad("`{mn}` is no load or store")
+			}
+		}
+		_ => AsmError.Bad("expected a register to load or store")
+	}
+}
+
+// The number of a register a load or store moves.
+fn data_reg(o: Opnd) -> AsmError!u32 {
+	match o {
+		Gp(n, _) => n
+		Fp(n, _) => n
+		_ => AsmError.Bad("expected a register to load or store")
+	}
+}
+
+// `ldp` / `stp` and the others of two registers.
+fn pair(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 3, 4)
+	let load := mn.starts_with("ld")
+	let l: u32 = if load { 1 } else { 0 }
+	let mut opc: u32 = 0
+	let mut v: u32 = 0
+	let mut scale: i64 = 0
+	match o[0] {
+		Gp(_, wide) => {
+			opc = if mn == "ldpsw" { 1 } else if wide { 2 } else { 0 }
+			scale = if mn == "ldpsw" { 4 } else if wide { 8 } else { 4 }
+		}
+		Fp(_, bytes) => {
+			if mn == "ldpsw" {
+				return AsmError.Bad("`ldpsw` of SIMD registers")
+			}
+			v = 1
+			opc = match bytes {
+				4 => 0
+				8 => 1
+				16 => 2
+				_ => return AsmError.Bad("a pair of {bytes}-byte registers")
+			}
+			scale = bytes as i64
+		}
+		_ => return AsmError.Bad("expected a register to load or store")
+	}
+	let r1 := try data_reg(o[0])
+	let r2 := try data_reg(o[1])
+	if not same_kind(o[0], o[1]) {
+		return AsmError.Bad("a pair of two kinds of registers")
+	}
+	let mut a := match o[2] {
+		Mem(x) => x
+		_ => return AsmError.Bad("expected an address")
+	}
+	if len(o) == 4 {
+		a.mode = Mode.Post
+		a.off = try ops.int_of(o[3])
+	}
+	if a.has_index or a.sym != "" {
+		return AsmError.Bad("a pair's address is `[xn, #imm]`")
+	}
+	let nt := mn == "ldnp" or mn == "stnp"
+	let kind: u32 = if nt {
+		if a.mode != Mode.Offset {
+			return AsmError.Bad("`{mn}` takes no index")
+		}
+		0
+	} else {
+		match a.mode {
+			Post => 1
+			Offset => 2
+			Pre => 3
+		}
+	}
+	if a.off % scale != 0 {
+		return AsmError.Bad("an offset of {a.off}, not a multiple of {scale}")
+	}
+	0x28000000 | opc << 30 | v << 26 | kind << 23 | l << 22 | try ops.simm(a.off / scale, 7) << 15 | r2 << 10 | a.base << 5 | r1
+}
+
+// Whether two registers are of one kind and width.
+fn same_kind(a: Opnd, b: Opnd) -> bool {
+	match a {
+		Gp(_, w) => match b {
+			Gp(_, w2) => w == w2
+			_ => false
+		}
+		Fp(_, s) => match b {
+			Fp(_, s2) => s == s2
+			_ => false
+		}
+		_ => false
+	}
+}
+
+// The exclusive and ordered loads and stores: each mnemonic's fields
+// `o2` (ordered, no exclusive), `L` (a load), `o1` (a pair), `o0`
+// (acquire / release), and whether a status register comes first.
+fn exclusive(mn: str, o: []Opnd) -> AsmError!u32 {
+	let table := [("stxr", 0, 0, 0, 0, true), ("stlxr", 0, 0, 0, 1, true), ("ldxr", 0, 1, 0, 0, false), ("ldaxr", 0, 1, 0, 1, false), ("stxp", 0, 0, 1, 0, true), ("stlxp", 0, 0, 1, 1, true), ("ldxp", 0, 1, 1, 0, false), ("ldaxp", 0, 1, 1, 1, false), ("stllr", 1, 0, 0, 0, false), ("stlr", 1, 0, 0, 1, false), ("ldlar", 1, 1, 0, 0, false), ("ldar", 1, 1, 0, 1, false)]
+	// `b` / `h`: a byte's or half's (not of the pairs).
+	let mut base := mn
+	let mut size_mark: u8 = 0
+	if mn.ends_with("b") or mn.ends_with("h") {
+		base = mn[..len(mn) - 1]
+		size_mark = mn[len(mn) - 1]
+	}
+	for r in table {
+		if r.0 != base {
+			continue
+		}
+		let pair := r.3 == 1
+		if pair and size_mark != 0 {
+			break
+		}
+		let first: i64 = if r.5 { 1 } else { 0 }
+		let want := first + (if pair { 2 } else { 1 }) + 1
+		try ops.count(o, want, want)
+		let rs: u32 = if r.5 { try plain_w(o[0]) } else { 31 }
+		let rt, wide := try ops.gp(o[first])
+		let rt2: u32 = if pair { try ops.gp_same(o[first + 1], wide) } else { 31 }
+		let rn := try base_only(o[want - 1])
+		if size_mark != 0 and wide {
+			return AsmError.Bad("`{mn}` of an `x` register")
+		}
+		// The size field: a byte's 0, a half's 1, else by the width (a
+		// pair's `1x`: only `sz` says the width).
+		let mut size: u32 = if wide { 3 } else { 2 }
+		if size_mark == 'b' {
+			size = 0
+		} else if size_mark == 'h' {
+			size = 1
+		}
+		return 0x08000000 | size << 30 | (r.1 as u32) << 23 | (r.2 as u32) << 22 | (r.3 as u32) << 21 | rs << 16 | (r.4 as u32) << 15 | rt2 << 10 | rn << 5 | rt
+	}
+	AsmError.Bad("no instruction `{mn}`")
+}
+
+// `ldapr` (LRCPC): an acquire load the processor may order more freely.
+fn load_acquire_pc(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	let rt, wide := try ops.gp(o[0])
+	let rn := try base_only(o[1])
+	let size: u32 = if mn == "ldaprb" { 0 } else if mn == "ldaprh" { 1 } else if wide { 3 } else { 2 }
+	0x38BFC000 | size << 30 | rn << 5 | rt
+}
+
+// The LSE atomics: `ldadd`, `swp`, `cas` and the others, with their
+// `a` / `l` / `al` and `b` / `h` suffixes; `none` for another mnemonic.
+fn atomic(mn: str, o: []Opnd) -> AsmError!?u32 {
+	let ops_list := ["ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "swp", "cas", "casp", "stadd", "stclr", "steor", "stset", "stsmax", "stsmin", "stumax", "stumin"]
+	let mut base := ""
+	for w in ops_list {
+		if mn.starts_with(w) and len(w) > len(base) {
+			base = w
+		}
+	}
+	if base == "" {
+		return none
+	}
+	let mut rest := mn[len(base)..]
+	let mut a: u32 = 0
+	let mut r: u32 = 0
+	if rest.starts_with("al") {
+		a = 1
+		r = 1
+		rest = rest[2..]
+	} else if rest.starts_with("a") {
+		a = 1
+		rest = rest[1..]
+	} else if rest.starts_with("l") {
+		r = 1
+		rest = rest[1..]
+	}
+	if rest != "" and rest != "b" and rest != "h" {
+		return none
+	}
+	// `stadd x, [xn]`: `ldadd` with no result (the zero register).
+	let store := base.starts_with("st")
+	if store and a == 1 {
+		return none
+	}
+	if base == "casp" {
+		try ops.count(o, 5, 5)
+		let rs, wide := try ops.gp(o[0])
+		let _ := try ops.gp_same(o[1], wide)
+		let rt := try ops.gp_same(o[2], wide)
+		let _ := try ops.gp_same(o[3], wide)
+		let rn := try base_only(o[4])
+		if rs % 2 != 0 or rt % 2 != 0 {
+			return AsmError.Bad("`casp` of even registers")
+		}
+		let sz: u32 = if wide { 1 } else { 0 }
+		return 0x08207C00 | sz << 30 | a << 22 | rs << 16 | r << 15 | rn << 5 | rt
+	}
+	try ops.count(o, if store { 2 } else { 3 }, if store { 2 } else { 3 })
+	let rs, wide := try ops.gp(o[0])
+	let rt: u32 = if store { 31 } else { try ops.gp_same(o[1], wide) }
+	let rn := try base_only(o[if store { 1 } else { 2 }])
+	let size: u32 = if rest == "b" { 0 } else if rest == "h" { 1 } else if wide { 3 } else { 2 }
+	if rest != "" and wide {
+		return AsmError.Bad("`{mn}` of an `x` register")
+	}
+	if base == "cas" {
+		return 0x08A07C00 | size << 30 | a << 22 | rs << 16 | r << 15 | rn << 5 | rt
+	}
+	let names := ["add", "clr", "eor", "set", "smax", "smin", "umax", "umin"]
+	let op_name := base[2..]
+	let mut opc: u32 = 0
+	let mut o3: u32 = 0
+	if base == "swp" {
+		o3 = 1
+	} else {
+		for k, w in names {
+			if w == op_name {
+				opc = k as u32
+			}
+		}
+	}
+	0x38200000 | size << 30 | a << 23 | r << 22 | rs << 16 | o3 << 15 | opc << 12 | rn << 5 | rt
+}
+
+// `[xn]` and nothing more.
+fn base_only(o: Opnd) -> AsmError!u32 {
+	match o {
+		Mem(a) => {
+			if a.off != 0 or a.has_index or a.mode != Mode.Offset or a.sym != "" {
+				return AsmError.Bad("the address is `[xn]` only")
+			}
+			a.base
+		}
+		_ => AsmError.Bad("expected an address")
+	}
+}
+
+// --- Data processing -----------------------------------------------------
+
+// `add` / `sub` / `adds` / `subs`: an immediate, a shifted register or an
+// extended one (with `sp`, or an extend written).
+fn add_sub(o: []Opnd, sub: bool, flags: bool) -> AsmError!u32 {
+	try ops.count(o, 3, 4)
+	let wide := try ops.width_of(o[0])
+	let op: u32 = ops.sf(wide) | (if sub { 1 as u32 } else { 0 }) << 30 | (if flags { 1 as u32 } else { 0 }) << 29
+	// The immediate and extended forms may write `sp` (not with flags);
+	// the shifted form writes the zero register for 31.
+	let to_sp := not flags and (is_imm(o[2]) or is_sp(o[0]) or is_sp(o[1]) or (len(o) == 4 and is_ext(o[3])))
+	let rd: u32 = if to_sp { try gp_or_sp(o[0], wide) } else { try ops.gp_same(o[0], wide) }
+	match o[2] {
+		Imm(v) => {
+			let rn := try gp_or_sp(o[1], wide)
+			let mut value := v
+			let mut s: u32 = 0
+			if len(o) == 4 {
+				match o[3] {
+					Shift(kind, amount) => {
+						if kind != 0 or (amount != 0 and amount != 12) {
+							return AsmError.Bad("an immediate is shifted by `lsl #0` or `lsl #12`")
+						}
+						s = if amount == 12 { 1 } else { 0 }
+					}
+					_ => return AsmError.Bad("an immediate is shifted by `lsl #0` or `lsl #12`")
+				}
+			}
+			// A negative immediate: the other operation (LLVM's alias).
+			let mut op2 := op
+			if value < 0 {
+				value = 0 - value
+				op2 = op ^ (1 << 30)
+			}
+			if s == 0 and value >= 4096 and value & 0xFFF == 0 and value >> 12 < 4096 {
+				value = value >> 12
+				s = 1
+			}
+			if value >= 4096 {
+				return AsmError.Bad("an immediate of 12 bits, maybe shifted by 12")
+			}
+			return 0x11000000 | op2 | s << 22 | (value as u32) << 10 | rn << 5 | rd
+		}
+		Gp(rm_n, rm_wide) => {
+			let sp_used := is_sp(o[0]) or is_sp(o[1])
+			let extended := len(o) == 4 and is_ext(o[3])
+			if sp_used or extended or (wide and not rm_wide) {
+				let rn := try gp_or_sp(o[1], wide)
+				let mut option: u32 = if wide { 3 } else { 2 }
+				let mut amount: i64 = 0
+				if not rm_wide {
+					option = 2
+				}
+				if len(o) == 4 {
+					match o[3] {
+						Ext(kind, a, _) => {
+							option = kind
+							amount = a
+						}
+						Shift(kind, a) => {
+							if kind != 0 {
+								return AsmError.Bad("`sp` takes `lsl` or an extend")
+							}
+							amount = a
+						}
+						_ => return AsmError.Bad("expected a shift or an extend")
+					}
+				}
+				if amount < 0 or amount > 4 {
+					return AsmError.Bad("an extend's shift of 0 to 4")
+				}
+				return 0x0B200000 | op | rm_n << 16 | option << 13 | (amount as u32) << 10 | rn << 5 | rd
+			}
+			let rn := try ops.gp_same(o[1], wide)
+			let rm := try ops.gp_same(o[2], wide)
+			let s, amount := try shift_of(o, 3, wide, false)
+			return 0x0B000000 | op | s << 22 | rm << 16 | amount << 10 | rn << 5 | rd
+		}
+		_ => AsmError.Bad("expected an immediate or a register")
+	}
+}
+
+// `adc`, `sbc` and their flag-setting forms.
+fn carry(o: []Opnd, sub: bool, flags: bool) -> AsmError!u32 {
+	try ops.count(o, 3, 3)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let rm := try ops.gp_same(o[2], wide)
+	0x1A000000 | ops.sf(wide) | (if sub { 1 as u32 } else { 0 }) << 30 | (if flags { 1 as u32 } else { 0 }) << 29 | rm << 16 | rn << 5 | rd
+}
+
+// `and`, `orr`, `eor`, `ands` and their inverted forms: an immediate (a
+// bitmask, inverted for `bic` …) or a shifted register.
+fn logical(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 3, 4)
+	let names := ["and", "orr", "eor", "ands"]
+	let inverted := ["bic", "orn", "eon", "bics"]
+	let mut opc: u32 = 0
+	let mut n: u32 = 0
+	for k in 0..4 {
+		if mn == names[k] {
+			opc = k as u32
+		}
+		if mn == inverted[k] {
+			opc = k as u32
+			n = 1
+		}
+	}
+	let wide := try ops.width_of(o[0])
+	match o[2] {
+		Imm(v) => {
+			// `and` / `orr` / `eor` may write `sp`; `ands` may not.
+			let rd := if opc == 3 { try ops.gp_same(o[0], wide) } else { try gp_or_sp(o[0], wide) }
+			let rn := try ops.gp_same(o[1], wide)
+			let pattern := if n == 1 { ~(v as u64) } else { v as u64 }
+			let width: u32 = if wide { 64 } else { 32 }
+			if not wide and (v as u64) >> 32 != 0 and (v as u64) >> 32 != 0xFFFFFFFF {
+				return AsmError.Bad("an immediate of more than 32 bits")
+			}
+			let bn, immr, imms := imm.logical_fields(pattern, width) else return AsmError.Bad("`{v}` is no logical immediate")
+			return 0x12000000 | ops.sf(wide) | opc << 29 | bn << 22 | immr << 16 | imms << 10 | rn << 5 | rd
+		}
+		_ => {
+			let rd := try ops.gp_same(o[0], wide)
+			let rn := try ops.gp_same(o[1], wide)
+			let rm := try ops.gp_same(o[2], wide)
+			let s, amount := try shift_of(o, 3, wide, true)
+			0x0A000000 | ops.sf(wide) | opc << 29 | s << 22 | n << 21 | rm << 16 | amount << 10 | rn << 5 | rd
+		}
+	}
+}
+
+// `mov`: between registers (`orr`, or `add` with `sp`), an immediate
+// (`movz`, `movn` or a bitmask `orr`), or SIMD's forms.
+fn mov(o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	match o[0] {
+		Gp(_, _) => {}
+		Sp(_) => {}
+		_ => return simd.instruction("mov", o)
+	}
+	let wide := try ops.width_of(o[0])
+	match o[1] {
+		Imm(v) => {
+			let rd := try gp_or_sp(o[0], wide)
+			return mov_imm(rd, wide, v, is_sp(o[0]))
+		}
+		Gp(_, _) => {
+			if is_sp(o[0]) {
+				return add_sub([o[0], o[1], Opnd.Imm(0)][..], false, false)
+			}
+			let rd := try ops.gp_same(o[0], wide)
+			let rm := try ops.gp_same(o[1], wide)
+			return 0x2A0003E0 | ops.sf(wide) | rm << 16 | rd
+		}
+		Sp(_) => add_sub([o[0], o[1], Opnd.Imm(0)][..], false, false)
+		_ => simd.instruction("mov", o)
+	}
+}
+
+// `mov rd, #v`: `movz`, `movn`, or `orr` of a bitmask, as LLVM picks.
+fn mov_imm(rd: u32, wide: bool, v: i64, to_sp: bool) -> AsmError!u32 {
+	let bits: u32 = if wide { 64 } else { 32 }
+	let x: u64 = if wide { v as u64 } else { (v as u64) & 0xFFFFFFFF }
+	if not wide and (v as u64) >> 32 != 0 and (v as u64) >> 32 != 0xFFFFFFFF {
+		return AsmError.Bad("an immediate of more than 32 bits")
+	}
+	if not to_sp {
+		for k in 0..(bits / 16) {
+			let sh := k * 16
+			if x & ~((0xFFFF as u64) << (sh as u64)) == 0 {
+				return 0x52800000 | ops.sf(wide) | (k as u32) << 21 | ((x >> (sh as u64)) as u32 & 0xFFFF) << 5 | rd
+			}
+		}
+		let inv := if wide { ~x } else { ~x & 0xFFFFFFFF }
+		for k in 0..(bits / 16) {
+			let sh := k * 16
+			if inv & ~((0xFFFF as u64) << (sh as u64)) == 0 {
+				// `movn` of all ones in 32 bits is `movn w, #0xffff`: LLVM's
+				// `mov w0, #-1` is `movn w0, #0`.
+				return 0x12800000 | ops.sf(wide) | (k as u32) << 21 | ((inv >> (sh as u64)) as u32 & 0xFFFF) << 5 | rd
+			}
+		}
+	}
+	let bn, immr, imms := imm.logical_fields(x, bits) else return AsmError.Bad("`mov` cannot make {v} in one instruction")
+	0x320003E0 | ops.sf(wide) | bn << 22 | immr << 16 | imms << 10 | rd
+}
+
+// `movz`, `movn`, `movk` with `lsl #16 * k`.
+fn move_wide(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 3)
+	let rd, wide := try ops.gp(o[0])
+	let v := try ops.int_of(o[1])
+	let mut hw: u32 = 0
+	if len(o) == 3 {
+		match o[2] {
+			Shift(kind, amount) => {
+				if kind != 0 or amount % 16 != 0 or amount < 0 or amount >= (if wide { 64 } else { 32 }) {
+					return AsmError.Bad("`{mn}` shifts by `lsl` 0, 16 (32, 48 for `x`)")
+				}
+				hw = (amount / 16) as u32
+			}
+			_ => return AsmError.Bad("expected `lsl #n`")
+		}
+	}
+	if v < 0 or v > 0xFFFF {
+		return AsmError.Bad("an immediate of 16 bits")
+	}
+	let opc: u32 = match mn {
+		"movn" => 0
+		"movz" => 2
+		_ => 3
+	}
+	0x12800000 | ops.sf(wide) | opc << 29 | hw << 21 | (v as u32) << 5 | rd
+}
+
+// `sbfm` / `bfm` / `ubfm` written with their fields.
+fn bitfield_raw(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 4, 4)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let r := try ops.int_of(o[2])
+	let s := try ops.int_of(o[3])
+	let opc: u32 = if mn == "sbfm" { 0 } else if mn == "bfm" { 1 } else { 2 }
+	bitfield_word(opc, wide, rd, rn, r, s)
+}
+
+fn bitfield_word(opc: u32, wide: bool, rd: u32, rn: u32, r: i64, s: i64) -> AsmError!u32 {
+	let size: i64 = if wide { 64 } else { 32 }
+	if r < 0 or r >= size or s < 0 or s >= size {
+		return AsmError.Bad("a bit field's positions are 0 to {size - 1}")
+	}
+	let n: u32 = if wide { 1 } else { 0 }
+	0x13000000 | ops.sf(wide) | opc << 29 | n << 22 | (r as u32) << 16 | (s as u32) << 10 | rn << 5 | rd
+}
+
+// `asr`, `lsr`, `lsl`, `ror`: by an immediate (a bit field, or `extr`
+// for `ror`) or by a register (`asrv` …).
+fn shift(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 3, 3)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	match o[2] {
+		Gp(_, _) => {
+			let rm := try ops.gp_same(o[2], wide)
+			let code: u32 = match mn {
+				"lsl" => 8
+				"lsr" => 9
+				"asr" => 10
+				_ => 11
+			}
+			return 0x1AC00000 | ops.sf(wide) | rm << 16 | code << 10 | rn << 5 | rd
+		}
+		_ => {}
+	}
+	let s := try ops.int_of(o[2])
+	let size: i64 = if wide { 64 } else { 32 }
+	if s < 0 or s >= size {
+		return AsmError.Bad("a shift of 0 to {size - 1}")
+	}
+	match mn {
+		"asr" => bitfield_word(0, wide, rd, rn, s, size - 1)
+		"lsr" => bitfield_word(2, wide, rd, rn, s, size - 1)
+		"lsl" => bitfield_word(2, wide, rd, rn, (size - s) % size, size - 1 - s)
+		_ => extract_word(wide, rd, rn, rn, s)
+	}
+}
+
+// `sxtb` … `uxth`: a bit field of the low bits.
+fn extend(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	let rd, wide := try ops.gp(o[0])
+	let rn, n_wide := try ops.gp(o[1])
+	if n_wide {
+		return AsmError.Bad("`{mn}` reads a `w` register")
+	}
+	let top: i64 = match mn[3] {
+		'b' => 7
+		'h' => 15
+		_ => 31
+	}
+	if mn.starts_with("u") {
+		if wide {
+			return AsmError.Bad("`{mn}` writes a `w` register")
+		}
+		return bitfield_word(2, false, rd, rn, 0, top)
+	}
+	if mn == "sxtw" and not wide {
+		return AsmError.Bad("`sxtw` writes an `x` register")
+	}
+	bitfield_word(0, wide, rd, rn, 0, top)
+}
+
+// `sbfx`, `ubfx`, `sbfiz`, `ubfiz`, `bfi`, `bfxil`, `bfc`.
+fn bitfield_alias(mn: str, o: []Opnd) -> AsmError!u32 {
+	let clear := mn == "bfc"
+	try ops.count(o, if clear { 3 } else { 4 }, if clear { 3 } else { 4 })
+	let rd, wide := try ops.gp(o[0])
+	let rn: u32 = if clear { 31 } else { try ops.gp_same(o[1], wide) }
+	let lsb := try ops.int_of(o[if clear { 1 } else { 2 }])
+	let width := try ops.int_of(o[if clear { 2 } else { 3 }])
+	let size: i64 = if wide { 64 } else { 32 }
+	if lsb < 0 or width < 1 or lsb + width > size {
+		return AsmError.Bad("a field of {width} bits at {lsb} in {size}")
+	}
+	let opc: u32 = if mn.starts_with("s") { 0 } else if mn.starts_with("u") { 2 } else { 1 }
+	if mn.ends_with("x") or mn == "bfxil" {
+		return bitfield_word(opc, wide, rd, rn, lsb, lsb + width - 1)
+	}
+	bitfield_word(opc, wide, rd, rn, (size - lsb) % size, width - 1)
+}
+
+fn extract(o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 4, 4)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let rm := try ops.gp_same(o[2], wide)
+	extract_word(wide, rd, rn, rm, try ops.int_of(o[3]))
+}
+
+fn extract_word(wide: bool, rd: u32, rn: u32, rm: u32, lsb: i64) -> AsmError!u32 {
+	let size: i64 = if wide { 64 } else { 32 }
+	if lsb < 0 or lsb >= size {
+		return AsmError.Bad("a position of 0 to {size - 1}")
+	}
+	let n: u32 = if wide { 1 } else { 0 }
+	0x13800000 | ops.sf(wide) | n << 22 | rm << 16 | (lsb as u32) << 10 | rn << 5 | rd
+}
+
+// `udiv`, `sdiv` and the shifts by a register.
+fn two_source(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 3, 3)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let rm := try ops.gp_same(o[2], wide)
+	let code: u32 = match mn {
+		"udiv" => 2
+		"sdiv" => 3
+		"lslv" => 8
+		"lsrv" => 9
+		"asrv" => 10
+		_ => 11
+	}
+	0x1AC00000 | ops.sf(wide) | rm << 16 | code << 10 | rn << 5 | rd
+}
+
+// `crc32b` … `crc32cx`: `w` registers but the last of `x`.
+fn crc(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 3, 3)
+	let size: u32 = match mn[len(mn) - 1] {
+		'b' => 0
+		'h' => 1
+		'w' => 2
+		_ => 3
+	}
+	let c: u32 = if mn.starts_with("crc32c") { 1 } else { 0 }
+	let rd := try ops.gp_same(o[0], false)
+	let rn := try ops.gp_same(o[1], false)
+	let rm := try ops.gp_same(o[2], size == 3)
+	0x1AC04000 | (if size == 3 { 1 as u32 } else { 0 }) << 31 | rm << 16 | c << 12 | size << 10 | rn << 5 | rd
+}
+
+// `rbit`, `rev16`, `rev32`, `rev`, `clz`, `cls`.
+fn one_source(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let code: u32 = match mn {
+		"rbit" => 0
+		"rev16" => 1
+		"rev32" => {
+			if not wide {
+				return AsmError.Bad("`rev32` of an `x` register")
+			}
+			2
+		}
+		"rev", "rev64" => {
+			if mn == "rev64" and not wide {
+				return AsmError.Bad("`rev64` of an `x` register")
+			}
+			if wide { 3 } else { 2 }
+		}
+		"clz" => 4
+		_ => 5
+	}
+	0x5AC00000 | ops.sf(wide) | code << 10 | rn << 5 | rd
+}
+
+// `madd` and the multiplies.
+fn three_source(mn: str, o: []Opnd) -> AsmError!u32 {
+	let long := mn.starts_with("sm") or mn.starts_with("um")
+	let high := mn.ends_with("h")
+	let has_a := mn.ends_with("add") or mn.ends_with("sub") or mn.ends_with("addl") or mn.ends_with("subl")
+	try ops.count(o, if has_a { 4 } else { 3 }, if has_a { 4 } else { 3 })
+	let rd, wide := try ops.gp(o[0])
+	let in_wide := wide and not (long and not high)
+	if long and not wide {
+		return AsmError.Bad("`{mn}` writes an `x` register")
+	}
+	let rn := try ops.gp_same(o[1], in_wide)
+	let rm := try ops.gp_same(o[2], in_wide)
+	let ra: u32 = if has_a { try ops.gp_same(o[3], wide) } else { 31 }
+	let neg := mn.contains("sub") or mn.contains("neg")
+	let op31: u32 = if high {
+		if mn.starts_with("s") { 2 } else { 6 }
+	} else if long {
+		if mn.starts_with("s") { 1 } else { 5 }
+	} else {
+		0
+	}
+	0x1B000000 | ops.sf(wide) | op31 << 21 | rm << 16 | (if neg { 1 as u32 } else { 0 }) << 15 | ra << 10 | rn << 5 | rd
+}
+
+fn cond_select(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 4, 4)
+	let rd, wide := try ops.gp(o[0])
+	let rn := try ops.gp_same(o[1], wide)
+	let rm := try ops.gp_same(o[2], wide)
+	let c := try cond_of(o[3])
+	select_word(mn, wide, rd, rn, rm, c)
+}
+
+fn select_word(mn: str, wide: bool, rd: u32, rn: u32, rm: u32, c: u32) -> u32 {
+	let op: u32 = if mn == "csinv" or mn == "csneg" { 1 } else { 0 }
+	let op2: u32 = if mn == "csinc" or mn == "csneg" { 1 } else { 0 }
+	0x1A800000 | ops.sf(wide) | op << 30 | rm << 16 | c << 12 | op2 << 10 | rn << 5 | rd
+}
+
+// `cset`, `csetm`, `cinc`, `cinv`, `cneg`: the selects with the
+// condition inverted.
+fn cond_alias(mn: str, o: []Opnd) -> AsmError!u32 {
+	let set := mn.starts_with("cset")
+	try ops.count(o, if set { 2 } else { 3 }, if set { 2 } else { 3 })
+	let rd, wide := try ops.gp(o[0])
+	let rn: u32 = if set { 31 } else { try ops.gp_same(o[1], wide) }
+	let c := try cond_of(o[len(o) - 1])
+	if c >= 14 {
+		return AsmError.Bad("`{mn}` of `al` or `nv`")
+	}
+	let base := match mn {
+		"cset", "cinc" => "csinc"
+		"csetm", "cinv" => "csinv"
+		_ => "csneg"
+	}
+	// The inverse condition: the low bit flipped.
+	select_word(base, wide, rd, rn, rn, c ^ 0x1)
+}
+
+// `ccmp` / `ccmn` of a register or a 5-bit immediate.
+fn cond_compare(sub: bool, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 4, 4)
+	let rn, wide := try ops.gp(o[0])
+	let nzcv := try ops.int_of(o[2])
+	if nzcv < 0 or nzcv > 15 {
+		return AsmError.Bad("flags of 0 to 15")
+	}
+	let c := try cond_of(o[3])
+	let base: u32 = 0x3A400000 | ops.sf(wide) | (if sub { 1 as u32 } else { 0 }) << 30 | c << 12 | rn << 5 | nzcv as u32
+	match o[1] {
+		Imm(v) => {
+			if v < 0 or v > 31 {
+				return AsmError.Bad("an immediate of 0 to 31")
+			}
+			base | (v as u32) << 16 | 1 << 11
+		}
+		_ => base | try ops.gp_same(o[1], wide) << 16
+	}
+}
+
+// --- Branches and the system ---------------------------------------------
+
+fn branch_reg(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, if mn == "ret" { 0 } else { 1 }, 1)
+	let rn: u32 = if len(o) == 0 { 30 } else { try ops.gp_same(o[0], true) }
+	let base: u32 = match mn {
+		"br" => 0xD61F0000
+		"blr" => 0xD63F0000
+		_ => 0xD65F0000
+	}
+	base | rn << 5
+}
+
+fn exception(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, if mn == "udf" { 1 } else { 0 }, 1)
+	let v: i64 = if len(o) == 0 { 0 } else { try ops.int_of(o[0]) }
+	if v < 0 or v > 0xFFFF {
+		return AsmError.Bad("an immediate of 16 bits")
+	}
+	if mn == "udf" {
+		return v as u32
+	}
+	let base: u32 = match mn {
+		"svc" => 0xD4000001
+		"hvc" => 0xD4000002
+		"smc" => 0xD4000003
+		"brk" => 0xD4200000
+		_ => 0xD4400000
+	}
+	base | (v as u32) << 5
+}
+
+// The hints: `nop`, `wfi`, `bti c`, `paciasp` … and `hint #n`; `none`
+// for another mnemonic.
+fn hint(mn: str, o: []Opnd) -> AsmError!?u32 {
+	let named := [("nop", 0), ("yield", 1), ("wfe", 2), ("wfi", 3), ("sev", 4), ("sevl", 5), ("dgh", 6), ("xpaclri", 7), ("pacia1716", 8), ("pacib1716", 10), ("autia1716", 12), ("autib1716", 14), ("esb", 16), ("csdb", 20), ("paciaz", 24), ("paciasp", 25), ("pacibz", 26), ("pacibsp", 27), ("autiaz", 28), ("autiasp", 29), ("autibz", 30), ("autibsp", 31)]
+	let mut n: i64 = -1
+	if mn == "hint" {
+		try ops.count(o, 1, 1)
+		n = try ops.int_of(o[0])
+		if n < 0 or n > 127 {
+			return AsmError.Bad("a hint of 0 to 127")
+		}
+	} else if mn == "bti" {
+		try ops.count(o, 0, 1)
+		n = 32
+		if len(o) == 1 {
+			let w := try ops.name_of(o[0])
+			n = match w.lower() {
+				"c" => 34
+				"j" => 36
+				"jc" => 38
+				_ => return AsmError.Bad("`bti` of `{w}`")
+			}
+		}
+	} else {
+		for h in named {
+			if h.0 == mn {
+				n = h.1
+			}
+		}
+		if n < 0 {
+			return none
+		}
+		try ops.count(o, 0, 0)
+	}
+	0xD503201F | (n as u32) << 5
+}
+
+// `dsb`, `dmb`, `isb`, `clrex` with an option (`ish`, `#n`).
+fn barrier(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, if mn == "dsb" or mn == "dmb" { 1 } else { 0 }, 1)
+	let mut crm: u32 = 15
+	if len(o) == 1 {
+		match o[0] {
+			Imm(v) => {
+				if v < 0 or v > 15 {
+					return AsmError.Bad("an option of 0 to 15")
+				}
+				crm = v as u32
+			}
+			Name(s) => {
+				let names := ["", "oshld", "oshst", "osh", "", "nshld", "nshst", "nsh", "", "ishld", "ishst", "ish", "", "ld", "st", "sy"]
+				let mut found := false
+				for k, w in names {
+					if w != "" and w == s.lower() {
+						crm = k as u32
+						found = true
+					}
+				}
+				if not found or (mn == "isb" and s.lower() != "sy") {
+					return AsmError.Bad("`{mn}` of `{s}`")
+				}
+			}
+			_ => return AsmError.Bad("expected a barrier's option")
+		}
+	}
+	let op2: u32 = match mn {
+		"clrex" => 2
+		"dsb" => 4
+		"dmb" => 5
+		_ => 6
+	}
+	0xD503301F | crm << 8 | op2 << 5
+}
+
+// System register `name`'s bits in `mrs`'s and `msr`'s word: by its name
+// or as `s3_3_c4_c2_0`.
+fn sysreg_bits(name: str) -> AsmError!u32 {
+	let n := name.lower()
+	if let k := system.register(n) {
+		// (The word's bit 20 says `op0` is 2 or 3: its low bit is kept.)
+		return (k & 0x7FFF) << 5
+	}
+	// `sOP0_OP1_cN_cM_OP2`.
+	let parts := n.split("_")
+	if len(parts) == 5 and parts[0].starts_with("s") and parts[2].starts_with("c") and parts[3].starts_with("c") {
+		let f := [ops.integer(parts[0][1..]), ops.integer(parts[1]), ops.integer(parts[2][1..]), ops.integer(parts[3][1..]), ops.integer(parts[4])]
+		let mut v: [..]u32
+		for x in f {
+			let k := x else return AsmError.Bad("no system register `{name}`")
+			v.append(k as u32)
+		}
+		if v[0] >= 2 and v[0] <= 3 and v[1] < 8 and v[2] < 16 and v[3] < 16 and v[4] < 8 {
+			return (v[0] & 1) << 19 | v[1] << 16 | v[2] << 12 | v[3] << 8 | v[4] << 5
+		}
+	}
+	AsmError.Bad("no system register `{name}`")
+}
+
+fn mrs(o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	let rt := try ops.gp_same(o[0], true)
+	0xD5300000 | try sysreg_bits(try ops.name_of(o[1])) | rt
+}
+
+// `msr sysreg, xt`, or `msr daifset, #imm` and the other fields of
+// `PSTATE`.
+fn msr(o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 2, 2)
+	let name := try ops.name_of(o[0])
+	match o[1] {
+		Imm(v) => {
+			let fields := [("spsel", 0, 5), ("daifset", 3, 6), ("daifclr", 3, 7), ("uao", 0, 3), ("pan", 0, 4), ("dit", 3, 2), ("ssbs", 3, 1), ("tco", 3, 4)]
+			for f in fields {
+				if f.0 == name.lower() {
+					if v < 0 or v > 15 {
+						return AsmError.Bad("an immediate of 0 to 15")
+					}
+					return 0xD500401F | (f.1 as u32) << 16 | (v as u32) << 8 | (f.2 as u32) << 5
+				}
+			}
+			AsmError.Bad("no field `{name}` of `PSTATE`")
+		}
+		_ => 0xD5100000 | try sysreg_bits(name) | try ops.gp_same(o[1], true)
+	}
+}
+
+// `sys #op1, cN, cM, #op2{, xt}`.
+fn sys(o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 4, 5)
+	let op1 := try ops.int_of(o[0])
+	let crn := try creg(o[1])
+	let crm := try creg(o[2])
+	let op2 := try ops.int_of(o[3])
+	let rt: u32 = if len(o) == 5 { try ops.gp_same(o[4], true) } else { 31 }
+	if op1 < 0 or op1 > 7 or op2 < 0 or op2 > 7 {
+		return AsmError.Bad("`sys`'s fields of 0 to 7")
+	}
+	sys_word(op1 as u32, crn, crm, op2 as u32, rt)
+}
+
+fn sys_word(op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) -> u32 {
+	0xD5080000 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5 | rt
+}
+
+// `cN`.
+fn creg(o: Opnd) -> AsmError!u32 {
+	let s := (try ops.name_of(o)).lower()
+	if s.starts_with("c") {
+		if let v := ops.integer(s[1..]) {
+			if v >= 0 and v < 16 {
+				return v as u32
+			}
+		}
+	}
+	AsmError.Bad("expected `c0` … `c15`")
+}
+
+// `dc`, `ic`, `tlbi`, `at`: `sys` with the fields of the operation.
+fn sys_alias(mn: str, o: []Opnd) -> AsmError!u32 {
+	try ops.count(o, 1, 2)
+	let op := (try ops.name_of(o[0])).lower()
+	let k, takes := system.operation(mn, op) else return AsmError.Bad("no `{mn} {op}`")
+	if takes != (len(o) == 2) {
+		return AsmError.Bad("`{mn} {op}` {if takes { "takes a" } else { "takes no" }} register")
+	}
+	let rt: u32 = if takes { try ops.gp_same(o[1], true) } else { 31 }
+	sys_word(k >> 11, k >> 7 & 15, k >> 3 & 15, k & 7, rt)
+}
+
+// `prfm`'s operation: `pldl1keep` … or `#n`.
+fn prefetch_op(o: Opnd) -> AsmError!u32 {
+	match o {
+		Imm(v) => {
+			if v < 0 or v > 31 {
+				return AsmError.Bad("a prefetch operation of 0 to 31")
+			}
+			v as u32
+		}
+		Name(s) => {
+			let t := s.lower()
+			let kinds := ["pld", "pli", "pst"]
+			for k, w in kinds {
+				if t.starts_with(w) and len(t) == 9 and t[3] == 'l' {
+					let level := t[4]
+					let keep := t[5..] == "keep"
+					if level >= '1' and level <= '3' and (keep or t[5..] == "strm") {
+						let policy: u32 = if keep { 0 } else { 1 }
+						return (k as u32) << 3 | ((level - '1') as u32) << 1 | policy
+					}
+				}
+			}
+			AsmError.Bad("no prefetch operation `{s}`")
+		}
+		_ => AsmError.Bad("expected a prefetch operation")
+	}
+}
+
+// --- Operands --------------------------------------------------------------
+
+// A `w` register (the status of a store exclusive).
+fn plain_w(o: Opnd) -> AsmError!u32 {
+	ops.gp_same(o, false)
+}
+
+// A general register or `sp` (31) of width `wide`, not the zero register.
+fn gp_or_sp(o: Opnd, wide: bool) -> AsmError!u32 {
+	match o {
+		Sp(w) => {
+			if w != wide {
+				return AsmError.Bad("`{if wide { "sp" } else { "wsp" }}` is meant")
+			}
+			31
+		}
+		Gp(n, w) => {
+			if n == 31 {
+				return AsmError.Bad("the zero register where `sp` would be")
+			}
+			if w != wide {
+				return AsmError.Bad("a `{if wide { "x" } else { "w" }}` register is meant")
+			}
+			n
+		}
+		_ => AsmError.Bad("expected a general register")
+	}
+}
+
+fn is_sp(o: Opnd) -> bool {
+	match o {
+		Sp(_) => true
+		_ => false
+	}
+}
+
+// A float or SIMD register, a lane or a list of them.
+fn is_simd(o: Opnd) -> bool {
+	match o {
+		Fp(_, _), Vec(_, _, _), Elem(_, _, _), List(_, _, _, _, _) => true
+		_ => false
+	}
+}
+
+// The loads and stores `asm.mete` encodes for SIMD registers too.
+fn is_memory(mn: str) -> bool {
+	let words := ["ldr", "str", "ldur", "stur", "ldp", "stp", "ldnp", "stnp"]
+	for w in words {
+		if w == mn {
+			return true
+		}
+	}
+	false
+}
+
+fn is_imm(o: Opnd) -> bool {
+	match o {
+		Imm(_) => true
+		_ => false
+	}
+}
+
+fn is_name(o: Opnd) -> bool {
+	match o {
+		Name(_) => true
+		_ => false
+	}
+}
+
+fn is_ext(o: Opnd) -> bool {
+	match o {
+		Ext(_, _, _) => true
+		_ => false
+	}
+}
+
+// The shift of operand `k` when there is one: its kind and amount
+// (`ror` only when `rotate` may be).
+fn shift_of(o: []Opnd, k: i64, wide: bool, rotate: bool) -> AsmError!(u32, u32) {
+	if len(o) <= k {
+		return (0 as u32, 0 as u32)
+	}
+	match o[k] {
+		Shift(kind, amount) => {
+			if kind > 3 or (kind == 3 and not rotate) {
+				return AsmError.Bad("a shift by `{ops.SHIFTS[kind as i64]}`")
+			}
+			let size: i64 = if wide { 64 } else { 32 }
+			if amount < 0 or amount >= size {
+				return AsmError.Bad("a shift of 0 to {size - 1}")
+			}
+			(kind, amount as u32)
+		}
+		_ => AsmError.Bad("expected a shift")
+	}
+}
+
+fn cond_of(o: Opnd) -> AsmError!u32 {
+	ops.cond_code(try ops.name_of(o))
+}
+
+// A byte offset as a field of `bits` bits of `unit`-byte steps.
+fn field(off: i64, unit: i64, bits: u32) -> AsmError!u32 {
+	if off % unit != 0 {
+		return AsmError.Bad("an offset of {off} bytes, not a multiple of {unit}")
+	}
+	ops.simm(off / unit, bits)
+}
+
+fn adr_word(page: bool, v: i64, rd: u32) -> AsmError!u32 {
+	let f := try ops.simm(v, 21)
+	(if page { 0x90000000 as u32 } else { 0x10000000 }) | (f & 3) << 29 | (f >> 2) << 5 | rd
+}
+
+// `s` without `suffix` (any case).
+fn strip_suffix_ci(s: str, suffix: str) -> ?str {
+	if len(s) > len(suffix) and s[len(s) - len(suffix)..].lower() == suffix {
+		return s[..len(s) - len(suffix)]
+	}
+	none
+}
