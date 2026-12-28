@@ -1,0 +1,435 @@
+// The reverse pass of a gradient: the blocks that ran, the last first, and in
+// each its statements backwards. A statement takes the gradient of the variable
+// that it sets, and adds to those of what it read: `y = a * b` adds `dy * b` to
+// `da` and `dy * a` to `db`.
+
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const FnId := program.FnId
+const TyId := @import("../sema/types.mete").TyId
+const BinaryOp := @import("../syntax/ast.mete").BinaryOp
+const UnaryOp := @import("../syntax/ast.mete").UnaryOp
+const code_types := @import("../mir/code.mete")
+const flow := @import("flow.mete")
+const forward := @import("forward.mete")
+const maker := @import("maker.mete")
+const Env := maker.Env
+const Maker := maker.Maker
+const Pairs := maker.Pairs
+const mir := @import("../mir/mir.mete")
+const Arg := mir.Arg
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const Step := mir.Step
+const StmtKind := mir.StmtKind
+const Value := mir.Value
+
+/// Writes what a block adds to the gradients, into the current block and what
+/// follows it.
+pub fn block(p: Program, env: Env, pairs: Pairs, m: mut Maker, b: i64) {
+	call(p, env, pairs, m, b)
+	let mut i := len(m.of.blocks[b].stmts) - 1
+	while i >= 0 {
+		let s := m.of.blocks[b].stmts[i].clone()
+		match s.kind {
+			Store(to, v) => store(p, m, to, v)
+			Set(l, v) => {
+				// A tape gives its values back in order.
+				let kept := m.fetch(env, b, i)
+				if let d := m.gradient[l as i64] {
+					let ty := m.of.locals[l as i64].ty
+					let t := take(p, m, d, ty)
+					let of := m.read(t)
+					value(p, m, v, of, ty, kept)
+					m.release(p, t)
+				}
+			}
+			_ => {}
+		}
+		i -= 1
+	}
+}
+
+// `r.b = v`: the gradient of the field is that of `v`, and it had none before.
+fn store(p: Program, m: mut Maker, to: Place, v: Operand) {
+	let d := m.gradient[to.local as i64] else { return }
+	if not flow.only_fields(to) {
+		return
+	}
+	let ty := code_types.type_at(p, m.of, to)
+	let place := Place{local: d, steps: to.steps.clone()}
+	let t := part(p, m, place, ty)
+	let none_yet := m.zero(p, ty)
+	let z := m.temp(ty, none_yet)
+	let empty := m.read(z)
+	m.add(StmtKind.Store(place, empty))
+	if let x := m.active(p, v) {
+		let given := m.read(t)
+		add_to(p, m, x, given)
+	}
+	m.release(p, t)
+}
+
+// What is in a part of a gradient, taken out of it when it owns something.
+fn part(p: Program, m: mut Maker, of: Place, ty: TyId) -> LocalId {
+	m.temp(ty, if facts.needs_drop(p, ty) { Value.Take(of.clone()) } else { Value.Read(of.clone()) })
+}
+
+// `t = d; d = 0`. The caller frees `t`.
+fn take(p: Program, m: mut Maker, d: LocalId, ty: TyId) -> LocalId {
+	let of := m.read(d)
+	if facts.needs_drop(p, ty) {
+		return m.temp(ty, Value.Move(of))
+	}
+	let t := m.temp(ty, Value.Use(of))
+	m.clear(p, d)
+	t
+}
+
+// --- Statements ---
+
+// Adds to the gradients of what a value was made of. `t`: the gradient of the
+// value; `kept`: what the forward pass kept for it.
+fn value(p: Program, m: mut Maker, v: Value, t: Operand, ty: TyId, kept: []Operand) {
+	if let of := flow.part_read(v) {
+		if let d := m.gradient[of.local as i64] {
+			if flow.only_fields(of) {
+				add_place(p, m, Place{local: d, steps: of.steps.clone()}, t, ty)
+			}
+		}
+		return
+	}
+	match v {
+		Struct(all, _) => {
+			for i, o in all {
+				if let x := m.active(p, o) {
+					let l := m.temp(m.of.locals[x as i64].ty, Value.Field(t, i as u32))
+					let given := m.read(l)
+					add_to(p, m, x, given)
+					m.release(p, l)
+				}
+			}
+		}
+		Use(o) => pass(p, m, o, t)
+		Move(o) => pass(p, m, o, t)
+		Clone(o) => pass(p, m, o, t)
+		Unary(op, o) => if op == UnaryOp.Neg {
+			if let x := m.active(p, o) {
+				let given := m.negative(t, ty)
+				add_to(p, m, x, given)
+			}
+		}
+		Binary(op, a, b) => of_two(p, m, op, a, b, t, ty, kept)
+		Exact(op, a, b) => of_two(p, m, op, a, b, t, ty, kept)
+		Sqrt(o) => function(p, m, hir.Op.Sqrt, o, t, ty, kept)
+		Cast(o, _) => if let x := m.active(p, o) {
+			let from := m.of.locals[x as i64].ty
+			let l := m.temp(from, Value.Cast(t, from))
+			let given := m.read(l)
+			add_to(p, m, x, given)
+		}
+		Intrinsic(op, _, args) => if len(args) > 0 {
+			function(p, m, op, args[0], t, ty, kept)
+		}
+		_ => {}
+	}
+}
+
+fn pass(p: Program, m: mut Maker, o: Operand, t: Operand) {
+	if let x := m.active(p, o) {
+		add_to(p, m, x, t)
+	}
+}
+
+fn of_two(p: Program, m: mut Maker, op: BinaryOp, a: Operand, b: Operand, t: Operand, ty: TyId, kept: []Operand) {
+	let x := m.active(p, a)
+	let y := m.active(p, b)
+	match op {
+		Add => {
+			pass(p, m, a, t)
+			pass(p, m, b, t)
+		}
+		Sub => {
+			pass(p, m, a, t)
+			if let l := y {
+				let given := m.negative(t, ty)
+				add_to(p, m, l, given)
+			}
+		}
+		Mul => {
+			if let l := x {
+				let given := m.calc(BinaryOp.Mul, t, kept[1], ty)
+				add_to(p, m, l, given)
+			}
+			if let l := y {
+				let given := m.calc(BinaryOp.Mul, t, kept[0], ty)
+				add_to(p, m, l, given)
+			}
+		}
+		Div => if x != none or y != none {
+			let q := m.calc(BinaryOp.Div, t, kept[1], ty)
+			if let l := x {
+				add_to(p, m, l, q)
+			}
+			if let l := y {
+				let up := m.calc(BinaryOp.Mul, q, kept[0], ty)
+				let all := m.calc(BinaryOp.Div, up, kept[1], ty)
+				let given := m.negative(all, ty)
+				add_to(p, m, l, given)
+			}
+		}
+		_ => {}
+	}
+}
+
+// `kept`: the argument, or the result for the functions whose derivative is
+// worked out of that.
+fn function(p: Program, m: mut Maker, op: hir.Op, o: Operand, t: Operand, ty: TyId, kept: []Operand) {
+	let x := m.active(p, o) else { return }
+	if len(kept) == 0 {
+		return
+	}
+	let k := kept[0]
+	let factor := match op {
+		Exp => k
+		Log => {
+			let one := m.float(p, 1.0, ty)
+			m.calc(BinaryOp.Div, one, k, ty)
+		}
+		Sqrt => {
+			let half := m.float(p, 0.5, ty)
+			m.calc(BinaryOp.Div, half, k, ty)
+		}
+		Sin => m.function(hir.Op.Cos, k, ty)
+		Cos => {
+			let up := m.function(hir.Op.Sin, k, ty)
+			m.negative(up, ty)
+		}
+		_ => return
+	}
+	let given := m.calc(BinaryOp.Mul, t, factor, ty)
+	add_to(p, m, x, given)
+}
+
+// --- Sums ---
+
+/// Adds to the gradient of a variable. The value is only read.
+fn add_to(p: Program, m: mut Maker, l: LocalId, v: Operand) {
+	if let d := m.gradient[l as i64] {
+		add_place(p, m, Place{local: d}, v, m.of.locals[l as i64].ty)
+	}
+}
+
+// A float is added; a type that says how, by its `grad_add`; a struct field by
+// field, but for those without a gradient.
+fn add_place(p: Program, m: mut Maker, to: Place, v: Operand, ty: TyId) {
+	if flow.is_float(p, ty) {
+		if len(to.steps) == 0 {
+			let before := m.read(to.local)
+			m.set(to.local, m.sum(BinaryOp.Add, before, v))
+			return
+		}
+		let before := m.temp(ty, Value.Read(to.clone()))
+		let of := m.read(before)
+		let sum := m.calc(BinaryOp.Add, of, v, ty)
+		m.add(StmtKind.Store(to.clone(), sum))
+		return
+	}
+	if let add := flow.method(p, ty, "grad_add") {
+		let whole := m.read(to.local)
+		let before := if len(to.steps) == 0 { m.temp(ty, Value.Move(whole)) } else { part(p, m, to, ty) }
+		let sum := m.local(ty)
+		let of := m.read(before)
+		m.call(add, [Arg.Value(of), Arg.Value(v)], sum)
+		m.release(p, before)
+		let new := m.read(sum)
+		if len(to.steps) == 0 {
+			m.set(to.local, Value.Move(new))
+		} else {
+			m.add(StmtKind.Store(to.clone(), new))
+		}
+		return
+	}
+	for i, field in flow.struct_fields(p, ty) {
+		if not flow.has_gradient(p, field) {
+			continue
+		}
+		let l := m.temp(field, Value.Field(v, i as u32))
+		let mut steps := to.steps.clone()
+		steps.append(Step.Field(i as u32))
+		let given := m.read(l)
+		add_place(p, m, Place{local: to.local, steps: steps}, given, field)
+		m.release(p, l)
+	}
+}
+
+// --- Calls ---
+
+fn call(p: Program, env: Env, pairs: Pairs, m: mut Maker, b: i64) {
+	if not m.goes_through(p, env, b) {
+		return
+	}
+	let known := m.called(b) else { return }
+	let id := known.id
+	let args := known.args.clone()
+	let kept := m.fetch(env, b, -1)
+	if let rule := env.rules.get(id) {
+		by_rule(p, env, m, b, rule, args, kept)
+		return
+	}
+	let result := m.result_of(b) else { return }
+	let ty := m.of.locals[result as i64].ty
+	if let op := forward.math_op(env.names[id as i64]) {
+		if len(args) == 1 {
+			if let d := m.gradient[result as i64] {
+				let t := take(p, m, d, ty)
+				let k := match op {
+					Exp, Sqrt => kept[1]
+					_ => kept[0]
+				}
+				let of := m.read(t)
+				function(p, m, op, args[0], of, ty, [k])
+			}
+			return
+		}
+	}
+	let two := pairs.of.get(id) else { return }
+	let t := of_result(p, m, result, ty)
+	let grads := m.local(env.given[id])
+	let given := m.read(t)
+	let mut all := [..][Arg.Value(given)]
+	all.append_all(m.tape_args())
+	m.call(two.1, all, grads)
+	m.release(p, t)
+	let mut to: [..]Operand = []
+	for a in args {
+		if flow.has_gradient(p, flow.type_of(m.of, a)) {
+			to.append(a)
+		}
+	}
+	hand_out(p, m, grads, to)
+}
+
+// The gradient of a call's result, which may have none here.
+fn of_result(p: Program, m: mut Maker, result: LocalId, ty: TyId) -> LocalId {
+	if let d := m.gradient[result as i64] {
+		take(p, m, d, ty)
+	} else {
+		let v := m.zero(p, ty)
+		m.temp(ty, v)
+	}
+}
+
+// Adds what a function gives to the gradients of some arguments: one gradient,
+// or a tuple of them.
+fn hand_out(p: Program, m: mut Maker, grads: LocalId, to: []Operand) {
+	for i, a in to {
+		let x := m.active(p, a) else { continue }
+		if len(to) == 1 {
+			let given := m.read(grads)
+			add_to(p, m, x, given)
+			continue
+		}
+		let of := Place{local: grads, steps: [Step.Field(i as u32)]}
+		let l := m.temp(m.of.locals[x as i64].ty, Value.Read(of))
+		let given := m.read(l)
+		add_to(p, m, x, given)
+		m.release(p, l)
+	}
+	m.release(p, grads)
+}
+
+// By the function that `@derivative` names. It takes the arguments, the result
+// and the gradient of the result, and gives those of the parameters that have
+// one. It may leave out plain numbers: on the GPU to read one back is a wait.
+fn by_rule(p: Program, env: Env, m: mut Maker, b: i64, rule: FnId, args: []Operand, kept: []Operand) {
+	let result := m.result_of(b) else { return }
+	let ty := m.of.locals[result as i64].ty
+	let mut takes: [..]TyId = []
+	let mut all: [..]Operand = []
+	let mut others: [..]Operand = []
+	for a in args {
+		let of := flow.type_of(m.of, a)
+		takes.append(of)
+		if flow.has_gradient(p, of) {
+			all.append(a)
+			if not flow.is_float(p, of) {
+				others.append(a)
+			}
+		}
+	}
+	takes.append(ty)
+	takes.append(ty)
+	let sig := p.fns[rule as i64].sig.clone()
+	let mut has: [..]TyId = []
+	for x in sig.params {
+		has.append(x.ty)
+	}
+	let is_full := gives(p, m, sig.ret, all)
+	let is_right := has == takes and (is_full or (len(others) > 0 and gives(p, m, sig.ret, others)))
+	let name := env.names[rule as i64]
+	let place := env.places[rule as i64]
+	if not is_right {
+		let mut shown: [..]str = []
+		for t in takes {
+			shown.append(facts.text(p, t))
+		}
+		let mut wanted: [..]str = []
+		for a in all {
+			wanted.append(facts.text(p, flow.type_of(m.of, a)))
+		}
+		let gives := if len(wanted) == 1 { wanted[0] } else { "({wanted.join(", ")})" }
+		m.wrong("the rule `{name}` must take ({shown.join(", ")}) and give `{gives}`: the arguments, the result, d result; the gradient of each differentiable parameter (those of plain numbers may be left out)", (place, "this rule"))
+		return
+	}
+	if not is_full {
+		for a in all {
+			if flow.is_float(p, flow.type_of(m.of, a)) and m.active(p, a) != none {
+				m.wrong("the rule `{name}` gives no gradient for its number parameters: the gradient of `{m.name}` goes through one (cut it with `@stop_grad`)", (place, "this rule"))
+				return
+			}
+		}
+	}
+	let t := of_result(p, m, result, ty)
+	let mut given: [..]Arg = []
+	for k in kept {
+		given.append(Arg.Value(k))
+	}
+	let of := m.read(t)
+	given.append(Arg.Value(of))
+	let grads := m.local(sig.ret)
+	m.call(rule, given, grads)
+	// They were lent to the rule.
+	for k in kept {
+		match k {
+			Local(l, _) => m.release(p, l)
+			Const(_) => {}
+		}
+	}
+	m.release(p, t)
+	hand_out(p, m, grads, if is_full { all } else { others })
+}
+
+// Whether a type is that of the gradients of some arguments.
+fn gives(p: Program, m: Maker, ty: TyId, of: []Operand) -> bool {
+	if len(of) == 1 {
+		return ty == flow.type_of(m.of, of[0])
+	}
+	match p.types.get(ty) {
+		Tuple(items) => {
+			if items.len as i64 != len(of) {
+				return false
+			}
+			for i, a in of {
+				if p.types.item(items, i) != flow.type_of(m.of, a) {
+					return false
+				}
+			}
+			true
+		}
+		_ => false
+	}
+}

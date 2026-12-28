@@ -1,0 +1,407 @@
+// What a gradient goes through.
+//
+// A variable is on its way when it depends on what is differentiated and the
+// result depends on it. Only those get a gradient of their own; the rest are
+// constants. A condition has no derivative, and `@stop_grad` cuts the way.
+
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const program := @import("../sema/program.mete")
+const Program := program.Program
+const FnId := program.FnId
+const TyId := @import("../sema/types.mete").TyId
+const builder := @import("../mir/builder.mete")
+const code_types := @import("../mir/code.mete")
+const flow := @import("../mir/flow.mete")
+const mir := @import("../mir/mir.mete")
+const Body := mir.Body
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const Stmt := mir.Stmt
+const Value := mir.Value
+const reached := @import("../mir/reached.mete")
+
+// --- Types ---
+
+/// The method of a type that the gradient calls: `grad_add`, `grad_one`.
+pub fn method(p: Program, t: TyId, name: str) -> ?FnId {
+	let id := facts.named_of(p, t) else { return none }
+	let m := p.named[id as i64].members.get(name) else { return none }
+	match m.entity {
+		Fn(f) => if f in p.checked and not p.fns[f as i64].is_left_out { f } else { none }
+		_ => none
+	}
+}
+
+/// Whether values of a type have a gradient: a float; a type that says how to
+/// add its values up, when its items are floats; a struct with such a field,
+/// whose other fields are only carried over.
+pub fn has_gradient(p: Program, t: TyId) -> bool {
+	if is_float(p, t) {
+		return true
+	}
+	if method(p, t, "grad_add") != none {
+		return has_float_items(p, t)
+	}
+	for f in struct_fields(p, t) {
+		if has_gradient(p, f) {
+			return true
+		}
+	}
+	false
+}
+
+pub fn is_float(p: Program, t: TyId) -> bool {
+	match p.types.get(t) {
+		Float(_) => true
+		_ => false
+	}
+}
+
+// `Array[f64, 1]`: the first argument is the type of the items.
+fn has_float_items(p: Program, t: TyId) -> bool {
+	let id := facts.named_of(p, t) else { return false }
+	if len(p.named[id as i64].args) == 0 {
+		return false
+	}
+	match p.named[id as i64].args[0] {
+		Type(item) => is_float(p, item)
+		_ => false
+	}
+}
+
+/// The types of the fields of a struct; none for any other type.
+pub fn struct_fields(p: Program, t: TyId) -> [..]TyId {
+	let mut out: [..]TyId = []
+	let id := facts.named_of(p, t) else { return out }
+	match p.named[id as i64].kind {
+		Struct(_) => {
+			for f in p.named[id as i64].fields {
+				out.append(f.ty)
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+fn may_have_float(p: Program, t: TyId, seen: mut [..]TyId) -> bool {
+	if is_float(p, t) {
+		return true
+	}
+	if seen.contains(t) {
+		return false
+	}
+	seen.append(t)
+	for x in reached.parts_of(p, t) {
+		if may_have_float(p, x, seen) {
+			return true
+		}
+	}
+	match p.types.get(t) {
+		Pointer(x) => may_have_float(p, x, seen)
+		_ => false
+	}
+}
+
+pub fn only_fields(of: Place) -> bool {
+	len(flow.first_fields(of)) == len(of.steps)
+}
+
+/// The place that a value is a copy of, if it is a part of a variable.
+pub fn part_read(v: Value) -> ?Place {
+	match v {
+		Read(of) => of
+		Field(o, i) => match o {
+			Local(l, _) => Place{local: l, steps: [mir.Step.Field(i)]}
+			Const(_) => none
+		}
+		_ => none
+	}
+}
+
+// --- The way ---
+
+pub struct Way {
+	/// By variable, whether it is on the way.
+	pub active: [..]bool = []
+	/// Whether it has something of a value that the gradient takes for one
+	/// thing, like the items inside of an array, so that what is read from it
+	/// has lost its gradient.
+	pub lost: [..]bool = []
+}
+
+/// A variable that gets a value, and those that the value is made of.
+struct Def {
+	to: LocalId
+	from: [..]LocalId
+}
+
+pub fn find(p: Program, body: Body, inputs: []LocalId, result: LocalId) -> Way {
+	let count := len(body.locals)
+	let defs := definitions(p, body)
+	let mut varied: [..]bool = []
+	let mut useful: [..]bool = []
+	varied.resize(count, false)
+	useful.resize(count, false)
+	for l in inputs {
+		varied[l as i64] = true
+	}
+	useful[result as i64] = true
+	let mut is_new := true
+	while is_new {
+		is_new = false
+		for d in defs {
+			let to := d.to as i64
+			for from in d.from {
+				if varied[from as i64] and not varied[to] {
+					varied[to] = true
+					is_new = true
+				}
+				if useful[to] and not useful[from as i64] {
+					useful[from as i64] = true
+					is_new = true
+				}
+			}
+		}
+	}
+	let mut out := Way{lost: lost_in(p, body)}
+	for i in 0..count {
+		out.active.append(varied[i] and useful[i])
+	}
+	out
+}
+
+fn definitions(p: Program, body: Body) -> [..]Def {
+	let mut out: [..]Def = []
+	for x in body.blocks {
+		for s in x.stmts {
+			let reads := locals_read(flow.reads(s))
+			match s.kind {
+				Set(l, v) => {
+					if is_cut(v) {
+						continue
+					}
+					out.append(Def{to: l, from: reads.clone()})
+					// What is written through a view is in what it views.
+					if is_way_in(p, body.locals[l as i64].ty) {
+						for r in reads {
+							out.append(Def{to: r, from: [l]})
+						}
+					}
+				}
+				Change(_, array, _, result) => {
+					out.append(Def{to: array.local, from: reads.clone()})
+					if let r := result {
+						out.append(Def{to: r, from: reads.clone()})
+					}
+				}
+				_ => if let l := written(s) {
+					out.append(Def{to: l, from: reads.clone()})
+				}
+			}
+		}
+		match x.end {
+			Call(c) => {
+				let reads := locals_read(flow.reads_at_end(x.end))
+				if let r := c.result {
+					out.append(Def{to: r, from: reads.clone()})
+				}
+				// It may write what it is given to what it can change.
+				for a in c.args {
+					match a {
+						Address(of, _) => out.append(Def{to: of.local, from: reads.clone()})
+						Value(_) => {}
+					}
+				}
+				for l in reads {
+					if is_way_in(p, body.locals[l as i64].ty) {
+						out.append(Def{to: l, from: reads.clone()})
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	out
+}
+
+fn locals_read(all: []flow.Read) -> [..]LocalId {
+	let mut out: [..]LocalId = []
+	for r in all {
+		if not out.contains(r.local) {
+			out.append(r.local)
+		}
+	}
+	out
+}
+
+pub fn is_cut(v: Value) -> bool {
+	match v {
+		Intrinsic(op, _, _) => op == hir.Op.StopGrad
+		_ => false
+	}
+}
+
+/// The variable that a statement changes in its place.
+pub fn written(s: Stmt) -> ?LocalId {
+	match s.kind {
+		Store(to, _) => to.local
+		Change(_, array, _, _) => array.local
+		PutEntry(map, _, _) => map.local
+		UpdateEntry(map, _, _, _, _, _, _) => map
+		_ => none
+	}
+}
+
+// A value through which another one is written.
+fn is_way_in(p: Program, t: TyId) -> bool {
+	match p.types.get(t) {
+		Slice(_, is_mut) => is_mut
+		Pointer(_) => true
+		_ => false
+	}
+}
+
+fn lost_in(p: Program, body: Body) -> [..]bool {
+	let mut out: [..]bool = []
+	out.resize(len(body.locals), false)
+	let mut can: [..]bool = []
+	for l in body.locals {
+		let mut seen: [..]TyId = []
+		can.append(not has_gradient(p, l.ty) and may_have_float(p, l.ty, seen))
+	}
+	let mut is_new := true
+	while is_new {
+		is_new = false
+		for x in body.blocks {
+			for s in x.stmts {
+				match s.kind {
+					Set(l, v) => if can[l as i64] and not out[l as i64] and not is_cut(v) and loses(p, body, out, s) {
+						out[l as i64] = true
+						is_new = true
+					}
+					_ => {}
+				}
+			}
+			match x.end {
+				Call(c) => if let l := c.result {
+					if can[l as i64] and not out[l as i64] {
+						for r in flow.reads_at_end(x.end) {
+							if out[r.local as i64] {
+								out[l as i64] = true
+								is_new = true
+								break
+							}
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+/// Whether what a statement reads is from inside of a value that the gradient
+/// takes for one thing.
+pub fn loses(p: Program, body: Body, lost: []bool, s: Stmt) -> bool {
+	for r in flow.reads(s) {
+		if lost[r.local as i64] {
+			return true
+		}
+	}
+	let mut place: ?Place = none
+	match s.kind {
+		Set(_, v) => place = if let of := flow.place_in(v) { of } else { part_read(v) }
+		_ => {}
+	}
+	let of := place else { return false }
+	let mut t := body.locals[of.local as i64].ty
+	for step in of.steps {
+		if method(p, t, "grad_add") != none and has_float_items(p, t) {
+			return true
+		}
+		t = code_types.after_step(p, t, step)
+	}
+	false
+}
+
+/// Whether the result depends on a variable by the values made of it.
+pub fn reaches_result(body: Body, active: []bool, from: LocalId) -> bool {
+	let mut reached: [..]bool = []
+	reached.resize(len(body.locals), false)
+	reached[from as i64] = true
+	let mut is_new := true
+	while is_new {
+		is_new = false
+		for x in body.blocks {
+			for s in x.stmts {
+				let to := match s.kind {
+					Set(l, v) => if is_cut(v) { continue } else { l }
+					Store(of, _) => of.local
+					_ => continue
+				}
+				if reached[to as i64] {
+					continue
+				}
+				for r in flow.reads(s) {
+					if reached[r.local as i64] {
+						reached[to as i64] = true
+						is_new = true
+						break
+					}
+				}
+			}
+		}
+	}
+	for l, r in reached {
+		if r and l != from as i64 and active[l] {
+			return true
+		}
+	}
+	false
+}
+
+/// The blocks that run when nothing panics, each after those that lead to it,
+/// but for the ways back of loops; and whether there are any.
+pub fn order(body: Body) -> ([..]i64, bool) {
+	let mut done: [..]i64 = []
+	// 1 for a block on the way from the first one, 2 when all after it are done.
+	let mut state: [..]u8 = []
+	state.resize(len(body.blocks), 0)
+	let mut left: [..](i64, i64) = [(0, 0)]
+	let mut has_loop := false
+	state[0] = 1
+	while len(left) > 0 {
+		let b, next := left.pop()
+		let ways := flow.next_blocks(body.blocks[b].end)
+		if next == len(ways) {
+			state[b] = 2
+			done.append(b)
+			continue
+		}
+		left.append((b, next + 1))
+		let to := ways[next]
+		if state[to] == 1 {
+			has_loop = true
+		} else if state[to] == 0 {
+			state[to] = 1
+			left.append((to, 0))
+		}
+	}
+	let mut out: [..]i64 = []
+	while len(done) > 0 {
+		out.append(done.pop())
+	}
+	(out, has_loop)
+}
+
+/// The type of an operand of a function.
+pub fn type_of(body: Body, o: Operand) -> TyId {
+	match o {
+		Local(l, _) => body.locals[l as i64].ty
+		Const(c) => builder.const_type(body.consts[c as i64])
+	}
+}

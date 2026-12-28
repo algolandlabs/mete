@@ -36,3 +36,5 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/load/` | the modules a program is made of |
 | `compiler/sema/` | the checker: what the names of a program stand for |
 | `compiler/mir/` | checked code to blocks of simple statements |
+| `compiler/grad/` | the functions of `@grad` |
+| `compiler/proof/` | the proof that takes needless checks away |
