@@ -236,7 +236,7 @@ fn main() -> ! {
 | a row into a struct | by hand, a field at a time: `Item{name: row[0], qty: row[1].parse_int() else 0}` |
 | numbers and dates read as such | every field is text |
 | tab separated text | `csv.ReaderOptions{delimiter: '\t'}` |
-| a separator of several characters | one byte only: `text.split("||")` for the rest |
+| a separator of several characters | one byte only: `text.split("\|\|")` for the rest |
 | a column added, a table written back | change `t.rows` and `t.headers`, then `csv.encode` of the header and the rows |
 | the encoding of a file (Latin-1, UTF-16) | UTF-8 only |
 | an Excel file (`.xlsx`) | not CSV, and not in std |

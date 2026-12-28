@@ -1,5 +1,7 @@
 # Optionals and errors {#errors}
 
+Level: intermediate. Read first: [enums](#enums), [functions](#functions).
+
 Two types say "maybe no value":
 
 | Written | Name | Holds |

@@ -1,5 +1,7 @@
 # Programs, variables and constants {#variables}
 
+Level: beginner. Read first: [your first program](#first).
+
 This page covers the shape of a program, comments, statements, variables,
 constants, the primitive types, literals and the debug probe `?`.
 

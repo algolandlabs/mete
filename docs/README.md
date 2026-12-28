@@ -12,7 +12,9 @@ A topic a file, in English:
     docs/
       README.md            this file: the format
       guide.md             the language, short and exact (`mete guide`)
-      book.toml            the order of the book
+      book.toml            the order of the book, and its parts
+      start/…, tutorial/…  the first program, then a course page by page
+      howto/…              a page a task
       lang/…               the language: lang/types/int.md, lang/ownership.md
       std/…                the standard library, beyond its `///` comments
       errors/E0062.md      a diagnostic code a file (`mete explain E0062`)
@@ -67,13 +69,39 @@ failure is reported by the block's place: `lang/types/arrays.md#slice.get:1`
 
 ## The book {#docs-book}
 
-`book.toml` lists the files in the order of the book:
+`book.toml` lists the files in the order of the book, and names its parts:
 
     title = "The Mete Language"
-    chapters = ["guide.md", "lang/types/int.md"]
+    chapters = [
+        { part = "Getting started" },
+        "start/install.md",
+        "start/first.md",
+        { part = "The language" },
+        "lang/variables.md",
+    ]
 
 Every `.md` file but `README.md` files is in it once: a file left out, or
-listed and missing, is an error of `mete doc --check`.
+listed and missing, is an error of `mete doc --check`. So is a part without
+pages. Parts may be left out.
+
+`mete doc` without a name prints the contents in this order; with parts, the
+pages of each.
+
+The order is that of a reader who begins at the first page: what a page needs
+comes before it, what most programs use before what few do. Parts of the
+language and of the library stand under what they are for, not by the
+alphabet; a reader who has a name asks `mete doc NAME`.
+
+## What to read first {#docs-first}
+
+A page that builds on others says so in the line under its heading:
+
+    # Memory {#memory}
+
+    Level: intermediate. Read first: [structs](#structs), [arrays](#arrays).
+
+The levels are `beginner`, `intermediate` and `advanced`. `mete doc --check`
+looks that every section named there comes earlier in the book.
 
 ## Checking {#docs-check}
 
@@ -82,7 +110,8 @@ listed and missing, is an error of `mete doc --check`.
 
 It reports, with file and line: an id written twice, an id that is not
 well formed, a link to an id that is not there, a file missing from
-`book.toml` or listed twice, a listed file that does not exist. Exit
+`book.toml` or listed twice, a listed file that does not exist, a page that
+comes before one it says to [read first](#docs-first). Exit
 status 1 when it found any.
 
 ## A package's page {#docs-package}

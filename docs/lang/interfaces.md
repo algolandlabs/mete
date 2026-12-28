@@ -1,5 +1,7 @@
 # Interfaces {#interfaces}
 
+Level: intermediate. Read first: [structs](#structs), [generics](#generics).
+
 An interface is a list of function signatures. Any type that has these
 functions satisfies the interface: there is nothing to declare on the
 type. This page also covers the methods that give a type operators,

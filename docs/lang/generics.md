@@ -1,5 +1,7 @@
 # Generics and compile time {#generics}
 
+Level: intermediate. Read first: [functions](#functions), [structs](#structs).
+
 Generics, value parameters, compile-time evaluation and reflection are
 one mechanism: code that runs at compile time. Three things mark it:
 

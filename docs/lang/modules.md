@@ -1,5 +1,7 @@
 # Modules and packages {#modules}
 
+Level: intermediate. Read first: [functions](#functions), [structs](#structs).
+
 A file is a module. A module is used like a struct: its `pub`
 declarations are its members, reached with `.`. There is no `import`
 statement, no `as` and no `from`: `const`, `@import` and `.` do all of it.

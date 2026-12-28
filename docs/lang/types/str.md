@@ -1,5 +1,7 @@
 # Strings {#str}
 
+Level: beginner. Read first: [variables](#variables), [functions](#functions).
+
 A `str` is UTF-8 text that cannot be changed: every method gives a new
 value. `len(s)` counts its bytes. Its many methods (`split`, `trim`,
 `find`, `replace`, `parse_int`, …) are written in Mete in the prelude:

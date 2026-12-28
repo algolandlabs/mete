@@ -1,5 +1,7 @@
 # Arrays and slices {#arrays}
 
+Level: beginner. Read first: [variables](#variables), [control flow](#control).
+
 Three shapes hold items of one type:
 
 | Written | Name | What it is |

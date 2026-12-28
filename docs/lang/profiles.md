@@ -1,5 +1,7 @@
 # Profiles {#profiles}
 
+Level: advanced. Read first: [modules](#modules).
+
 A profile says what a program can count on: an operating system, a
 heap, threads, I/O. The same language builds a desktop tool, a server
 and firmware for a microcontroller; the profile picks which runtime is

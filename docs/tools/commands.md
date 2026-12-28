@@ -92,7 +92,7 @@ around operators, the author's own line breaks. There are no options.
 | `mete doc std.fs` | a package: its page and its items |
 | `mete doc std.fs.read_dir`, `str.split`, `dynarray.append` | one item: its signature, its comment |
 | `mete doc '#errors.try'` | a section by its id; the `#` needs quotes in a shell |
-| `mete doc` | every section there is |
+| `mete doc` | the contents: the pages in the order of the book; `--list` has every name |
 | `mete explain E0062` | a diagnostic: why, a wrong and a right form |
 | `mete explain 'division by zero'` | a panic, by its message; an error's text works too |
 | `mete guide NAME` | the guide of a package that the project uses by `path` |
@@ -106,7 +106,7 @@ In a project `mete doc` knows the project's own items and its docs folder
 
 | Command | Does |
 |---|---|
-| `mete doc --check DIR` | ids written twice, links to nothing, pages missing in `book.toml` |
+| `mete doc --check DIR` | ids written twice, links to nothing, pages missing in `book.toml`, or before what they [build on](#docs-first) |
 | `mete doc --test PATHS` | runs each ```` ```mete ```` block and compares what its comments promise ([how](#docs-code)); `-j N`: how many at once |
 | `mete doc --undocumented PATHS` | the `pub` items with no `///` |
 

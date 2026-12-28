@@ -1,5 +1,7 @@
 # WebAssembly {#wasm}
 
+Level: advanced. Read first: [profiles](#profiles), [functions](#functions).
+
 Two [profiles](#profiles) target WebAssembly:
 
 - `web`, for the browser and Node: no OS, nothing but what JavaScript

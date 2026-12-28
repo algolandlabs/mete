@@ -1,5 +1,7 @@
 # Units of measure {#units}
 
+Level: advanced. Read first: [generics](#generics), [operators as methods](#interfaces.operators).
+
 `std.units` makes units part of the type. Mixing up metres and seconds is
 a compile error, and the running program is exactly as fast as plain
 `f64`: a quantity is one `f64` inside, and every check happens in the

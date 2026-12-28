@@ -1,5 +1,7 @@
 # Enums {#enums}
 
+Level: beginner. Read first: [structs](#structs), [match](#control.match).
+
 One keyword, `enum`, makes both plain enums and tagged unions. A variant
 either has no data (`Quit`) or a list of fields (`Move(dx: i64, dy: i64)`).
 

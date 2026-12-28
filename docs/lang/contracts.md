@@ -1,5 +1,7 @@
 # Contracts {#contracts}
 
+Level: advanced. Read first: [functions](#functions), [structs](#structs).
+
 A function says what it needs and what it promises; a loop and a struct
 say what always holds. The conditions are checked when the program runs,
 and the compiler uses them as facts: a check it can prove is left out.

@@ -1,5 +1,7 @@
 # The GPU {#gpu}
 
+Level: advanced. Read first: [memory](#memory), [std.gpu](#std-gpu).
+
 `std.gpu` runs work on the GPU. It has WebGPU's shape with Mete's
 conventions: a device and its queue; buffers, textures and samplers;
 shader modules in WGSL; compute and render pipelines; bind groups;

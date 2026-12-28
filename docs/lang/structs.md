@@ -1,5 +1,7 @@
 # Structs {#structs}
 
+Level: beginner. Read first: [functions](#functions).
+
 A struct groups named fields. It is the one construct for data: there is
 no `impl`, no `class` and no inheritance. The data and the functions that
 work on it live in one block.

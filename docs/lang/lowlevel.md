@@ -1,5 +1,7 @@
 # Low-level control {#lowlevel}
 
+Level: advanced. Read first: [raw pointers](#memory.pointers), [generics](#generics).
+
 Mete gives low-level control for performance and hardware work: bounds
 checks, SIMD, atomics, inline assembly, bit tricks, layout, raw
 pointers. Every such feature is either a `@builtin` or a std module, so

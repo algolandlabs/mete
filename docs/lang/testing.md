@@ -1,5 +1,7 @@
 # Tests and benchmarks {#testing}
 
+Level: intermediate. Read first: [functions](#functions), [errors](#errors).
+
 Tests live next to the code they test, in the same file.
 
 | Command | Runs |

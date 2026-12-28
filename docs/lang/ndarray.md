@@ -1,5 +1,7 @@
 # N-dimensional arrays {#ndarray}
 
+Level: advanced. Read first: [arrays](#arrays), [operators](#operators).
+
 `std.nd` gives n-dimensional arrays for scientific code. Tensors are a
 library, not syntax. The language adds only small pieces of sugar that any
 type can use ([below](#ndarray.sugar)):

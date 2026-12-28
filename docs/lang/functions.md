@@ -1,5 +1,7 @@
 # Functions {#functions}
 
+Level: beginner. Read first: [variables](#variables), [control flow](#control).
+
 There is one declaration form:
 
 ```mete {.fragment}

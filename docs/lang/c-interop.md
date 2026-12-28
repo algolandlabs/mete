@@ -1,5 +1,7 @@
 # C interop {#c}
 
+Level: advanced. Read first: [raw pointers](#memory.pointers), [modules](#modules).
+
 Mete calls C, and C (and every language that can call C) calls Mete. The
 Mete toolchain contains a C compiler: C headers are read
 directly and C source files can be built as part of a Mete project. There

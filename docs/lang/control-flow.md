@@ -1,5 +1,7 @@
 # Control flow {#control}
 
+Level: beginner. Read first: [variables](#variables), [operators](#operators).
+
 | Syntax | Meaning |
 |---|---|
 | `if c { } else { }` | choose a branch; also an expression |

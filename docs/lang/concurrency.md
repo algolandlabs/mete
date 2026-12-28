@@ -1,5 +1,7 @@
 # Concurrency {#concurrency}
 
+Level: advanced. Read first: [memory](#memory), [errors](#errors), [functions as values](#functions.values).
+
 Concurrency adds no syntax. It is two standard library modules built on
 closures and ownership:
 

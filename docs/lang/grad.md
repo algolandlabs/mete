@@ -1,5 +1,7 @@
 # Gradients {#grad}
 
+Level: advanced. Read first: [n-dimensional arrays](#ndarray), [functions](#functions).
+
 `@grad(f)` is the derivative of `f`, made by the compiler (reverse mode,
 on MIR). It is a function that returns `f`'s value
 and its gradient with respect to `f`'s first parameter, in one pass:

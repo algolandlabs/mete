@@ -1,5 +1,7 @@
 # Memory {#memory}
 
+Level: intermediate. Read first: [structs](#structs), [arrays](#arrays).
+
 Memory comes in three layers:
 
 | Layer | What | For |

@@ -1,5 +1,7 @@
 # Copies: clone {#clone}
 
+Level: intermediate. Read first: [ownership](#memory.ownership).
+
 ## clone {#any.clone}
 
     x.clone() -> T

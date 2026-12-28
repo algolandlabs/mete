@@ -1,5 +1,7 @@
 # Operators {#operators}
 
+Level: beginner. Read first: [variables](#variables).
+
 Arithmetic, comparison, logic, bitwise operators, compound assignment and
 casts. Both sides of a binary operator have the same type: there are no
 implicit conversions.

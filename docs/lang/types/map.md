@@ -1,5 +1,7 @@
 # Maps {#map}
 
+Level: beginner. Read first: [arrays](#arrays).
+
 `map[K]V` holds values by key. `m[k]` reads (a panic when the key is
 missing), `m[k] = v` inserts or updates, `k in m` asks, `len(m)` counts
 the entries, `for k, v in m` visits them.
