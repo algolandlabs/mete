@@ -1,0 +1,263 @@
+// `@forall` and `@sum` for the solver.
+//
+// A program for its proof works out the condition of a quantifier once, without a
+// loop: `Bound` gives the index, the code after it works out the condition for that
+// index, and `Quantified` closes it. While the index is bound, what reads it is a
+// `let` of the quantified term, not a constant of the script.
+//
+// - `@forall` is `(forall ((k S)) (=> range (let (...) cond)))`.
+// - `@sum` is the last of its partial sums, an array `P`: `P[start] = 0` and
+//   `P[k + 1] = P[k] + e(k)` for each `k` in the range. Each step is a check that the
+//   sum fits, as in a development build.
+// - A check in the condition is a question about some index: `(exists ((k S)) ...)`.
+//
+// What becomes unknown in it, the result of a call, may be another value at each
+// index, which one constant cannot say: the quantifier is unknown then.
+
+const mir := @import("../mir/mir.mete")
+const LocalId := mir.LocalId
+const Quantifier := mir.Quantifier
+const types := @import("../sema/types.mete")
+const TyId := types.TyId
+const Span := @import("../source.mete").Span
+const gen := @import("gen.mete")
+const Env := gen.Env
+const Gen := gen.Gen
+const Scope := gen.Scope
+const Sym := gen.Sym
+const Taint := gen.Taint
+const Val := gen.Val
+const items := @import("items.mete")
+const parts := @import("parts.mete")
+
+/// The longest chain of stores and joins that a sum is followed through.
+const FARTHEST := 64
+
+/// Opens a scope. The way on is narrowed to an index in the range.
+pub fn open(g: mut Gen, reach: mut Sym, start: Sym, end: Sym, width: u32, is_signed: bool) -> Val {
+	let index := gen.bound_name(g, len(g.scopes) as u8 + 1)
+	g.scopes.append(Scope{index: index, width: width, is_signed: is_signed, start: start, end: end, entry: reach})
+	let from := gen.bool_op(g, if is_signed { "bvsle" } else { "bvule" }, [start, index])
+	let below := gen.bool_op(g, if is_signed { "bvslt" } else { "bvult" }, [index, end])
+	let range := gen.bool_op(g, "and", [from, below])
+	g.scopes[len(g.scopes) - 1].range = range
+	reach = gen.bool_op(g, "and", [reach, range])
+	Val.Bits(index, width)
+}
+
+/// Closes the innermost scope. The way on is the one into it.
+pub fn close(g: mut Gen, reach: mut Sym, env: mut Env, kind: Quantifier, v: Val, ty: TyId, span: Span) -> Val {
+	let scope := g.scopes.pop()
+	reach = scope.entry
+	let depth := len(g.scopes) as u8 + 1
+	// Nothing after the scope reads what was worked out in it.
+	for i in 0..len(env.locals) {
+		if let x := env.locals[i] {
+			if reads_level(g, x, depth) {
+				env.locals[i] = none
+			}
+		}
+	}
+	for i in 0..len(env.cells) {
+		if let a := env.cells[i] {
+			if g.levels[a] >= depth {
+				env.cells[i] = none
+			}
+		}
+	}
+	let head := "((v{scope.index} {gen.bits_sort(scope.width)}))"
+	close_queries(g, scope, depth, head)
+	if scope.reads == 0 {
+		note_small(g, scope)
+	}
+	let mut taint := parts.taint_of(g, v)
+	let mut differs := false
+	for r in taint {
+		differs = differs or scope.unknown.contains(r)
+	}
+	if differs {
+		let r := gen.reason(g, "a quantifier over a value that may differ at each index")
+		gen.add_reasons(taint, [r])
+		return parts.fresh(g, ty, taint, other: r)
+	}
+	match kind {
+		ForAll => match v {
+			Bool(c) => {
+				// The range first: the solver checks this form over a small one.
+				let term := "(forall {head} (=> {gen.range_text(scope)} {gen.under_lets(scope, c, "v{c}")}))"
+				return Val.Bool(gen.closed(g, "Bool", term, scope.reads, taint))
+			}
+			_ => {}
+		}
+		Sum => match v {
+			Bits(e, w) => if scope.reads == 0 {
+				let is_signed := match g.p.types.get(ty) {
+					Int(of) => types.is_signed(of)
+					_ => false
+				}
+				return sum(g, reach, scope, head, e, w, is_signed, span)
+			}
+			_ => {}
+		}
+	}
+	let r := gen.reason(g, "a `@sum` inside a quantifier")
+	gen.add_reasons(taint, [r])
+	parts.fresh(g, ty, taint, other: r)
+}
+
+// Notes that a range is short, for the second asking of each question.
+fn note_small(g: mut Gen, s: Scope) {
+	let le := if s.is_signed { "bvsle" } else { "bvule" }
+	let is_empty := gen.bool_op(g, le, [s.end, s.start])
+	let length := gen.bits_op(g, s.width, "bvsub", [s.end, s.start])
+	let most := gen.number(g, gen.SMALL as u128, s.width)
+	let is_short := gen.bool_op(g, le, [length, most])
+	g.smalls.append(gen.bool_op(g, "or", [is_empty, is_short]))
+}
+
+fn reads_level(g: Gen, v: Val, depth: u8) -> bool {
+	match v {
+		Bool(n) => g.levels[n] >= depth
+		Bits(n, _) => g.levels[n] >= depth
+		Seq(n, of) => {
+			if g.levels[n] >= depth {
+				return true
+			}
+			let x := of else return false
+			let from := x.from else return false
+			g.levels[from] >= depth
+		}
+		Parts(all) => {
+			for x in all {
+				if reads_level(g, x, depth) {
+					return true
+				}
+			}
+			false
+		}
+		Whole(_), Other(_) => false
+	}
+}
+
+// The questions made in a scope are of the one around it now: whether there is an
+// index.
+fn close_queries(g: mut Gen, s: Scope, depth: u8, head: str) {
+	let mut kept: [..]i64 = []
+	for i in g.scoped.clone() {
+		let q := g.asked[i]
+		if g.levels[q] != depth {
+			kept.append(i)
+			continue
+		}
+		let term := "(exists {head} (and {gen.range_text(s)} {gen.under_lets(s, q, "v{q}")}))"
+		g.asked[i] = gen.closed(g, "Bool", term, s.reads, g.taints[q].clone())
+		if s.reads != 0 {
+			kept.append(i)
+		}
+	}
+	g.scoped = kept
+}
+
+// --- Sums ---
+
+// The range of a sum, as indexes of its partial sums.
+struct Span64 {
+	start: str
+	end: str
+	/// The width of the sum.
+	width: u32
+	is_signed: bool
+	/// Where in the cell the items begin that the term reads.
+	from: ?Sym
+}
+
+// The sum over the range of partial sums that are 0 at `zero`.
+fn over(s: Span64, sums: Sym, zero: str) -> str {
+	if zero == s.start { "(select v{sums} {s.end})" } else { "(bvsub (select v{sums} {s.end}) (select v{sums} {s.start}))" }
+}
+
+// The partial sums of a term, and where they are 0. One array for all `@sum`s of the
+// term, over whatever range: `P[end] - P[start]` is the sum over it, so those of
+// `l..n` and `l + 1..n` differ by the step at `l`.
+fn partial_sums(g: mut Gen, key: str, width: u32, start: str) -> (Sym, str) {
+	if let known := g.sums.get(key) {
+		return known
+	}
+	let sums := gen.fresh(g, items.array_sort(width), [])
+	g.out.write("(assert (= (select v{sums} {start}) (_ bv0 {width})))\n")
+	g.sums[key] = (sums, start)
+	(sums, start)
+}
+
+// Relates the sum of the items of an array to that of the array it was made from.
+// After a store at an index of the range it is the other sum, less the old item, and
+// with the new one; after a join it is the sum of the array that was taken. This is
+// so for any arrays.
+fn relate(g: mut Gen, key: str, array: Sym, sums: Sym, zero: str, s: Span64, depth: i64) {
+	if depth > FARTHEST {
+		return
+	}
+	if let before := g.stores.get(array) {
+		let old, at := before
+		let old_key := gen.renamed(key, {array: "v{old}"})
+		let others, other_zero := partial_sums(g, old_key, s.width, s.start)
+		if (sums, others, s.end) in g.related {
+			return
+		}
+		g.related[(sums, others, s.end)] = true
+		let index := if let from := s.from { "(bvsub v{at} v{from})" } else { "v{at}" }
+		let le := if s.is_signed { "bvsle" } else { "bvule" }
+		let lt := if s.is_signed { "bvslt" } else { "bvult" }
+		let change := "(ite (and ({le} {s.start} {index}) ({lt} {index} {s.end})) (bvsub (select v{array} v{at}) (select v{old} v{at})) (_ bv0 {s.width}))"
+		g.out.write("(assert (= {over(s, sums, zero)} (bvadd {over(s, others, other_zero)} {change})))\n")
+		relate(g, old_key, old, others, other_zero, s, depth + 1)
+	} else if let ways := g.joined.get(array) {
+		let cond, a, b := ways
+		let key_a := gen.renamed(key, {array: "v{a}"})
+		let key_b := gen.renamed(key, {array: "v{b}"})
+		let sums_a, zero_a := partial_sums(g, key_a, s.width, s.start)
+		let sums_b, zero_b := partial_sums(g, key_b, s.width, s.start)
+		if (sums, sums_a, s.end) in g.related {
+			return
+		}
+		g.related[(sums, sums_a, s.end)] = true
+		g.out.write("(assert (= {over(s, sums, zero)} (ite v{cond} {over(s, sums_a, zero_a)} {over(s, sums_b, zero_b)})))\n")
+		relate(g, key_a, a, sums_a, zero_a, s, depth + 1)
+		relate(g, key_b, b, sums_b, zero_b, s, depth + 1)
+	}
+}
+
+// An index as one of 64 bits.
+fn wide(s: Scope, x: str) -> str {
+	if s.width == 64 {
+		return x
+	}
+	"((_ {if s.is_signed { "sign_extend" } else { "zero_extend" }} {64 - s.width}) {x})"
+}
+
+fn sum(g: mut Gen, reach: mut Sym, scope: Scope, head: str, e: Sym, w: u32, is_signed: bool, span: Span) -> Val {
+	let at := wide(scope, "v{scope.index}")
+	let start := wide(scope, "v{scope.start}")
+	let end := wide(scope, "v{scope.end}")
+	let term := gen.canonical(scope, gen.under_lets(scope, e, "v{e}"))
+	let key := "{w} {is_signed} {scope.width} {scope.is_signed} {term}"
+	let sums, zero := partial_sums(g, key, w, start)
+	let s := Span64{start: start, end: end, width: w, is_signed: scope.is_signed, from: none}
+	if scope.width == 64 {
+		if let of := g.plain_reads.get(e) {
+			let array, from := of
+			relate(g, key, array, sums, zero, Span64{start: start, end: end, width: w, is_signed: scope.is_signed, from: from}, 0)
+		}
+	}
+	let range := gen.range_text(scope)
+	let step := "(= (select v{sums} (bvadd {at} (_ bv1 64))) (bvadd (select v{sums} {at}) v{e}))"
+	g.out.write("(assert (forall {head} (=> {range} {gen.under_lets(scope, e, step)})))\n")
+	let so_far := if zero == start { "(select v{sums} {at})" } else { "(bvsub (select v{sums} {at}) (select v{sums} {start}))" }
+	let fails := "({if is_signed { "bvsaddo" } else { "bvuaddo" }} {so_far} v{e})"
+	let fail := gen.closed(g, "Bool", "(exists {head} (and {range} {gen.under_lets(scope, e, fails)}))", 0, g.taints[e].clone())
+	reach = gen.query(g, reach, fail, span, "overflow")
+	let last := gen.closed(g, gen.bits_sort(w), over(s, sums, zero), 0, [])
+	let has_items := gen.bool_op(g, if scope.is_signed { "bvslt" } else { "bvult" }, [scope.start, scope.end])
+	let none_yet := gen.number(g, 0, w)
+	Val.Bits(gen.bits_op(g, w, "ite", [has_items, last, none_yet]), w)
+}
