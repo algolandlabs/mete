@@ -19,6 +19,7 @@ Then:
     build/mete run FILE           # builds and starts a program
     build/mete build --release    # a program to keep
     build/mete check              # only what is wrong
+    build/mete test               # the tests of a project
     build/mete --help             # all of the commands
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
@@ -43,3 +44,4 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/cc/` | the C compiler: the C files of a program to khan's text |
 | `compiler/cli/` | the commands and their options |
 | `compiler/driver/` | the stages of a build one after another |
+| `compiler/testing/` | tests: which ones, how they run, what is said of them |
