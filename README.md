@@ -20,6 +20,7 @@ Then:
     build/mete build --release    # a program to keep
     build/mete check              # only what is wrong
     build/mete test               # the tests of a project
+    build/mete doc str.split      # the documentation of a name
     build/mete fmt                # its files laid out in the one way
     build/mete --help             # all of the commands
 
@@ -53,8 +54,9 @@ wrong.
 | `compiler/ld/` | the linker: object files to a program |
 | `compiler/cc/` | the C compiler: the C files of a program to khan's text |
 | `compiler/format/` | the layout of a file: `mete fmt` |
-| `compiler/docs/` | pages of the documentation: `mete guide`, `mete explain` |
+| `compiler/docs/` | the documentation: `mete doc`, `mete guide`, `mete explain` |
 | `compiler/query/` | what an editor asks: the declarations and what each name refers to |
+| `compiler/lsp/` | the language server: `mete lsp` |
 | `compiler/cli/` | the commands and their options |
 | `compiler/driver/` | the stages of a build one after another |
 | `compiler/testing/` | tests: which ones, how they run, what is said of them |

@@ -1,0 +1,752 @@
+// What the language server does with a message.
+//
+// `Server` holds the open documents and answers one message at a time.
+// It never reads, writes or waits: `handle` takes a message's body and
+// leaves the messages to send in `out`; when a document changed, `job`
+// gives the question to ask the compiler and `finish` takes its answer.
+// serve.mete does the input, the output, the waiting and the compiler
+// process, and every step here can be tested without them.
+//
+// Diagnostics of a file are what the tokens say about its open
+// text (brackets that do not match: at once, on every change) together
+// with what the compiler said last (it is asked again shortly after the
+// typing stops). Once the compiler has answered about the very text that
+// is open, its word alone counts for that document (it reports brackets
+// too, and a problem should not be listed twice) until the next change.
+// The compiler's answer covers every file of the program: a file it no
+// longer complains about is cleared.
+
+const std := @import("std")
+const fs := std.fs
+const json := std.encoding.json
+const Value := json.Value
+const format := @import("../format/format.mete")
+const completion := @import("completion.mete")
+const diag := @import("diag.mete")
+const index := @import("index.mete")
+const lex := @import("lexed.mete")
+const lines := @import("lines.mete")
+const outline := @import("outline.mete")
+const query := @import("query.mete")
+const rename := @import("rename.mete")
+const rpc := @import("rpc.mete")
+const semantic := @import("semantic.mete")
+const syntax_features := @import("syntax_features.mete")
+const uri := @import("uri.mete")
+
+/// The server's name and version, sent in `initialize`.
+pub const NAME := "mete-lsp"
+pub const VERSION := "0.1.0"
+
+/// LSP's `TextDocumentSyncKind.Full`: a change carries the whole text.
+const SYNC_FULL := 1
+/// LSP's `MessageType.Error` of `window/logMessage`.
+const LOG_ERROR := 1
+
+/// Where the session is (LSP "Server lifecycle").
+enum Phase {
+	/// Before `initialize`: requests are refused, notifications dropped.
+	Starting
+	Running
+	/// After `shutdown`: only `exit` is expected.
+	Stopping
+}
+
+/// An open document.
+struct Doc {
+	path: str
+	text: str
+	version: i64
+	/// The compiler answered about this version: its diagnostics cover the
+	/// brackets, so the text's own are not added.
+	answered: bool = false
+	/// The text of the last question to the compiler about this document,
+	/// and whether it was answered: then the index of the document's module
+	/// was made from that text (semantic.mete's `LineMap` carries positions
+	/// between it and the buffer).
+	asked: str = ""
+	indexed: bool = false
+}
+
+/// A question for the compiler: the document `uri` (at `path`) with its
+/// unsaved `text` of `version`; `uri` and `version` come back with the
+/// answer. With `at` (`LINE:CHARACTER`) the question is also what the
+/// type of the expression that ends there is (a completion the index
+/// could not answer); `text` is then the buffer without the `.`
+/// being completed, which would not parse.
+pub struct Job {
+	pub number: i64
+	pub uri: str
+	pub path: str
+	pub text: str
+	pub version: i64
+	pub at: str = ""
+}
+
+/// A completion request that waits for the compiler: answered when its
+/// question comes back, or with nothing when the document changes first.
+struct Waiting {
+	id: Value
+	uri: str
+}
+
+pub struct Server {
+	phase: Phase = Phase.Starting
+	docs: map[str]Doc
+	/// What the compiler said last, per file (a URI): shown with the
+	/// syntax layer's problems until the next answer.
+	compiler: map[str][..]Value
+	/// The document changed last and not asked about yet.
+	dirty: ?str
+	/// Jobs handed out so far.
+	jobs: i64 = 0
+	/// The text of the question the compiler is working on.
+	pending: str = ""
+	/// The completion that waits for the compiler, and its question until
+	/// serve.mete takes it (`urgent_job`).
+	waiting: ?Waiting
+	urgent: ?Job
+	/// Whether a question is with the compiler (between `job` /
+	/// `urgent_job` and `finish` / `finish_at`).
+	asking: bool = false
+	/// Reads a file from the disk; none when it cannot be read. The
+	/// compiler takes every file but the one asked about from the disk, so
+	/// the index of another open document is about that text. A field,
+	/// so that tests give the server a disk of their own.
+	pub read: fn(str) -> ?str
+	/// How many times a document changed (opened, edited, saved): serve.mete
+	/// starts its wait for the typing to stop again when this moves.
+	pub edits: i64 = 0
+	/// The semantic index: each module's key from the compiler's answers,
+	/// its entry read from the cache when a request needs it.
+	pub index: index.Index
+	/// The messages to send, in order; serve.mete takes them.
+	pub out: [..]str
+	/// Set by `exit`: the process's exit code (0 after `shutdown`, else 1).
+	pub exit_code: ?i64
+
+	/// A server before `initialize`.
+	pub fn new() -> Server {
+		let mut docs: map[str]Doc
+		let mut compiler: map[str][..]Value
+		Server{docs: docs, compiler: compiler, dirty: none, waiting: none, urgent: none, read: read_file, index: index.Index.new(), out: [], exit_code: none}
+	}
+
+	/// Takes one message from the client.
+	pub fn handle(mut self, body: str) {
+		let msg := json.parse(body) else {
+			self.out.append(rpc.failure(Value.Null, rpc.PARSE_ERROR, "the message is not JSON"))
+			return
+		}
+		let id := msg.get("id") else Value.Null
+		let method := msg.get_str("method") else {
+			// An answer to a request of the server: it makes none yet. Anything
+			// else without a method is not a message.
+			if not (msg.has("result") or msg.has("error")) {
+				self.out.append(rpc.failure(id, rpc.INVALID_REQUEST, "a message without a method"))
+			}
+			return
+		}
+		let params := msg.get("params") else Value.Null
+		if msg.has("id") {
+			self.request(id, method, params)
+		} else {
+			self.notification(method, params)
+		}
+	}
+
+	/// A request: exactly one answer.
+	fn request(mut self, id: Value, method: str, params: Value) {
+		if method == "initialize" {
+			self.phase = Phase.Running
+			self.out.append(rpc.response(id, capabilities()))
+			return
+		}
+		if self.phase == Phase.Starting {
+			self.out.append(rpc.failure(id, rpc.SERVER_NOT_INITIALIZED, "`{method}` before `initialize`"))
+			return
+		}
+		if self.phase == Phase.Stopping {
+			self.out.append(rpc.failure(id, rpc.INVALID_REQUEST, "`{method}` after `shutdown`"))
+			return
+		}
+		if method == "shutdown" {
+			self.phase = Phase.Stopping
+			self.out.append(rpc.response(id, Value.Null))
+			return
+		}
+		if method == "textDocument/completion" {
+			self.completion(id, params)
+			return
+		}
+		if method == "textDocument/prepareRename" or method == "textDocument/rename" {
+			self.rename(id, method == "textDocument/rename", params)
+			return
+		}
+		if method == "textDocument/formatting" {
+			self.out.append(self.formatting(id, params))
+			return
+		}
+		if let result := self.feature(method, params) {
+			self.out.append(rpc.response(id, result))
+			return
+		}
+		self.out.append(rpc.failure(id, rpc.METHOD_NOT_FOUND, "`{method}` is not supported"))
+	}
+
+	/// The result of a request about a document; none for a
+	/// method the server does not have. A document that is not open has
+	/// `null` for a result: there is no text to answer about.
+	fn feature(mut self, method: str, params: Value) -> ?Value {
+		let known := ["textDocument/documentSymbol", "textDocument/foldingRange", "textDocument/semanticTokens/full", "textDocument/hover", "textDocument/definition", "textDocument/references", "textDocument/signatureHelp"]
+		if not known.contains(method) {
+			return none
+		}
+		let name := (params.pointer("/textDocument/uri") else Value.Null).as_str() else ""
+		let doc := self.docs.get(name) else { return Value.Null }
+		// From the text alone.
+		if method == "textDocument/documentSymbol" {
+			return syntax_features.document_symbols(doc.text)
+		}
+		if method == "textDocument/foldingRange" {
+			return syntax_features.folding_ranges(doc.text)
+		}
+		if method == "textDocument/semanticTokens/full" {
+			return syntax_features.semantic_tokens(doc.text)
+		}
+		// From the index, at a position.
+		let line := (params.pointer("/position/line") else Value.Null).as_i64() else 0
+		let character := (params.pointer("/position/character") else Value.Null).as_i64() else 0
+		let map := if doc.indexed { semantic.line_map(doc.asked, doc.text) } else { semantic.same_lines(doc.text) }
+		if method == "textDocument/signatureHelp" {
+			return self.signature(doc, map, line, character)
+		}
+		let found := self.resolve(doc, map, line, character)
+		if method == "textDocument/hover" {
+			if let f := found {
+				return semantic.hover_text(f.symbol.detail, f.symbol.contract, f.symbol.doc)
+			}
+			// Not in the index (yet, or the line changed): what the file's
+			// own text says about a declaration named there.
+			let toks := lex.lex(doc.text)
+			let o := outline.of(doc.text, toks)
+			let at := lines.of(doc.text).offset(lines.Position{line: line, character: character})
+			let k := outline.hover(o, doc.text, toks, at)
+			if k < 0 {
+				return Value.Null
+			}
+			return semantic.hover_text(o.symbols[k].detail, o.symbols[k].contract, o.symbols[k].doc)
+		}
+		// The places the index gives are in the texts it was made from:
+		// each open document's buffer may have moved on from its own.
+		let mut moved: [..]semantic.Moved = []
+		for _, open in self.docs {
+			if open.indexed {
+				moved.append(semantic.Moved{file: open.path, map: semantic.line_map(open.asked, open.text)})
+			}
+		}
+		if method == "textDocument/definition" {
+			let f := found else { return Value.Null }
+			return semantic.location(f, moved) else Value.Null
+		}
+		// `textDocument/references`.
+		let f := found else { return Value.Array([]) }
+		let declaration := (params.pointer("/context/includeDeclaration") else Value.Null).as_bool() else false
+		semantic.references(self.index, f, declaration, moved)
+	}
+
+	/// `textDocument/formatting`: the answer to the request `id`.
+	/// One edit that replaces the whole document with `mete fmt`'s layout
+	/// (format/format.mete), no edit when it is formatted already, an
+	/// error when the text does not lex or its brackets do not match (the
+	/// formatter leaves such a file alone). The options the editor sends
+	/// (tab size, spaces) are ignored: the layout has none.
+	fn formatting(self, id: Value, params: Value) -> str {
+		let name := (params.pointer("/textDocument/uri") else Value.Null).as_str() else ""
+		let doc := self.docs.get(name) else { return rpc.response(id, Value.Null) }
+		match format.format(doc.text) {
+			Formatted(text) => {
+				if text == doc.text {
+					return rpc.response(id, Value.Array([]))
+				}
+				let end := lines.of(doc.text).position(len(doc.text.bytes()))
+				let edit := rpc.object([("range", diag.range(lines.Position{line: 0, character: 0}, end)), ("newText", Value.Str(text))])
+				rpc.response(id, Value.Array([edit]))
+			}
+			Invalid(line, column, message) => rpc.failure(id, rpc.REQUEST_FAILED, "not formatted: {line}:{column}: {message}")
+			Unsafe(line) => rpc.failure(id, rpc.REQUEST_FAILED, "not formatted: the formatter would change the program at line {line} (a bug in mete fmt)")
+		}
+	}
+
+	/// `textDocument/completion`: from the index, at
+	/// once. Where the index has no answer and the cursor is after a `.`
+	/// (`make().`, a name it does not know), the compiler is asked what
+	/// the expression before the dot is, and the request is answered when
+	/// it comes back (`finish_at`). One such request waits at a time: a
+	/// newer one answers the older with nothing.
+	fn completion(mut self, id: Value, params: Value) {
+		let name := (params.pointer("/textDocument/uri") else Value.Null).as_str() else ""
+		let doc := self.docs.get(name) else {
+			self.out.append(rpc.response(id, Value.Null))
+			return
+		}
+		let line := (params.pointer("/position/line") else Value.Null).as_i64() else 0
+		let character := (params.pointer("/position/character") else Value.Null).as_i64() else 0
+		let ls := lines.of(doc.text)
+		let at := ls.offset(lines.Position{line: line, character: character})
+		let map := if doc.indexed { semantic.line_map(doc.asked, doc.text) } else { semantic.same_lines(doc.text) }
+		if let items := completion.complete(self.index, doc.path, doc.text, at, map) {
+			self.out.append(rpc.response(id, items))
+			return
+		}
+		let dot := completion.dot_before(doc.text, at) else {
+			self.out.append(rpc.response(id, Value.Array([])))
+			return
+		}
+		self.drop_waiting()
+		// The buffer without the dot and what was typed after it: the
+		// expression then ends where the dot was, and the text parses.
+		let place := ls.position(dot)
+		let text := "{doc.text[..dot]}{doc.text[at..]}"
+		self.jobs += 1
+		self.waiting = Waiting{id: id.clone(), uri: name}
+		self.urgent = Job{number: self.jobs, uri: name, path: doc.path, text: text, version: doc.version, at: "{place.line}:{place.character}"}
+	}
+
+	/// After an answer about the document `asked_about`: every other open
+	/// document's module was indexed from its file on the disk (the
+	/// compiler sees one unsaved buffer per question), so that is the text
+	/// its places are in now.
+	fn others_from_disk(mut self, asked_about: str) {
+		let mut changed: [..](str, Doc) = []
+		let read := self.read
+		for name, open in self.docs {
+			if name != asked_about and self.index.knows(open.path) {
+				let on_disk := read(open.path) else ""
+				changed.append((name, Doc{path: open.path, text: open.text, version: open.version, answered: open.answered, asked: on_disk, indexed: true}))
+			}
+		}
+		for c in changed {
+			self.docs[c.0] = c.1
+		}
+	}
+
+	/// Why a rename cannot be trusted right now; "" when it can: the index
+	/// must be of exactly the text that is in every open buffer, because
+	/// the edits are made at the places the index has.
+	fn stale(self) -> str {
+		if self.dirty != none or self.asking {
+			return "the compiler has not checked the latest text yet; try again in a moment"
+		}
+		for _, open in self.docs {
+			if open.indexed and open.asked != open.text {
+				let parts := open.path.split("/")
+				return "`{parts[len(parts) - 1]}` has changes that are not saved: the compiler reads the other files of a program from the disk. Save it and try again"
+			}
+		}
+		""
+	}
+
+	/// The folder of the project the file `path` is in: the nearest one
+	/// above it with a mete.toml, else the file's own folder.
+	fn project_root(self, path: str) -> str {
+		let read := self.read
+		let parts := path.split("/")
+		let folder := parts[..len(parts) - 1].join("/")
+		let mut n := len(parts) - 1
+		while n > 1 {
+			let dir := parts[..n].join("/")
+			if read("{dir}/mete.toml") != none {
+				return dir
+			}
+			n -= 1
+		}
+		folder
+	}
+
+	/// `textDocument/prepareRename` (the name under the cursor, or why it
+	/// cannot be renamed) and `textDocument/rename` (`apply`: the edit).
+	/// A refusal is an error answer: the editor shows its message.
+	fn rename(mut self, id: Value, apply: bool, params: Value) {
+		let name := (params.pointer("/textDocument/uri") else Value.Null).as_str() else ""
+		let doc := self.docs.get(name) else {
+			self.out.append(rpc.response(id, Value.Null))
+			return
+		}
+		let line := (params.pointer("/position/line") else Value.Null).as_i64() else 0
+		let character := (params.pointer("/position/character") else Value.Null).as_i64() else 0
+		let stale := self.stale()
+		if stale != "" or not doc.indexed {
+			let reason := if stale != "" { stale } else { "the compiler has not checked this file yet; try again in a moment" }
+			self.out.append(rpc.failure(id, rpc.REQUEST_FAILED, reason))
+			return
+		}
+		// The index is of the buffer's own text: positions are the same.
+		let found := semantic.resolve(self.index, doc.path, line, character) else {
+			if apply {
+				self.out.append(rpc.failure(id, rpc.REQUEST_FAILED, "there is no name here that the compiler knows"))
+			} else {
+				self.out.append(rpc.response(id, Value.Null))
+			}
+			return
+		}
+		let root := self.project_root(doc.path)
+		if not apply {
+			// What `rename` would refuse whatever the new name is.
+			if found.symbol.name == "self" {
+				self.out.append(rpc.failure(id, rpc.REQUEST_FAILED, "`self` cannot be renamed"))
+			} else if not found.file.starts_with("{root}/") {
+				self.out.append(rpc.failure(id, rpc.REQUEST_FAILED, "`{found.symbol.name}` is declared outside this project, in {found.file}"))
+			} else if let entry := self.index.entry(doc.path) {
+				self.out.append(rpc.response(id, rename.prepare(found, line, character, entry)))
+			} else {
+				self.out.append(rpc.response(id, Value.Null))
+			}
+			return
+		}
+		let new_name := params.get_str("newName") else ""
+		// A file's text: an open buffer (the same as the indexed text,
+		// `stale` saw to it), else the disk.
+		let mut buffers: map[str]str
+		for _, open in self.docs {
+			buffers[open.path] = open.text
+		}
+		let read := self.read
+		let text_of := fn(path: str) -> ?str {
+			if let text := buffers.get(path) {
+				return text
+			}
+			read(path)
+		}
+		match rename.rename(self.index, found, new_name, root, text_of) {
+			Edit(edit) => self.out.append(rpc.response(id, edit))
+			Refused(reason) => self.out.append(rpc.failure(id, rpc.REQUEST_FAILED, reason))
+		}
+	}
+
+	/// Answers the completion that waits for the compiler with nothing:
+	/// the document changed or closed, or a newer request took its place.
+	fn drop_waiting(mut self) {
+		if let w := self.waiting {
+			self.out.append(rpc.response(w.id, Value.Array([])))
+		}
+		self.waiting = none
+		self.urgent = none
+	}
+
+	/// The question of a completion that waits for the compiler; serve.mete
+	/// asks it before any other and without waiting for the typing to stop.
+	pub fn urgent_job(mut self) -> ?Job {
+		let job := self.urgent else { return none }
+		self.urgent = none
+		self.pending = job.text
+		self.asking = true
+		job
+	}
+
+	/// Takes the compiler's answer to an `urgent_job` about the document
+	/// `name`: the members of the type it found (`at`) answer the waiting
+	/// completion. Its diagnostics are not shown: they are about a text
+	/// with the dot taken out, and the question about the buffer follows.
+	pub fn finish_at(mut self, name: str, answer: query.Answer) {
+		self.asking = false
+		let mut items := Value.Array([])
+		match answer {
+			Failed(reason) => {
+				let params := rpc.object([("type", Value.Int(LOG_ERROR)), ("message", Value.Str(reason))])
+				self.out.append(rpc.notification("window/logMessage", params))
+			}
+			Document(doc) => {
+				self.index.learn(doc)
+				self.others_from_disk(name)
+				// The index of this document's module is the one of the
+				// text that was asked about.
+				if let open := self.docs.get(name) {
+					self.docs[name] = Doc{path: open.path, text: open.text, version: open.version, answered: open.answered, asked: self.pending, indexed: true}
+					if let found := doc.get("at") {
+						if not found.is_null() {
+							let kind := found.get_str("type") else ""
+							let file := found.get_str("file") else ""
+							let symbol := found.get_i64("symbol") else -1
+							items = completion.members_of(self.index, kind, file, symbol, open.path)
+						}
+					}
+				}
+			}
+		}
+		// Still the same request: a change or a newer request answered it
+		// already (`drop_waiting`).
+		if let w := self.waiting {
+			if w.uri == name {
+				self.out.append(rpc.response(w.id, items))
+				self.waiting = none
+			}
+		}
+	}
+
+	/// The declaration the name at a position of the buffer refers to,
+	/// through the index; none on a line that changed since it was made.
+	fn resolve(mut self, doc: Doc, map: semantic.LineMap, line: i64, character: i64) -> ?semantic.Found {
+		let then := map.to_then(line) else { return none }
+		semantic.resolve(self.index, doc.path, then, character)
+	}
+
+	/// `textDocument/signatureHelp`: the function of the call the cursor is
+	/// in. From the index when it knows the name; else a function of that
+	/// name declared in the file (while the program does not compile).
+	fn signature(mut self, doc: Doc, map: semantic.LineMap, line: i64, character: i64) -> Value {
+		let ls := lines.of(doc.text)
+		let at := ls.offset(lines.Position{line: line, character: character})
+		let call := semantic.call_at(doc.text, at) else { return Value.Null }
+		let name_at := ls.position(call.name_offset)
+		if let f := self.resolve(doc, map, name_at.line, name_at.character) {
+			if f.symbol.kind == "function" or f.symbol.kind == "method" {
+				return semantic.signature_help(f.symbol.detail, f.symbol.doc, call.argument)
+			}
+		}
+		let toks := lex.lex(doc.text)
+		let o := outline.of(doc.text, toks)
+		let k := outline.hover(o, doc.text, toks, call.name_offset)
+		if k < 0 or not (o.symbols[k].kind == outline.SymKind.Function or o.symbols[k].kind == outline.SymKind.Method) {
+			return Value.Null
+		}
+		semantic.signature_help(o.symbols[k].detail, o.symbols[k].doc, call.argument)
+	}
+
+	/// A notification: no answer, whatever it is.
+	fn notification(mut self, method: str, params: Value) {
+		if method == "exit" {
+			self.exit_code = if self.phase == Phase.Stopping { 0 } else { 1 }
+			return
+		}
+		if self.phase != Phase.Running {
+			return
+		}
+		let doc_uri := params.pointer("/textDocument/uri") else Value.Null
+		let name := doc_uri.as_str() else ""
+		if method == "textDocument/didOpen" {
+			let text := params.pointer("/textDocument/text") else Value.Null
+			let version := params.pointer("/textDocument/version") else Value.Int(0)
+			self.opened(name, text.as_str() else "", version.as_i64() else 0)
+		} else if method == "textDocument/didChange" {
+			let version := params.pointer("/textDocument/version") else Value.Int(0)
+			self.changed(name, params.get("contentChanges") else Value.Null, version.as_i64() else 0)
+		} else if method == "textDocument/didSave" {
+			// The file on the disk changed: the modules that import it see
+			// the new text now.
+			if name in self.docs {
+				self.touch(name)
+			}
+		} else if method == "textDocument/didClose" {
+			self.closed(name)
+		}
+		else if method == "$/cancelRequest" {
+			// The only request that takes time: a completion that waits
+			// for the compiler.
+			if let w := self.waiting {
+				let asked := params.get("id") else Value.Null
+				if json.encode(w.id) == json.encode(asked) {
+					self.drop_waiting()
+				}
+			}
+		}
+		// `initialized`, `$/setTrace` and what a newer client may send:
+		// nothing to do.
+	}
+
+	fn opened(mut self, name: str, text: str, version: i64) {
+		// Only a file has a place in a program (uri.mete).
+		let path := uri.to_path(name) else { return }
+		self.docs[name] = Doc{path: path, text: text, version: version}
+		self.publish(name)
+		self.touch(name)
+	}
+
+	/// The document `name` changed: the compiler is to be asked about it.
+	fn touch(mut self, name: str) {
+		self.dirty = name
+		self.edits += 1
+	}
+
+	/// Full sync: every change has the whole text; the last one counts.
+	fn changed(mut self, name: str, changes: Value, version: i64) {
+		let old := self.docs.get(name) else { return }
+		let last := changes.at(changes.len() - 1) else { return }
+		let text := last.get_str("text") else { return }
+		self.docs[name] = Doc{path: old.path, text: text, version: version, asked: old.asked, indexed: old.indexed}
+		// A completion that waits was asked about the older text.
+		if let w := self.waiting {
+			if w.uri == name {
+				self.drop_waiting()
+			}
+		}
+		self.publish(name)
+		self.touch(name)
+	}
+
+	fn closed(mut self, name: str) {
+		if not name in self.docs {
+			return
+		}
+		self.docs.remove(name)
+		if self.dirty == name {
+			self.dirty = none
+		}
+		if let w := self.waiting {
+			if w.uri == name {
+				self.drop_waiting()
+			}
+		}
+		// Its brackets are no longer watched; what the compiler said stays.
+		self.publish(name)
+	}
+
+	/// Sends the diagnostics of the file `name`: the text's own for its
+	/// open text, then the compiler's last ones.
+	fn publish(mut self, name: str) {
+		let mut items: [..]Value = []
+		let mut pairs: [..](str, Value) = [("uri", Value.Str(name))]
+		if let doc := self.docs.get(name) {
+			if not doc.answered {
+				let found := outline.of(doc.text, lex.lex(doc.text))
+				items.append_all(diag.of_problems(doc.text, found.problems))
+			}
+			pairs.append(("version", Value.Int(doc.version)))
+		}
+		if let said := self.compiler.get(name) {
+			items.append_all(said)
+		}
+		pairs.append(("diagnostics", Value.Array(items)))
+		self.out.append(rpc.notification("textDocument/publishDiagnostics", rpc.object(pairs)))
+	}
+
+	/// Whether a document changed and the compiler was not asked yet.
+	pub fn wants_query(self) -> bool {
+		self.dirty != none
+	}
+
+	/// The question for the compiler about the document changed last; none
+	/// when nothing changed (or it was closed since).
+	pub fn job(mut self) -> ?Job {
+		let name := self.dirty else { return none }
+		self.dirty = none
+		let doc := self.docs.get(name) else { return none }
+		self.jobs += 1
+		// One question runs at a time (serve.mete), so the answer that comes
+		// next is about this text. Until then the index is the older one.
+		self.pending = doc.text
+		self.asking = true
+		Job{number: self.jobs, uri: name, path: doc.path, text: doc.text, version: doc.version}
+	}
+
+	/// Takes the compiler's answer to the job about `version` of the
+	/// document `name`. A document's diagnostics replace what the compiler
+	/// said before, for every file; a failed query (a crash of the
+	/// compiler) changes nothing and is logged for the user.
+	pub fn finish(mut self, name: str, version: i64, answer: query.Answer) {
+		self.asking = false
+		match answer {
+			Failed(reason) => {
+				let params := rpc.object([("type", Value.Int(LOG_ERROR)), ("message", Value.Str(reason))])
+				self.out.append(rpc.notification("window/logMessage", params))
+			}
+			Document(doc) => {
+				// Where each module's index is now (the compiler wrote the
+				// entries that were missing).
+				self.index.learn(doc)
+				self.others_from_disk(name)
+				let fresh := diag.of_query(doc, name)
+				// The compiler has seen the open text: its word replaces the
+				// syntax layer's for the document, which is sent again when
+				// that takes a problem away (and nothing below sends it).
+				let mut retract := false
+				if let open := self.docs.get(name) {
+					// The index of this document's module is now the one of
+					// the text that was asked about.
+					let mut now := Doc{path: open.path, text: open.text, version: open.version, answered: open.answered, asked: self.pending, indexed: true}
+					if open.version == version and not open.answered {
+						let found := outline.of(open.text, lex.lex(open.text))
+						retract = len(found.problems) > 0
+						now.answered = true
+					}
+					self.docs[name] = now
+				}
+				// Files the compiler complained about and no longer does.
+				let mut cleared: [..]str = []
+				for file, _ in self.compiler {
+					let mut still := false
+					for f in fresh {
+						if f.uri == file {
+							still = true
+						}
+					}
+					if not still {
+						cleared.append(file)
+					}
+				}
+				for file in cleared {
+					self.compiler.remove(file)
+					self.publish(file)
+				}
+				for file in cleared {
+					if file == name {
+						retract = false
+					}
+				}
+				for f in fresh {
+					self.compiler[f.uri] = f.items.clone()
+					self.publish(f.uri)
+					if f.uri == name {
+						retract = false
+					}
+				}
+				if retract {
+					self.publish(name)
+				}
+			}
+		}
+	}
+}
+
+/// The text of the file at `path`; none when it cannot be read.
+fn read_file(path: str) -> ?str {
+	if let text := fs.read_text(path) {
+		return text
+	}
+	none
+}
+
+/// What the server can do, for `initialize`.
+fn capabilities() -> Value {
+	let mut types: [..]Value = []
+	for name in syntax_features.TOKEN_TYPES {
+		types.append(Value.Str(name))
+	}
+	let sync := rpc.object([
+		("openClose", Value.Bool(true)),
+		("change", Value.Int(SYNC_FULL)),
+		("save", rpc.object([("includeText", Value.Bool(false))])),
+	])
+	rpc.object([
+		("capabilities", rpc.object([
+			// Positions count UTF-16 units (the protocol's default, and what
+			// `mete query` and lines.mete give).
+			("positionEncoding", Value.Str("utf-16")),
+			("textDocumentSync", sync),
+			("documentSymbolProvider", Value.Bool(true)),
+			("foldingRangeProvider", Value.Bool(true)),
+			("semanticTokensProvider", rpc.object([
+				("legend", rpc.object([("tokenTypes", Value.Array(types)), ("tokenModifiers", Value.Array([]))])),
+				("full", Value.Bool(true)),
+			])),
+			("hoverProvider", Value.Bool(true)),
+			("definitionProvider", Value.Bool(true)),
+			("referencesProvider", Value.Bool(true)),
+			("signatureHelpProvider", rpc.object([("triggerCharacters", Value.Array([Value.Str("("), Value.Str(",")]))])),
+			("completionProvider", rpc.object([("triggerCharacters", Value.Array([Value.Str(".")]))])),
+			("renameProvider", rpc.object([("prepareProvider", Value.Bool(true))])),
+			("documentFormattingProvider", Value.Bool(true)),
+		])),
+		("serverInfo", rpc.object([("name", Value.Str(NAME)), ("version", Value.Str(VERSION))])),
+	])
+}

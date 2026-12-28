@@ -1,0 +1,363 @@
+// What an editor gets from the semantic index: hover, go to definition, references and signature help.
+//
+// The index (index.mete) says, for a position in a module, which
+// declaration the name there refers to. It was made from the text the
+// compiler saw last, and the buffer has usually moved on since: `LineMap`
+// carries a position from the buffer to that text and back, for the lines
+// that did not change (the lines above the first changed one, and the
+// lines below the last). A position on a changed line has no answer from
+// the index; the server then falls back on the tokens of the text.
+
+const std := @import("std")
+const json := std.encoding.json
+const fs := std.fs
+const Value := json.Value
+const token := @import("../syntax/token.mete")
+const diag := @import("diag.mete")
+const index := @import("index.mete")
+const lex := @import("lexed.mete")
+const lines := @import("lines.mete")
+const rpc := @import("rpc.mete")
+const uri := @import("uri.mete")
+const Kind := token.Kind
+
+// --- Lines of the buffer and of the indexed text -------------------------------------------
+
+/// How the lines of the open buffer ("now") and of the text the index was
+/// made from ("then") correspond: for each line of one, the line of the
+/// other that is the same line, or -1 when it was changed, added or
+/// removed.
+pub struct LineMap {
+	then_to_now: [..]i64
+	now_to_then: [..]i64
+
+	/// The line of the indexed text for line `now` of the buffer; none on
+	/// a line that changed.
+	pub fn to_then(self, now: i64) -> ?i64 {
+		if now < 0 or now >= len(self.now_to_then) or self.now_to_then[now] < 0 {
+			return none
+		}
+		self.now_to_then[now]
+	}
+
+	/// The line of the buffer for line `then` of the indexed text; none
+	/// when that line is gone.
+	pub fn to_now(self, then: i64) -> ?i64 {
+		if then < 0 or then >= len(self.then_to_now) or self.then_to_now[then] < 0 {
+			return none
+		}
+		self.then_to_now[then]
+	}
+}
+
+/// Above this many pairs of lines in the changed part of two texts, its
+/// lines are not matched (the table below has one cell per pair). The
+/// lines around the changed part still are.
+const MATCH_LIMIT := 400000
+
+/// The map between `then` (the indexed text) and `now` (the buffer).
+///
+/// The equal lines at the top and at the bottom are paired first (what an
+/// edit in one place leaves). What is between is matched as a diff does:
+/// the longest list of equal lines in the same order (a table of the
+/// longest common subsequence), so several edits apart from each other
+/// lose only their own lines.
+pub fn line_map(then: str, now: str) -> LineMap {
+	let a := then.split("\n")
+	let b := now.split("\n")
+	let mut then_to_now: [..]i64 = []
+	for _ in 0..len(a) {
+		then_to_now.append(-1)
+	}
+	let mut now_to_then: [..]i64 = []
+	for _ in 0..len(b) {
+		now_to_then.append(-1)
+	}
+	let shorter := if len(a) < len(b) { len(a) } else { len(b) }
+	let mut top := 0
+	while top < shorter and a[top] == b[top] {
+		then_to_now[top] = top
+		now_to_then[top] = top
+		top += 1
+	}
+	let mut bottom := 0
+	while bottom < shorter - top and a[len(a) - 1 - bottom] == b[len(b) - 1 - bottom] {
+		then_to_now[len(a) - 1 - bottom] = len(b) - 1 - bottom
+		now_to_then[len(b) - 1 - bottom] = len(a) - 1 - bottom
+		bottom += 1
+	}
+	// The changed part: `a[top..top + m]` and `b[top..top + n]`.
+	let m := len(a) - top - bottom
+	let n := len(b) - top - bottom
+	if m == 0 or n == 0 or m * n > MATCH_LIMIT {
+		return LineMap{then_to_now: then_to_now, now_to_then: now_to_then}
+	}
+	// `best[i * (n + 1) + j]`: how many lines `a[top + i..]` and
+	// `b[top + j..]` of the changed part have in common, in order.
+	let width := n + 1
+	let mut best: [..]i32 = []
+	for _ in 0..(m + 1) * width {
+		best.append(0)
+	}
+	let mut i := m - 1
+	while i >= 0 {
+		let mut j := n - 1
+		while j >= 0 {
+			best[i * width + j] = if a[top + i] == b[top + j] {
+				best[(i + 1) * width + j + 1] + 1
+			} else if best[(i + 1) * width + j] >= best[i * width + j + 1] {
+				best[(i + 1) * width + j]
+			} else {
+				best[i * width + j + 1]
+			}
+			j -= 1
+		}
+		i -= 1
+	}
+	// Walk the table from the start: a pair of equal lines on the way is
+	// the same line.
+	let mut x := 0
+	let mut y := 0
+	while x < m and y < n {
+		if a[top + x] == b[top + y] {
+			then_to_now[top + x] = top + y
+			now_to_then[top + y] = top + x
+			x += 1
+			y += 1
+		} else if best[(x + 1) * width + y] >= best[x * width + y + 1] {
+			x += 1
+		} else {
+			y += 1
+		}
+	}
+	LineMap{then_to_now: then_to_now, now_to_then: now_to_then}
+}
+
+/// The map of a text onto itself.
+pub fn same_lines(text: str) -> LineMap {
+	let n := len(text.split("\n"))
+	let mut same: [..]i64 = []
+	for k in 0..n {
+		same.append(k)
+	}
+	LineMap{then_to_now: same.clone(), now_to_then: same}
+}
+
+// --- What a position names ---------------------------------------------------------------------
+
+/// A declaration and the file it is in.
+pub struct Found {
+	pub file: str
+	pub number: i64
+	pub symbol: index.Symbol
+}
+
+/// The declaration the name at `line:character` of the module in `file`
+/// refers to (positions of the indexed text): through a reference there,
+/// or the declaration whose own name is there.
+pub fn resolve(ix: mut index.Index, file: str, line: i64, character: i64) -> ?Found {
+	let entry := ix.entry(file) else { return none }
+	if let r := entry.ref_at(line, character) {
+		if r.target < 0 or r.target >= len(entry.targets) {
+			return none
+		}
+		let target_file := entry.targets[r.target]
+		let target := if r.target == 0 { entry } else { ix.entry(target_file) else { return none } }
+		if r.symbol < 0 or r.symbol >= len(target.symbols) {
+			return none
+		}
+		return Found{file: target_file, number: r.symbol, symbol: target.symbols[r.symbol]}
+	}
+	let mine := entry.symbol_at(line, character) else { return none }
+	Found{file: file, number: mine, symbol: entry.symbols[mine]}
+}
+
+// --- textDocument/hover --------------------------------------------------------------------
+
+/// The hover of a declaration: its signature and contract lines as code,
+/// then its doc comment.
+pub fn hover_text(detail: str, contract: str, doc: str) -> Value {
+	let code := if contract == "" { detail } else { "{detail}\n{contract}" }
+	let mut text := "```mete\n{code}\n```"
+	if doc != "" {
+		text = "{text}\n\n{doc}"
+	}
+	rpc.object([("contents", rpc.object([("kind", Value.Str("markdown")), ("value", Value.Str(text))]))])
+}
+
+// --- textDocument/definition ---------------------------------------------------------------
+
+/// An open document whose buffer has moved on from the text its module
+/// was indexed from: the file and the map between the two.
+pub struct Moved {
+	pub file: str
+	pub map: LineMap
+}
+
+/// The LSP `Location` of the name of `found`. `moved` are the open
+/// documents: a place in one of them is carried from the indexed text to
+/// its buffer; none when its line is gone. A place in any other file is
+/// as the index has it (the file on the disk).
+pub fn location(found: Found, moved: []Moved) -> ?Value {
+	let s := found.symbol
+	place(found.file, s.line, s.character, s.length, moved)
+}
+
+fn place(file: str, line: i64, character: i64, length: i64, moved: []Moved) -> ?Value {
+	let mut at := line
+	for m in moved {
+		if m.file == file {
+			at = m.map.to_now(line) else { return none }
+		}
+	}
+	let start := lines.Position{line: at, character: character}
+	let end := lines.Position{line: at, character: character + length}
+	rpc.object([("uri", Value.Str(uri.from_path(file))), ("range", diag.range(start, end))])
+}
+
+// --- textDocument/references ----------------------------------------------------------------
+
+/// Every use of the declaration `found` in the modules the index knows, as
+/// LSP `Location`s; with `declaration`, the declaration's own name first.
+///
+/// A use says which file it points into, so only modules whose targets
+/// include the declaration's file can have one. Declarations that other
+/// modules cannot name (locals: numbers from `items` on) are looked for in
+/// their own module only.
+pub fn references(ix: mut index.Index, found: Found, declaration: bool, moved: []Moved) -> Value {
+	let mut out: [..]Value = []
+	if declaration {
+		if let at := location(found, moved) {
+			out.append(at)
+		}
+	}
+	let home := ix.entry(found.file) else { return Value.Array(out) }
+	let local := found.number >= home.items
+	let files := if local { [..][found.file] } else { ix.files() }
+	for file in files {
+		let entry := ix.peek(file) else { continue }
+		let mut target := -1
+		for t in 0..len(entry.targets) {
+			if entry.targets[t] == found.file {
+				target = t
+			}
+		}
+		if target < 0 {
+			continue
+		}
+		for r in entry.refs {
+			if r.target == target and r.symbol == found.number {
+				if let at := place(file, r.line, r.character, r.length, moved) {
+					out.append(at)
+				}
+			}
+		}
+	}
+	Value.Array(out)
+}
+
+// --- textDocument/signatureHelp --------------------------------------------------------------
+
+/// The call the cursor is inside of: where its function's name is (a byte
+/// offset into the text) and which argument the cursor is in.
+pub struct Call {
+	pub name_offset: i64
+	pub argument: i64
+}
+
+/// The innermost call around byte `offset` of `text`: the `(` that is
+/// still open there with a name right before it; none outside any call
+/// (or inside a bracket that is not a call's).
+pub fn call_at(text: str, offset: i64) -> ?Call {
+	let toks := lex.lex(text)
+	// The brackets open at the cursor: for each, its token and the commas
+	// seen at its level.
+	let mut open: [..]i64 = []
+	let mut commas: [..]i64 = []
+	for k in 0..len(toks) {
+		let t := toks[k]
+		if t.start >= offset {
+			break
+		}
+		if t.kind == Kind.LParen or t.kind == Kind.LBracket or t.kind == Kind.LBrace {
+			open.append(k)
+			commas.append(0)
+		} else if t.kind == Kind.RParen or t.kind == Kind.RBracket or t.kind == Kind.RBrace {
+			if len(open) > 0 {
+				open.pop()
+				commas.pop()
+			}
+		} else if t.kind == Kind.Comma and len(commas) > 0 {
+			commas[len(commas) - 1] += 1
+		}
+	}
+	// The innermost `(` that follows a name; a `[` or `{` inside it (an
+	// array or a block as an argument) is looked through.
+	let mut i := len(open) - 1
+	while i >= 0 {
+		let k := open[i]
+		if toks[k].kind == Kind.LParen and k > 0 and toks[k - 1].kind == Kind.Ident {
+			return Call{name_offset: toks[k - 1].start, argument: commas[i]}
+		}
+		i -= 1
+	}
+	none
+}
+
+/// The parameters of a signature as it is shown (`pub fn area(s: Shape, k:
+/// f64) -> f64`): the text between its first `(` and the matching `)`,
+/// cut at the commas of that level. `self` is not an argument of a call.
+pub fn parameters(detail: str) -> [..]str {
+	let b := detail.bytes()
+	let mut out: [..]str = []
+	let mut depth := 0
+	let mut from := -1
+	for i in 0..len(b) {
+		let c := b[i]
+		if c == '(' or c == '[' or c == '\{' {
+			depth += 1
+			if depth == 1 and c == '(' and from < 0 {
+				from = i + 1
+			}
+		} else if c == ')' or c == ']' or c == '\}' {
+			depth -= 1
+			if depth == 0 and from >= 0 {
+				add_parameter(out, detail[from..i])
+				return out
+			}
+		} else if c == ',' and depth == 1 and from >= 0 {
+			add_parameter(out, detail[from..i])
+			from = i + 1
+		}
+	}
+	out
+}
+
+fn add_parameter(out: mut [..]str, text: str) {
+	let p := text.trim()
+	if p == "" or p == "self" or p == "mut self" or p == "own self" {
+		return
+	}
+	out.append(p)
+}
+
+/// LSP's `SignatureHelp` for a function shown as `detail` with the doc
+/// comment `doc`, the cursor in argument `argument`.
+pub fn signature_help(detail: str, doc: str, argument: i64) -> Value {
+	let params := parameters(detail)
+	let mut listed: [..]Value = []
+	for p in params {
+		listed.append(rpc.object([("label", Value.Str(p))]))
+	}
+	let mut pairs: [..](str, Value) = [("label", Value.Str(detail)), ("parameters", Value.Array(listed))]
+	if doc != "" {
+		pairs.append(("documentation", rpc.object([("kind", Value.Str("markdown")), ("value", Value.Str(doc))])))
+	}
+	// Past the last parameter (too many arguments): none is active.
+	let active := if argument < len(params) { Value.Int(argument) } else { Value.Null }
+	rpc.object([
+		("signatures", Value.Array([rpc.object(pairs)])),
+		("activeSignature", Value.Int(0)),
+		("activeParameter", active),
+	])
+}

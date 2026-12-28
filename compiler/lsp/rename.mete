@@ -1,0 +1,223 @@
+// `textDocument/rename`.
+//
+// A rename is every reference to a declaration and the declaration's own
+// name replaced, in every module of the project, as one edit. It changes
+// code the user is not looking at, so it is made only when it cannot be
+// wrong, and refused with the reason otherwise:
+//
+// - the new name must be a name (an identifier, not a keyword);
+// - the declaration and every use must be in the project (not in the
+//   standard library or another package);
+// - the new name must not already be taken where the old one is used:
+//   the rename would then change what that code means.
+//
+// (That the index is as new as every open buffer is the server's to
+// check: server.mete.)
+
+const std := @import("std")
+const json := std.encoding.json
+const Value := json.Value
+const token := @import("../syntax/token.mete")
+const diag := @import("diag.mete")
+const index := @import("index.mete")
+const lex := @import("lexed.mete")
+const lines := @import("lines.mete")
+const outline := @import("outline.mete")
+const rpc := @import("rpc.mete")
+const semantic := @import("semantic.mete")
+const uri := @import("uri.mete")
+
+/// What a rename request gives.
+pub enum Outcome {
+	/// LSP's `WorkspaceEdit`.
+	Edit(edit: Value)
+	/// Why there is none, for the user.
+	Refused(reason: str)
+}
+
+/// Why `name` cannot be a new name; "" when it can.
+pub fn name_problem(name: str) -> str {
+	let b := name.bytes()
+	if len(b) == 0 {
+		return "the new name is empty"
+	}
+	for i in 0..len(b) {
+		let c := b[i]
+		let letter := (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+		let digit := c >= '0' and c <= '9'
+		if not (letter or (digit and i > 0)) {
+			return "`{name}` is not a name: letters, digits and `_`, not starting with a digit"
+		}
+	}
+	if name == "_" {
+		return "`_` is not a name of its own"
+	}
+	if token.keyword(name) != none {
+		return "`{name}` is a keyword"
+	}
+	""
+}
+
+/// A place a name is written: a file, a line, a character and a length.
+struct Place {
+	file: str
+	line: i64
+	character: i64
+	length: i64
+}
+
+/// The file's name without its folders, for messages.
+fn base(path: str) -> str {
+	let parts := path.split("/")
+	parts[len(parts) - 1]
+}
+
+/// Whether `file` is inside the folder `root`.
+fn inside(file: str, root: str) -> bool {
+	file.starts_with("{root}/")
+}
+
+/// The rename of `found` to `new_name`.
+///
+/// `root` is the project's folder; `read` gives a file's current text (an
+/// open buffer, else the disk), which is where the functions around each
+/// use are found.
+pub fn rename(ix: mut index.Index, found: semantic.Found, new_name: str, root: str, read: fn(str) -> ?str) -> Outcome {
+	let old := found.symbol.name
+	if old == "self" {
+		return Outcome.Refused("`self` cannot be renamed")
+	}
+	let problem := name_problem(new_name)
+	if problem != "" {
+		return Outcome.Refused(problem)
+	}
+	if not inside(found.file, root) {
+		return Outcome.Refused("`{old}` is declared outside this project, in {found.file}")
+	}
+	let home := ix.entry(found.file) else {
+		return Outcome.Refused("the index of {base(found.file)} is not there; try again in a moment")
+	}
+	// The declaration, then every use, in every module that can name it
+	// (a local: its own module).
+	let mut places: [..]Place = [Place{file: found.file, line: found.symbol.line, character: found.symbol.character, length: found.symbol.length}]
+	let local := found.number >= home.items
+	let files := if local { [..][found.file] } else { ix.files() }
+	for file in files {
+		let entry := ix.peek(file) else { continue }
+		let mut target := -1
+		for t in 0..len(entry.targets) {
+			if entry.targets[t] == found.file {
+				target = t
+			}
+		}
+		if target < 0 {
+			continue
+		}
+		for r in entry.refs {
+			if r.target == target and r.symbol == found.number {
+				if not inside(file, root) {
+					return Outcome.Refused("`{old}` is used outside this project, in {file}")
+				}
+				places.append(Place{file: file, line: r.line, character: r.character, length: r.length})
+			}
+		}
+	}
+	if new_name == old {
+		return Outcome.Edit(rpc.object([("changes", rpc.object([]))]))
+	}
+	let taken := conflict(ix, found, home, places, new_name, read)
+	if taken != "" {
+		return Outcome.Refused(taken)
+	}
+	// The edits, per file in the order the files were met.
+	let mut order: [..]str = []
+	for p in places {
+		if not order.contains(p.file) {
+			order.append(p.file)
+		}
+	}
+	let mut changes: [..](str, Value) = []
+	for file in order {
+		let mut edits: [..]Value = []
+		for p in places {
+			if p.file == file {
+				let start := lines.Position{line: p.line, character: p.character}
+				let end := lines.Position{line: p.line, character: p.character + p.length}
+				edits.append(rpc.object([("range", diag.range(start, end)), ("newText", Value.Str(new_name))]))
+			}
+		}
+		changes.append((uri.from_path(file), Value.Array(edits)))
+	}
+	Outcome.Edit(rpc.object([("changes", rpc.object(changes))]))
+}
+
+/// Why `new_name` is already taken where the declaration `found` is
+/// written; "" when it is free.
+///
+/// A member (a field, a method, a variant) lives in its type: taken when
+/// the type has a member of that name. Anything else lives among the
+/// names of a module: taken when a module that has a use declares the
+/// name at its top level, or has a variable of that name in a function
+/// that has a use.
+fn conflict(ix: mut index.Index, found: semantic.Found, home: index.Entry, places: []Place, new_name: str, read: fn(str) -> ?str) -> str {
+	let owner := found.symbol.container
+	if owner != "" {
+		for s in home.symbols[..home.items] {
+			if s.container == owner and s.name == new_name {
+				return "`{owner}` already has a member `{new_name}`"
+			}
+		}
+		return ""
+	}
+	let mut seen: [..]str = []
+	for p in places {
+		if seen.contains(p.file) {
+			continue
+		}
+		seen.append(p.file)
+		let entry := ix.peek(p.file) else { continue }
+		for s in entry.symbols[..entry.items] {
+			if s.container == "" and s.name == new_name {
+				return "`{new_name}` is already declared in {base(p.file)}"
+			}
+		}
+		// The functions of this file, as line ranges, from its text.
+		let text := read(p.file) else { continue }
+		let o := outline.of(text, lex.lex(text))
+		let ls := lines.of(text)
+		for q in places {
+			if q.file != p.file {
+				continue
+			}
+			for f in o.symbols {
+				let is_fn := f.kind == outline.SymKind.Function or f.kind == outline.SymKind.Method or f.kind == outline.SymKind.Test or f.kind == outline.SymKind.Bench
+				let from := ls.position(f.start).line
+				let to := ls.position(f.end).line
+				if not is_fn or q.line < from or q.line > to {
+					continue
+				}
+				for s in entry.symbols[entry.items..] {
+					if s.name == new_name and s.line >= from and s.line <= to {
+						return "`{new_name}` is already a variable in `{f.name}` ({base(p.file)}), where `{found.symbol.name}` is used"
+					}
+				}
+			}
+		}
+	}
+	""
+}
+
+/// The range and the text of the name `found` was asked about at
+/// `line:character` of the buffer: LSP's answer to `prepareRename`.
+pub fn prepare(found: semantic.Found, line: i64, character: i64, entry: index.Entry) -> Value {
+	// The place asked about: a use, or the declaration's own name.
+	let mut start := found.symbol.character
+	let mut length := found.symbol.length
+	if let r := entry.ref_at(line, character) {
+		start = r.character
+		length = r.length
+	}
+	let from := lines.Position{line: line, character: start}
+	let to := lines.Position{line: line, character: start + length}
+	rpc.object([("range", diag.range(from, to)), ("placeholder", Value.Str(found.symbol.name))])
+}

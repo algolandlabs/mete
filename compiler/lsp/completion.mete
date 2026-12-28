@@ -1,0 +1,516 @@
+// `textDocument/completion` from the index.
+//
+// Two questions, both answered without the compiler:
+//
+// - after `a.b.` — what are the members of the value `a.b`? The index
+//   says what each name's type is: the fields and methods of a
+//   declared type are the symbols of the type's module that have the type
+//   as their `container`; a module's members are its public items; `str`,
+//   arrays and maps have the methods the language gives them;
+// - anywhere else — which names are visible here? The module's items, the
+//   locals and parameters of the function around the cursor declared
+//   above it, the built-in names and the keywords.
+//
+// The first name of a chain is looked up as the index has it at that
+// place (a reference); on a line the index has not seen, by its name
+// among the visible names. Where the index has no answer (an expression
+// that is not a chain of names, a name it does not know) the result is
+// none, and the server may ask the compiler.
+
+const std := @import("std")
+const json := std.encoding.json
+const fs := std.fs
+const Value := json.Value
+const index := @import("index.mete")
+const lex := @import("lexed.mete")
+const lines := @import("lines.mete")
+const rpc := @import("rpc.mete")
+const semantic := @import("semantic.mete")
+const BUILT_IN := @import("../sema/types.mete").BUILT_IN
+const token := @import("../syntax/token.mete")
+const outline := @import("outline.mete")
+const Kind := token.Kind
+const Token := @import("lexed.mete").Token
+
+/// LSP's `CompletionItemKind`.
+const K_METHOD := 2
+const K_FUNCTION := 3
+const K_FIELD := 5
+const K_VARIABLE := 6
+const K_INTERFACE := 8
+const K_MODULE := 9
+const K_ENUM := 13
+const K_KEYWORD := 14
+const K_ENUM_MEMBER := 20
+const K_CONSTANT := 21
+const K_STRUCT := 22
+
+/// What the cursor is after.
+pub enum Context {
+	/// `a.b.|` or `a.b.pre|`: the names of the chain before the last dot
+	/// and the byte offset of the first one.
+	Member(names: [..]str, first: i64)
+	/// A name being typed, or nothing: the visible names.
+	Scope
+	/// After a dot that does not follow a chain of names (`f().`, `xs[0].`,
+	/// `"text".`): the index cannot say what the value is.
+	Unknown
+	/// Inside a comment or the text of a string: nothing to complete.
+	Nothing
+}
+
+/// The context of byte `offset` in `text`, whose tokens are `toks`.
+fn context_of(text: str, toks: [..]Token, offset: i64) -> Context {
+	if in_text(text, toks, offset) {
+		return Context.Nothing
+	}
+	// The last token that ends at or before the cursor; a name that ends
+	// exactly there is the prefix being typed and is stepped over.
+	// (Tokens without text are the lexer's own: the `Error` that closes a
+	// string left open at the end of the file, a made-up `InterpEnd`.)
+	let mut k := -1
+	for i in 0..len(toks) {
+		let t := toks[i]
+		if t.end <= offset and t.end > t.start and t.kind != Kind.Newline and t.kind != Kind.Eof {
+			k = i
+		}
+	}
+	if k >= 0 and toks[k].kind == Kind.Ident and toks[k].end == offset {
+		k -= 1
+	}
+	if k < 0 or toks[k].kind != Kind.Dot {
+		return Context.Scope
+	}
+	// Backwards over `name . name . name`.
+	let mut names: [..]str = []
+	let mut first := 0
+	let mut i := k - 1
+	while true {
+		if i < 0 or toks[i].kind != Kind.Ident {
+			// `self` is a keyword, and the one that can start a chain.
+			if i >= 0 and toks[i].kind == Kind.KwSelfValue and (i == 0 or toks[i - 1].kind != Kind.Dot) {
+				names.insert(0, "self")
+				first = toks[i].start
+				break
+			}
+			return Context.Unknown
+		}
+		names.insert(0, text[toks[i].start..toks[i].end])
+		first = toks[i].start
+		if i == 0 or toks[i - 1].kind != Kind.Dot {
+			break
+		}
+		i -= 2
+	}
+	Context.Member(names, first)
+}
+
+/// Whether byte `offset` is inside a comment or the text of a string
+/// (not inside a string's `{...}`, which is code).
+fn in_text(text: str, toks: [..]Token, offset: i64) -> bool {
+	// The last token that starts before the cursor.
+	let mut k := -1
+	for i in 0..len(toks) {
+		if toks[i].start < offset and toks[i].kind != Kind.Eof {
+			k = i
+		}
+	}
+	if k >= 0 {
+		let t := toks[k]
+		// A whole string or its last part: text up to its closing quote.
+		if (t.kind == Kind.Str or t.kind == Kind.StrEnd or t.kind == Kind.Char) and offset < t.end {
+			return true
+		}
+		// A part an interpolation follows: text up to the `{`.
+		if (t.kind == Kind.StrStart or t.kind == Kind.StrPart) and offset <= t.end {
+			return true
+		}
+		// A string or char that is not closed is an `Error` token: from
+		// its quote on, or (when it has interpolations) from the last
+		// one's `}` on. What is typed at its end is still its text.
+		if t.kind == Kind.Error and offset <= t.end {
+			let quote := text.bytes()[t.start]
+			let after_interpolation := k > 0 and toks[k - 1].kind == Kind.InterpEnd
+			if quote == '"' or quote == '\'' or quote == '`' or after_interpolation {
+				return true
+			}
+		}
+		// A doc comment runs to the end of its line.
+		if t.kind == Kind.DocComment and offset <= t.end {
+			return true
+		}
+	}
+	// An ordinary comment is not a token: it is in the gap between the
+	// last token and the cursor.
+	let from := if k >= 0 { toks[k].end } else { 0 }
+	if from >= offset {
+		return false
+	}
+	let gap := text[from..offset]
+	if let open := gap.find("/*") {
+		return not gap[open..].contains("*/")
+	}
+	// `//` after the last line break of the gap.
+	last_line(gap).contains("//")
+}
+
+/// The text after the last line break of `s`.
+fn last_line(s: str) -> str {
+	let b := s.bytes()
+	let mut i := len(b)
+	while i > 0 and b[i - 1] != '\n' {
+		i -= 1
+	}
+	s[i..]
+}
+
+/// Where the `.` is whose members the cursor at byte `offset` asks for
+/// (`make().|`, `make().sc|`): its byte offset; none when the cursor is
+/// not after a dot, or is inside a comment or a string's text. For the
+/// server's question to the compiler: the expression ends there.
+pub fn dot_before(text: str, offset: i64) -> ?i64 {
+	let toks := lex.lex(text)
+	if in_text(text, toks, offset) {
+		return none
+	}
+	let mut k := -1
+	for i in 0..len(toks) {
+		let t := toks[i]
+		if t.end <= offset and t.end > t.start and t.kind != Kind.Newline and t.kind != Kind.Eof {
+			k = i
+		}
+	}
+	if k >= 0 and toks[k].kind == Kind.Ident and toks[k].end == offset {
+		k -= 1
+	}
+	if k < 0 or toks[k].kind != Kind.Dot {
+		return none
+	}
+	toks[k].start
+}
+
+/// The members of the type the compiler found for an expression (`at` of
+/// `mete query --at`), as completion items: a value of the
+/// declared type `symbol` of the module in `type_file`, or of `str`, an
+/// array or a map (`kind`). `ours` is the file the request is in.
+pub fn members_of(ix: mut index.Index, kind: str, type_file: str, symbol: i64, ours: str) -> Value {
+	let shape := match kind {
+		"declared" => Shape.Value(type_file, symbol)
+		"str" => Shape.Str
+		"array" => Shape.Array
+		"map" => Shape.Map
+		_ => Shape.None
+	}
+	Value.Array(members(ix, shape, ours))
+}
+
+/// A completion item.
+fn item(label: str, kind: i64, detail: str, doc: str) -> Value {
+	let mut pairs: [..](str, Value) = [("label", Value.Str(label)), ("kind", Value.Int(kind))]
+	if detail != "" {
+		pairs.append(("detail", Value.Str(detail)))
+	}
+	if doc != "" {
+		pairs.append(("documentation", rpc.object([("kind", Value.Str("markdown")), ("value", Value.Str(doc))])))
+	}
+	rpc.object(pairs)
+}
+
+/// LSP's item kind of an index symbol.
+fn kind_of(s: index.Symbol) -> i64 {
+	match s.kind {
+		"function" => K_FUNCTION
+		"method" => K_METHOD
+		"field" => K_FIELD
+		"variant" => K_ENUM_MEMBER
+		"struct" => K_STRUCT
+		"enum" => K_ENUM
+		"error" => K_ENUM
+		"interface" => K_INTERFACE
+		"type_alias" => K_STRUCT
+		"const" => if s.type_kind == "module" { K_MODULE } else { K_CONSTANT }
+		_ => K_VARIABLE
+	}
+}
+
+fn item_of(s: index.Symbol) -> Value {
+	item(s.name, kind_of(s), s.detail, s.doc)
+}
+
+/// What a value is, as far as its members go.
+enum Shape {
+	/// A value of the declared type `symbol` of the module in `file`.
+	Value(file: str, symbol: i64)
+	/// The declared type itself (`Shape.`): its variants and what it
+	/// declares without `self`.
+	Type(file: str, symbol: i64)
+	Module(file: str)
+	Str
+	Array
+	Map
+	/// Nothing with members the index knows.
+	None
+}
+
+/// The shape of what the symbol `s` of the module `entry` gives.
+fn shape_of(entry: index.Entry, s: index.Symbol) -> Shape {
+	if s.kind == "struct" or s.kind == "enum" or s.kind == "error" {
+		// Its own declaration: find its number.
+		for i in 0..entry.items {
+			if entry.symbols[i].name == s.name and entry.symbols[i].line == s.line {
+				return Shape.Type(entry.file, i)
+			}
+		}
+		return Shape.None
+	}
+	match s.type_kind {
+		"declared" => {
+			if s.type_target < 0 or s.type_target >= len(entry.targets) {
+				return Shape.None
+			}
+			// An alias of a type (`const Box := shapes.Box2`) is the type.
+			if s.kind == "const" and s.container == "" and not s.detail.contains(":") {
+				return Shape.Type(entry.targets[s.type_target], s.type_symbol)
+			}
+			Shape.Value(entry.targets[s.type_target], s.type_symbol)
+		}
+		"module" => Shape.Module(s.module)
+		"str" => Shape.Str
+		"array" => Shape.Array
+		"map" => Shape.Map
+		_ => Shape.None
+	}
+}
+
+/// Whether a function shown as `detail` takes `self`.
+fn takes_self(detail: str) -> bool {
+	detail.contains("(self") or detail.contains("(mut self") or detail.contains("(own self")
+}
+
+/// The methods the language gives arrays and maps.
+const ARRAY_METHODS := [
+	("append", "xs.append(item)"), ("append_all", "xs.append_all(items)"), ("pop", "xs.pop()"),
+	("insert", "xs.insert(i, item)"), ("remove", "xs.remove(i)"), ("clear", "xs.clear()"),
+	("reserve", "xs.reserve(n)"), ("resize", "xs.resize(n, value)"), ("truncate", "xs.truncate(n)"),
+	("get", "xs.get(i) -> ?T"), ("contains", "xs.contains(item) -> bool"), ("sort", "xs.sort()"),
+	("sort_by", "xs.sort_by(f)"), ("copy_from", "dst.copy_from(src)"), ("join", "parts.join(sep) -> str"),
+	("clone", "xs.clone()"),
+]
+const MAP_METHODS := [
+	("get", "m.get(key) -> ?V, m.get(key, default: d) -> V"), ("remove", "m.remove(key)"),
+	("clear", "m.clear()"), ("clone", "m.clone()"),
+]
+
+/// The members of a value of shape `shape`, as completion items; `ours`
+/// is the file of the module the request is in (its private members are
+/// visible, another module's are not).
+fn members(ix: mut index.Index, shape: Shape, ours: str) -> [..]Value {
+	let mut out: [..]Value = []
+	match shape {
+		Value(file, symbol) => {
+			let entry := ix.entry(file) else { return out }
+			if symbol >= len(entry.symbols) {
+				return out
+			}
+			let owner := entry.symbols[symbol].name
+			for s in entry.symbols[..entry.items] {
+				let visible := file == ours or s.detail.starts_with("pub ")
+				let of_value := s.kind == "field" or (s.kind == "method" and takes_self(s.detail))
+				if s.container == owner and visible and of_value {
+					out.append(item_of(s))
+				}
+			}
+		}
+		Type(file, symbol) => {
+			let entry := ix.entry(file) else { return out }
+			if symbol >= len(entry.symbols) {
+				return out
+			}
+			let owner := entry.symbols[symbol].name
+			for s in entry.symbols[..entry.items] {
+				// A variant is always reachable; a function or constant of
+				// the type when it is public (or ours) and takes no `self`.
+				let visible := file == ours or s.detail.starts_with("pub ") or s.kind == "variant"
+				let of_type := s.kind == "variant" or s.kind == "const" or
+					((s.kind == "method" or s.kind == "function") and not takes_self(s.detail))
+				if s.container == owner and visible and of_type {
+					out.append(item_of(s))
+				}
+			}
+		}
+		Module(file) => {
+			let entry := ix.entry(file) else { return out }
+			for s in entry.symbols[..entry.items] {
+				if s.container == "" and (file == ours or s.detail.starts_with("pub ")) {
+					out.append(item_of(s))
+				}
+			}
+		}
+		Str => {
+			// The prelude's `str_name(s: str, ...)` is `s.name(...)`.
+			for file in ix.files() {
+				if not file.ends_with("/std/prelude.mete") {
+					continue
+				}
+				let entry := ix.entry(file) else { continue }
+				for s in entry.symbols[..entry.items] {
+					if s.kind == "function" and s.name.starts_with("str_") and s.detail.contains("(s: str") {
+						out.append(item(s.name[len("str_")..], K_METHOD, s.detail, s.doc))
+					}
+				}
+			}
+		}
+		Array => {
+			for m in ARRAY_METHODS {
+				out.append(item(m.0, K_METHOD, m.1, ""))
+			}
+		}
+		Map => {
+			for m in MAP_METHODS {
+				out.append(item(m.0, K_METHOD, m.1, ""))
+			}
+		}
+		None => {}
+	}
+	out
+}
+
+/// The member `name` of a value of shape `shape`: what `a.name` gives.
+fn member_shape(ix: mut index.Index, shape: Shape, name: str) -> Shape {
+	let file, owner_number, of_module := match shape {
+		Value(file, symbol) => (file, symbol, false)
+		Type(file, symbol) => (file, symbol, false)
+		Module(file) => (file, -1, true)
+		_ => return Shape.None
+	}
+	let entry := ix.entry(file) else { return Shape.None }
+	let owner := if of_module or owner_number >= len(entry.symbols) { "" } else { entry.symbols[owner_number].name }
+	for s in entry.symbols[..entry.items] {
+		if s.name == name and s.container == owner {
+			return shape_of(entry, s)
+		}
+	}
+	Shape.None
+}
+
+/// The names of `entry` visible at `line` of the indexed text: its
+/// module-level items, and the locals and parameters declared above the
+/// line inside the function that spans `from..to` (lines of the indexed
+/// text; none when the cursor is in no function).
+fn visible(entry: index.Entry, line: i64, from: i64, to: i64) -> [..]index.Symbol {
+	let mut out: [..]index.Symbol = []
+	for i in 0..len(entry.symbols) {
+		let s := entry.symbols[i]
+		if i < entry.items {
+			if s.container == "" {
+				out.append(s)
+			}
+		} else if s.line >= from and s.line <= to and s.line <= line {
+			out.append(s)
+		}
+	}
+	out
+}
+
+/// The built-in names that are no types.
+const BUILTINS := ["print", "len", "panic", "assert", "breakpoint", "context"]
+
+/// The result of `textDocument/completion` at byte `offset` of the buffer
+/// `text` of the module in `file`: a list of items; none when the index
+/// cannot answer (`Context.Unknown`, or a chain whose first name it does
+/// not know).
+pub fn complete(ix: mut index.Index, file: str, text: str, offset: i64, map: semantic.LineMap) -> ?Value {
+	let ls := lines.of(text)
+	let cursor := ls.position(offset)
+	let entry := ix.entry(file)
+	// The function around the cursor, from the buffer's own outline, as
+	// lines of the indexed text (a function edited since is still itself:
+	// its first and last unchanged lines bound it).
+	let toks := lex.lex(text)
+	let o := outline.of(text, toks)
+	let mut from := -1
+	let mut to := -1
+	for s in o.symbols {
+		let is_fn := s.kind == outline.SymKind.Function or s.kind == outline.SymKind.Method or s.kind == outline.SymKind.Test or s.kind == outline.SymKind.Bench
+		if is_fn and offset >= s.start and offset <= s.end {
+			from = nearest_then(map, ls.position(s.start).line, ls.position(s.end).line, 1)
+			to = nearest_then(map, ls.position(s.end).line, ls.position(s.start).line, -1)
+		}
+	}
+	let then_line := nearest_then(map, cursor.line, ls.position(0).line, -1)
+	match context_of(text, toks, offset) {
+		Unknown => none
+		// Not "no answer from the index" but "nothing to offer".
+		Nothing => Value.Array([])
+		Scope => {
+			let mut out: [..]Value = []
+			if let e := entry {
+				for s in visible(e, then_line, from, to) {
+					out.append(item_of(s))
+				}
+			}
+			for name in BUILTINS {
+				out.append(item(name, K_FUNCTION, "", ""))
+			}
+			for name in BUILT_IN {
+				out.append(item(name, K_STRUCT, "", ""))
+			}
+			out.append(item("any", K_STRUCT, "", ""))
+			for word in token.KEYWORDS {
+				out.append(item(word, K_KEYWORD, "", ""))
+			}
+			Value.Array(out)
+		}
+		Member(names, first) => {
+			let e := entry else { return none }
+			// The first name: what the index says is at that place, else a
+			// visible name spelled that way (the innermost declared last).
+			let at := ls.position(first)
+			let mut shape := Shape.None
+			let mut known := false
+			if let then := map.to_then(at.line) {
+				if let found := semantic.resolve(ix, file, then, at.character) {
+					if let home := ix.entry(found.file) {
+						shape = shape_of(home, found.symbol)
+						known = true
+					}
+				}
+			}
+			if not known {
+				let candidates := visible(e, then_line, from, to)
+				let mut i := len(candidates) - 1
+				while i >= 0 and not known {
+					if candidates[i].name == names[0] {
+						shape = shape_of(e, candidates[i])
+						known = true
+					}
+					i -= 1
+				}
+			}
+			if not known {
+				return none
+			}
+			for name in names[1..] {
+				shape = member_shape(ix, shape, name)
+			}
+			Value.Array(members(ix, shape, file))
+		}
+	}
+}
+
+/// The line of the indexed text for line `line` of the buffer; when that
+/// line changed, the nearest unchanged one towards `limit` (in steps of
+/// `step`), else -1.
+fn nearest_then(map: semantic.LineMap, line: i64, limit: i64, step: i64) -> i64 {
+	let mut at := line
+	while true {
+		if let then := map.to_then(at) {
+			return then
+		}
+		if at == limit {
+			return -1
+		}
+		at += step
+	}
+	-1
+}
