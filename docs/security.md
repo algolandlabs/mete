@@ -31,7 +31,7 @@ in a package.
 | 6 | 94 | outside text run as code | language | there is no `eval`; code is known when the program is built |
 | 7 | 22 | a path that leaves its folder | std, you | `http.files` (*attacks*) and `archive.extract_*` refuse it; `fs.*` opens what it is told: `path.is_local` first; `mete audit` looks (`path.traversal`) |
 | 8 | 502 | an object made of outside bytes | language | a decoder fills the type it is given and runs none of its code; whether the values make sense is yours |
-| 9 | 416 | memory used after it was freed | language | E0064, moves |
+| 9 | 416 | memory used after it was freed | language | E0064, moves; for `mem.alloc` and raw pointers `mete audit` looks (`memory.freed`) |
 | 10 | 862 | no check of who may | you | as 5 |
 | 11 | 20 | input not checked | you | types turn away the wrong shape, not the wrong value; `@requires` says what a function needs |
 | 12 | 787 | writing outside a buffer | language | a panic |

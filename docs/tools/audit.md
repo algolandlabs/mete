@@ -24,7 +24,7 @@ to you, is told in [known weaknesses](../security.md#security).
 In packages this program uses (their code, not counted below):
   webview  lowlevel: 9 (engine_macos.mete:35, objc_macos.mete:51, 7 more)
 
-audit: 14 rules run, 1 error, 0 warnings
+audit: 15 rules run, 1 error, 0 warnings
 not looked at: 1 C file (sqlite3.c)
 ```
 
@@ -85,6 +85,7 @@ that is asked to make the audit pass could write its way out here.
 | [`hash.weak`](#audit.hash.weak) | warning | 328, 916 |
 | [`cookie.insecure`](#audit.cookie.insecure) | warning | 614 |
 | [`lowlevel`](#audit.lowlevel) | warning | 119 |
+| [`memory.freed`](#audit.memory.freed) | error | 415, 416 |
 | [`path.traversal`](#audit.path.traversal) | error | 22 |
 | [`command.injection`](#audit.command.injection) | error | 77, 78 |
 | [`html.injection`](#audit.html.injection) | error | 79 |
@@ -135,11 +136,41 @@ decides when it runs (`secure: https`) is not told of.
 
 A function where the compiler's checks of memory do not hold: raw pointers and
 the low-level `@` builtins ([low-level control](../lang/lowlevel.md#lowlevel)),
-`= undefined`, calls of C. It is a finding a function, not a place: it says
+`= undefined`, `mem.alloc` and `mem.free`, calls of C. It is a finding a function, not a place: it says
 which code to read with care. `mete lint --deny lowlevel` forbids the first
 two in a package.
 
 `x.*` on a box, a `task.Shared` or the guard of a lock is safe and is not told.
+
+### `memory.freed` {#audit.memory.freed}
+
+Memory of `mem.alloc` that is used after `mem.free` gave it back, given back
+twice, or returned though a `defer` gives it back. The compiler does not stop
+it: such memory has no owner
+([raw pointers](../lang/memory.md#memory.pointers)).
+
+```mete
+const mem := @import("std").mem
+
+fn first() -> i64 {
+	let b := mem.alloc(i64, 4)
+	defer mem.free(b)          // right: after the last use, on every way out
+	b[0] = 7
+	// mem.free(b)             // told: `b[0]` is read after it, and the `defer` gives it back again
+	b[0]
+}
+
+fn main() {
+	print(first())             // 7
+}
+```
+
+Parts of it (`b[1..]`) and addresses of its items are followed too, and a
+function that gives back what it is given. It is told only where the memory is
+given back on every way that leads there, so what is told is so. Not seen are a
+`mem.free` under an `if`, one in a loop whose memory was made before the loop,
+memory kept in a struct or used in a closure, and memory of an allocator
+(`a.alloc`, `a.free`).
 
 ## Following data {#audit.data}
 

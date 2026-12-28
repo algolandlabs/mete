@@ -1,0 +1,478 @@
+// The rule `memory.freed`: memory of `mem.alloc` that is used after `mem.free`, given back
+// twice, or returned though a `defer` gives it back.
+//
+// A walk forward over each function. A state says for every variable that is a view or a
+// pointer which block of memory it leads to (the place where its value was made: `mem.alloc`,
+// a parameter, a call), and which blocks are given back. Copies, parts (`b[1..]`) and
+// addresses of items lead to the same block. Where two ways meet, only what both say is kept:
+// what is told is so on every way that comes there. That misses a `free` under an `if`, and
+// is never a guess.
+//
+// A function that gives back a parameter on every way out does it for its callers. Only the
+// functions that call `mem.free` or such a function are walked.
+
+const flow := @import("../mir/flow.mete")
+const mir := @import("../mir/mir.mete")
+const Body := mir.Body
+const End := mir.End
+const FnId := mir.FnId
+const LocalId := mir.LocalId
+const Operand := mir.Operand
+const Place := mir.Place
+const Step := mir.Step
+const Value := mir.Value
+const Program := @import("../sema/program.mete").Program
+const Span := @import("../source.mete").Span
+const rules := @import("rules.mete")
+const Told := rules.Told
+const View := @import("view.mete").View
+
+enum Kind {
+	/// Read, written or handed to a function.
+	Used
+	/// Given back again.
+	Again
+	/// A view of it is what the function returns.
+	Returned
+}
+
+// The `mem.free`, or the call of a function that does it.
+struct Giver {
+	at: Span
+	by: ?FnId
+}
+
+struct Found {
+	kind: Kind
+	at: Span
+	freed: Giver
+}
+
+// What is known at a place of a function.
+struct State {
+	/// By variable, the number of the block of memory that it leads to.
+	leads: map[LocalId]i64 = {}
+	/// The blocks that are given back.
+	freed: map[i64]Giver = {}
+
+	fn set(mut self, l: LocalId, to: ?i64) {
+		if let n := to {
+			self.leads[l] = n
+		} else {
+			self.leads.remove(l)
+		}
+	}
+
+	// A block is made here. In a loop the place makes another one each time: what led to the
+	// last one is not followed on.
+	fn fresh(mut self, l: LocalId, n: i64) {
+		let mut old: [..]LocalId = []
+		for k, to in self.leads {
+			if to == n {
+				old.append(k)
+			}
+		}
+		for k in old {
+			self.leads.remove(k)
+		}
+		self.freed.remove(n)
+		self.leads[l] = n
+	}
+
+	fn giver(self, l: LocalId) -> ?Giver {
+		let n := self.leads.get(l) else return none
+		self.freed.get(n)
+	}
+}
+
+// Keeps what `other` says too; whether something went.
+fn meet(s: mut State, other: State) -> bool {
+	let mut locals: [..]LocalId = []
+	for l, n in s.leads {
+		if other.leads.get(l) != n {
+			locals.append(l)
+		}
+	}
+	let mut blocks: [..]i64 = []
+	for n, _ in s.freed {
+		if not n in other.freed {
+			blocks.append(n)
+		}
+	}
+	for l in locals {
+		s.leads.remove(l)
+	}
+	for n in blocks {
+		s.freed.remove(n)
+	}
+	len(locals) + len(blocks) > 0
+}
+
+pub fn run(v: View, out: mut [..]Told) {
+	let count := len(v.code.bodies)
+	// By function, the parameters it gives back. It grows until nothing is new: a function
+	// is walked again when one that it calls got more.
+	let mut gives: [..][..]i64 = []
+	gives.resize(count, [])
+	let mut callers: [..][..]i64 = []
+	callers.resize(count, [])
+	let mut found: [..][..]Found = []
+	found.resize(count, [])
+	let mut left: [..]i64 = []
+	for i in 0..count {
+		for x in v.code.bodies[i].blocks {
+			match x.end {
+				Call(c) => match c.callee {
+					Free => left.append(i)
+					Fn(id) => callers[id as i64].append(i)
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	while len(left) > 0 {
+		let i := left.pop()
+		let mut w := Walk{program: v.program, body: &v.code.bodies[i], gives: &gives, found: []}
+		let given := w.run()
+		found[i] = w.found
+		if len(given) > 0 and gives[i][..] != given[..] {
+			gives[i] = given
+			left.append_all(callers[i])
+		}
+	}
+	for i, list in found {
+		// What the project's own code never comes to is not its danger.
+		if len(list) == 0 or not v.reached[i] or v.file(v.code.places[i]) == none {
+			continue
+		}
+		for x in list {
+			out.append(told(v, x))
+		}
+	}
+}
+
+fn told(v: View, x: Found) -> Told {
+	let message, here, help := match x.kind {
+		Used => ("memory used after it was given back", "used here", "give it back after its last use: `defer mem.free(b)` where it is made does")
+		Again => ("memory given back twice", "given back again", "give it back in one place: `defer mem.free(b)` where it is made does")
+		Returned => ("returned memory was given back", "the caller gets a view of it", "return a copy (`.clone()`), or leave `mem.free` to the caller")
+	}
+	let mut d := rules.MEMORY_FREED.found(message)
+	d.label(x.at, here)
+	if x.freed.at != x.at {
+		d.label(x.freed.at, if let id := x.freed.by { "`{v.code.names[id as i64]}` gives it back" } else { "given back here" })
+	}
+	d.notes.append("it may be somebody else's already: what is read there is not yours, and what is written breaks it")
+	d.help = help
+	Told{at: x.at, what: d}
+}
+
+struct Walk {
+	program: *Program
+	body: *Body
+	gives: *[..][..]i64
+	found: [..]Found
+
+	// Walks the function; the parameters that it gives back on every way out.
+	fn run(mut self) -> [..]i64 {
+		let count := len(self.body.blocks)
+		if count == 0 {
+			return []
+		}
+		let mut first := State{}
+		for i, l in self.body.params {
+			// The address of a variable is the caller's.
+			if self.is_followed(l) and not self.body.locals[l as i64].is_address() {
+				first.leads[l] = i
+			}
+		}
+		let mut starts: [..]?State = []
+		starts.resize(count, none)
+		starts[0] = first
+		let mut left: [..]i64 = [0]
+		while len(left) > 0 {
+			let b := left.pop()
+			let mut state := starts[b].clone() else continue
+			self.block(b, state, false)
+			for next in flow.next_blocks(self.body.blocks[b].end) {
+				if let old := starts[next].clone() {
+					let mut both := old.clone()
+					if meet(both, state) {
+						starts[next] = both
+						left.append(next)
+					}
+				} else {
+					starts[next] = state.clone()
+					left.append(next)
+				}
+			}
+		}
+		// The states are final: now what is wrong is told.
+		let mut given: ?[..]i64 = none
+		for b in 0..count {
+			let mut state := starts[b].clone() else continue
+			self.block(b, state, true)
+			if self.body.blocks[b].end != End.Return {
+				continue
+			}
+			let mut here: [..]i64 = []
+			for i in 0..len(self.body.params) {
+				let is_before := if let all := given.clone() { all.contains(i) } else { true }
+				if is_before and i in state.freed {
+					here.append(i)
+				}
+			}
+			given = here
+		}
+		given else []
+	}
+
+	fn is_followed(self, l: LocalId) -> bool {
+		match self.program.types.get(self.body.locals[l as i64].ty) {
+			Slice(_, _), Pointer(_) => true
+			_ => false
+		}
+	}
+
+	fn is_view(self, o: Operand) -> bool {
+		match o {
+			Local(l, _) => match self.program.types.get(self.body.locals[l as i64].ty) {
+				Slice(_, _) => true
+				_ => false
+			}
+			Const(_) => false
+		}
+	}
+
+	// The number of what statement `i` of block `b` makes (its end: one past the last). The
+	// first numbers are the parameters'.
+	fn number(self, b: i64, i: i64) -> i64 {
+		let mut n := len(self.body.params) + i
+		for x in self.body.blocks[..b] {
+			n += len(x.stmts) + 1
+		}
+		n
+	}
+
+	fn block(mut self, b: i64, state: mut State, is_told: bool) {
+		for i in 0..len(self.body.blocks[b].stmts) {
+			let s := self.body.blocks[b].stmts[i].clone()
+			if is_told {
+				self.statement(s, state)
+			}
+			match s.kind {
+				Declare(l) => state.set(l, none)
+				Set(l, value) => if self.is_followed(l) {
+					match value {
+						Alloc(_, _) => state.fresh(l, self.number(b, i))
+						_ => {
+							let to := self.leads_to(value, state)
+							state.set(l, to)
+						}
+					}
+				}
+				Store(to, _) => if len(to.steps) == 0 {
+					state.set(to.local, none)
+				}
+				_ => {}
+			}
+		}
+		self.end(b, state, is_told)
+	}
+
+	// The block of memory that a value leads to: that of the view or the pointer it is a copy
+	// or a part of.
+	fn leads_to(self, value: Value, state: State) -> ?i64 {
+		let of := match value {
+			Use(o) => local_of(o)
+			Move(o) => local_of(o)
+			Cast(o, _) => local_of(o)
+			Read(at) => if len(at.steps) == 0 { at.local } else { none }
+			Take(at) => if len(at.steps) == 0 { at.local } else { none }
+			Slice(at, _, _, _) => if len(at.steps) == 0 { at.local } else { none }
+			Address(at) => if self.is_part(at) { at.local } else { none }
+			_ => none
+		}
+		state.leads.get(of else return none)
+	}
+
+	// Whether a place is in the memory that its variable leads to, and not behind another
+	// pointer in it.
+	fn is_part(self, at: Place) -> bool {
+		if len(at.steps) == 0 {
+			return false
+		}
+		let is_first := match self.program.types.get(self.body.locals[at.local as i64].ty) {
+			Slice(_, _) => match at.steps[0] {
+				Index(_) => true
+				_ => false
+			}
+			Pointer(_) => at.steps[0] == Step.Deref
+			_ => false
+		}
+		for s in at.steps[1..] {
+			match s {
+				Field(_) => {}
+				_ => return false
+			}
+		}
+		is_first
+	}
+
+	// Tells what a statement does with memory that was given back. To copy a view, to ask its
+	// length and to take a part of it touch none.
+	fn statement(mut self, s: mir.Stmt, state: State) {
+		match s.kind {
+			Set(_, value) => match value {
+				Read(at) => self.place(at, s.span, state)
+				Take(at) => self.place(at, s.span, state)
+				Deref(o) => self.operand(o, s.span, state)
+				Clone(o) => self.operand(o, s.span, state)
+				ToArray(o) => self.operand(o, s.span, state)
+				FromC(o) => self.operand(o, s.span, state)
+				Intrinsic(_, _, all) => {
+					for o in all {
+						self.operand(o, s.span, state)
+					}
+				}
+				// Two views are compared item by item, pointers as numbers.
+				Binary(_, x, y) => {
+					for o in [x, y] {
+						if self.is_view(o) {
+							self.operand(o, s.span, state)
+						}
+					}
+				}
+				_ => {}
+			}
+			Store(to, _) => self.place(to, s.span, state)
+			Change(_, to, _, _) => self.place(to, s.span, state)
+			PutEntry(to, _, _) => self.place(to, s.span, state)
+			RemoveEntry(to, _) => self.place(to, s.span, state)
+			_ => {}
+		}
+	}
+
+	fn place(mut self, of: Place, at: Span, state: State) {
+		if len(of.steps) > 0 {
+			self.tell(Kind.Used, of.local, at, state)
+		}
+	}
+
+	fn operand(mut self, o: Operand, at: Span, state: State) {
+		if let l := local_of(o) {
+			self.tell(Kind.Used, l, at, state)
+		}
+	}
+
+	fn tell(mut self, kind: Kind, l: LocalId, at: Span, state: State) {
+		if let freed := state.giver(l) {
+			self.found.append(Found{kind: kind, at: at, freed: freed})
+		}
+	}
+
+	// The end of a block: a call may give memory back, and makes a value.
+	fn end(mut self, b: i64, state: mut State, is_told: bool) {
+		let c := match self.body.blocks[b].end {
+			Call(c) => c.clone()
+			Return => {
+				// A `defer` gives it back after the value was made.
+				if is_told {
+					if let l := self.body.result {
+						if let at := self.made_at(b, l) {
+							self.tell(Kind.Returned, l, at, state)
+						}
+					}
+				}
+				return
+			}
+			_ => return
+		}
+		let mut by: ?FnId = none
+		let mut is_free := false
+		let mut is_quiet := false
+		match c.callee {
+			Free => is_free = true
+			Keep => is_quiet = true
+			Fn(id) => by = id
+			_ => {}
+		}
+		if is_told and not is_quiet {
+			for r in flow.reads_at_end(self.body.blocks[b].end) {
+				self.tell(if is_free { Kind.Again } else { Kind.Used }, r.local, if is_free { c.span } else { r.span }, state)
+			}
+		}
+		let mut given: [..]i64 = []
+		for i, a in c.args {
+			match a {
+				Value(o) => {
+					let is_given := is_free or (if let id := by { self.gives.*[id as i64].contains(i) } else { false })
+					if let l := local_of(o) {
+						if let n := state.leads.get(l) {
+							if is_given {
+								given.append(n)
+							}
+						}
+					}
+				}
+				Address(_, _) => {}
+			}
+		}
+		for n in given {
+			if not n in state.freed {
+				state.freed[n] = Giver{at: c.span, by: by}
+			}
+		}
+		// The function may put another view into a variable that it is given.
+		for a in c.args {
+			match a {
+				Address(of, _) => state.set(of.local, none)
+				Value(_) => {}
+			}
+		}
+		if let l := c.result {
+			if self.is_followed(l) {
+				state.fresh(l, self.number(b, len(self.body.blocks[b].stmts)))
+			}
+		}
+	}
+
+	// Where the value that is returned was written: before the end of this block, or
+	// elsewhere.
+	fn made_at(self, b: i64, l: LocalId) -> ?Span {
+		let mut found: ?Span = none
+		for i, x in self.body.blocks {
+			for s in x.stmts {
+				match s.kind {
+					Set(to, value) => if to == l and (i == b or found == none) {
+						found = match value {
+							Use(o) => span_of(o, s.span)
+							Move(o) => span_of(o, s.span)
+							_ => s.span
+						}
+					}
+					_ => {}
+				}
+			}
+			if i == b and found != none {
+				break
+			}
+		}
+		found
+	}
+}
+
+fn local_of(o: Operand) -> ?LocalId {
+	match o {
+		Local(l, _) => l
+		Const(_) => none
+	}
+}
+
+fn span_of(o: Operand, other: Span) -> Span {
+	match o {
+		Local(_, at) => at
+		Const(_) => other
+	}
+}
