@@ -20,6 +20,7 @@ Then:
     build/mete build --release    # a program to keep
     build/mete check              # only what is wrong
     build/mete test               # the tests of a project
+    build/mete fmt                # its files laid out in the one way
     build/mete --help             # all of the commands
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
@@ -51,6 +52,7 @@ wrong.
 | `compiler/objfile/` | the formats of object files |
 | `compiler/ld/` | the linker: object files to a program |
 | `compiler/cc/` | the C compiler: the C files of a program to khan's text |
+| `compiler/format/` | the layout of a file: `mete fmt` |
 | `compiler/docs/` | pages of the documentation: `mete guide`, `mete explain` |
 | `compiler/query/` | what an editor asks: the declarations and what each name refers to |
 | `compiler/cli/` | the commands and their options |
