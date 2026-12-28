@@ -1,0 +1,674 @@
+// A pull parser: `Reader.next()` gives
+// the document one event at a time (an element opens, text, an element
+// closes, ...), so a large file is read without holding it as a tree.
+// Namespaces are resolved: every element and attribute name carries its
+// local part, its prefix and the namespace the prefix is bound to.
+//
+//     let mut r := xml.Reader.new(text)
+//     while let Some(ev) = ... -- Mete: while true { let ev := try r.next() else { break } ... }
+//
+// What is checked (XML 1.0, fifth edition, without a DTD): well-formed
+// tags, matching end tags, one root, the five built-in entities and
+// character references, attributes quoted and unique, prefixes bound.
+// What is not: a DTD's own entities (`UnknownEntity`), validation against
+// a schema, encodings other than UTF-8 (the declaration's `encoding` is
+// reported, not applied).
+
+const unicode := @import("std/unicode")
+const utf8 := unicode.utf8
+const Error := @import("error.mete").Error
+
+/// The namespace of `xmlns` / `xmlns:p` attributes themselves.
+pub const XMLNS: str = "http://www.w3.org/2000/xmlns/"
+
+/// A qualified name: `prefix:local` bound to `namespace` ("" when none).
+pub struct Name {
+	pub local: str
+	pub prefix: str
+	pub namespace: str
+
+	/// `prefix:local` as written, or `local`.
+	pub fn qualified(self) -> str {
+		if self.prefix == "" { self.local } else { "{self.prefix}:{self.local}" }
+	}
+
+	/// The qualified name (`prefix:local`).
+	pub fn format(self) -> str {
+		self.qualified()
+	}
+
+	/// Whether the local part and the namespace are the same (the prefix may differ).
+	pub fn eq(self, other: Name) -> bool {
+		self.local == other.local and self.namespace == other.namespace
+	}
+}
+
+/// An attribute: its name and its value with entities replaced.
+pub struct Attribute {
+	pub name: Name
+	pub value: str
+}
+
+/// One step of a document, as `Reader.next` gives it.
+pub enum Event {
+	// `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`.
+	Declaration(version: str, encoding: str, standalone: str)
+	// `<!DOCTYPE ...>`, its text as written inside.
+	Doctype(text: str)
+	// `<name attr="v">` or `<name/>` (`empty` true: no `End` follows... it
+	// does: an empty element gives `Start` then `End`, so every element
+	// is opened and closed).
+	Start(name: Name, attributes: [..]Attribute)
+	End(name: Name)
+	// Character data between tags, entities resolved; whitespace-only
+	// text between elements is given too (filter it if unwanted).
+	Text(text: str)
+	// `<![CDATA[...]]>`.
+	CData(text: str)
+	Comment(text: str)
+	// `<?target data?>`.
+	ProcessingInstruction(target: str, data: str)
+
+	/// The kind of the event as a word (`"declaration"`, `"doctype"`, ...).
+	pub fn kind(self) -> str {
+		match self {
+			Declaration(_, _, _) => "declaration"
+			Doctype(_) => "doctype"
+			Start(_, _) => "start"
+			End(_) => "end"
+			Text(_) => "text"
+			CData(_) => "cdata"
+			Comment(_) => "comment"
+			ProcessingInstruction(_, _) => "pi"
+		}
+	}
+}
+
+fn is_space(b: u8) -> bool {
+	b == ' ' or b == '\t' or b == '\n' or b == '\r'
+}
+
+// `none` typed as the reader's result (a bare `none` is refused there).
+fn no_event() -> ?Event {
+	none
+}
+
+// One open element: its name and the namespace bindings it added.
+struct Open {
+	name: Name
+	bindings: i64
+}
+
+/// A pull parser: the events of an XML text, one at a time.
+pub struct Reader {
+	bytes: [..]u8
+	pos: i64
+	line: i64
+	line_start: i64
+	// The open elements, innermost last.
+	stack: [..]Open
+	// Namespace bindings in scope: prefix and URI, innermost last;
+	// `Open.bindings` says how many each element pushed.
+	prefixes: [..]str
+	uris: [..]str
+	// An `End` to give before reading on (after `<a/>`).
+	pending_end: ?Name
+	// The root was closed: only comments and instructions may follow.
+	root_done: bool
+	// Something before the root was seen (declaration allowed only first).
+	started: bool
+	done: bool
+
+	/// A reader of `text`.
+	pub fn new(text: str) -> Reader {
+		let mut r := Reader{bytes: [], pos: 0, line: 1, line_start: 0, stack: [], prefixes: [], uris: [], pending_end: none, root_done: false, started: false, done: false}
+		for b in text.bytes() {
+			r.bytes.append(b)
+		}
+		// A byte order mark is skipped.
+		if len(r.bytes) >= 3 and r.bytes[0] == 0xEF and r.bytes[1] == 0xBB and r.bytes[2] == 0xBF {
+			r.pos = 3
+			r.line_start = 3
+		}
+		r
+	}
+
+	/// The current position, for messages.
+	pub fn line_number(self) -> i64 {
+		self.line
+	}
+
+	/// The column of the reading position (a byte offset from 1).
+	pub fn col(self) -> i64 {
+		self.pos - self.line_start + 1
+	}
+
+	/// How deep the reader is: the open elements.
+	pub fn depth(self) -> i64 {
+		len(self.stack)
+	}
+
+	fn at_end(self) -> bool {
+		self.pos >= len(self.bytes)
+	}
+
+	fn peek(self) -> u8 {
+		if self.pos < len(self.bytes) { self.bytes[self.pos] } else { 0 }
+	}
+
+	fn peek_at(self, off: i64) -> u8 {
+		let at := self.pos + off
+		if at < len(self.bytes) { self.bytes[at] } else { 0 }
+	}
+
+	fn has(self, text: str) -> bool {
+		let t := text.bytes()
+		if self.pos + len(t) > len(self.bytes) {
+			return false
+		}
+		for i in 0..len(t) {
+			if self.bytes[self.pos + i] != t[i] {
+				return false
+			}
+		}
+		true
+	}
+
+	// Moves over `n` bytes, counting lines.
+	fn advance(mut self, n: i64) {
+		for _ in 0..n {
+			if self.peek() == '\n' {
+				self.line += 1
+				self.line_start = self.pos + 1
+			}
+			self.pos += 1
+		}
+	}
+
+	fn unexpected(self, expected: str) -> Error {
+		if self.at_end() {
+			return Error.UnexpectedEnd(self.line, self.col())
+		}
+		let b := self.peek()
+		let found := if b < 0x20 { "control character {b}" } else { "`{utf8.decode(self.bytes[self.pos..len(self.bytes)]).ch}`" }
+		Error.Unexpected(self.line, self.col(), found, expected)
+	}
+
+	fn skip_space(mut self) {
+		while is_space(self.peek()) {
+			self.advance(1)
+		}
+	}
+
+	// `NameStartChar (NameChar)*`, ASCII rules plus any non-ASCII character.
+	fn parse_raw_name(mut self) -> Error!str {
+		let start := self.pos
+		let b := self.peek()
+		let ok_start := (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or b == ':' or b >= 0x80
+		if not ok_start {
+			return self.unexpected("a name")
+		}
+		while true {
+			let c := self.peek()
+			let ok := (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == ':' or c == '-' or c == '.' or c >= 0x80
+			if not ok {
+				break
+			}
+			self.advance(1)
+		}
+		utf8.from_bytes_lossy(self.bytes[start..self.pos])
+	}
+
+	// The namespace of `prefix` in scope ("" for none; `none` when the
+	// prefix is unbound).
+	fn lookup(self, prefix: str) -> ?str {
+		if prefix == "xml" {
+			return "http://www.w3.org/XML/1998/namespace"
+		}
+		let mut i := len(self.prefixes) - 1
+		while i >= 0 {
+			if self.prefixes[i] == prefix {
+				return self.uris[i]
+			}
+			i -= 1
+		}
+		if prefix == "" { "" } else { none }
+	}
+
+	// `raw` split at its `:` and bound. Attributes without a prefix are in
+	// no namespace (not the default one): `attr` says so.
+	fn resolve(self, raw: str, attr: bool, line: i64, col: i64) -> Error!Name {
+		let mut prefix := ""
+		let mut local := raw
+		if let at := raw.find(":") {
+			prefix = raw[0..at]
+			local = raw[at + 1..len(raw)]
+		}
+		if attr and prefix == "" {
+			return Name{local: local, prefix: "", namespace: ""}
+		}
+		let ns := self.lookup(prefix) else {
+			return Error.UnboundPrefix(line, col, prefix)
+		}
+		Name{local: local, prefix: prefix, namespace: ns}
+	}
+
+	// Text up to `stop` (a `<` for character data, the quote for an
+	// attribute value), entities and references resolved.
+	fn parse_text(mut self, stop: u8, in_attribute: bool) -> Error!str {
+		let mut out: [..]u8
+		while true {
+			if self.at_end() {
+				if in_attribute {
+					return Error.UnexpectedEnd(self.line, self.col())
+				}
+				break
+			}
+			let b := self.peek()
+			if b == stop {
+				break
+			}
+			if b == '<' {
+				return self.unexpected("`&lt;` (a raw `<` cannot be in an attribute)")
+			}
+			if b == '&' {
+				try self.parse_reference(out)
+				continue
+			}
+			if in_attribute and (b == '\n' or b == '\t' or b == '\r') {
+				// Attribute values normalize whitespace to spaces.
+				out.append(' ')
+				self.advance(1)
+				continue
+			}
+			if b == '\r' {
+				// Line ends normalize to `\n`.
+				if self.peek_at(1) != '\n' {
+					out.append('\n')
+				}
+				self.advance(1)
+				continue
+			}
+			if b < 0x20 and b != '\t' and b != '\n' {
+				return self.unexpected("a character (control characters are not allowed)")
+			}
+			out.append(b)
+			self.advance(1)
+		}
+		utf8.from_bytes_lossy(out)
+	}
+
+	// `&...;` at `pos`.
+	fn parse_reference(mut self, out: mut [..]u8) -> Error! {
+		let line := self.line
+		let col := self.col()
+		self.advance(1)
+		if self.peek() == '#' {
+			self.advance(1)
+			let hex := self.peek() == 'x'
+			if hex {
+				self.advance(1)
+			}
+			let mut v := 0
+			let mut digits := 0
+			while true {
+				let c := self.peek()
+				let d := if c >= '0' and c <= '9' {
+					(c - '0') as i64
+				} else if hex and c >= 'a' and c <= 'f' {
+					(c - 'a') as i64 + 10
+				} else if hex and c >= 'A' and c <= 'F' {
+					(c - 'A') as i64 + 10
+				} else {
+					break
+				}
+				v = v * (if hex { 16 } else { 10 }) + d
+				if v > 0x10FFFF {
+					return Error.BadReference(line, col)
+				}
+				digits += 1
+				self.advance(1)
+			}
+			if digits == 0 or self.peek() != ';' {
+				return Error.BadReference(line, col)
+			}
+			self.advance(1)
+			if v == 0 or (v >= 0xD800 and v <= 0xDFFF) or (v < 0x20 and v != 9 and v != 10 and v != 13) {
+				return Error.BadReference(line, col)
+			}
+			utf8.append(out, v as char)
+			return
+		}
+		let start := self.pos
+		while true {
+			let c := self.peek()
+			let ok := (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.'
+			if not ok {
+				break
+			}
+			self.advance(1)
+		}
+		let name := utf8.from_bytes_lossy(self.bytes[start..self.pos])
+		if self.peek() != ';' or name == "" {
+			return Error.BadReference(line, col)
+		}
+		self.advance(1)
+		let text := if name == "lt" {
+			"<"
+		} else if name == "gt" {
+			">"
+		} else if name == "amp" {
+			"&"
+		} else if name == "quot" {
+			"\""
+		} else if name == "apos" {
+			"'"
+		} else {
+			return Error.UnknownEntity(line, col, name)
+		}
+		for c in text.bytes() {
+			out.append(c)
+		}
+	}
+
+	// The bytes up to `terminator` (`-->`, `]]>`, `?>`), as text.
+	fn parse_until(mut self, terminator: str) -> Error!str {
+		let start := self.pos
+		while not self.has(terminator) {
+			if self.at_end() {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			self.advance(1)
+		}
+		let text := utf8.from_bytes_lossy(self.bytes[start..self.pos])
+		self.advance(len(terminator))
+		text
+	}
+
+	fn parse_attribute_value(mut self) -> Error!str {
+		let q := self.peek()
+		if q != '"' and q != '\'' {
+			return self.unexpected("`\"` or `'`")
+		}
+		self.advance(1)
+		let v := try self.parse_text(q, true)
+		self.advance(1)
+		v
+	}
+
+	// `<name attr="v" ...>` or `<name .../>`, `<` already seen.
+	fn parse_start(mut self) -> Error!Event {
+		let line := self.line
+		let col := self.col()
+		let raw := try self.parse_raw_name()
+		let mut raw_attrs: [..]str
+		let mut values: [..]str
+		let mut bound := 0
+		while true {
+			let had_space := is_space(self.peek())
+			self.skip_space()
+			let b := self.peek()
+			if b == '>' {
+				self.advance(1)
+				break
+			}
+			if b == '/' and self.peek_at(1) == '>' {
+				self.advance(2)
+				self.pending_end = Name{local: "", prefix: "", namespace: ""}
+				break
+			}
+			if not had_space {
+				return self.unexpected("a space, `>` or `/>`")
+			}
+			let aline := self.line
+			let acol := self.col()
+			let name := try self.parse_raw_name()
+			self.skip_space()
+			if self.peek() != '=' {
+				return self.unexpected("`=`")
+			}
+			self.advance(1)
+			self.skip_space()
+			let value := try self.parse_attribute_value()
+			for existing in raw_attrs {
+				if existing == name {
+					return Error.DuplicateAttribute(aline, acol, name)
+				}
+			}
+			// Namespace declarations bind before the names are resolved.
+			if name == "xmlns" {
+				self.prefixes.append("")
+				self.uris.append(value)
+				bound += 1
+			} else if name.starts_with("xmlns:") {
+				self.prefixes.append(name[6..len(name)])
+				self.uris.append(value)
+				bound += 1
+			}
+			raw_attrs.append(name)
+			values.append(value)
+		}
+		let name := try self.resolve(raw, false, line, col)
+		let mut attributes: [..]Attribute
+		for i in 0..len(raw_attrs) {
+			let a := raw_attrs[i]
+			// Namespace declarations stay in the list (Go keeps them too),
+			// so a document written again keeps its namespaces.
+			if a == "xmlns" {
+				attributes.append(Attribute{name: Name{local: "xmlns", prefix: "", namespace: XMLNS}, value: values[i]})
+				continue
+			}
+			if a.starts_with("xmlns:") {
+				attributes.append(Attribute{name: Name{local: a[6..len(a)], prefix: "xmlns", namespace: XMLNS}, value: values[i]})
+				continue
+			}
+			attributes.append(Attribute{name: try self.resolve(a, true, line, col), value: values[i]})
+		}
+		if self.pending_end != none {
+			// `<a/>`: the end comes next; the bindings go with it.
+			self.pending_end = name
+			self.stack.append(Open{name: name, bindings: bound})
+		} else {
+			self.stack.append(Open{name: name, bindings: bound})
+		}
+		if len(self.stack) > 512 {
+			return Error.TooDeep(line, col)
+		}
+		self.started = true
+		Event.Start(name, attributes)
+	}
+
+	// Closes the innermost element: its `End`, with its bindings dropped.
+	fn close(mut self) -> Event {
+		let open := self.stack.pop()
+		for _ in 0..open.bindings {
+			self.prefixes.pop()
+			self.uris.pop()
+		}
+		if len(self.stack) == 0 {
+			self.root_done = true
+		}
+		Event.End(open.name)
+	}
+
+	// `</name>`, `</` already seen.
+	fn parse_end(mut self) -> Error!Event {
+		let line := self.line
+		let col := self.col()
+		let raw := try self.parse_raw_name()
+		self.skip_space()
+		if self.peek() != '>' {
+			return self.unexpected("`>`")
+		}
+		self.advance(1)
+		if len(self.stack) == 0 {
+			return Error.Mismatched(line, col, raw, "(no open element)")
+		}
+		let open := self.stack[len(self.stack) - 1].name.qualified()
+		if open != raw {
+			return Error.Mismatched(line, col, raw, open)
+		}
+		self.close()
+	}
+
+	/// The next event, or `none` at the end of the document.
+	pub fn next(mut self) -> Error!?Event {
+		if let _pending := self.pending_end {
+			self.pending_end = none
+			return self.close()
+		}
+		if self.done {
+			return no_event()
+		}
+		if self.at_end() {
+			if len(self.stack) > 0 {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			if not self.root_done {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			self.done = true
+			return no_event()
+		}
+		let b := self.peek()
+		if b != '<' {
+			// Character data; outside the root only whitespace may be.
+			let line := self.line
+			let col := self.col()
+			let text := try self.parse_text('<', false)
+			if len(self.stack) == 0 {
+				for c in text.bytes() {
+					if not is_space(c) {
+						return Error.TrailingData(line, col)
+					}
+				}
+				return self.next()
+			}
+			return Event.Text(text)
+		}
+		if self.has("<!--") {
+			self.advance(4)
+			let text := try self.parse_until("-->")
+			return Event.Comment(text)
+		}
+		if self.has("<![CDATA[") {
+			if len(self.stack) == 0 {
+				return Error.TrailingData(self.line, self.col())
+			}
+			self.advance(9)
+			let text := try self.parse_until("]]>")
+			return Event.CData(text)
+		}
+		if self.has("<?") {
+			let line := self.line
+			let col := self.col()
+			self.advance(2)
+			let target := try self.parse_raw_name()
+			self.skip_space()
+			let data := try self.parse_until("?>")
+			if target == "xml" {
+				if self.started or self.root_done {
+					return Error.Unexpected(line, col, "`<?xml`", "the declaration first, before anything else")
+				}
+				self.started = true
+				return try self.parse_declaration(data, line, col)
+			}
+			return Event.ProcessingInstruction(target, data.trim())
+		}
+		if self.has("<!DOCTYPE") {
+			if self.root_done or len(self.stack) > 0 {
+				return Error.TrailingData(self.line, self.col())
+			}
+			self.advance(9)
+			// Up to the matching `>`, with an internal subset `[...]`.
+			let start := self.pos
+			let mut depth := 0
+			while true {
+				if self.at_end() {
+					return Error.UnexpectedEnd(self.line, self.col())
+				}
+				let c := self.peek()
+				if c == '[' {
+					depth += 1
+				} else if c == ']' {
+					depth -= 1
+				} else if c == '>' and depth <= 0 {
+					break
+				}
+				self.advance(1)
+			}
+			let text := utf8.from_bytes_lossy(self.bytes[start..self.pos]).trim()
+			self.advance(1)
+			self.started = true
+			return Event.Doctype(text)
+		}
+		if self.has("</") {
+			self.advance(2)
+			return try self.parse_end()
+		}
+		if self.root_done {
+			return Error.TrailingData(self.line, self.col())
+		}
+		self.advance(1)
+		try self.parse_start()
+	}
+
+	fn parse_declaration(self, data: str, line: i64, col: i64) -> Error!Event {
+		// `version="1.0" encoding="UTF-8" standalone="yes"`: pseudo-attributes.
+		let mut version := ""
+		let mut encoding := ""
+		let mut standalone := ""
+		let b := data.bytes()
+		let mut i := 0
+		while i < len(b) {
+			while i < len(b) and is_space(b[i]) {
+				i += 1
+			}
+			if i >= len(b) {
+				break
+			}
+			let name_start := i
+			while i < len(b) and b[i] != '=' and not is_space(b[i]) {
+				i += 1
+			}
+			let name := data[name_start..i]
+			while i < len(b) and is_space(b[i]) {
+				i += 1
+			}
+			if i >= len(b) or b[i] != '=' {
+				return Error.Unexpected(line, col, "`{name}`", "`version=\"...\"` in the declaration")
+			}
+			i += 1
+			while i < len(b) and is_space(b[i]) {
+				i += 1
+			}
+			if i >= len(b) or (b[i] != '"' and b[i] != '\'') {
+				return Error.Unexpected(line, col, "`{name}`", "a quoted value in the declaration")
+			}
+			let q := b[i]
+			i += 1
+			let value_start := i
+			while i < len(b) and b[i] != q {
+				i += 1
+			}
+			if i >= len(b) {
+				return Error.Unexpected(line, col, "`{name}`", "a closing quote in the declaration")
+			}
+			let value := data[value_start..i]
+			i += 1
+			if name == "version" {
+				version = value
+			} else if name == "encoding" {
+				encoding = value
+			} else if name == "standalone" {
+				standalone = value
+			} else {
+				return Error.Unexpected(line, col, "`{name}`", "`version`, `encoding` or `standalone`")
+			}
+		}
+		if version == "" {
+			return Error.Unexpected(line, col, "`<?xml`", "`version=\"1.0\"`")
+		}
+		Event.Declaration(version, encoding, standalone)
+	}
+}

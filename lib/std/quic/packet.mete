@@ -1,0 +1,252 @@
+// The packets of QUIC (RFC 9000 §17): their
+// heads, their numbers, and the two kinds that are not sealed with a
+// connection's keys, Retry and Version Negotiation.
+//
+//     long head    first byte, version, ids, then what the kind has: Initial,
+//                  Handshake, 0-RTT, Retry
+//     short head   first byte, the receiver's id: everything after the
+//                  handshake
+//
+// A datagram holds one packet after another; a short head is the last.
+
+const protect := @import("protect.mete")
+const crypto := @import("std/crypto")
+const wire := @import("wire.mete")
+const Reader := wire.Reader
+
+/// The version this is.
+pub const VERSION: i64 = 1
+
+/// The longest connection id of version 1.
+pub const MOST_ID: i64 = 20
+
+/// The kinds of packet.
+pub enum Kind {
+	Initial
+	ZeroRtt
+	Handshake
+	Retry
+	Short
+	/// Version Negotiation: the server has none of the version asked for.
+	Versions
+	/// A long head of another version: only its ids can be read.
+	Foreign
+}
+
+/// What a packet's head says before any key is used.
+pub struct Head {
+	pub kind: Kind
+	pub version: i64 = VERSION
+	/// The receiver's id, and the sender's (long heads only).
+	pub to: [..]u8
+	pub from: [..]u8 = []
+	/// A token (Initial, Retry).
+	pub token: [..]u8 = []
+	/// Where the packet begins in the datagram, where its number is, and where
+	/// it ends.
+	pub start: i64
+	pub pn_at: i64 = 0
+	pub end: i64
+}
+
+/// The head of the packet that begins at `start` of the datagram `b`;
+/// `id_size` is the length of our ids, which a short head does not say. None:
+/// no packet, and nothing after it is one either.
+pub fn read_head(b: []u8, start: i64, id_size: i64) -> ?Head {
+	if start >= len(b) {
+		return none
+	}
+	let first := b[start] as i64
+	let mut r := Reader{at: start + 1, end: len(b)}
+	if first & 0x80 == 0 {
+		// (The second bit is always set: what has it clear is not QUIC.)
+		let to := r.take(b, id_size)
+		if r.bad or first & 0x40 == 0 {
+			return none
+		}
+		return Head{kind: Kind.Short, to: to, start: start, pn_at: r.at, end: len(b)}
+	}
+	let version := r.fixed(b, 4)
+	let to_size := r.fixed(b, 1)
+	let to := r.take(b, to_size)
+	let from_size := r.fixed(b, 1)
+	let from := r.take(b, from_size)
+	if r.bad {
+		return none
+	}
+	if version != VERSION {
+		return Head{kind: if version == 0 { Kind.Versions } else { Kind.Foreign }, version: version, to: to, from: from, start: start, pn_at: r.at, end: len(b)}
+	}
+	if first & 0x40 == 0 or to_size > MOST_ID or from_size > MOST_ID {
+		return none
+	}
+	let kind := match first >> 4 & 3 {
+		0 => Kind.Initial
+		1 => Kind.ZeroRtt
+		2 => Kind.Handshake
+		_ => Kind.Retry
+	}
+	let mut token: [..]u8
+	if kind == Kind.Retry {
+		// All but the tag is the token; an empty one is no Retry (§17.2.5.2).
+		token = r.take(b, r.left() - protect.TAG)
+		if r.bad or len(token) == 0 {
+			return none
+		}
+		return Head{kind: kind, to: to, from: from, token: token, start: start, pn_at: r.at, end: len(b)}
+	}
+	if kind == Kind.Initial {
+		let n := r.varint(b)
+		token = r.take(b, n)
+	}
+	let n := r.varint(b)
+	if r.bad or n > r.left() {
+		return none
+	}
+	Head{kind: kind, to: to, from: from, token: token, start: start, pn_at: r.at, end: r.at + n}
+}
+
+/// The versions a Version Negotiation packet with this head names.
+pub fn read_versions(b: []u8, h: Head) -> [..]i64 {
+	let mut out: [..]i64
+	let mut r := Reader{at: h.pn_at, end: h.end}
+	while r.left() >= 4 {
+		out.append(r.fixed(b, 4))
+	}
+	out
+}
+
+// --- Numbers (RFC 9000, appendix A) ---
+
+/// How many bytes of `pn` to send, when `acked` is the largest the other side
+/// has (-1: none yet): as many as tell it from twice what is on its way.
+pub fn pn_size(pn: i64, acked: i64) -> i64 {
+	let out := pn - acked
+	for size in 1..4 {
+		if 2 * out <= 1 << (8 * size) {
+			return size
+		}
+	}
+	4
+}
+
+/// The whole number of a packet that came with its last `size` bytes, `cut`:
+/// the one nearest to what is due after `largest` (-1: nothing came yet).
+pub fn whole_pn(cut: i64, size: i64, largest: i64) -> i64 {
+	let due := largest + 1
+	let window := 1 << (8 * size)
+	let near := (due & ~(window - 1)) | cut
+	if near <= due - window / 2 and near < (1 << 62) - window {
+		return near + window
+	}
+	if near > due + window / 2 and near >= window { near - window } else { near }
+}
+
+/// A packet that opened.
+pub struct Opened {
+	pub pn: i64
+	/// The first byte, unmasked: the key phase is in a short head's.
+	pub first: i64
+	pub payload: [..]u8
+}
+
+/// Bits of the first byte: the key phase of a short head, and those that are
+/// always zero, in a short head and a long one.
+pub const KEY_PHASE: i64 = 0x04
+pub const RESERVED_SHORT: i64 = 0x18
+pub const RESERVED_LONG: i64 = 0x0c
+
+/// Opens the packet `h` of the datagram `b` with one set of keys; `largest` is
+/// the largest number that came in its space. None: it is not from the other
+/// side, or was changed.
+pub fn open(keys: protect.Keys, b: []u8, h: Head, largest: i64) -> ?Opened {
+	let p := b[h.start..h.end]
+	let head := keys.unmask(p, h.pn_at - h.start) else return none
+	let pn := number_of(head, largest)
+	let payload := keys.open(head, pn, p[len(head)..]) else return none
+	Opened{pn: pn, first: head[0] as i64, payload: payload}
+}
+
+/// The number of a packet whose head is unmasked.
+pub fn number_of(head: []u8, largest: i64) -> i64 {
+	let size := (head[0] & 3) as i64 + 1
+	let mut cut := 0
+	for i in len(head) - size..len(head) {
+		cut = cut << 8 | head[i] as i64
+	}
+	whole_pn(cut, size, largest)
+}
+
+// --- Writing ---
+
+/// Appends a packet with a long head: Initial (with `token`), or Handshake.
+pub fn put_long(out: mut [..]u8, keys: protect.Keys, kind: Kind, to: []u8, from: []u8, token: []u8, pn: i64, size: i64, payload: []u8) {
+	let mut head: [..]u8
+	put_long_head(head, if kind == Kind.Initial { 0xc0 } else { 0xe0 } | (size - 1), to, from)
+	if kind == Kind.Initial {
+		wire.put(head, len(token))
+		head.append_all(token)
+	}
+	// (Two bytes always, so that `long_overhead` is one number.)
+	wire.put_sized(head, size + len(payload) + protect.TAG, 2)
+	wire.put_fixed(head, pn, size)
+	keys.seal(out, head, pn, size, payload)
+}
+
+/// What `put_long` adds to a payload.
+pub fn long_overhead(kind: Kind, to: []u8, from: []u8, token: []u8, size: i64) -> i64 {
+	let with := if kind == Kind.Initial { wire.size_of(len(token)) + len(token) } else { 0 }
+	7 + len(to) + len(from) + with + 2 + size + protect.TAG
+}
+
+/// Appends a packet with a short head.
+pub fn put_short(out: mut [..]u8, keys: protect.Keys, to: []u8, phase: bool, pn: i64, size: i64, payload: []u8) {
+	let mut head: [..]u8 = [(0x40 | (if phase { KEY_PHASE } else { 0 }) | (size - 1)) as u8]
+	head.append_all(to)
+	wire.put_fixed(head, pn, size)
+	keys.seal(out, head, pn, size, payload)
+}
+
+/// What `put_short` adds to a payload.
+pub fn short_overhead(to: []u8, size: i64) -> i64 {
+	1 + len(to) + size + protect.TAG
+}
+
+fn put_long_head(out: mut [..]u8, first: i64, to: []u8, from: []u8) {
+	out.append(first as u8)
+	wire.put_fixed(out, VERSION, 4)
+	out.append(len(to) as u8)
+	out.append_all(to)
+	out.append(len(from) as u8)
+	out.append_all(from)
+}
+
+/// A Retry packet, which answers a client's Initial to `first_to`: it is to
+/// come again with `token`, and to the id `from`.
+pub fn retry(first_to: []u8, to: []u8, from: []u8, token: []u8) -> [..]u8 {
+	let mut out: [..]u8
+	put_long_head(out, 0xf0, to, from)
+	out.append_all(token)
+	out.append_all(protect.retry_tag(first_to, out))
+	out
+}
+
+/// Whether the Retry `h` of the datagram `b` answers our packet to `first_to`.
+pub fn is_retry_for(first_to: []u8, b: []u8, h: Head) -> bool {
+	let at := h.end - protect.TAG
+	crypto.constant_time_eq(protect.retry_tag(first_to, b[h.start..at]), b[at..h.end])
+}
+
+/// A Version Negotiation packet, the answer to a head of a version we have
+/// not. (One version more than there is, so that clients learn to pass over
+/// what they do not know: §6.3.)
+pub fn versions(h: Head) -> [..]u8 {
+	let mut out: [..]u8 = [0xca, 0, 0, 0, 0]
+	out.append(len(h.from) as u8)
+	out.append_all(h.from)
+	out.append(len(h.to) as u8)
+	out.append_all(h.to)
+	wire.put_fixed(out, 0x5a6a7a8a, 4)
+	wire.put_fixed(out, VERSION, 4)
+	out
+}

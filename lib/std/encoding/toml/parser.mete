@@ -1,0 +1,976 @@
+// Reading TOML 1.0 (toml.io/en/v1.0.0).
+//
+// The document's tables are built in an arena (every table is a node with
+// a map from key to node), so defining `[a.b.c]` far down the tree never
+// copies the tree; the `Value` tree is made once at the end. Inline
+// tables and arrays are values, parsed whole. Every error carries the
+// line and column where it was found.
+
+const unicode := @import("std/unicode")
+const utf8 := unicode.utf8
+const time := @import("std/time")
+const Error := @import("error.mete").Error
+const Value := @import("value.mete").Value
+
+// Arena node kinds.
+const TABLE: i64 = 0
+const ARRAY_OF_TABLES: i64 = 1
+const LEAF: i64 = 2
+
+struct Node {
+	kind: i64
+	// TABLE: key -> node. The map keeps the order the keys came in.
+	fields: map[str]i64
+	// ARRAY_OF_TABLES: the tables, in order.
+	items: [..]i64
+	// LEAF: the value.
+	value: Value
+	// A table defined by a `[header]` (it may not be defined again).
+	explicit: bool
+	// A table made by dotted keys (`a.b = 1`): later dotted keys of the
+	// same table may add to it, a header may not.
+	dotted: bool
+	// A table made by a header's path (`[a.b]` makes `a`): a later `[a]`
+	// may define it.
+	implicit: bool
+}
+
+// Arrays, inline tables and dotted keys may be this deep together; a
+// header (`[a.b]`) has as much again for its own parts.
+const MAX_DEPTH := 128
+
+struct Parser {
+	bytes: [..]u8
+	pos: i64
+	line: i64
+	line_start: i64
+	nodes: [..]Node
+	// The table the key/value lines go into.
+	current: i64
+	depth: i64
+
+	fn col(self) -> i64 {
+		self.pos - self.line_start + 1
+	}
+
+	fn at_end(self) -> bool {
+		self.pos >= len(self.bytes)
+	}
+
+	fn peek(self) -> u8 {
+		if self.pos < len(self.bytes) { self.bytes[self.pos] } else { 0 }
+	}
+
+	fn peek_at(self, off: i64) -> u8 {
+		let at := self.pos + off
+		if at < len(self.bytes) { self.bytes[at] } else { 0 }
+	}
+
+	fn unexpected(self, expected: str) -> Error {
+		if self.at_end() {
+			return Error.UnexpectedEnd(self.line, self.col())
+		}
+		let b := self.peek()
+		let found := if b < 0x20 or b == 0x7F { "control character {b}" } else { "`{utf8.decode(self.bytes[self.pos..len(self.bytes)]).ch}`" }
+		Error.Unexpected(self.line, self.col(), found, expected)
+	}
+
+	fn bad(self, line: i64, col: i64, what: str) -> Error {
+		Error.BadValue(line, col, what)
+	}
+
+	fn new_node(mut self, kind: i64) -> i64 {
+		self.nodes.append(Node{kind: kind, fields: {}, items: [], value: Value.Bool(false), explicit: false, dotted: false, implicit: false})
+		len(self.nodes) - 1
+	}
+
+	// --- Whitespace and comments ---
+
+	fn skip_ws(mut self) {
+		while self.peek() == ' ' or self.peek() == '\t' {
+			self.pos += 1
+		}
+	}
+
+	fn newline(mut self) -> Error! {
+		if self.peek() == '\n' {
+			self.pos += 1
+		} else if self.peek() == '\r' and self.peek_at(1) == '\n' {
+			self.pos += 2
+		} else {
+			return self.unexpected("a line break")
+		}
+		self.line += 1
+		self.line_start = self.pos
+	}
+
+	fn skip_comment(mut self) -> Error! {
+		if self.peek() != '#' {
+			return
+		}
+		while not self.at_end() and self.peek() != '\n' and self.peek() != '\r' {
+			let b := self.peek()
+			if (b < 0x20 and b != '\t') or b == 0x7F {
+				return Error.ControlCharacter(self.line, self.col())
+			}
+			self.pos += 1
+		}
+	}
+
+	// Spaces, comments and line breaks (between lines, and inside arrays).
+	fn skip_blank(mut self) -> Error! {
+		while true {
+			self.skip_ws()
+			if self.peek() == '#' {
+				try self.skip_comment()
+			}
+			if self.peek() == '\n' or (self.peek() == '\r' and self.peek_at(1) == '\n') {
+				try self.newline()
+			} else {
+				break
+			}
+		}
+	}
+
+	// The end of a line: spaces, a comment, then a line break or the end.
+	fn end_of_line(mut self) -> Error! {
+		self.skip_ws()
+		try self.skip_comment()
+		if self.at_end() {
+			return
+		}
+		try self.newline()
+	}
+
+	// --- Keys ---
+
+	// A simple key: bare, `"basic"` or `'literal'`.
+	fn parse_simple_key(mut self) -> Error!str {
+		let b := self.peek()
+		if b == '"' {
+			return self.parse_basic_string()
+		}
+		if b == '\'' {
+			return self.parse_literal_string()
+		}
+		let start := self.pos
+		while is_bare_key_byte(self.peek()) {
+			self.pos += 1
+		}
+		if self.pos == start {
+			return self.unexpected("a key")
+		}
+		utf8.from_bytes_lossy(self.bytes[start..self.pos])
+	}
+
+	// A key, possibly dotted: its parts. Each part is a table inside the one
+	// before, so they are counted as nesting: `a.a.a...` of a hostile text
+	// would run `build` out of stack.
+	fn parse_key(mut self) -> Error![..]str {
+		let mut parts: [..]str
+		parts.append(try self.parse_simple_key())
+		while true {
+			self.skip_ws()
+			if self.peek() != '.' {
+				break
+			}
+			self.pos += 1
+			self.skip_ws()
+			if self.depth + len(parts) >= MAX_DEPTH {
+				return Error.TooDeep(self.line, self.col())
+			}
+			parts.append(try self.parse_simple_key())
+		}
+		parts
+	}
+
+	// --- Strings ---
+
+	fn parse_basic_string(mut self) -> Error!str {
+		// `"` already seen; `"""` is a multi-line string.
+		if self.peek_at(1) == '"' and self.peek_at(2) == '"' {
+			return self.parse_multiline_basic()
+		}
+		self.pos += 1
+		let mut out: [..]u8
+		while true {
+			if self.at_end() {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			let b := self.peek()
+			if b == '"' {
+				self.pos += 1
+				break
+			}
+			if b == '\\' {
+				try self.parse_escape(out, false)
+				continue
+			}
+			if b == '\n' or b == '\r' {
+				return self.unexpected("`\"` (a basic string is one line)")
+			}
+			if (b < 0x20 and b != '\t') or b == 0x7F {
+				return Error.ControlCharacter(self.line, self.col())
+			}
+			out.append(b)
+			self.pos += 1
+		}
+		utf8.from_bytes_lossy(out)
+	}
+
+	fn parse_multiline_basic(mut self) -> Error!str {
+		self.pos += 3
+		// A line break right after the opening quotes is trimmed.
+		if self.peek() == '\n' {
+			try self.newline()
+		} else if self.peek() == '\r' and self.peek_at(1) == '\n' {
+			try self.newline()
+		}
+		let mut out: [..]u8
+		while true {
+			if self.at_end() {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			let b := self.peek()
+			if b == '"' and self.peek_at(1) == '"' and self.peek_at(2) == '"' {
+				// Up to two more quotes belong to the content.
+				let mut extra := 0
+				while self.peek_at(3 + extra) == '"' and extra < 2 {
+					extra += 1
+				}
+				for _ in 0..extra {
+					out.append('"')
+				}
+				self.pos += 3 + extra
+				break
+			}
+			if b == '\\' {
+				try self.parse_escape(out, true)
+				continue
+			}
+			if b == '\n' {
+				out.append('\n')
+				try self.newline()
+				continue
+			}
+			if b == '\r' and self.peek_at(1) == '\n' {
+				out.append('\n')
+				try self.newline()
+				continue
+			}
+			if (b < 0x20 and b != '\t') or b == 0x7F {
+				return Error.ControlCharacter(self.line, self.col())
+			}
+			out.append(b)
+			self.pos += 1
+		}
+		utf8.from_bytes_lossy(out)
+	}
+
+	// `\` at `pos`: the escape appended to `out`. In a multi-line string a
+	// backslash at the end of the line trims the line break and the
+	// spaces after it.
+	fn parse_escape(mut self, out: mut [..]u8, multiline: bool) -> Error! {
+		let line := self.line
+		let col := self.col()
+		self.pos += 1
+		let b := self.peek()
+		self.pos += 1
+		if b == 'b' { out.append(8); return }
+		if b == 't' { out.append('\t'); return }
+		if b == 'n' { out.append('\n'); return }
+		if b == 'f' { out.append(12); return }
+		if b == 'r' { out.append('\r'); return }
+		if b == '"' { out.append('"'); return }
+		if b == '\\' { out.append('\\'); return }
+		if b == 'e' { out.append(27); return }
+		if b == 'u' or b == 'U' {
+			let digits := if b == 'u' { 4 } else { 8 }
+			let mut v := 0
+			for _ in 0..digits {
+				let h := self.peek()
+				let d := if h >= '0' and h <= '9' {
+					(h - '0') as i64
+				} else if h >= 'a' and h <= 'f' {
+					(h - 'a') as i64 + 10
+				} else if h >= 'A' and h <= 'F' {
+					(h - 'A') as i64 + 10
+				} else {
+					return Error.BadEscape(line, col)
+				}
+				v = v * 16 + d
+				self.pos += 1
+			}
+			if v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF) {
+				return Error.BadEscape(line, col)
+			}
+			utf8.append(out, v as char)
+			return
+		}
+		if multiline {
+			// A line-ending backslash: spaces to the end of the line, the
+			// line break, then the whitespace of the next lines.
+			self.pos -= 1
+			self.skip_ws()
+			if self.peek() == '\n' or (self.peek() == '\r' and self.peek_at(1) == '\n') {
+				while true {
+					if self.peek() == '\n' or (self.peek() == '\r' and self.peek_at(1) == '\n') {
+						try self.newline()
+					} else if self.peek() == ' ' or self.peek() == '\t' {
+						self.pos += 1
+					} else {
+						break
+					}
+				}
+				return
+			}
+		}
+		Error.BadEscape(line, col)
+	}
+
+	fn parse_literal_string(mut self) -> Error!str {
+		if self.peek_at(1) == '\'' and self.peek_at(2) == '\'' {
+			return self.parse_multiline_literal()
+		}
+		self.pos += 1
+		let start := self.pos
+		while true {
+			if self.at_end() {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			let b := self.peek()
+			if b == '\'' {
+				break
+			}
+			if b == '\n' or b == '\r' {
+				return self.unexpected("`'` (a literal string is one line)")
+			}
+			if (b < 0x20 and b != '\t') or b == 0x7F {
+				return Error.ControlCharacter(self.line, self.col())
+			}
+			self.pos += 1
+		}
+		let text := utf8.from_bytes_lossy(self.bytes[start..self.pos])
+		self.pos += 1
+		text
+	}
+
+	fn parse_multiline_literal(mut self) -> Error!str {
+		self.pos += 3
+		if self.peek() == '\n' {
+			try self.newline()
+		} else if self.peek() == '\r' and self.peek_at(1) == '\n' {
+			try self.newline()
+		}
+		let mut out: [..]u8
+		while true {
+			if self.at_end() {
+				return Error.UnexpectedEnd(self.line, self.col())
+			}
+			let b := self.peek()
+			if b == '\'' and self.peek_at(1) == '\'' and self.peek_at(2) == '\'' {
+				let mut extra := 0
+				while self.peek_at(3 + extra) == '\'' and extra < 2 {
+					extra += 1
+				}
+				for _ in 0..extra {
+					out.append('\'')
+				}
+				self.pos += 3 + extra
+				break
+			}
+			if b == '\n' {
+				out.append('\n')
+				try self.newline()
+				continue
+			}
+			if b == '\r' and self.peek_at(1) == '\n' {
+				out.append('\n')
+				try self.newline()
+				continue
+			}
+			if (b < 0x20 and b != '\t') or b == 0x7F {
+				return Error.ControlCharacter(self.line, self.col())
+			}
+			out.append(b)
+			self.pos += 1
+		}
+		utf8.from_bytes_lossy(out)
+	}
+
+	// --- Values ---
+
+	fn parse_value(mut self) -> Error!Value {
+		let b := self.peek()
+		if b == '"' {
+			return Value.Str(try self.parse_basic_string())
+		}
+		if b == '\'' {
+			return Value.Str(try self.parse_literal_string())
+		}
+		if b == '[' {
+			return self.parse_array()
+		}
+		if b == '{' {
+			return self.parse_inline_table()
+		}
+		if b == 't' and self.has("true") {
+			self.pos += 4
+			return Value.Bool(true)
+		}
+		if b == 'f' and self.has("false") {
+			self.pos += 5
+			return Value.Bool(false)
+		}
+		if (b >= '0' and b <= '9') or b == '+' or b == '-' or b == 'i' or b == 'n' {
+			return self.parse_number_or_date()
+		}
+		self.unexpected("a value")
+	}
+
+	fn has(self, text: str) -> bool {
+		let t := text.bytes()
+		if self.pos + len(t) > len(self.bytes) {
+			return false
+		}
+		for i in 0..len(t) {
+			if self.bytes[self.pos + i] != t[i] {
+				return false
+			}
+		}
+		true
+	}
+
+	// The run of bytes a number or date is made of.
+	fn scan_token(mut self) -> str {
+		let start := self.pos
+		while true {
+			let b := self.peek()
+			let ok := (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '+' or b == '-' or b == '_' or b == '.' or b == ':'
+			if not ok {
+				break
+			}
+			self.pos += 1
+		}
+		// A local date-time may have a space between the date and the
+		// time: `1979-05-27 07:32:00`.
+		if self.pos - start == 10 and self.peek() == ' ' and self.peek_at(1) >= '0' and self.peek_at(1) <= '9' {
+			self.pos += 1
+			while true {
+				let b := self.peek()
+				let ok := (b >= '0' and b <= '9') or b == ':' or b == '.' or b == '+' or b == '-' or b == 'Z' or b == 'z'
+				if not ok {
+					break
+				}
+				self.pos += 1
+			}
+		}
+		utf8.from_bytes_lossy(self.bytes[start..self.pos])
+	}
+
+	fn parse_number_or_date(mut self) -> Error!Value {
+		let line := self.line
+		let col := self.col()
+		let token := self.scan_token()
+		let t := token.bytes()
+		// Dates and times: `YYYY-MM-DD...` or `HH:MM:SS...`.
+		if len(t) >= 10 and t[4] == '-' and t[7] == '-' {
+			return self.parse_datetime(token, line, col)
+		}
+		if len(t) >= 8 and t[2] == ':' and t[5] == ':' {
+			return self.parse_datetime(token, line, col)
+		}
+		if token == "inf" or token == "+inf" {
+			return Value.Float(1.0 / 0.0)
+		}
+		if token == "-inf" {
+			return Value.Float(-1.0 / 0.0)
+		}
+		if token == "nan" or token == "+nan" or token == "-nan" {
+			return Value.Float(0.0 / 0.0)
+		}
+		if token.starts_with("0x") or token.starts_with("0o") or token.starts_with("0b") {
+			return self.parse_prefixed_int(token, line, col)
+		}
+		let mut is_float := false
+		for c in t {
+			if c == '.' or c == 'e' or c == 'E' {
+				is_float = true
+			}
+		}
+		if is_float {
+			return self.parse_float(token, line, col)
+		}
+		self.parse_decimal_int(token, line, col)
+	}
+
+	fn parse_decimal_int(self, token: str, line: i64, col: i64) -> Error!Value {
+		let mut body := token
+		let mut neg := false
+		if body.starts_with("+") {
+			body = body[1..len(body)]
+		} else if body.starts_with("-") {
+			neg = true
+			body = body[1..len(body)]
+		}
+		let digits := digits_of(body, "0123456789") else {
+			return self.bad(line, col, "not a number: `{token}`")
+		}
+		if len(digits) > 1 and digits.starts_with("0") {
+			return self.bad(line, col, "a number may not start with 0: `{token}`")
+		}
+		let mut v: i64 = 0
+		for c in digits.bytes() {
+			let d := (c - '0') as i64
+			if v > (9223372036854775807 - d) / 10 {
+				if neg and v == 922337203685477580 and d == 8 {
+					return Value.Int(-9223372036854775807 - 1)
+				}
+				return self.bad(line, col, "integer out of range: `{token}`")
+			}
+			v = v * 10 + d
+		}
+		Value.Int(if neg { -v } else { v })
+	}
+
+	fn parse_prefixed_int(self, token: str, line: i64, col: i64) -> Error!Value {
+		let base := if token.starts_with("0x") { 16 } else if token.starts_with("0o") { 8 } else { 2 }
+		let allowed := if base == 16 { "0123456789abcdefABCDEF" } else if base == 8 { "01234567" } else { "01" }
+		let digits := digits_of(token[2..len(token)], allowed) else {
+			return self.bad(line, col, "not a number: `{token}`")
+		}
+		let mut v: i64 = 0
+		for c in digits.bytes() {
+			let d := if c >= '0' and c <= '9' {
+				(c - '0') as i64
+			} else if c >= 'a' and c <= 'f' {
+				(c - 'a') as i64 + 10
+			} else {
+				(c - 'A') as i64 + 10
+			}
+			if v > (9223372036854775807 - d) / base {
+				return self.bad(line, col, "integer out of range: `{token}`")
+			}
+			v = v * base + d
+		}
+		Value.Int(v)
+	}
+
+	fn parse_float(self, token: str, line: i64, col: i64) -> Error!Value {
+		// The grammar: [+-] digits [. digits] [e [+-] digits], underscores
+		// between digits only, no leading zero on the integer part.
+		let b := token.bytes()
+		let mut i := 0
+		let mut clean: [..]u8
+		if b[0] == '+' or b[0] == '-' {
+			clean.append(b[0])
+			i = 1
+		}
+		let int_start := i
+		while i < len(b) and b[i] != '.' and b[i] != 'e' and b[i] != 'E' {
+			i += 1
+		}
+		let int_part := digits_of(token[int_start..i], "0123456789") else {
+			return self.bad(line, col, "not a number: `{token}`")
+		}
+		if len(int_part) > 1 and int_part.starts_with("0") {
+			return self.bad(line, col, "a number may not start with 0: `{token}`")
+		}
+		for c in int_part.bytes() {
+			clean.append(c)
+		}
+		if i < len(b) and b[i] == '.' {
+			i += 1
+			let frac_start := i
+			while i < len(b) and b[i] != 'e' and b[i] != 'E' {
+				i += 1
+			}
+			let frac := digits_of(token[frac_start..i], "0123456789") else {
+				return self.bad(line, col, "not a number: `{token}`")
+			}
+			clean.append('.')
+			for c in frac.bytes() {
+				clean.append(c)
+			}
+		}
+		if i < len(b) {
+			// The exponent.
+			i += 1
+			clean.append('e')
+			if i < len(b) and (b[i] == '+' or b[i] == '-') {
+				clean.append(b[i])
+				i += 1
+			}
+			let exp := digits_of(token[i..len(b)], "0123456789") else {
+				return self.bad(line, col, "not a number: `{token}`")
+			}
+			for c in exp.bytes() {
+				clean.append(c)
+			}
+		}
+		let text := utf8.from_bytes_lossy(clean)
+		let x := text.parse_float() else {
+			return self.bad(line, col, "not a number: `{token}`")
+		}
+		Value.Float(x)
+	}
+
+	fn parse_datetime(self, token: str, line: i64, col: i64) -> Error!Value {
+		let b := token.bytes()
+		if len(b) >= 8 and b[2] == ':' {
+			let t := time.TimeOfDay.parse(token) else {
+				return self.bad(line, col, "not a time: `{token}`")
+			}
+			return Value.LocalTime(t)
+		}
+		if len(b) == 10 {
+			let d := time.Date.parse(token) else {
+				return self.bad(line, col, "not a date: `{token}`")
+			}
+			return Value.LocalDate(d)
+		}
+		// A date and a time: with an offset (`Z`, `+01:00`) a moment, else
+		// a local date-time. The separator may be `T`, `t` or a space.
+		let mut norm: [..]u8
+		for i in 0..len(b) {
+			if i == 10 {
+				norm.append('T')
+			} else {
+				norm.append(b[i])
+			}
+		}
+		let text := utf8.from_bytes_lossy(norm)
+		let last := b[len(b) - 1]
+		let mut has_offset := last == 'Z' or last == 'z'
+		if len(b) > 16 and (b[len(b) - 6] == '+' or b[len(b) - 6] == '-') and b[len(b) - 3] == ':' {
+			has_offset = true
+		}
+		if has_offset {
+			let t := time.Time.parse_rfc3339(text) else {
+				return self.bad(line, col, "not a date-time: `{token}`")
+			}
+			return Value.OffsetDateTime(t)
+		}
+		let dt := time.DateTime.parse(text) else {
+			return self.bad(line, col, "not a date-time: `{token}`")
+		}
+		Value.LocalDateTime(dt)
+	}
+
+	fn parse_array(mut self) -> Error!Value {
+		self.depth += 1
+		if self.depth > MAX_DEPTH {
+			return Error.TooDeep(self.line, self.col())
+		}
+		self.pos += 1
+		let mut items: [..]Value
+		while true {
+			try self.skip_blank()
+			if self.peek() == ']' {
+				self.pos += 1
+				break
+			}
+			items.append(try self.parse_value())
+			try self.skip_blank()
+			if self.peek() == ',' {
+				self.pos += 1
+			} else if self.peek() != ']' {
+				return self.unexpected("`,` or `]`")
+			}
+		}
+		self.depth -= 1
+		Value.Array(items)
+	}
+
+	// `{ a = 1, b.c = 2 }`: one line, no trailing comma (TOML 1.0).
+	fn parse_inline_table(mut self) -> Error!Value {
+		self.depth += 1
+		if self.depth > MAX_DEPTH {
+			return Error.TooDeep(self.line, self.col())
+		}
+		self.pos += 1
+		let mut fields: map[str]Value
+		// Keys defined by dotted keys inside this table may be extended by
+		// later dotted keys; others may not.
+		let mut dotted: map[str]bool
+		self.skip_ws()
+		if self.peek() == '}' {
+			self.pos += 1
+			self.depth -= 1
+			return Value.Table(fields)
+		}
+		while true {
+			self.skip_ws()
+			let line := self.line
+			let col := self.col()
+			let key := try self.parse_key()
+			self.skip_ws()
+			if self.peek() != '=' {
+				return self.unexpected("`=`")
+			}
+			self.pos += 1
+			self.skip_ws()
+			// The value is as many tables deep as its key has parts before the
+			// last.
+			self.depth += len(key) - 1
+			let v := try self.parse_value()
+			self.depth -= len(key) - 1
+			try insert_dotted(fields, dotted, key, 0, v, line, col)
+			self.skip_ws()
+			if self.peek() == ',' {
+				self.pos += 1
+				self.skip_ws()
+				if self.peek() == '}' {
+					return self.unexpected("a key (no trailing comma in an inline table)")
+				}
+			} else if self.peek() == '}' {
+				self.pos += 1
+				break
+			} else {
+				return self.unexpected("`,` or `\}`")
+			}
+		}
+		self.depth -= 1
+		Value.Table(fields)
+	}
+
+	// --- Lines ---
+
+	// `[a.b]` or `[[a.b]]`.
+	fn parse_header(mut self) -> Error! {
+		let line := self.line
+		let col := self.col()
+		self.pos += 1
+		let array := self.peek() == '['
+		if array {
+			self.pos += 1
+		}
+		self.skip_ws()
+		let key := try self.parse_key()
+		self.skip_ws()
+		if self.peek() != ']' {
+			return self.unexpected("`]`")
+		}
+		self.pos += 1
+		if array {
+			if self.peek() != ']' {
+				return self.unexpected("`]]`")
+			}
+			self.pos += 1
+		}
+		// Walk to the parent, making implicit tables on the way; an array
+		// of tables on the way means its last table.
+		let mut node := 0
+		for i in 0..len(key) - 1 {
+			node = try self.step_into(node, key[i], line, col)
+		}
+		let last := key[len(key) - 1]
+		if array {
+			let mut arr := -1
+			if let existing := self.nodes[node].fields.get(last) {
+				if self.nodes[existing].kind != ARRAY_OF_TABLES {
+					return Error.Redefined(line, col, last)
+				}
+				arr = existing
+			} else {
+				arr = self.new_node(ARRAY_OF_TABLES)
+				self.nodes[node].fields[last] = arr
+			}
+			let table := self.new_node(TABLE)
+			self.nodes[table].explicit = true
+			self.nodes[arr].items.append(table)
+			self.current = table
+			return
+		}
+		if let existing := self.nodes[node].fields.get(last) {
+			let kind := self.nodes[existing].kind
+			if kind != TABLE or self.nodes[existing].explicit or self.nodes[existing].dotted {
+				return Error.Redefined(line, col, last)
+			}
+			// Made implicitly by a deeper header: now defined.
+			self.nodes[existing].explicit = true
+			self.nodes[existing].implicit = false
+			self.current = existing
+			return
+		}
+		let table := self.new_node(TABLE)
+		self.nodes[table].explicit = true
+		self.nodes[node].fields[last] = table
+		self.current = table
+	}
+
+	// The table `key` inside `node` for a header's path, made implicitly
+	// when missing; through an array of tables to its last table.
+	fn step_into(mut self, node: i64, key: str, line: i64, col: i64) -> Error!i64 {
+		if let existing := self.nodes[node].fields.get(key) {
+			let kind := self.nodes[existing].kind
+			if kind == TABLE {
+				return existing
+			}
+			if kind == ARRAY_OF_TABLES {
+				let count := len(self.nodes[existing].items)
+				return self.nodes[existing].items[count - 1]
+			}
+			return Error.Redefined(line, col, key)
+		}
+		let table := self.new_node(TABLE)
+		self.nodes[table].implicit = true
+		self.nodes[node].fields[key] = table
+		table
+	}
+
+	// `key = value` in the current table; dotted keys make sub-tables.
+	fn parse_key_value(mut self) -> Error! {
+		let line := self.line
+		let col := self.col()
+		let key := try self.parse_key()
+		self.skip_ws()
+		if self.peek() != '=' {
+			return self.unexpected("`=`")
+		}
+		self.pos += 1
+		self.skip_ws()
+		self.depth += len(key) - 1
+		let v := try self.parse_value()
+		self.depth -= len(key) - 1
+		let mut node := self.current
+		for i in 0..len(key) - 1 {
+			let part := key[i]
+			if let existing := self.nodes[node].fields.get(part) {
+				// Only a table made by dotted keys (in this table) may be
+				// added to; an array of tables and a header-defined table
+				// may not.
+				if self.nodes[existing].kind != TABLE or not self.nodes[existing].dotted {
+					return Error.Redefined(line, col, part)
+				}
+				node = existing
+			} else {
+				let table := self.new_node(TABLE)
+				self.nodes[table].dotted = true
+				self.nodes[node].fields[part] = table
+				node = table
+			}
+		}
+		let last := key[len(key) - 1]
+		if last in self.nodes[node].fields {
+			return Error.Redefined(line, col, last)
+		}
+		let leaf := self.new_node(LEAF)
+		self.nodes[leaf].value = v
+		self.nodes[node].fields[last] = leaf
+	}
+
+	fn parse_document(mut self) -> Error! {
+		// A byte order mark is skipped.
+		if len(self.bytes) >= 3 and self.bytes[0] == 0xEF and self.bytes[1] == 0xBB and self.bytes[2] == 0xBF {
+			self.pos = 3
+			self.line_start = 3
+		}
+		while true {
+			try self.skip_blank()
+			if self.at_end() {
+				break
+			}
+			if self.peek() == '[' {
+				try self.parse_header()
+			} else {
+				try self.parse_key_value()
+			}
+			try self.end_of_line()
+		}
+	}
+
+	// The arena as a `Value` tree.
+	fn build(self, node: i64) -> Value {
+		let kind := self.nodes[node].kind
+		if kind == LEAF {
+			return self.nodes[node].value.clone()
+		}
+		if kind == ARRAY_OF_TABLES {
+			let mut items: [..]Value
+			for i in 0..len(self.nodes[node].items) {
+				items.append(self.build(self.nodes[node].items[i]))
+			}
+			return Value.Array(items)
+		}
+		let mut fields: map[str]Value
+		for k, child in self.nodes[node].fields {
+			fields[k] = self.build(child)
+		}
+		Value.Table(fields)
+	}
+}
+
+fn is_bare_key_byte(b: u8) -> bool {
+	(b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b == '-'
+}
+
+// Digits with single `_` between them: the digits, or none.
+fn digits_of(text: str, allow: str) -> ?str {
+	let b := text.bytes()
+	if len(b) == 0 {
+		return none
+	}
+	let mut out: [..]u8
+	let mut prev_digit := false
+	for i in 0..len(b) {
+		let c := b[i]
+		if c == '_' {
+			if not prev_digit or i + 1 >= len(b) {
+				return none
+			}
+			prev_digit = false
+			continue
+		}
+		let ok := allow.contains(if c < 0x80 { "{c as char}" } else { "?" })
+		if not ok {
+			return none
+		}
+		out.append(c)
+		prev_digit = true
+	}
+	if not prev_digit {
+		return none
+	}
+	utf8.from_bytes_lossy(out)
+}
+
+// Inside an inline table (`fields`), sets `key[i..]` to `v`, making the
+// tables of the dotted parts (which later dotted keys may add to).
+fn insert_dotted(fields: mut map[str]Value, dotted: mut map[str]bool, key: []str, i: i64, v: own Value, line: i64, col: i64) -> Error! {
+	let part := key[i]
+	if i == len(key) - 1 {
+		if part in fields {
+			return Error.Redefined(line, col, part)
+		}
+		fields[part] = v
+		return
+	}
+	let mut sub: map[str]Value
+	let mut sub_dotted: map[str]bool
+	if let existing := fields.get(part) {
+		if not (part in dotted) {
+			return Error.Redefined(line, col, part)
+		}
+		sub = existing.as_table() else { return Error.Redefined(line, col, part) }
+		for k, _ in sub {
+			// Every key inside came from a dotted key too.
+			sub_dotted[k] = true
+		}
+	}
+	try insert_dotted(sub, sub_dotted, key, i + 1, v, line, col)
+	fields[part] = Value.Table(sub)
+	dotted[part] = true
+}
+
+/// The document `text` as a `Value.Table`.
+pub fn parse(text: str) -> Error!Value {
+	let mut p := Parser{bytes: [], pos: 0, line: 1, line_start: 0, nodes: [], current: 0, depth: 0}
+	for b in text.bytes() {
+		p.bytes.append(b)
+	}
+	let root := p.new_node(TABLE)
+	p.nodes[root].explicit = true
+	try p.parse_document()
+	p.build(root)
+}

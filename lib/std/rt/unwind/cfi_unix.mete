@@ -1,0 +1,720 @@
+// DWARF call frame information (`.eh_frame`), read and applied, on macOS and
+// Linux.
+//
+// For every function the compiler writes how, at each of its
+// instructions, the caller's registers are found again: a record (the
+// FDE) with the function's addresses and a small program; several FDEs
+// share the start of that program and its settings in a CIE.
+//
+//     CIE   length, 0, version, augmentation ("zR", "zPLR", ...), the code
+//           and data factors, the return address's register, what the
+//           augmentation's letters say, the first instructions
+//     FDE   length, the distance back to its CIE, the function's first
+//           address and size, the address of its table of pads (the
+//           LSDA) when the CIE has an `L`, its instructions
+//
+// The instructions build a *row*: where the frame's base (the CFA, the
+// stack pointer's value just before the call) is, as a register plus a
+// distance, and for each register where the caller's value is: unchanged,
+// saved in memory at a distance from the CFA, in another register, or
+// gone. `advance` instructions move on through the function; the row
+// that holds when the address asked for is passed is the answer.
+//
+// Three things here: `fde_read` (the two records), `row_at` (the row for
+// an address), `apply` (a set of registers turned into the caller's).
+// The registers are numbered as DWARF numbers them for the processor;
+// nothing else here knows the processor (the stack pointer's number is
+// given).
+
+const dwarf := @import("lsda_unix.mete")
+
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn memset(dst: *any, byte: i32, n: usize) -> *any
+
+/// How many registers a row has rules for: DWARF's numbers 0 to 96
+/// (aarch64: x0–x30, sp 31, v0–v31 from 64; x86-64: 0–16).
+pub const REGS: i64 = 97
+
+/// A register's rule: where the caller's value is.
+/// Unchanged (what a row starts with).
+pub const SAME: u8 = 0
+/// Gone: not kept by this function. For the return address: no caller,
+/// the stack ends here.
+pub const UNDEFINED: u8 = 1
+/// In memory at CFA + value.
+pub const AT_CFA: u8 = 2
+/// The number CFA + value itself.
+pub const CFA_PLUS: u8 = 3
+/// In the register numbered value.
+pub const IN_REG: u8 = 4
+/// In memory at the address an expression gives (value: its block).
+pub const AT_EXPR: u8 = 5
+/// The number an expression gives.
+pub const IS_EXPR: u8 = 6
+
+/// The rules at one address of a function.
+pub extern struct Row {
+	// The CFA: register + distance (signed), unless `cfa_expr` (the
+	// address of an expression's block: its length, then its bytes).
+	pub cfa_reg: usize
+	pub cfa_off: usize
+	pub cfa_expr: usize
+	// aarch64: the return address is signed with the pointer
+	// authentication key (toggled by `negate_ra_state`).
+	pub ra_signed: usize
+	pub kind: [97]u8
+	pub value: [97]usize
+}
+
+/// A CIE's settings.
+pub extern struct Cie {
+	// What `advance` counts in, and what saved registers' distances count
+	// in (signed: -8 on both processors).
+	pub code_align: usize
+	pub data_align: usize
+	// The register the return address is in at a function's start.
+	pub ra: usize
+	// How an FDE's addresses and its LSDA's are written (`OMIT`: no LSDA).
+	pub fde_enc: usize
+	pub lsda_enc: usize
+	// The personality routine's address; 0 when none.
+	pub personality: usize
+	// The frame of a signal handler's caller (`S`): its "return address"
+	// is the instruction that was interrupted, not one after a call.
+	pub signal: usize
+	// Its instructions.
+	pub insns: usize
+	pub insns_end: usize
+}
+
+/// An FDE with its CIE.
+pub extern struct Fde {
+	pub cie: Cie
+	// The function: its first address and its size.
+	pub start: usize
+	pub size: usize
+	// Its table of pads; 0 when none.
+	pub lsda: usize
+	pub insns: usize
+	pub insns_end: usize
+}
+
+// The longest augmentation read (clang and gcc write at most "zPLRSBG").
+const AUGMENTATION_MAX: usize = 8
+
+// Reads the CIE at `at` into `c.*`; false for a record this reader does
+// not know (a 64-bit length, an old "eh" augmentation, a letter it
+// cannot skip).
+fn cie_read(at: usize, c: *Cie) -> bool {
+	let length := dwarf.bytes_le(at, 4)
+	if length == 0 or length == 0xffffffff or dwarf.bytes_le(at + 4, 4) != 0 {
+		return false
+	}
+	let end := at + 4 + length
+	let version := dwarf.byte(at + 8)
+	if version != 1 and version != 3 {
+		return false
+	}
+	let letters := at + 9
+	let mut p := letters
+	while dwarf.byte(p) != 0 {
+		p += 1
+		if p - letters > AUGMENTATION_MAX {
+			return false
+		}
+	}
+	let count := p - letters
+	p += 1
+	c.*.code_align = dwarf.uleb(&p)
+	c.*.data_align = dwarf.sleb(&p)
+	// Version 1 has the register in one byte.
+	if version == 1 {
+		c.*.ra = dwarf.byte(p)
+		p += 1
+	} else {
+		c.*.ra = dwarf.uleb(&p)
+	}
+	c.*.fde_enc = dwarf.ABSPTR
+	c.*.lsda_enc = dwarf.OMIT
+	c.*.personality = 0
+	c.*.signal = 0
+	c.*.insns_end = end
+	if count == 0 {
+		c.*.insns = p
+		return true
+	}
+	// Only a `z` augmentation says how long its data is, so that letters
+	// not known can be skipped; anything else cannot be read on.
+	if dwarf.byte(letters) != 'z' as usize {
+		return false
+	}
+	let data_len := dwarf.uleb(&p)
+	c.*.insns = p + data_len
+	let mut ok: i32 = 1
+	let mut i: usize = 1
+	while i < count {
+		let letter := dwarf.byte(letters + i)
+		if letter == 'R' as usize {
+			c.*.fde_enc = dwarf.byte(p)
+			p += 1
+		} else if letter == 'L' as usize {
+			c.*.lsda_enc = dwarf.byte(p)
+			p += 1
+		} else if letter == 'P' as usize {
+			let enc := dwarf.byte(p)
+			p += 1
+			c.*.personality = dwarf.encoded(&p, enc, &ok)
+		} else if letter == 'S' as usize {
+			c.*.signal = 1
+		} else if letter == 'B' as usize or letter == 'G' as usize {
+			// aarch64: the B key signs return addresses; memory tagging.
+			// Neither has data, neither changes what is read here.
+		} else {
+			// A letter not known: the letters after it cannot be placed,
+			// but the instructions can (`data_len`).
+			break
+		}
+		i += 1
+	}
+	ok != 0
+}
+
+/// Reads the FDE at `at`, and its CIE, into `f.*`; false when it is not
+/// an FDE (a CIE, the end mark) or one this reader does not know.
+pub fn fde_read(at: usize, f: *Fde) -> bool {
+	let length := dwarf.bytes_le(at, 4)
+	if length == 0 or length == 0xffffffff {
+		return false
+	}
+	// The distance back from this field to the CIE; 0 is a CIE itself.
+	let back := dwarf.bytes_le(at + 4, 4)
+	if back == 0 or not cie_read(at + 4 - back, &f.*.cie) {
+		return false
+	}
+	let mut ok: i32 = 1
+	let mut p := at + 8
+	let enc := f.*.cie.fde_enc
+	f.*.start = dwarf.encoded(&p, enc, &ok)
+	// The size is a plain number in the same form.
+	f.*.size = dwarf.encoded(&p, enc & 0x0f, &ok)
+	f.*.lsda = 0
+	f.*.insns_end = at + 4 + length
+	// Every CIE read here that has data has a `z`: so has its FDE.
+	if dwarf.byte(at + 4 - back + 9) != 0 {
+		let data_len := dwarf.uleb(&p)
+		f.*.insns = p + data_len
+		if f.*.cie.lsda_enc != dwarf.OMIT {
+			f.*.lsda = dwarf.encoded(&p, f.*.cie.lsda_enc, &ok)
+		}
+	} else {
+		f.*.insns = p
+	}
+	ok != 0
+}
+
+// Signed numbers multiply modulo 2^64.
+fn mul(a: usize, b: usize) -> usize {
+	@checks(false)
+	a * b
+}
+
+fn sub(a: usize, b: usize) -> usize {
+	@checks(false)
+	a - b
+}
+
+// The instructions (DWARF 5, 6.4.2). The top two bits of the first three
+// carry an operand in the low six.
+const ADVANCE_LOC: usize = 0x40
+const OFFSET: usize = 0x80
+const RESTORE: usize = 0xc0
+const NOP: usize = 0x00
+const SET_LOC: usize = 0x01
+const ADVANCE_LOC1: usize = 0x02
+const ADVANCE_LOC2: usize = 0x03
+const ADVANCE_LOC4: usize = 0x04
+const OFFSET_EXTENDED: usize = 0x05
+const RESTORE_EXTENDED: usize = 0x06
+const UNDEFINED_OP: usize = 0x07
+const SAME_VALUE: usize = 0x08
+const REGISTER: usize = 0x09
+const REMEMBER_STATE: usize = 0x0a
+const RESTORE_STATE: usize = 0x0b
+const DEF_CFA: usize = 0x0c
+const DEF_CFA_REGISTER: usize = 0x0d
+const DEF_CFA_OFFSET: usize = 0x0e
+const DEF_CFA_EXPRESSION: usize = 0x0f
+const EXPRESSION: usize = 0x10
+const OFFSET_EXTENDED_SF: usize = 0x11
+const DEF_CFA_SF: usize = 0x12
+const DEF_CFA_OFFSET_SF: usize = 0x13
+const VAL_OFFSET: usize = 0x14
+const VAL_OFFSET_SF: usize = 0x15
+const VAL_EXPRESSION: usize = 0x16
+// aarch64: the return address is, or is no longer, signed.
+const NEGATE_RA_STATE: usize = 0x2d
+// GNU: the size of the arguments pushed (nothing to do with a row).
+const GNU_ARGS_SIZE: usize = 0x2e
+const GNU_NEGATIVE_OFFSET_EXTENDED: usize = 0x2f
+
+// How many rows `remember_state` can keep (compilers nest it once).
+const REMEMBERED: usize = 4
+
+// Sets register `reg`'s rule; false for a register past the row.
+fn rule(row: *Row, reg: usize, kind: u8, value: usize) -> bool {
+	if reg >= REGS as usize {
+		return false
+	}
+	row.*.kind[reg as i64] = kind
+	row.*.value[reg as i64] = value
+	true
+}
+
+// Runs the instructions in [from, to) on `row.*`, as far as the address
+// `pc` (the function starts at `start`): an `advance` past `pc` ends it.
+// `initial` is the row the CIE's instructions made (what `restore` puts
+// back; null while those run). False for an instruction not known.
+fn run(c: *Cie, from: usize, to: usize, start: usize, pc: usize, row: *Row, initial: *Row) -> bool {
+	// The rows `remember_state` keeps, as bytes.
+	let mut kept: [4096]u8 = [0; 4096]
+	let row_size := @sizeOf(Row) as usize
+	let mut depth: usize = 0
+	let mut ok: i32 = 1
+	let mut loc := start
+	let mut p := from
+	while p < to and ok != 0 {
+		let op := dwarf.byte(p)
+		p += 1
+		let low := op & 0x3f
+		let mut advance: usize = 0
+		let mut moves := false
+		if op & 0xc0 == ADVANCE_LOC {
+			advance = low
+			moves = true
+		} else if op & 0xc0 == OFFSET {
+			let n := dwarf.uleb(&p)
+			if not rule(row, low, AT_CFA, mul(n, c.*.data_align)) {
+				return false
+			}
+		} else if op & 0xc0 == RESTORE {
+			if low >= REGS as usize or @intFromPtr(initial) == 0 {
+				return false
+			}
+			rule(row, low, initial.*.kind[low as i64], initial.*.value[low as i64])
+		} else if op == NOP {
+		} else if op == SET_LOC {
+			let to_loc := dwarf.encoded(&p, c.*.fde_enc, &ok)
+			if to_loc > pc {
+				return ok != 0
+			}
+			loc = to_loc
+		} else if op == ADVANCE_LOC1 {
+			advance = dwarf.byte(p)
+			p += 1
+			moves = true
+		} else if op == ADVANCE_LOC2 {
+			advance = dwarf.bytes_le(p, 2)
+			p += 2
+			moves = true
+		} else if op == ADVANCE_LOC4 {
+			advance = dwarf.bytes_le(p, 4)
+			p += 4
+			moves = true
+		} else if op == OFFSET_EXTENDED {
+			let reg := dwarf.uleb(&p)
+			let n := dwarf.uleb(&p)
+			if not rule(row, reg, AT_CFA, mul(n, c.*.data_align)) {
+				return false
+			}
+		} else if op == OFFSET_EXTENDED_SF {
+			let reg := dwarf.uleb(&p)
+			let n := dwarf.sleb(&p)
+			if not rule(row, reg, AT_CFA, mul(n, c.*.data_align)) {
+				return false
+			}
+		} else if op == GNU_NEGATIVE_OFFSET_EXTENDED {
+			let reg := dwarf.uleb(&p)
+			let n := dwarf.uleb(&p)
+			if not rule(row, reg, AT_CFA, sub(0, mul(n, c.*.data_align))) {
+				return false
+			}
+		} else if op == VAL_OFFSET {
+			let reg := dwarf.uleb(&p)
+			let n := dwarf.uleb(&p)
+			if not rule(row, reg, CFA_PLUS, mul(n, c.*.data_align)) {
+				return false
+			}
+		} else if op == VAL_OFFSET_SF {
+			let reg := dwarf.uleb(&p)
+			let n := dwarf.sleb(&p)
+			if not rule(row, reg, CFA_PLUS, mul(n, c.*.data_align)) {
+				return false
+			}
+		} else if op == RESTORE_EXTENDED {
+			let reg := dwarf.uleb(&p)
+			if reg >= REGS as usize or @intFromPtr(initial) == 0 {
+				return false
+			}
+			rule(row, reg, initial.*.kind[reg as i64], initial.*.value[reg as i64])
+		} else if op == UNDEFINED_OP {
+			if not rule(row, dwarf.uleb(&p), UNDEFINED, 0) {
+				return false
+			}
+		} else if op == SAME_VALUE {
+			if not rule(row, dwarf.uleb(&p), SAME, 0) {
+				return false
+			}
+		} else if op == REGISTER {
+			let reg := dwarf.uleb(&p)
+			let other := dwarf.uleb(&p)
+			if other >= REGS as usize or not rule(row, reg, IN_REG, other) {
+				return false
+			}
+		} else if op == REMEMBER_STATE {
+			if depth == REMEMBERED or (depth + 1) * row_size > 4096 {
+				return false
+			}
+			memcpy(&kept[(depth * row_size) as i64] as *any, row as *any, row_size)
+			depth += 1
+		} else if op == RESTORE_STATE {
+			if depth == 0 {
+				return false
+			}
+			depth -= 1
+			memcpy(row as *any, &kept[(depth * row_size) as i64] as *any, row_size)
+		} else if op == DEF_CFA {
+			row.*.cfa_reg = dwarf.uleb(&p)
+			row.*.cfa_off = dwarf.uleb(&p)
+			row.*.cfa_expr = 0
+		} else if op == DEF_CFA_SF {
+			row.*.cfa_reg = dwarf.uleb(&p)
+			row.*.cfa_off = mul(dwarf.sleb(&p), c.*.data_align)
+			row.*.cfa_expr = 0
+		} else if op == DEF_CFA_REGISTER {
+			row.*.cfa_reg = dwarf.uleb(&p)
+		} else if op == DEF_CFA_OFFSET {
+			row.*.cfa_off = dwarf.uleb(&p)
+		} else if op == DEF_CFA_OFFSET_SF {
+			row.*.cfa_off = mul(dwarf.sleb(&p), c.*.data_align)
+		} else if op == DEF_CFA_EXPRESSION {
+			row.*.cfa_expr = p
+			let n := dwarf.uleb(&p)
+			p += n
+		} else if op == EXPRESSION or op == VAL_EXPRESSION {
+			let reg := dwarf.uleb(&p)
+			let block := p
+			let n := dwarf.uleb(&p)
+			p += n
+			if not rule(row, reg, if op == EXPRESSION { AT_EXPR } else { IS_EXPR }, block) {
+				return false
+			}
+		} else if op == NEGATE_RA_STATE {
+			row.*.ra_signed = row.*.ra_signed ^ 0x1
+		} else if op == GNU_ARGS_SIZE {
+			dwarf.uleb(&p)
+		} else {
+			return false
+		}
+		if moves {
+			let next := loc + mul(advance, c.*.code_align)
+			if next > pc {
+				return true
+			}
+			loc = next
+		}
+	}
+	ok != 0
+}
+
+/// The row of the function of `f.*` at `pc`, into `row.*`; false when
+/// `pc` is not in the function or its instructions are not known.
+pub fn row_at(f: *Fde, pc: usize, row: *Row) -> bool {
+	if pc < f.*.start or pc - f.*.start >= f.*.size {
+		return false
+	}
+	memset(row as *any, 0, @sizeOf(Row) as usize)
+	let c := &f.*.cie
+	// The CIE's instructions hold for the whole function.
+	let nothing: *Row = @ptr(0)
+	if not run(c, c.*.insns, c.*.insns_end, f.*.start, 0xFFFFFFFFFFFFFFFF, row, nothing) {
+		return false
+	}
+	let mut initial: [1024]u8 = [0; 1024]
+	if @sizeOf(Row) as usize > 1024 {
+		return false
+	}
+	memcpy(&initial[0] as *any, row as *any, @sizeOf(Row) as usize)
+	run(c, f.*.insns, f.*.insns_end, f.*.start, pc, row, &initial[0] as *any as *Row)
+}
+
+/// A thread's registers by DWARF's numbers, and the address it is at.
+pub extern struct Regs {
+	pub r: [97]usize
+	pub pc: usize
+}
+
+// The eight bytes at an address.
+fn load(at: usize) -> usize {
+	let p: *usize = @ptr(at)
+	p.*
+}
+
+// DWARF expressions (DWARF 5, 2.5): a stack machine. What compilers and
+// the C library write in frame information is short (a register plus a
+// distance, a load, a little arithmetic): those operations are here.
+const OP_ADDR: usize = 0x03
+const OP_DEREF: usize = 0x06
+const OP_CONST1U: usize = 0x08
+const OP_CONST1S: usize = 0x09
+const OP_CONST2U: usize = 0x0a
+const OP_CONST2S: usize = 0x0b
+const OP_CONST4U: usize = 0x0c
+const OP_CONST4S: usize = 0x0d
+const OP_CONST8U: usize = 0x0e
+const OP_CONST8S: usize = 0x0f
+const OP_CONSTU: usize = 0x10
+const OP_CONSTS: usize = 0x11
+const OP_DUP: usize = 0x12
+const OP_DROP: usize = 0x13
+const OP_SWAP: usize = 0x16
+const OP_AND: usize = 0x1a
+const OP_MINUS: usize = 0x1c
+const OP_MUL: usize = 0x1e
+const OP_OR: usize = 0x21
+const OP_PLUS: usize = 0x22
+const OP_PLUS_UCONST: usize = 0x23
+const OP_SHL: usize = 0x24
+const OP_SHR: usize = 0x25
+const OP_EQ: usize = 0x29
+const OP_GE: usize = 0x2a
+const OP_GT: usize = 0x2b
+const OP_LE: usize = 0x2c
+const OP_LT: usize = 0x2d
+const OP_NE: usize = 0x2e
+const OP_LIT0: usize = 0x30
+const OP_BREG0: usize = 0x70
+const OP_BREGX: usize = 0x92
+const OP_NOP: usize = 0x96
+
+// How deep an expression's stack goes here.
+const EXPR_STACK: usize = 16
+
+// The value of the expression in the block at `block` (its length, then
+// its bytes) with the registers of `regs.*`. `first` is on the stack at
+// the start when `pushed` (a register's expression starts with the CFA).
+// `ok.*` becomes 0 for an operation not known, or a stack too deep or
+// too empty.
+fn eval(block: usize, regs: *Regs, first: usize, pushed: bool, ok: *i32) -> usize {
+	let mut stack: [16]usize = [0; 16]
+	let mut n: usize = 0
+	if pushed {
+		stack[0] = first
+		n = 1
+	}
+	let mut p := block
+	let length := dwarf.uleb(&p)
+	let end := p + length
+	while p < end {
+		let op := dwarf.byte(p)
+		p += 1
+		// What the operation takes from the stack, and whether it puts a
+		// value back.
+		let mut takes: usize = 0
+		let mut gives := true
+		let mut value: usize = 0
+		let a: usize = if n >= 1 { stack[(n - 1) as i64] } else { 0 }
+		let b: usize = if n >= 2 { stack[(n - 2) as i64] } else { 0 }
+		if op >= OP_LIT0 and op < OP_LIT0 + 32 {
+			value = op - OP_LIT0
+		} else if op >= OP_BREG0 and op < OP_BREG0 + 32 {
+			value = dwarf.add(regs.*.r[(op - OP_BREG0) as i64], dwarf.sleb(&p))
+		} else if op == OP_BREGX {
+			let reg := dwarf.uleb(&p)
+			let off := dwarf.sleb(&p)
+			if reg >= REGS as usize {
+				ok.* = 0
+				return 0
+			}
+			value = dwarf.add(regs.*.r[reg as i64], off)
+		} else if op == OP_ADDR or op == OP_CONST8U or op == OP_CONST8S {
+			value = dwarf.bytes_le(p, 8)
+			p += 8
+		} else if op == OP_CONST1U or op == OP_CONST1S {
+			value = dwarf.byte(p)
+			if op == OP_CONST1S {
+				value = dwarf.sign_extend(value, 1)
+			}
+			p += 1
+		} else if op == OP_CONST2U or op == OP_CONST2S {
+			value = dwarf.bytes_le(p, 2)
+			if op == OP_CONST2S {
+				value = dwarf.sign_extend(value, 2)
+			}
+			p += 2
+		} else if op == OP_CONST4U or op == OP_CONST4S {
+			value = dwarf.bytes_le(p, 4)
+			if op == OP_CONST4S {
+				value = dwarf.sign_extend(value, 4)
+			}
+			p += 4
+		} else if op == OP_CONSTU {
+			value = dwarf.uleb(&p)
+		} else if op == OP_CONSTS {
+			value = dwarf.sleb(&p)
+		} else if op == OP_DUP {
+			takes = 1
+			// Back twice: below.
+			value = a
+		} else if op == OP_DROP {
+			takes = 1
+			gives = false
+		} else if op == OP_SWAP {
+			if n < 2 {
+				ok.* = 0
+				return 0
+			}
+			stack[(n - 1) as i64] = b
+			stack[(n - 2) as i64] = a
+			gives = false
+		} else if op == OP_DEREF {
+			takes = 1
+			if n >= 1 {
+				value = load(a)
+			}
+		} else if op == OP_PLUS_UCONST {
+			takes = 1
+			value = dwarf.add(a, dwarf.uleb(&p))
+		} else if op == OP_NOP {
+			gives = false
+		} else {
+			// Two operands: `b` was pushed first.
+			takes = 2
+			if op == OP_AND {
+				value = b & a
+			} else if op == OP_OR {
+				value = b | a
+			} else if op == OP_PLUS {
+				value = dwarf.add(b, a)
+			} else if op == OP_MINUS {
+				value = sub(b, a)
+			} else if op == OP_MUL {
+				value = mul(b, a)
+			} else if op == OP_SHL {
+				value = if a < 64 { b << a } else { 0 }
+			} else if op == OP_SHR {
+				value = if a < 64 { b >> a } else { 0 }
+			} else if op == OP_EQ {
+				value = if b == a { 1 } else { 0 }
+			} else if op == OP_NE {
+				value = if b != a { 1 } else { 0 }
+			} else if op == OP_GE {
+				value = if b as i64 >= a as i64 { 1 } else { 0 }
+			} else if op == OP_GT {
+				value = if b as i64 > a as i64 { 1 } else { 0 }
+			} else if op == OP_LE {
+				value = if b as i64 <= a as i64 { 1 } else { 0 }
+			} else if op == OP_LT {
+				value = if (b as i64) < (a as i64) { 1 } else { 0 }
+			} else {
+				ok.* = 0
+				return 0
+			}
+		}
+		if n < takes {
+			ok.* = 0
+			return 0
+		}
+		n -= takes
+		if op == OP_DUP {
+			// The value taken goes back, and its copy after it.
+			stack[n as i64] = a
+			n += 1
+		}
+		if gives {
+			if n == EXPR_STACK {
+				ok.* = 0
+				return 0
+			}
+			stack[n as i64] = value
+			n += 1
+		}
+	}
+	if n == 0 {
+		ok.* = 0
+		return 0
+	}
+	stack[(n - 1) as i64]
+}
+
+// A signed return address's own bits: user addresses of 48 bits (the
+// authentication code is above them).
+const ADDRESS_BITS: usize = 0x0000FFFFFFFFFFFF
+
+/// Turns `regs.*`, a frame's registers at the address `row.*` is for,
+/// into its caller's: every register by its rule, the stack pointer
+/// (`sp`, its number) the CFA unless a rule says otherwise, `pc` the
+/// return address (0 when the row says there is no caller). False, with
+/// `regs.*` as it was, when a rule cannot be followed.
+pub fn apply(row: *Row, c: *Cie, sp: usize, regs: *Regs) -> bool {
+	let mut ok: i32 = 1
+	if sp >= REGS as usize or c.*.ra >= REGS as usize {
+		return false
+	}
+	let mut cfa: usize = 0
+	if row.*.cfa_expr != 0 {
+		cfa = eval(row.*.cfa_expr, regs, 0, false, &ok)
+	} else {
+		if row.*.cfa_reg >= REGS as usize {
+			return false
+		}
+		cfa = dwarf.add(regs.*.r[row.*.cfa_reg as i64], row.*.cfa_off)
+	}
+	// Rules read the frame's registers, not the caller's half made.
+	let mut next: [97]usize = [0; 97]
+	let mut i: i64 = 0
+	while i < REGS {
+		let kind := row.*.kind[i]
+		let v := row.*.value[i]
+		if kind == SAME {
+			next[i] = regs.*.r[i]
+		} else if kind == UNDEFINED {
+			next[i] = 0
+		} else if kind == AT_CFA {
+			next[i] = load(dwarf.add(cfa, v))
+		} else if kind == CFA_PLUS {
+			next[i] = dwarf.add(cfa, v)
+		} else if kind == IN_REG {
+			next[i] = regs.*.r[v as i64]
+		} else if kind == AT_EXPR {
+			next[i] = load(eval(v, regs, cfa, true, &ok))
+		} else if kind == IS_EXPR {
+			next[i] = eval(v, regs, cfa, true, &ok)
+		} else {
+			ok = 0
+		}
+		if ok == 0 {
+			return false
+		}
+		i += 1
+	}
+	if row.*.kind[sp as i64] == SAME {
+		next[sp as i64] = cfa
+	}
+	let mut pc := next[c.*.ra as i64]
+	if row.*.ra_signed != 0 {
+		pc = pc & ADDRESS_BITS
+	}
+	i = 0
+	while i < REGS {
+		regs.*.r[i] = next[i]
+		i += 1
+	}
+	regs.*.pc = pc
+	true
+}
+
+// A record under construction.
+extern struct Bytes {
+	at: [256]u8
+	n: i64
+}

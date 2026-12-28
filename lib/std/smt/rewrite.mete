@@ -1,0 +1,895 @@
+// Word-level simplification.
+//
+// Before a check, every assertion is rewritten bottom-up, the way
+// Bitwuzla's and Boolector's rewriters work: each node, its arguments
+// already rewritten, is folded when its arguments are constants, loses
+// its neutral and absorbing arguments, and is put in a normal form, so
+// that terms equal by a law meet as one hash-consed term and the blaster
+// sees less. The normal forms keep the blaster's work small:
+//
+//   - `bvsub a b` is `bvadd a (bvneg b)`; `bvule` / `bvugt` / `bvuge` are
+//     `bvult` (and `not`), the signed ones `bvslt`; `bvnand` / `bvnor` /
+//     `bvxnor` are `bvnot` of `bvand` / `bvor` / `bvxor`; Bool `=` is
+//     `not xor`, `=>` is `or`.
+//   - a shift or rotation by a constant, `zero_extend`, `repeat`, and a
+//     multiplication, division or remainder by a power of two are
+//     `concat` / `extract` / `sign_extend` of the operand: wires, no gates.
+//   - the arguments of a commutative operation are ordered (by term id,
+//     a constant last), `and` / `or` flattened, duplicates dropped.
+//   - `extract` moves down through `concat`, `extract`, `sign_extend`
+//     and `bvnot`; adjacent constants and extracts of one term in a
+//     `concat` are joined.
+//
+// A rewriter also substitutes: `subst` maps a constant to a term (the
+// solver's equalities, see solver.mete), replaced wherever the constant
+// is met. Every rule here is checked by the solver itself: for random
+// terms, the rewritten term differs from the original in no model
+// (solver.mete's tests).
+
+const bv := @import("bv.mete")
+const poly := @import("poly.mete")
+const terms := @import("terms.mete")
+
+const Term := terms.Term
+const Op := terms.Op
+
+/// Rewrites terms of one term store, remembering what it rewrote.
+pub struct Rewriter {
+	memo: map[i64]Term
+	/// Constants to replace, by term id, with what replaces them.
+	pub subst: map[i64]Term
+
+	/// A rewriter with nothing to substitute.
+	pub fn new() -> Rewriter {
+		Rewriter{memo: {}, subst: {}}
+	}
+
+	/// Forgets what was rewritten (after `subst` changed).
+	pub fn forget(mut self) {
+		self.memo = {}
+	}
+
+	/// `t` rewritten: equal to `t` in every model where the substitution's
+	/// equalities hold.
+	pub fn rewrite(mut self, tm: mut terms.Terms, t: Term) -> Term {
+		if let r := self.memo.get(t.id) {
+			return r
+		}
+		// The arguments first, bottom up: each walk below then finds its
+		// arguments rewritten, however deep `t` nests.
+		let mut r := t
+		for s in terms.pending(tm, t, self.memo, self.memo, self.subst, true, true) {
+			if let done := self.memo.get(s.id) {
+				r = done
+				continue
+			}
+			r = self.walk(tm, s)
+			self.memo[s.id] = r
+		}
+		r
+	}
+
+	fn walk(mut self, tm: mut terms.Terms, t: Term) -> Term {
+		let op := tm.op(t)
+		match op {
+			True, False, BvConst => return t
+			Var => {
+				if let v := self.subst.get(t.id) {
+					return self.rewrite(tm, v)
+				}
+				return t
+			}
+			_ => {}
+		}
+		// A constant array's sort is not in its item: made here.
+		if op == Op.ConstArray {
+			let item := self.rewrite(tm, tm.arg(t, 0))
+			return tm.const_array(tm.width(t), item) else |e| {
+				panic("rewriting made an ill-sorted constant array: {e}")
+			}
+		}
+		let mut args: [..]Term
+		for k in 0..tm.arity(t) {
+			args.append(self.rewrite(tm, tm.arg(t, k)))
+		}
+		if op == Op.Forall {
+			return quantifier(tm, t, args)
+		}
+		node(tm, op, tm.index(t), tm.index2(t), args)
+	}
+}
+
+/// A `forall` (`t`) with its parts rewritten (`args`): true when its
+/// body is.
+fn quantifier(tm: mut terms.Terms, t: Term, args: [..]Term) -> Term {
+	let body := args[len(args) - 1]
+	if tm.op(body) == Op.True {
+		return body
+	}
+	if len(args) == 4 {
+		return tm.bounded_forall(args[0], args[1], args[2], body, tm.index(t) == 1)
+	}
+	tm.forall(args[0], body) else |e| {
+		panic("rewriting made an ill-sorted quantifier: {e}")
+	}
+}
+
+// ---- building ----
+
+/// The term `op` (indices `i`, `j`) of `args`, each already rewritten,
+/// itself rewritten by the rules below.
+fn node(tm: mut terms.Terms, op: Op, i: i64, j: i64, args: [..]Term) -> Term {
+	// Arrays before the rest: a constant array of Bools has a Bool argument.
+	match op {
+		Select => return select(tm, args[0], args[1])
+		Store => return make(tm, op, 0, 0, args)
+		_ => {}
+	}
+	if op == Op.Eq and tm.is_array(args[0]) {
+		if args[0].id == args[1].id {
+			return tm.boolean(true)
+		}
+		return make(tm, op, 0, 0, args)
+	}
+	if tm.is_bool(args[0]) and op != Op.Ite {
+		return bool_node(tm, op, args)
+	}
+	match op {
+		Eq, BvUlt, BvUle, BvUgt, BvUge, BvSlt, BvSle, BvSgt, BvSge => return compare(tm, op, args[0], args[1])
+		BvNego, BvUaddo, BvSaddo, BvUmulo, BvSmulo, BvUsubo, BvSsubo, BvSdivo => {
+			if all_const(tm, args) {
+				let b := if len(args) > 1 { value(tm, args[1]) } else { bv.zeros(0) }
+				return tm.boolean(bv.holds(op, value(tm, args[0]), b))
+			}
+			return make(tm, op, i, j, args)
+		}
+		Ite => return ite(tm, args[0], args[1], args[2])
+		_ => {}
+	}
+	if all_const(tm, args) {
+		let mut values: [..][..]bool
+		for a in args {
+			values.append(value(tm, a))
+		}
+		return constant(tm, bv.apply(op, i, j, values))
+	}
+	if len(args) == 1 {
+		return unary(tm, op, i, j, args[0])
+	}
+	binary(tm, op, args[0], args[1])
+}
+
+/// `(select a j)`: the item a `store` of the same index made, or read
+/// past a `store` of another constant index; a constant array's item.
+/// Anything else is left to the solver (solver.mete reads through
+/// `store` and `ite` by cases).
+fn select(tm: mut terms.Terms, a: Term, j: Term) -> Term {
+	// Past the stores of other constant indexes by a loop.
+	let mut at := a
+	while true {
+		match tm.op(at) {
+			ConstArray => return tm.arg(at, 0)
+			Store => {
+				let i := tm.arg(at, 1)
+				if i.id == j.id {
+					return tm.arg(at, 2)
+				}
+				if is_const(tm, i) and is_const(tm, j) {
+					at = tm.arg(at, 0)
+					continue
+				}
+			}
+			_ => {}
+		}
+		break
+	}
+	make(tm, Op.Select, 0, 0, two(at, j))
+}
+
+/// The node itself, sorts checked by `make` (a rule making an ill-sorted
+/// term is a bug of this file).
+fn make(tm: mut terms.Terms, op: Op, i: i64, j: i64, args: []Term) -> Term {
+	let name := terms.op_name(op)
+	let indices: [..]i64 = match op {
+		Extract => [i, j]
+		ZeroExtend, SignExtend, Repeat, RotateLeft, RotateRight => [i]
+		_ => []
+	}
+	tm.make(name, indices, args) else |e| {
+		panic("rewriting made an ill-sorted `{name}`: {e}")
+	}
+}
+
+fn one(t: Term) -> [..]Term {
+	let mut xs: [..]Term
+	xs.append(t)
+	xs
+}
+
+fn two(a: Term, b: Term) -> [..]Term {
+	let mut xs: [..]Term
+	xs.append(a)
+	xs.append(b)
+	xs
+}
+
+fn n1(tm: mut terms.Terms, op: Op, a: Term) -> Term {
+	node(tm, op, 0, 0, one(a))
+}
+
+fn n2(tm: mut terms.Terms, op: Op, a: Term, b: Term) -> Term {
+	node(tm, op, 0, 0, two(a, b))
+}
+
+fn extract_of(tm: mut terms.Terms, i: i64, j: i64, a: Term) -> Term {
+	node(tm, Op.Extract, i, j, one(a))
+}
+
+fn not_of(tm: mut terms.Terms, a: Term) -> Term {
+	bool_node(tm, Op.Not, one(a))
+}
+
+// ---- constants ----
+
+fn is_const(tm: terms.Terms, t: Term) -> bool {
+	tm.op(t) == Op.BvConst
+}
+
+fn all_const(tm: terms.Terms, args: []Term) -> bool {
+	for a in args {
+		if not is_const(tm, a) {
+			return false
+		}
+	}
+	true
+}
+
+fn value(tm: terms.Terms, t: Term) -> [..]bool {
+	bv.of_text(tm.name(t))
+}
+
+fn constant(tm: mut terms.Terms, bits: []bool) -> Term {
+	tm.bits(bv.text(bits))
+}
+
+fn zeros(tm: mut terms.Terms, w: i64) -> Term {
+	constant(tm, bv.zeros(w))
+}
+
+fn ones(tm: mut terms.Terms, w: i64) -> Term {
+	constant(tm, bv.not_bits(bv.zeros(w)))
+}
+
+/// Whether `t` is the constant 0, 1 or all ones.
+fn is_value(tm: terms.Terms, t: Term, which: i64) -> bool {
+	if not is_const(tm, t) {
+		return false
+	}
+	let bits := tm.name(t)
+	let w := len(bits)
+	for k in 0..w {
+		let want: u8 = match which {
+			0 => '0'
+			1 => if k == w - 1 { '1' } else { '0' }
+			_ => '1'
+		}
+		if bits[k] != want {
+			return false
+		}
+	}
+	true
+}
+
+/// `k` when `t` is the constant 2^k, else -1.
+fn power_of_two(tm: terms.Terms, t: Term) -> i64 {
+	if not is_const(tm, t) {
+		return -1
+	}
+	let bits := tm.name(t)
+	let w := len(bits)
+	let mut at := -1
+	for k in 0..w {
+		if bits[k] == '1' {
+			if at >= 0 {
+				return -1
+			}
+			at = w - 1 - k
+		}
+	}
+	at
+}
+
+/// The constant `t` as a shift amount: its value, or `w` when it is `w`
+/// or more.
+fn amount(tm: terms.Terms, t: Term, w: i64) -> i64 {
+	let bits := value(tm, t)
+	let mut n := 0
+	for k in 0..len(bits) {
+		if bits[k] {
+			if k >= 62 or n + (1 << k) >= w {
+				return w
+			}
+			n += 1 << k
+		}
+	}
+	n
+}
+
+/// Arguments of a commutative operation in order: by id, a constant last.
+fn ordered(tm: terms.Terms, a: Term, b: Term) -> bool {
+	let ca := is_const(tm, a)
+	let cb := is_const(tm, b)
+	if ca != cb {
+		return cb
+	}
+	a.id <= b.id
+}
+
+// ---- Bool ----
+
+fn bool_node(tm: mut terms.Terms, op: Op, args: [..]Term) -> Term {
+	match op {
+		Not => {
+			let a := args[0]
+			if tm.op(a) == Op.True or tm.op(a) == Op.False {
+				return tm.boolean(tm.op(a) == Op.False)
+			}
+			return make(tm, op, 0, 0, args)
+		}
+		And, Or => return junction(tm, op == Op.And, args)
+		Implies => return junction(tm, false, two(not_of(tm, args[0]), args[1]))
+		Xor => return xor(tm, args[0], args[1])
+		// `a = b` of Bools is `not (a xor b)`.
+		Eq => return not_of(tm, xor(tm, args[0], args[1]))
+		_ => panic("`{terms.op_name(op)}` is not a Bool operation")
+	}
+}
+
+/// `and` / `or` of `args`: nested ones flattened, the neutral constant
+/// dropped, the absorbing one (or a term with its negation) the result,
+/// the rest ordered and without repeats.
+fn junction(tm: mut terms.Terms, is_and: bool, args: [..]Term) -> Term {
+	let op := if is_and { Op.And } else { Op.Or }
+	let absorbing := tm.boolean(not is_and)
+	let mut flat: [..]Term
+	for a in args {
+		if tm.op(a) == op {
+			for k in 0..tm.arity(a) {
+				flat.append(tm.arg(a, k))
+			}
+		} else {
+			flat.append(a)
+		}
+	}
+	let mut seen: map[i64]bool = {}
+	let mut kept: [..]Term
+	for a in flat {
+		if a.id == absorbing.id {
+			return absorbing
+		}
+		if a.id == tm.boolean(is_and).id or a.id in seen {
+			continue
+		}
+		seen[a.id] = true
+		kept.append(a)
+	}
+	for a in kept {
+		if not_of(tm, a).id in seen {
+			return absorbing
+		}
+	}
+	if len(kept) == 0 {
+		return tm.boolean(is_and)
+	}
+	if len(kept) == 1 {
+		return kept[0]
+	}
+	kept.sort_by(fn(x: Term, y: Term) -> Order { x.id.cmp(y.id) })
+	make(tm, op, 0, 0, kept)
+}
+
+/// `a xor b`: constants and repeats folded, `not`s pulled out (`not a
+/// xor b` is `not (a xor b)`), arguments ordered.
+fn xor(tm: mut terms.Terms, a: Term, b: Term) -> Term {
+	let t := tm.boolean(true)
+	let f := tm.boolean(false)
+	if a.id == f.id {
+		return b
+	}
+	if b.id == f.id {
+		return a
+	}
+	if a.id == t.id {
+		return not_of(tm, b)
+	}
+	if b.id == t.id {
+		return not_of(tm, a)
+	}
+	if a.id == b.id {
+		return f
+	}
+	if tm.op(a) == Op.Not {
+		return not_of(tm, xor(tm, tm.arg(a, 0), b))
+	}
+	if tm.op(b) == Op.Not {
+		return not_of(tm, xor(tm, a, tm.arg(b, 0)))
+	}
+	if a.id < b.id { make(tm, Op.Xor, 0, 0, two(a, b)) } else { make(tm, Op.Xor, 0, 0, two(b, a)) }
+}
+
+/// `ite c a b`, of Bools or bit-vectors.
+fn ite(tm: mut terms.Terms, c: Term, a: Term, b: Term) -> Term {
+	if tm.op(c) == Op.True or a.id == b.id {
+		return a
+	}
+	if tm.op(c) == Op.False {
+		return b
+	}
+	if tm.op(c) == Op.Not {
+		return ite(tm, tm.arg(c, 0), b, a)
+	}
+	// A branch that is itself an `ite` of `c` takes its own side.
+	if tm.op(a) == Op.Ite and tm.arg(a, 0).id == c.id {
+		return ite(tm, c, tm.arg(a, 1), b)
+	}
+	if tm.op(b) == Op.Ite and tm.arg(b, 0).id == c.id {
+		return ite(tm, c, a, tm.arg(b, 2))
+	}
+	if tm.is_bool(a) {
+		let t := tm.boolean(true).id
+		let f := tm.boolean(false).id
+		if a.id == t or a.id == c.id {
+			return junction(tm, false, two(c, b))
+		}
+		if b.id == f or b.id == c.id {
+			return junction(tm, true, two(c, a))
+		}
+		if a.id == f {
+			return junction(tm, true, two(not_of(tm, c), b))
+		}
+		if b.id == t {
+			return junction(tm, false, two(not_of(tm, c), a))
+		}
+	}
+	let mut args: [..]Term
+	args.append(c)
+	args.append(a)
+	args.append(b)
+	make(tm, Op.Ite, 0, 0, args)
+}
+
+// ---- comparisons ----
+
+/// `=` and the order predicates of bit-vectors, as `=`, `bvult` and
+/// `bvslt` (with `not`).
+fn compare(tm: mut terms.Terms, op: Op, a: Term, b: Term) -> Term {
+	match op {
+		BvUle => return not_of(tm, compare(tm, Op.BvUlt, b, a))
+		BvUgt => return compare(tm, Op.BvUlt, b, a)
+		BvUge => return not_of(tm, compare(tm, Op.BvUlt, a, b))
+		BvSle => return not_of(tm, compare(tm, Op.BvSlt, b, a))
+		BvSgt => return compare(tm, Op.BvSlt, b, a)
+		BvSge => return not_of(tm, compare(tm, Op.BvSlt, a, b))
+		_ => {}
+	}
+	if a.id == b.id {
+		return tm.boolean(op == Op.Eq)
+	}
+	if is_const(tm, a) and is_const(tm, b) {
+		return tm.boolean(bv.holds(op, value(tm, a), value(tm, b)))
+	}
+	let w := tm.width(a)
+	match op {
+		Eq => {
+			// `x + c = d` is `x = d - c`.
+			if is_const(tm, a) {
+				return compare(tm, op, b, a)
+			}
+			if is_const(tm, b) and tm.op(a) == Op.BvAdd and is_const(tm, tm.arg(a, 1)) {
+				let d := constant(tm, bv.sub(value(tm, b), value(tm, tm.arg(a, 1))))
+				return compare(tm, op, tm.arg(a, 0), d)
+			}
+			// `not x = not y` is `x = y`; `not x = c` is `x = not c`.
+			if tm.op(a) == Op.BvNot and (tm.op(b) == Op.BvNot or is_const(tm, b)) {
+				return compare(tm, op, tm.arg(a, 0), n1(tm, Op.BvNot, b))
+			}
+			match poly.compare(tm, a, b) {
+				Equal => return tm.boolean(true)
+				Apart => return tm.boolean(false)
+				Nothing => {}
+			}
+			let mut xs := if ordered(tm, a, b) { two(a, b) } else { two(b, a) }
+			return make(tm, op, 0, 0, xs)
+		}
+		BvUlt => {
+			// Nothing is below 0 or above all ones.
+			if is_value(tm, b, 0) or is_value(tm, a, 2) {
+				return tm.boolean(false)
+			}
+			if is_value(tm, a, 0) {
+				return not_of(tm, compare(tm, Op.Eq, b, zeros(tm, w)))
+			}
+			if is_value(tm, b, 2) {
+				return not_of(tm, compare(tm, Op.Eq, a, ones(tm, w)))
+			}
+		}
+		_ => {}
+	}
+	// Neither is below the other when they are one polynomial.
+	if poly.compare(tm, a, b) == poly.Said.Equal {
+		return tm.boolean(false)
+	}
+	make(tm, op, 0, 0, two(a, b))
+}
+
+// ---- unary bit-vector operations ----
+
+fn unary(tm: mut terms.Terms, op: Op, i: i64, j: i64, a: Term) -> Term {
+	let w := tm.width(a)
+	match op {
+		BvNot, BvNeg => {
+			if tm.op(a) == op {
+				return tm.arg(a, 0)
+			}
+		}
+		Extract => return extract(tm, i, j, a)
+		ZeroExtend => return if i == 0 { a } else { n2(tm, Op.Concat, zeros(tm, i), a) }
+		SignExtend => {
+			if i == 0 {
+				return a
+			}
+			if tm.op(a) == Op.SignExtend {
+				return node(tm, op, i + tm.index(a), 0, one(tm.arg(a, 0)))
+			}
+		}
+		Repeat => {
+			let mut t := a
+			for _ in 1..i {
+				t = n2(tm, Op.Concat, t, a)
+			}
+			return t
+		}
+		RotateLeft, RotateRight => {
+			let k := if op == Op.RotateLeft { i % w } else { (w - i % w) % w }
+			if k == 0 {
+				return a
+			}
+			// Left by k: the low w - k bits go on top.
+			return n2(tm, Op.Concat, extract_of(tm, w - 1 - k, 0, a), extract_of(tm, w - 1, w - k, a))
+		}
+		_ => {}
+	}
+	make(tm, op, i, j, one(a))
+}
+
+/// `(_ extract i j) a`, moved down into what `a` is made of.
+fn extract(tm: mut terms.Terms, i: i64, j: i64, a: Term) -> Term {
+	let w := tm.width(a)
+	if j == 0 and i == w - 1 {
+		return a
+	}
+	match tm.op(a) {
+		Extract => return extract_of(tm, i + tm.index2(a), j + tm.index2(a), tm.arg(a, 0))
+		Concat => {
+			let high := tm.arg(a, 0)
+			let low := tm.arg(a, 1)
+			let lw := tm.width(low)
+			if i < lw {
+				return extract_of(tm, i, j, low)
+			}
+			if j >= lw {
+				return extract_of(tm, i - lw, j - lw, high)
+			}
+			return n2(tm, Op.Concat, extract_of(tm, i - lw, 0, high), extract_of(tm, lw - 1, j, low))
+		}
+		SignExtend => {
+			let x := tm.arg(a, 0)
+			if i < tm.width(x) {
+				return extract_of(tm, i, j, x)
+			}
+		}
+		BvNot => return n1(tm, Op.BvNot, extract_of(tm, i, j, tm.arg(a, 0)))
+		_ => {}
+	}
+	make(tm, Op.Extract, i, j, one(a))
+}
+
+// ---- binary bit-vector operations ----
+
+fn binary(tm: mut terms.Terms, op: Op, a: Term, b: Term) -> Term {
+	let w := tm.width(a)
+	match op {
+		BvNand => return n1(tm, Op.BvNot, n2(tm, Op.BvAnd, a, b))
+		BvNor => return n1(tm, Op.BvNot, n2(tm, Op.BvOr, a, b))
+		BvXnor => return n1(tm, Op.BvNot, n2(tm, Op.BvXor, a, b))
+		BvSub => {
+			if a.id == b.id {
+				return zeros(tm, w)
+			}
+			return n2(tm, Op.BvAdd, a, n1(tm, Op.BvNeg, b))
+		}
+		BvComp => {
+			let mut args: [..]Term
+			args.append(compare(tm, Op.Eq, a, b))
+			args.append(tm.bits("1"))
+			args.append(tm.bits("0"))
+			return ite(tm, args[0], args[1], args[2])
+		}
+		Concat => return concat(tm, a, b)
+		BvShl, BvLshr, BvAshr => return shift(tm, op, a, b)
+		BvUdiv, BvUrem, BvSdiv, BvSrem, BvSmod => return divide(tm, op, a, b)
+		_ => {}
+	}
+	// The commutative ones: a constant second. A multiplication of two
+	// non-constants keeps its operands' order: which one the multiplier shifts
+	// changes how hard the SAT problem is (sorting them by id made Bitwuzla's
+	// mulassoc6 2.6 times slower), so the order written is kept: the first one
+	// met, so that `x * y` and `y * x` are one multiplier.
+	if op == Op.BvMul {
+		if let other := tm.product(b, a) {
+			return other
+		}
+	}
+	if not ordered(tm, a, b) and (op != Op.BvMul or is_const(tm, a)) {
+		return binary(tm, op, b, a)
+	}
+	match op {
+		BvAnd, BvOr => {
+			let is_and := op == Op.BvAnd
+			if a.id == b.id {
+				return a
+			}
+			if is_value(tm, b, if is_and { 0 } else { 2 }) {
+				return b
+			}
+			if is_value(tm, b, if is_and { 2 } else { 0 }) {
+				return a
+			}
+			if complement(tm, a, b) {
+				return if is_and { zeros(tm, w) } else { ones(tm, w) }
+			}
+		}
+		BvXor => {
+			if a.id == b.id {
+				return zeros(tm, w)
+			}
+			if is_value(tm, b, 0) {
+				return a
+			}
+			if is_value(tm, b, 2) {
+				return n1(tm, Op.BvNot, a)
+			}
+			if complement(tm, a, b) {
+				return ones(tm, w)
+			}
+		}
+		BvAdd => {
+			if is_value(tm, b, 0) {
+				return a
+			}
+			if (tm.op(b) == Op.BvNeg and tm.arg(b, 0).id == a.id) or (tm.op(a) == Op.BvNeg and tm.arg(a, 0).id == b.id) {
+				return zeros(tm, w)
+			}
+			// `(x + c) + d` is `x + (c + d)`.
+			if is_const(tm, b) and tm.op(a) == Op.BvAdd and is_const(tm, tm.arg(a, 1)) {
+				let c := constant(tm, bv.add(value(tm, tm.arg(a, 1)), value(tm, b)))
+				return n2(tm, Op.BvAdd, tm.arg(a, 0), c)
+			}
+		}
+		BvMul => {
+			if is_value(tm, b, 0) {
+				return b
+			}
+			if is_value(tm, b, 1) {
+				return a
+			}
+			if is_value(tm, b, 2) {
+				return n1(tm, Op.BvNeg, a)
+			}
+			let k := power_of_two(tm, b)
+			if k > 0 {
+				return shift(tm, Op.BvShl, a, tm.bv(k as u64, w))
+			}
+			// `(x * c) * d` is `x * (c * d)`.
+			if is_const(tm, b) and tm.op(a) == Op.BvMul and is_const(tm, tm.arg(a, 1)) {
+				let c := constant(tm, bv.mul(value(tm, tm.arg(a, 1)), value(tm, b)))
+				return n2(tm, Op.BvMul, tm.arg(a, 0), c)
+			}
+		}
+		_ => {}
+	}
+	let made := make(tm, op, 0, 0, two(a, b))
+	if op == Op.BvMul {
+		tm.keep_product(a, b, made)
+	}
+	made
+}
+
+/// Whether one of `a`, `b` is `bvnot` of the other.
+fn complement(tm: terms.Terms, a: Term, b: Term) -> bool {
+	(tm.op(a) == Op.BvNot and tm.arg(a, 0).id == b.id) or (tm.op(b) == Op.BvNot and tm.arg(b, 0).id == a.id)
+}
+
+/// `concat a b` (`a` the high part), kept leaning left
+/// (`concat (concat x y) z`), with adjacent constants and adjacent
+/// extracts of one term joined.
+fn concat(tm: mut terms.Terms, a: Term, b: Term) -> Term {
+	if tm.op(b) == Op.Concat {
+		return n2(tm, Op.Concat, n2(tm, Op.Concat, a, tm.arg(b, 0)), tm.arg(b, 1))
+	}
+	if let joined := join(tm, a, b) {
+		return joined
+	}
+	if tm.op(a) == Op.Concat {
+		if let joined := join(tm, tm.arg(a, 1), b) {
+			return n2(tm, Op.Concat, tm.arg(a, 0), joined)
+		}
+	}
+	make(tm, Op.Concat, 0, 0, two(a, b))
+}
+
+/// `a` above `b` as one term, when they are constants or adjacent
+/// extracts of one term.
+fn join(tm: mut terms.Terms, a: Term, b: Term) -> ?Term {
+	if is_const(tm, a) and is_const(tm, b) {
+		return constant(tm, bv.concat(value(tm, a), value(tm, b)))
+	}
+	if tm.op(a) == Op.Extract and tm.op(b) == Op.Extract and tm.arg(a, 0).id == tm.arg(b, 0).id and tm.index2(a) == tm.index(b) + 1 {
+		return extract_of(tm, tm.index(a), tm.index2(b), tm.arg(a, 0))
+	}
+	none
+}
+
+/// A shift by a constant as wires: `concat` / `extract` / `sign_extend`.
+fn shift(tm: mut terms.Terms, op: Op, a: Term, b: Term) -> Term {
+	let w := tm.width(a)
+	if not is_const(tm, b) {
+		if is_value(tm, a, 0) {
+			return a
+		}
+		return make(tm, op, 0, 0, two(a, b))
+	}
+	let k := amount(tm, b, w)
+	if k == 0 {
+		return a
+	}
+	if k >= w {
+		if op == Op.BvAshr {
+			return node(tm, Op.SignExtend, w - 1, 0, one(extract_of(tm, w - 1, w - 1, a)))
+		}
+		return zeros(tm, w)
+	}
+	match op {
+		BvShl => n2(tm, Op.Concat, extract_of(tm, w - 1 - k, 0, a), zeros(tm, k))
+		BvLshr => n2(tm, Op.Concat, zeros(tm, k), extract_of(tm, w - 1, k, a))
+		_ => node(tm, Op.SignExtend, k, 0, one(extract_of(tm, w - 1, k, a)))
+	}
+}
+
+/// Division and remainder by 0, 1 and (unsigned) powers of two.
+fn divide(tm: mut terms.Terms, op: Op, a: Term, b: Term) -> Term {
+	let w := tm.width(a)
+	let by_one := is_value(tm, b, 1)
+	match op {
+		BvUdiv => {
+			if is_value(tm, b, 0) {
+				return ones(tm, w)
+			}
+			if by_one {
+				return a
+			}
+			let k := power_of_two(tm, b)
+			if k > 0 {
+				return shift(tm, Op.BvLshr, a, tm.bv(k as u64, w))
+			}
+		}
+		BvUrem => {
+			if is_value(tm, b, 0) {
+				return a
+			}
+			if by_one {
+				return zeros(tm, w)
+			}
+			let k := power_of_two(tm, b)
+			if k > 0 {
+				return n2(tm, Op.Concat, zeros(tm, w - k), extract_of(tm, k - 1, 0, a))
+			}
+		}
+		BvSdiv => {
+			if by_one {
+				return a
+			}
+		}
+		_ => {
+			if by_one {
+				return zeros(tm, w)
+			}
+		}
+	}
+	make(tm, op, 0, 0, two(a, b))
+}
+
+/// The text of `src` rewritten, `src` an SMT-LIB term over the 8-bit
+/// constants `x`, `y` and the Bool constants `p`, `q`.
+fn r(src: str) -> str {
+	let mut tm := terms.Terms.new()
+	let t := parse(tm, src)
+	let mut rw := Rewriter.new()
+	let done := rw.rewrite(tm, t)
+	tm.text(done)
+}
+
+/// A tiny reader of SMT-LIB terms for these tests (script.mete has the
+/// full one; it imports this file, so it cannot be used here).
+fn parse(tm: mut terms.Terms, src: str) -> Term {
+	let mut at := 0
+	parse_at(tm, src, at)
+}
+
+fn parse_at(tm: mut terms.Terms, src: str, at: mut i64) -> Term {
+	while src[at] == ' ' {
+		at += 1
+	}
+	if src[at] != '(' {
+		let start := at
+		while at < len(src) and src[at] != ' ' and src[at] != ')' {
+			at += 1
+		}
+		let word := src[start..at]
+		return match word {
+			"x", "y" => tm.constant(word, 8)
+			"p", "q" => tm.constant(word, 0)
+			"true" => tm.boolean(true)
+			"false" => tm.boolean(false)
+			_ => {
+				if word.starts_with("#b") {
+					tm.bits(word[2..])
+				} else {
+					let n := word[2..].parse_int() else { panic("bad #d") }
+					tm.bv(n as u64, 8)
+				}
+			}
+		}
+	}
+	at += 1
+	let mut name := ""
+	let mut indices: [..]i64
+	if src[at] == '(' {
+		// `(_ name i j)`
+		at += 3
+		let start := at
+		while src[at] != ' ' {
+			at += 1
+		}
+		name = src[start..at]
+		while src[at] != ')' {
+			at += 1
+			let s := at
+			while src[at] != ' ' and src[at] != ')' {
+				at += 1
+			}
+			indices.append(src[s..at].parse_int() else { panic("bad index") })
+		}
+		at += 1
+	} else {
+		let start := at
+		while src[at] != ' ' {
+			at += 1
+		}
+		name = src[start..at]
+	}
+	let mut args: [..]Term
+	while true {
+		while src[at] == ' ' {
+			at += 1
+		}
+		if src[at] == ')' {
+			at += 1
+			break
+		}
+		args.append(parse_at(tm, src, at))
+	}
+	tm.make(name, indices, args) else |e| {
+		panic("{src}: {e}")
+	}
+}

@@ -1,0 +1,1135 @@
+// The Metal backend of `std.gpu`. Private: `lib.mete` holds the public types
+// and WebGPU's rules and calls these functions; nothing here checks what the
+// program asked for.
+//
+// Metal is reached through the Objective-C runtime (`objc_macos.mete`):
+// every method is `objc_msgSend` cast to its prototype. Metal and
+// Foundation are opened at run time, not linked (`@import("std")` loads
+// every std package; a linked framework would reach every program).
+//
+// Objects: a method named `new...` returns a counted object (`rt.owned`);
+// any other returns one the autorelease pool owns, so the functions that
+// call those keep a `Pool` for their own duration and take a count of
+// what they keep (`rt.retained`).
+//
+// Buffers use shared storage: the CPU and the GPU see the same memory, so
+// a read waits for the queue and copies from `contents`.
+
+const objc := @import("objc.mete")
+const io := @import("std/io")
+const mem := @import("std/mem")
+const task := @import("std/task")
+
+/// One counted Metal object (the public types hold these).
+pub const Handle := objc.Id
+
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn strlen(s: *any) -> usize
+
+/// MTLSize: three `NSUInteger`s (24 bytes: by a hidden copy on arm64, in
+/// memory on x86-64; `objc_struct_shapes_on_*`).
+pub extern struct Size {
+	pub w: u64
+	pub h: u64
+	pub d: u64
+}
+
+// The selectors the backend sends, looked up once with the device.
+struct Sels {
+	new_command_queue: *any
+	new_buffer: *any
+	contents: *any
+	length: *any
+	name: *any
+	string_with_utf8: *any
+	utf8_string: *any
+	description: *any
+	new_library: *any
+	new_function: *any
+	new_pipeline: *any
+	command_buffer: *any
+	compute_encoder: *any
+	set_pipeline: *any
+	set_buffer: *any
+	set_bytes: *any
+	dispatch: *any
+	end_encoding: *any
+	commit: *any
+	wait: *any
+	status: *any
+	error_of: *any
+	code: *any
+	max_threads: *any
+	max_buffer: *any
+}
+
+fn sels(rt: objc.Runtime) -> Sels {
+	Sels{
+		new_command_queue: rt.sel("newCommandQueue"),
+		new_buffer: rt.sel("newBufferWithLength:options:"),
+		contents: rt.sel("contents"),
+		length: rt.sel("length"),
+		name: rt.sel("name"),
+		string_with_utf8: rt.sel("stringWithUTF8String:"),
+		utf8_string: rt.sel("UTF8String"),
+		description: rt.sel("localizedDescription"),
+		new_library: rt.sel("newLibraryWithSource:options:error:"),
+		new_function: rt.sel("newFunctionWithName:"),
+		new_pipeline: rt.sel("newComputePipelineStateWithFunction:error:"),
+		command_buffer: rt.sel("commandBuffer"),
+		compute_encoder: rt.sel("computeCommandEncoder"),
+		set_pipeline: rt.sel("setComputePipelineState:"),
+		set_buffer: rt.sel("setBuffer:offset:atIndex:"),
+		set_bytes: rt.sel("setBytes:length:atIndex:"),
+		dispatch: rt.sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+		end_encoding: rt.sel("endEncoding"),
+		commit: rt.sel("commit"),
+		wait: rt.sel("waitUntilCompleted"),
+		status: rt.sel("status"),
+		error_of: rt.sel("error"),
+		code: rt.sel("code"),
+		max_threads: rt.sel("maxThreadsPerThreadgroup"),
+		max_buffer: rt.sel("maxBufferLength"),
+	}
+}
+
+/// A Metal device and its queue, with what is needed to talk to them.
+/// Every object of a `gpu.Device` holds a `task.Shared` of it.
+pub struct Context {
+	rt: objc.Runtime
+	s: Sels
+	ns_string: *any
+	device: objc.Id
+	queue: objc.Id
+	/// The device's name, for messages and `Adapter.name`.
+	pub name: str
+	/// The largest buffer the device makes, in bytes.
+	pub max_buffer: u64
+	/// A GPU in software: never, Metal has none.
+	pub software: bool = false
+	// The command buffers submitted and not yet seen done, and what the program
+	// gave `Device.on_error` / `on_lost`.
+	watch: task.Mutex[Watch]
+	// Buffers given back to be made again (`new_buffer_uninit`, `recycle`).
+	pool: task.Mutex[Pool]
+}
+
+/// Buffers no longer used, kept by size to be handed out again: making a
+/// Metal buffer of a megabyte costs ~60 us, and a model's step makes
+/// hundreds. Only for buffers whose first use is the GPU writing
+/// them: work queued earlier may still read a recycled buffer, and the
+/// queue runs in order, so a later kernel may write it, but the CPU may
+/// not (no zero-fill, no upload into a pooled buffer). Bounded: past
+/// `POOL_BYTES` a buffer given back is freed.
+struct Pool {
+	// The buffers and their sizes, side by side; the last given back is the
+	// first looked at. Only `pop` and `append` touch `ids`: an `Id` has one
+	// owner, a copy of the list would release them all.
+	ids: [..]objc.Id = []
+	sizes: [..]u64 = []
+	bytes: u64 = 0
+}
+
+const POOL_BYTES: u64 = 268435456
+const POOL_BUFFERS := 4096
+
+/// The submitted command buffers whose outcome is not known yet, and the
+/// handlers their errors go to (without one, stderr says it).
+struct Watch {
+	submitted: [..]objc.Id
+	/// Submits since the list was last looked through.
+	since_look: i64
+	on_error: ?fn(str, str) = none
+	on_lost: ?fn(str) = none
+}
+
+/// The system's default Metal device; `none` when there is none (no GPU,
+/// or Metal missing).
+pub fn open() -> ?Context {
+	let rt := objc.Runtime.load() else { return none }
+	let _foundation := objc.open_framework("Foundation") else { return none }
+	let metal := objc.open_framework("Metal") else { return none }
+	let create := objc.symbol(metal, "MTLCreateSystemDefaultDevice") else { return none }
+	let _pool := rt.pool()
+	let s := sels(rt)
+	let make := create as extern fn() -> ?*any
+	let raw := make() else { return none }
+	let device := rt.owned(raw)
+	let send := rt.msg as extern fn(*any, *any) -> ?*any
+	let queue_raw := send(device.raw(), s.new_command_queue) else { return none }
+	let queue := rt.owned(queue_raw)
+	let ns_string := rt.class("NSString") else { return none }
+	let name_obj := send(device.raw(), s.name)
+	let name := text_of(rt, s, name_obj)
+	let get_u64 := rt.msg as extern fn(*any, *any) -> u64
+	let max_buffer := get_u64(device.raw(), s.max_buffer)
+	let watch := task.Mutex[Watch].new(Watch{submitted: [], since_look: 0})
+	Context{rt: rt, s: s, ns_string: ns_string, device: device, queue: queue, name: name, max_buffer: max_buffer, watch: watch, pool: task.Mutex[Pool].new(Pool{})}
+}
+
+// The text of an NSString (`""` for nil).
+fn text_of(rt: objc.Runtime, s: Sels, obj: ?*any) -> str {
+	let o := obj else { return "" }
+	let utf8 := rt.msg as extern fn(*any, *any) -> ?*any
+	let p := utf8(o, s.utf8_string) else { return "" }
+	let n := strlen(p)
+	let mut bytes := mem.uninit_array[u8](n as i64)
+	if n > 0 {
+		let _ := memcpy(&bytes[0], p, n)
+	}
+	@intrinsic("str_from_bytes", bytes[0..])
+}
+
+// An NSString with `text` (autoreleased: the caller holds a pool).
+fn ns_string(c: Context, text: str) -> *any {
+	let make := c.rt.msg as extern fn(*any, *any, *u8) -> *any
+	make(c.ns_string, c.s.string_with_utf8, text.c_str())
+}
+
+// The description of an `NSError` left in `slot`, or `fallback`.
+fn error_text(c: Context, slot: [1]usize, fallback: str) -> str {
+	if slot[0] == 0 {
+		return fallback
+	}
+	let err: *any = @ptr(slot[0])
+	let describe := c.rt.msg as extern fn(*any, *any) -> ?*any
+	text_of(c.rt, c.s, describe(err, c.s.description))
+}
+
+/// A buffer of `size` bytes in shared storage, zero-filled; `none` when
+/// the device has no memory for it.
+pub fn new_buffer(c: Context, size: u64) -> ?objc.Id {
+	// `MTLResourceStorageModeShared` is 0. A Metal buffer cannot be
+	// empty: a zero-byte one is made one byte long.
+	let make := c.rt.msg as extern fn(*any, *any, u64, u64) -> ?*any
+	let raw := make(c.device.raw(), c.s.new_buffer, if size == 0 { 1 } else { size }, 0) else {
+		return none
+	}
+	// Metal does not promise zeros; WebGPU does.
+	let start := contents(c, raw)
+	let _ := memset(start, 0, size as usize)
+	c.rt.owned(raw)
+}
+
+extern fn memset(dst: *any, value: i32, n: usize) -> *any
+
+/// A buffer of `size` bytes whose contents are not set (a recycled one
+/// when the pool has that size): for a buffer a kernel fills.
+pub fn new_buffer_uninit(c: Context, size: u64) -> ?objc.Id {
+	{
+		let mut pool := c.pool.lock()
+		let mut at := len(pool.sizes) - 1
+		while at >= 0 and pool.sizes[at] != size {
+			at -= 1
+		}
+		if at >= 0 {
+			// Those above it are lifted off, it is taken, they go back.
+			let mut held: [..]objc.Id = []
+			let mut held_sizes: [..]u64 = []
+			while len(pool.ids) > at + 1 {
+				held.append(pool.ids.pop())
+				held_sizes.append(pool.sizes.pop())
+			}
+			let id := pool.ids.pop()
+			let _ := pool.sizes.pop()
+			while len(held) > 0 {
+				pool.ids.append(held.pop())
+				pool.sizes.append(held_sizes.pop())
+			}
+			pool.bytes -= size
+			return id
+		}
+	}
+	let make := c.rt.msg as extern fn(*any, *any, u64, u64) -> ?*any
+	let raw := make(c.device.raw(), c.s.new_buffer, if size == 0 { 1 } else { size }, 0) else {
+		return none
+	}
+	c.rt.owned(raw)
+}
+
+/// Gives a buffer of `size` bytes made by `new_buffer_uninit` back: kept
+/// for the next one of that size, or freed when the pool is full.
+pub fn recycle(c: Context, buffer: own objc.Id, size: u64) {
+	let mut pool := c.pool.lock()
+	if size == 0 or pool.bytes + size > POOL_BYTES or len(pool.ids) >= POOL_BUFFERS {
+		return
+	}
+	pool.ids.append(buffer)
+	pool.sizes.append(size)
+	pool.bytes += size
+}
+
+/// A buffer of `size` bytes in shared storage that starts with the `n`
+/// bytes at `from` (the rest zero): made and filled before any GPU work
+/// can use it, so nothing is waited for.
+pub fn new_buffer_from(c: Context, size: u64, from: *any, n: u64) -> ?objc.Id {
+	let make := c.rt.msg as extern fn(*any, *any, u64, u64) -> ?*any
+	let raw := make(c.device.raw(), c.s.new_buffer, if size == 0 { 1 } else { size }, 0) else {
+		return none
+	}
+	let start := contents(c, raw)
+	if n > 0 {
+		let _ := memcpy(start, from, n as usize)
+	}
+	if size > n {
+		let _ := memset(@ptr(@intFromPtr(start) + n as usize), 0, (size - n) as usize)
+	}
+	c.rt.owned(raw)
+}
+
+/// The CPU address of a shared buffer's bytes.
+pub fn contents(c: Context, buffer: *any) -> *any {
+	let get := c.rt.msg as extern fn(*any, *any) -> *any
+	get(buffer, c.s.contents)
+}
+
+/// Copies `n` bytes into a buffer at `offset` (the caller checked the range).
+pub fn write(c: Context, buffer: *any, offset: u64, from: *any, n: u64) {
+	if n == 0 {
+		return
+	}
+	let start := @intFromPtr(contents(c, buffer)) + offset as usize
+	let _ := memcpy(@ptr(start), from, n as usize)
+}
+
+/// Copies `n` bytes out of a buffer at `offset` (the caller waited).
+pub fn read(c: Context, buffer: *any, offset: u64, into: *any, n: u64) {
+	if n == 0 {
+		return
+	}
+	let start := @intFromPtr(contents(c, buffer)) + offset as usize
+	let _ := memcpy(into, @ptr(start), n as usize)
+}
+
+/// A compiled MSL library and its compute function `name` as a pipeline
+/// state, or the compiler's message.
+/// What Metal refused, with its message.
+pub error MetalError {
+	Refused(message: str)
+}
+
+/// A compute pipeline of the function `name` of the MSL source `msl`;
+/// `MetalError` with Metal's message when it does not compile.
+pub fn new_compute_pipeline(c: Context, msl: str, name: str) -> MetalError!objc.Id {
+	let _pool := c.rt.pool()
+	let mut err: [1]usize = [0]
+	let make_lib := c.rt.msg as extern fn(*any, *any, *any, ?*any, *any) -> ?*any
+	let lib_raw := make_lib(c.device.raw(), c.s.new_library, ns_string(c, msl), none, &err[0]) else {
+		return MetalError.Refused(error_text(c, err, "the Metal compiler refused the shader"))
+	}
+	let lib := c.rt.owned(lib_raw)
+	let make_fn := c.rt.msg as extern fn(*any, *any, *any) -> ?*any
+	let fn_raw := make_fn(lib.raw(), c.s.new_function, ns_string(c, name)) else {
+		return MetalError.Refused("no function `{name}` in the translated shader")
+	}
+	let function := c.rt.owned(fn_raw)
+	let mut perr: [1]usize = [0]
+	let make_pipe := c.rt.msg as extern fn(*any, *any, *any, *any) -> ?*any
+	let pipe := make_pipe(c.device.raw(), c.s.new_pipeline, function.raw(), &perr[0]) else {
+		return MetalError.Refused(error_text(c, perr, "Metal could not make the pipeline"))
+	}
+	c.rt.owned(pipe)
+}
+
+/// The most threads a workgroup of this pipeline may have.
+pub fn max_threads(c: Context, pipeline: *any) -> u64 {
+	let get := c.rt.msg as extern fn(*any, *any) -> u64
+	get(pipeline, c.rt.sel("maxTotalThreadsPerThreadgroup"))
+}
+
+/// A new command buffer of the queue.
+pub fn new_command_buffer(c: Context) -> objc.Id {
+	let _pool := c.rt.pool()
+	let send := c.rt.msg as extern fn(*any, *any) -> *any
+	c.rt.retained(send(c.queue.raw(), c.s.command_buffer))
+}
+
+/// A compute encoder open on `cb`.
+pub fn new_compute_encoder(c: Context, cb: *any) -> objc.Id {
+	let _pool := c.rt.pool()
+	let send := c.rt.msg as extern fn(*any, *any) -> *any
+	c.rt.retained(send(cb, c.s.compute_encoder))
+}
+
+/// Sets the compute pipeline of the encoder `enc`.
+pub fn set_pipeline(c: Context, enc: *any, pipeline: *any) {
+	let f := c.rt.msg as extern fn(*any, *any, *any)
+	f(enc, c.s.set_pipeline, pipeline)
+}
+
+/// Binds `buffer` from `offset` at buffer slot `slot` of the compute encoder.
+pub fn set_buffer(c: Context, enc: *any, buffer: *any, offset: u64, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64)
+	f(enc, c.s.set_buffer, buffer, offset, slot)
+}
+
+/// Small data copied into the command stream (the sizes buffer).
+pub fn set_bytes(c: Context, enc: *any, data: *any, n: u64, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64)
+	f(enc, c.s.set_bytes, data, n, slot)
+}
+
+/// Dispatches `groups` threadgroups of `threads` threads each.
+pub fn dispatch(c: Context, enc: *any, groups: Size, threads: Size) {
+	let f := c.rt.msg as extern fn(*any, *any, Size, Size)
+	f(enc, c.s.dispatch, groups, threads)
+}
+
+/// Ends the encoding of `enc`.
+pub fn end_encoding(c: Context, enc: *any) {
+	let f := c.rt.msg as extern fn(*any, *any)
+	f(enc, c.s.end_encoding)
+}
+
+/// Commits the command buffer `cb` to its queue.
+pub fn commit(c: Context, cb: *any) {
+	let f := c.rt.msg as extern fn(*any, *any)
+	f(cb, c.s.commit)
+}
+
+/// Commits a command buffer of the program's work and watches it: an
+/// error it ends in is reported at a later submit or wait (WebGPU's
+/// uncaptured errors; Metal tells it only on the buffer itself).
+pub fn submit(c: Context, cb: own objc.Id) {
+	commit(c, cb.raw())
+	let look: bool
+	{
+		let mut held := c.watch.lock()
+		held.submitted.append(cb)
+		// Looking at every buffer still running at every submit is
+		// quadratic in a long queue of small kernels: every 64th submit
+		// looks (and every wait does, `wait_idle`).
+		held.since_look += 1
+		look = held.since_look >= 64
+		if look {
+			held.since_look = 0
+		}
+	}
+	if look {
+		check_done(c)
+	}
+}
+
+/// MTLCommandBufferStatus: completed, error.
+const STATUS_COMPLETED: u64 = 4
+const STATUS_ERROR: u64 = 5
+
+/// Looks at the watched command buffers: those that ended are let go,
+/// and the error of one that failed goes to the program's handler.
+pub fn check_done(c: Context) {
+	let mut failed: [..](i64, str) = []
+	{
+		let mut held := c.watch.lock()
+		let mut running: [..]objc.Id = []
+		// Taken out one by one (`pop`): an `Id` has one owner.
+		while len(held.submitted) > 0 {
+			let cb := held.submitted.pop()
+			let status := message_u64(c, cb.raw(), c.s.status)
+			if status == STATUS_ERROR {
+				failed.append(error_of(c, cb.raw()))
+			} else if status != STATUS_COMPLETED {
+				running.append(cb)
+			}
+		}
+		held.submitted = running
+	}
+	for f in failed {
+		let code, message := f
+		report(c, code, message)
+	}
+}
+
+fn message_u64(c: Context, obj: *any, sel: *any) -> u64 {
+	let f := c.rt.msg as extern fn(*any, *any) -> u64
+	f(obj, sel)
+}
+
+// The code and message of a failed command buffer's NSError.
+fn error_of(c: Context, cb: *any) -> (i64, str) {
+	let send := c.rt.msg as extern fn(*any, *any) -> ?*any
+	let err := send(cb, c.s.error_of) else { return (1, "the command buffer failed") }
+	let code := message_u64(c, err, c.s.code) as i64
+	(code, text_of(c.rt, c.s, send(err, c.s.description)))
+}
+
+// A failure to the program's handler: a removed device is a lost one, the
+// rest an error of its kind.
+fn report(c: Context, code: i64, message: str) {
+	let kind := failure_kind(code)
+	let error_f, lost_f := handlers_of(c)
+	if kind == "lost" {
+		if let f := lost_f {
+			f(message)
+		} else {
+			to_stderr("gpu: the device was lost: {message}")
+		}
+	} else if let f := error_f {
+		f(kind, message)
+	} else {
+		to_stderr("gpu: uncaptured {kind} error: {message}")
+	}
+}
+
+fn handlers_of(c: Context) -> (?fn(str, str), ?fn(str)) {
+	let held := c.watch.lock()
+	// Copies of their own (`clone()`), as the web backend's.
+	(held.on_error.clone(), held.on_lost.clone())
+}
+
+fn to_stderr(text: str) {
+	let mut err := io.stderr()
+	let _ := io.write_all(err, "{text}\n".bytes())
+}
+
+/// What a MTLCommandBufferError code is for `Device.on_error`: "lost" for
+/// a removed device, "out-of-memory", else "internal".
+fn failure_kind(code: i64) -> str {
+	match code {
+		8 => "out-of-memory" // MTLCommandBufferErrorOutOfMemory
+		11 => "lost"         // MTLCommandBufferErrorDeviceRemoved
+		_ => "internal"      // timeout, page fault, access revoked, ...
+	}
+}
+
+/// `f` is called for each error outside a call (kind, message).
+pub fn set_error_handler(c: Context, f: own fn(str, str)) {
+	let mut held := c.watch.lock()
+	held.on_error = f
+}
+
+/// `f` is called when the device is lost (message).
+pub fn set_lost_handler(c: Context, f: own fn(str)) {
+	let mut held := c.watch.lock()
+	held.on_lost = f
+}
+
+/// Waits until everything submitted to the queue so far is done: an empty
+/// command buffer is committed after it (a queue runs its buffers in
+/// order) and waited for. The wait parks the calling task
+/// (no callbacks), through `task.blocking`.
+pub fn wait_idle(c: Context) {
+	let cb := new_command_buffer(c)
+	commit(c, cb.raw())
+	let wait := c.rt.msg as extern fn(*any, *any)
+	let target := cb.raw()
+	let sel := c.s.wait
+	let _ := task.blocking(fn() -> i64 {
+		wait(target, sel)
+		0
+	})
+	// Everything submitted before is done: its errors are known now.
+	check_done(c)
+}
+
+// --- Textures and samplers
+// ---------------------------------------------------------------
+
+/// MTLOrigin and MTLSize together: 48 bytes, by a hidden copy on arm64.
+pub extern struct Region {
+	pub x: u64
+	pub y: u64
+	pub z: u64
+	pub w: u64
+	pub h: u64
+	pub d: u64
+}
+
+/// MTLClearColor: four doubles (a float aggregate, in registers on arm64).
+pub extern struct ClearColor {
+	pub r: f64
+	pub g: f64
+	pub b: f64
+	pub a: f64
+}
+
+/// CGSize: two doubles.
+pub extern struct CgSize {
+	pub w: f64
+	pub h: f64
+}
+
+// A message that returns an object, with no arguments (most getters).
+fn get(c: Context, obj: *any, sel: str) -> *any {
+	let f := c.rt.msg as extern fn(*any, *any) -> *any
+	f(obj, c.rt.sel(sel))
+}
+
+// A message with one unsigned argument and no result (most setters).
+fn set_u64(c: Context, obj: *any, sel: str, v: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64)
+	f(obj, c.rt.sel(sel), v)
+}
+
+fn set_obj(c: Context, obj: *any, sel: str, v: *any) {
+	let f := c.rt.msg as extern fn(*any, *any, *any)
+	f(obj, c.rt.sel(sel), v)
+}
+
+fn set_bool(c: Context, obj: *any, sel: str, v: bool) {
+	let f := c.rt.msg as extern fn(*any, *any, bool)
+	f(obj, c.rt.sel(sel), v)
+}
+
+// `[obj objectAtIndexedSubscript:i]` (an array of descriptors).
+fn at(c: Context, obj: *any, i: u64) -> *any {
+	let f := c.rt.msg as extern fn(*any, *any, u64) -> *any
+	f(obj, c.rt.sel("objectAtIndexedSubscript:"), i)
+}
+
+// A new object of class `name` (`[[name alloc] init]`), counted.
+fn alloc_init(c: Context, name: str) -> ?objc.Id {
+	let cls := c.rt.class(name) else { return none }
+	let alloc := get(c, cls, "alloc")
+	c.rt.owned(get(c, alloc, "init"))
+}
+
+/// A texture: MTLPixelFormat `format`, MTLTextureUsage `usage`,
+/// MTLStorageMode `storage` (0 shared, so it can be written and read by
+/// the CPU; 2 private for depth and stencil, which Intel Macs want),
+/// `mips` levels, `samples` samples per texel (more than 1: a
+/// multisampled texture, MTLTextureType2DMultisample), `layers` array
+/// layers (more than 1: MTLTextureType2DArray) or, when `volume`, the
+/// depth of a 3D texture.
+pub fn new_texture(c: Context, format: u64, w: u64, h: u64, usage: u64, storage: u64, mips: u64, samples: u64, layers: u64, volume: bool, line: bool) -> ?objc.Id {
+	let _pool := c.rt.pool()
+	let cls := c.rt.class("MTLTextureDescriptor") else { return none }
+	let make := c.rt.msg as extern fn(*any, *any, u64, u64, u64, bool) -> *any
+	let desc := make(cls, c.rt.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), format, w, h, false)
+	set_u64(c, desc, "setUsage:", usage)
+	set_u64(c, desc, "setStorageMode:", storage)
+	set_u64(c, desc, "setMipmapLevelCount:", mips)
+	if samples > 1 {
+		set_u64(c, desc, "setTextureType:", 4)
+		set_u64(c, desc, "setSampleCount:", samples)
+	}
+	// MTLTextureType: 0 a 1D texture, 3 a 2D array, 7 a 3D texture.
+	if line {
+		set_u64(c, desc, "setTextureType:", 0)
+	} else if volume {
+		set_u64(c, desc, "setTextureType:", 7)
+		set_u64(c, desc, "setDepth:", layers)
+	} else if layers > 1 {
+		set_u64(c, desc, "setTextureType:", 3)
+		set_u64(c, desc, "setArrayLength:", layers)
+	}
+	let new_tex := c.rt.msg as extern fn(*any, *any, *any) -> ?*any
+	let t := new_tex(c.device.raw(), c.rt.sel("newTextureWithDescriptor:"), desc) else { return none }
+	c.rt.owned(t)
+}
+
+/// Copies rows of `bytes_per_row` bytes into `region` of level `mip` of
+/// the texture's array layer `slice` (a 3D texture's depth is in the
+/// region).
+/// `rows`: the rows of the data (the region's height, or its rows of
+/// blocks in a compressed format).
+pub fn write_texture(c: Context, tex: *any, region: Region, data: *any, bytes_per_row: u64, rows: u64, mip: u64, slice: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, Region, u64, u64, *any, u64, u64)
+	f(tex, c.rt.sel("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:"), region, mip, slice, data, bytes_per_row, bytes_per_row * rows)
+}
+
+/// Copies `region` of level `mip` of the texture's array layer `slice`
+/// out (the caller waited for the queue).
+pub fn read_texture(c: Context, tex: *any, into: *any, bytes_per_row: u64, rows: u64, region: Region, mip: u64, slice: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64, Region, u64, u64)
+	f(tex, c.rt.sel("getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:"), into, bytes_per_row, bytes_per_row * rows, region, mip, slice)
+}
+
+/// NSRange: a location and a length.
+pub extern struct Range {
+	pub location: u64
+	pub length: u64
+}
+
+/// A view of some mip levels and array layers of a texture, as a
+/// MTLTextureType `kind` (2 a 2D texture, 3 a 2D array, 5 a cube, 6 a
+/// cube array, 7 a 3D texture), with the texture's pixel format: a
+/// texture of its own to Metal (its level 0 and layer 0 are the first of
+/// the ranges), sharing the storage.
+pub fn new_texture_view(c: Context, tex: *any, format: u64, kind: u64, levels: Range, slices: Range) -> ?objc.Id {
+	let f := c.rt.msg as extern fn(*any, *any, u64, u64, Range, Range) -> ?*any
+	let v := f(tex, c.rt.sel("newTextureViewWithPixelFormat:textureType:levels:slices:"), format, kind, levels, slices) else { return none }
+	c.rt.owned(v)
+}
+
+/// A texture's width and height.
+pub fn texture_size(c: Context, tex: *any) -> (u64, u64) {
+	let f := c.rt.msg as extern fn(*any, *any) -> u64
+	(f(tex, c.rt.sel("width")), f(tex, c.rt.sel("height")))
+}
+
+/// A sampler: MTLSamplerMinMagFilter (0 nearest, 1 linear) and
+/// MTLSamplerAddressMode (0 clamp to edge, 2 repeat, 3 mirror repeat).
+/// `compare`: a MTLCompareFunction for a comparison sampler, or none.
+/// `mip`: MTLSamplerMipFilter (1 nearest, 2 linear); the levels sampled
+/// are clamped to `lod_min` .. `lod_max`; `anisotropy` samples at most.
+pub fn new_sampler(c: Context, min: u64, mag: u64, mip: u64, address_u: u64, address_v: u64, address_w: u64, compare: ?u64, lod_min: f32, lod_max: f32, anisotropy: u64) -> ?objc.Id {
+	let _pool := c.rt.pool()
+	let desc := alloc_init(c, "MTLSamplerDescriptor") else { return none }
+	set_u64(c, desc.raw(), "setMinFilter:", min)
+	set_u64(c, desc.raw(), "setMagFilter:", mag)
+	set_u64(c, desc.raw(), "setSAddressMode:", address_u)
+	set_u64(c, desc.raw(), "setTAddressMode:", address_v)
+	set_u64(c, desc.raw(), "setRAddressMode:", address_w)
+	set_u64(c, desc.raw(), "setMipFilter:", mip)
+	let set_f32 := c.rt.msg as extern fn(*any, *any, f32)
+	set_f32(desc.raw(), c.rt.sel("setLodMinClamp:"), lod_min)
+	set_f32(desc.raw(), c.rt.sel("setLodMaxClamp:"), lod_max)
+	set_u64(c, desc.raw(), "setMaxAnisotropy:", anisotropy)
+	if let f := compare {
+		set_u64(c, desc.raw(), "setCompareFunction:", f)
+	}
+	let make := c.rt.msg as extern fn(*any, *any, *any) -> ?*any
+	let s := make(c.device.raw(), c.rt.sel("newSamplerStateWithDescriptor:"), desc.raw()) else { return none }
+	c.rt.owned(s)
+}
+
+/// Binds texture `tex` at texture slot `slot` of the compute encoder.
+pub fn set_texture(c: Context, enc: *any, tex: *any, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64)
+	f(enc, c.rt.sel("setTexture:atIndex:"), tex, slot)
+}
+
+/// Binds sampler `s` at sampler slot `slot` of the compute encoder.
+pub fn set_sampler(c: Context, enc: *any, s: *any, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64)
+	f(enc, c.rt.sel("setSamplerState:atIndex:"), s, slot)
+}
+
+// --- Render pipelines and passes
+// ----------------------------------------------------------
+
+/// One vertex attribute: shader location, MTLVertexFormat, byte offset,
+/// and the buffer slot of its vertex buffer.
+pub struct Attribute {
+	pub location: u64
+	pub format: u64
+	pub offset: u64
+	pub slot: u64
+}
+
+/// One vertex buffer layout at a buffer slot: stride and step (1 per
+/// vertex, 2 per instance).
+pub struct Layout {
+	pub slot: u64
+	pub stride: u64
+	pub step: u64
+}
+
+/// One color attachment of a render pipeline: its pixel format, and, when
+/// `blend`, MTLBlendFactor and MTLBlendOperation values for the color and
+/// the alpha; `write_mask` is a MTLColorWriteMask.
+pub struct ColorState {
+	pub format: u64
+	pub blend: bool = false
+	pub src_rgb: u64 = 1
+	pub dst_rgb: u64 = 0
+	pub op_rgb: u64 = 0
+	pub src_alpha: u64 = 1
+	pub dst_alpha: u64 = 0
+	pub op_alpha: u64 = 0
+	pub write_mask: u64 = 0xF
+}
+
+/// The stencil test of one side: MTLCompareFunction and
+/// MTLStencilOperation values.
+pub struct StencilFace {
+	pub compare: u64
+	pub fail: u64
+	pub depth_fail: u64
+	pub pass: u64
+}
+
+/// A depth-stencil state: the depth test (MTLCompareFunction)
+/// and whether it writes, and the stencil tests when `stencil`.
+pub fn new_depth_state(c: Context, compare: u64, write: bool, stencil: ?(StencilFace, StencilFace, u32, u32)) -> ?objc.Id {
+	let _pool := c.rt.pool()
+	let desc := alloc_init(c, "MTLDepthStencilDescriptor") else { return none }
+	set_u64(c, desc.raw(), "setDepthCompareFunction:", compare)
+	set_bool(c, desc.raw(), "setDepthWriteEnabled:", write)
+	if let faces := stencil {
+		let front, back, read_mask, write_mask := faces
+		let f := stencil_descriptor(c, front, read_mask, write_mask) else { return none }
+		let b := stencil_descriptor(c, back, read_mask, write_mask) else { return none }
+		set_obj(c, desc.raw(), "setFrontFaceStencil:", f.raw())
+		set_obj(c, desc.raw(), "setBackFaceStencil:", b.raw())
+	}
+	let make := c.rt.msg as extern fn(*any, *any, *any) -> ?*any
+	let state := make(c.device.raw(), c.rt.sel("newDepthStencilStateWithDescriptor:"), desc.raw()) else { return none }
+	c.rt.owned(state)
+}
+
+fn stencil_descriptor(c: Context, face: StencilFace, read_mask: u32, write_mask: u32) -> ?objc.Id {
+	let d := alloc_init(c, "MTLStencilDescriptor") else { return none }
+	set_u64(c, d.raw(), "setStencilCompareFunction:", face.compare)
+	set_u64(c, d.raw(), "setStencilFailureOperation:", face.fail)
+	set_u64(c, d.raw(), "setDepthFailureOperation:", face.depth_fail)
+	set_u64(c, d.raw(), "setDepthStencilPassOperation:", face.pass)
+	set_u64(c, d.raw(), "setReadMask:", read_mask as u64)
+	set_u64(c, d.raw(), "setWriteMask:", write_mask as u64)
+	d
+}
+
+/// The depth-stencil state and the depth bias of the draws that follow.
+pub fn set_depth_state(c: Context, enc: *any, state: *any, bias: f32, slope: f32, clamp: f32) {
+	set_obj(c, enc, "setDepthStencilState:", state)
+	let f := c.rt.msg as extern fn(*any, *any, f32, f32, f32)
+	f(enc, c.rt.sel("setDepthBias:slopeScale:clamp:"), bias, slope, clamp)
+}
+
+/// Which winding is a triangle's front (MTLWinding: 0 clockwise, 1
+/// counter-clockwise; Metal's own default is clockwise) and which side
+/// is not drawn (MTLCullMode: 0 none, 1 front, 2 back), for the draws
+/// that follow.
+pub fn set_raster(c: Context, enc: *any, winding: u64, cull: u64) {
+	set_u64(c, enc, "setFrontFacingWinding:", winding)
+	set_u64(c, enc, "setCullMode:", cull)
+}
+
+/// Whether what is drawn from here on is counted into the pass's
+/// visibility result buffer at `offset` (MTLVisibilityResultMode: 0 not
+/// counted, 1 "did any sample pass": WebGPU's occlusion query).
+pub fn set_visibility(c: Context, enc: *any, mode: u64, offset: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64, u64)
+	f(enc, c.rt.sel("setVisibilityResultMode:offset:"), mode, offset)
+}
+
+/// What the stencil tests compare with.
+pub fn set_stencil_reference(c: Context, enc: *any, value: u32) {
+	let f := c.rt.msg as extern fn(*any, *any, u32)
+	f(enc, c.rt.sel("setStencilReferenceValue:"), value)
+}
+
+/// A render pipeline state from MSL text: its vertex function, its
+/// fragment function (`""`: none, depth only), the color attachments, the
+/// pixel formats of the depth and stencil attachments (0: none), the
+/// vertex layout, the samples per pixel of the attachments and whether
+/// alpha gives coverage.
+pub fn new_render_pipeline(c: Context, msl: str, vs: str, fs: str, colors: []ColorState, depth_format: u64, stencil_format: u64, attributes: []Attribute, layouts: []Layout, samples: u64, alpha_to_coverage: bool) -> MetalError!objc.Id {
+	let _pool := c.rt.pool()
+	let mut err: [1]usize = [0]
+	let make_lib := c.rt.msg as extern fn(*any, *any, *any, ?*any, *any) -> ?*any
+	let lib_raw := make_lib(c.device.raw(), c.s.new_library, ns_string(c, msl), none, &err[0]) else {
+		return MetalError.Refused(error_text(c, err, "the Metal compiler refused the shader"))
+	}
+	let lib := c.rt.owned(lib_raw)
+	let make_fn := c.rt.msg as extern fn(*any, *any, *any) -> ?*any
+	let vf_raw := make_fn(lib.raw(), c.s.new_function, ns_string(c, vs)) else {
+		return MetalError.Refused("no function `{vs}` in the translated shader")
+	}
+	let vf := c.rt.owned(vf_raw)
+	let desc := alloc_init(c, "MTLRenderPipelineDescriptor") else {
+		return MetalError.Refused("no MTLRenderPipelineDescriptor")
+	}
+	set_obj(c, desc.raw(), "setVertexFunction:", vf.raw())
+	if fs != "" {
+		let ff_raw := make_fn(lib.raw(), c.s.new_function, ns_string(c, fs)) else {
+			return MetalError.Refused("no function `{fs}` in the translated shader")
+		}
+		// The descriptor keeps the function.
+		let ff := c.rt.owned(ff_raw)
+		set_obj(c, desc.raw(), "setFragmentFunction:", ff.raw())
+	}
+	if depth_format != 0 {
+		set_u64(c, desc.raw(), "setDepthAttachmentPixelFormat:", depth_format)
+	}
+	if stencil_format != 0 {
+		set_u64(c, desc.raw(), "setStencilAttachmentPixelFormat:", stencil_format)
+	}
+	if samples > 1 {
+		set_u64(c, desc.raw(), "setRasterSampleCount:", samples)
+		set_bool(c, desc.raw(), "setAlphaToCoverageEnabled:", alpha_to_coverage)
+	}
+	let attachments := get(c, desc.raw(), "colorAttachments")
+	for i, state in colors {
+		let color := at(c, attachments, i as u64)
+		set_u64(c, color, "setPixelFormat:", state.format)
+		set_u64(c, color, "setWriteMask:", state.write_mask)
+		if state.blend {
+			set_bool(c, color, "setBlendingEnabled:", true)
+			set_u64(c, color, "setSourceRGBBlendFactor:", state.src_rgb)
+			set_u64(c, color, "setDestinationRGBBlendFactor:", state.dst_rgb)
+			set_u64(c, color, "setRgbBlendOperation:", state.op_rgb)
+			set_u64(c, color, "setSourceAlphaBlendFactor:", state.src_alpha)
+			set_u64(c, color, "setDestinationAlphaBlendFactor:", state.dst_alpha)
+			set_u64(c, color, "setAlphaBlendOperation:", state.op_alpha)
+		}
+	}
+	if len(attributes) > 0 {
+		let vcls := c.rt.class("MTLVertexDescriptor") else {
+			return MetalError.Refused("no MTLVertexDescriptor")
+		}
+		let vd := get(c, vcls, "vertexDescriptor")
+		let attrs := get(c, vd, "attributes")
+		for a in attributes {
+			let one := at(c, attrs, a.location)
+			set_u64(c, one, "setFormat:", a.format)
+			set_u64(c, one, "setOffset:", a.offset)
+			set_u64(c, one, "setBufferIndex:", a.slot)
+		}
+		let lays := get(c, vd, "layouts")
+		for l in layouts {
+			let one := at(c, lays, l.slot)
+			set_u64(c, one, "setStride:", l.stride)
+			set_u64(c, one, "setStepFunction:", l.step)
+			set_u64(c, one, "setStepRate:", 1)
+		}
+		set_obj(c, desc.raw(), "setVertexDescriptor:", vd)
+	}
+	let mut perr: [1]usize = [0]
+	let make := c.rt.msg as extern fn(*any, *any, *any, *any) -> ?*any
+	let state := make(c.device.raw(), c.rt.sel("newRenderPipelineStateWithDescriptor:error:"), desc.raw(), &perr[0]) else {
+		return MetalError.Refused(error_text(c, perr, "Metal could not make the render pipeline"))
+	}
+	c.rt.owned(state)
+}
+
+/// The depth and stencil attachment of a render pass: the texture, and
+/// for each part its format has the load action (1 load, 2 clear) and
+/// what it is cleared to.
+pub struct DepthTarget {
+	pub texture: *any
+	pub depth: bool
+	pub depth_load: u64 = 1
+	pub depth_clear: f64 = 1.0
+	pub stencil: bool = false
+	pub stencil_load: u64 = 1
+	pub stencil_clear: u32 = 0
+}
+
+/// A render encoder on `cb` drawing into `targets` (each with its load
+/// action, 1 load or 2 clear, its clear color, and the texture its
+/// samples are resolved into at the end, if any; the result is stored)
+/// and the depth attachment `depth`.
+/// `visibility`: the buffer the pass's occlusion queries write into
+/// (eight bytes each), if it has any.
+pub fn new_render_encoder(c: Context, cb: *any, targets: [](*any, u64, ClearColor, ?*any), depth: ?DepthTarget, visibility: ?*any) -> objc.Id {
+	let _pool := c.rt.pool()
+	let cls := c.rt.class("MTLRenderPassDescriptor") else { panic("std.gpu: no MTLRenderPassDescriptor") }
+	let desc := get(c, cls, "renderPassDescriptor")
+	let set_clear := c.rt.msg as extern fn(*any, *any, ClearColor)
+	for i, t in targets {
+		let target, load, clear, resolve := t
+		let color := at(c, get(c, desc, "colorAttachments"), i as u64)
+		set_obj(c, color, "setTexture:", target)
+		set_u64(c, color, "setLoadAction:", load)
+		// MTLStoreAction: 1 store; 3 store the samples and resolve them.
+		if let into := resolve {
+			set_obj(c, color, "setResolveTexture:", into)
+			set_u64(c, color, "setStoreAction:", 3)
+		} else {
+			set_u64(c, color, "setStoreAction:", 1)
+		}
+		set_clear(color, c.rt.sel("setClearColor:"), clear)
+	}
+	if let d := depth {
+		if d.depth {
+			let a := get(c, desc, "depthAttachment")
+			set_obj(c, a, "setTexture:", d.texture)
+			set_u64(c, a, "setLoadAction:", d.depth_load)
+			set_u64(c, a, "setStoreAction:", 1)
+			let set_depth := c.rt.msg as extern fn(*any, *any, f64)
+			set_depth(a, c.rt.sel("setClearDepth:"), d.depth_clear)
+		}
+		if d.stencil {
+			let a := get(c, desc, "stencilAttachment")
+			set_obj(c, a, "setTexture:", d.texture)
+			set_u64(c, a, "setLoadAction:", d.stencil_load)
+			set_u64(c, a, "setStoreAction:", 1)
+			let set_stencil := c.rt.msg as extern fn(*any, *any, u32)
+			set_stencil(a, c.rt.sel("setClearStencil:"), d.stencil_clear)
+		}
+	}
+	if let results := visibility {
+		set_obj(c, desc, "setVisibilityResultBuffer:", results)
+	}
+	let make := c.rt.msg as extern fn(*any, *any, *any) -> *any
+	c.rt.retained(make(cb, c.rt.sel("renderCommandEncoderWithDescriptor:"), desc))
+}
+
+/// Sets the render pipeline of the render encoder `enc`.
+pub fn set_render_pipeline(c: Context, enc: *any, p: *any) {
+	set_obj(c, enc, "setRenderPipelineState:", p)
+}
+
+/// The color the `constant` blend factors use.
+pub fn set_blend_color(c: Context, enc: *any, r: f32, g: f32, b: f32, a: f32) {
+	let f := c.rt.msg as extern fn(*any, *any, f32, f32, f32, f32)
+	f(enc, c.rt.sel("setBlendColorRed:green:blue:alpha:"), r, g, b, a)
+}
+
+/// A buffer, texture or sampler for one stage of a render encoder
+/// (`stage` "vertex" or "fragment").
+pub fn set_stage_buffer(c: Context, enc: *any, stage: str, b: *any, offset: u64, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64)
+	f(enc, c.rt.sel("set{title(stage)}Buffer:offset:atIndex:"), b, offset, slot)
+}
+
+/// Copies `n` bytes of `data` into buffer slot `slot` of `stage` ("vertex" or "fragment").
+pub fn set_stage_bytes(c: Context, enc: *any, stage: str, data: *any, n: u64, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64)
+	f(enc, c.rt.sel("set{title(stage)}Bytes:length:atIndex:"), data, n, slot)
+}
+
+/// Binds texture `t` at texture slot `slot` of `stage`.
+pub fn set_stage_texture(c: Context, enc: *any, stage: str, t: *any, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64)
+	f(enc, c.rt.sel("set{title(stage)}Texture:atIndex:"), t, slot)
+}
+
+/// Binds sampler `s` at sampler slot `slot` of `stage`.
+pub fn set_stage_sampler(c: Context, enc: *any, stage: str, s: *any, slot: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64)
+	f(enc, c.rt.sel("set{title(stage)}SamplerState:atIndex:"), s, slot)
+}
+
+fn title(stage: str) -> str {
+	if stage == "vertex" { "Vertex" } else { "Fragment" }
+}
+
+/// MTLPrimitiveType: 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip.
+pub fn draw(c: Context, enc: *any, primitive: u64, first: u64, count: u64, instances: u64, first_instance: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64, u64, u64, u64, u64)
+	f(enc, c.rt.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), primitive, first, count, instances, first_instance)
+}
+
+/// The same through an index buffer: `count` indices of
+/// `index_type` (MTLIndexType: 0 UInt16, 1 UInt32) from byte `offset` of
+/// `indices`, each plus `base_vertex` the vertex drawn.
+pub fn draw_indexed(c: Context, enc: *any, primitive: u64, count: u64, index_type: u64, indices: *any, offset: u64, instances: u64, base_vertex: i64, first_instance: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64, u64, u64, *any, u64, u64, i64, u64)
+	f(enc, c.rt.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"), primitive, count, index_type, indices, offset, instances, base_vertex, first_instance)
+}
+
+/// A draw whose four numbers (vertex count, instance count, first
+/// vertex, first instance: MTLDrawPrimitivesIndirectArguments, WebGPU's
+/// layout too) are read from `args` at `offset`.
+pub fn draw_indirect(c: Context, enc: *any, primitive: u64, args: *any, offset: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64, *any, u64)
+	f(enc, c.rt.sel("drawPrimitives:indirectBuffer:indirectBufferOffset:"), primitive, args, offset)
+}
+
+/// The same with indices: five numbers (index count, instance count,
+/// first index, base vertex, first instance).
+pub fn draw_indexed_indirect(c: Context, enc: *any, primitive: u64, index_type: u64, indices: *any, indices_offset: u64, args: *any, offset: u64) {
+	let f := c.rt.msg as extern fn(*any, *any, u64, u64, *any, u64, *any, u64)
+	f(enc, c.rt.sel("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"), primitive, index_type, indices, indices_offset, args, offset)
+}
+
+/// A dispatch whose three workgroup counts are read from `args` at
+/// `offset`.
+pub fn dispatch_indirect(c: Context, enc: *any, args: *any, offset: u64, threads: Size) {
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, Size)
+	f(enc, c.rt.sel("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"), args, offset, threads)
+}
+
+// --- Surfaces
+// ------------------------------------------------------------------------------
+
+/// A new CAMetalLayer (QuartzCore opened at run time), counted.
+pub fn new_metal_layer(c: Context) -> ?objc.Id {
+	let _quartz := objc.open_framework("QuartzCore") else { return none }
+	let _pool := c.rt.pool()
+	let cls := c.rt.class("CAMetalLayer") else { return none }
+	c.rt.retained(get(c, cls, "layer"))
+}
+
+/// The layer behind an NSView: the view is given a CAMetalLayer. The
+/// layer first, then `wantsLayer` (AppKit's order for a layer-hosting
+/// view; the other way round the view makes a layer of its own first).
+pub fn attach_layer(c: Context, view: *any, layer: *any) {
+	set_obj(c, view, "setLayer:", layer)
+	set_bool(c, view, "setWantsLayer:", true)
+}
+
+/// Sets the layer up for this device: pixel format, drawable size, and
+/// readable drawables (`framebufferOnly` off, so a frame can be copied).
+pub fn configure_layer(c: Context, layer: *any, format: u64, w: u64, h: u64) {
+	set_obj(c, layer, "setDevice:", c.device.raw())
+	set_u64(c, layer, "setPixelFormat:", format)
+	set_bool(c, layer, "setFramebufferOnly:", false)
+	let size := c.rt.msg as extern fn(*any, *any, CgSize)
+	size(layer, c.rt.sel("setDrawableSize:"), CgSize{w: w as f64, h: h as f64})
+}
+
+/// The next drawable of the layer and its texture, counted; `none` when
+/// the layer has none to give now.
+pub fn next_drawable(c: Context, layer: *any) -> ?(objc.Id, objc.Id) {
+	let _pool := c.rt.pool()
+	let f := c.rt.msg as extern fn(*any, *any) -> ?*any
+	let d := f(layer, c.rt.sel("nextDrawable")) else { return none }
+	let drawable := c.rt.retained(d)
+	let tex := c.rt.retained(get(c, drawable.raw(), "texture"))
+	(drawable, tex)
+}
+
+/// Presents `drawable` after the work submitted so far.
+pub fn present(c: Context, drawable: *any) {
+	let cb := new_command_buffer(c)
+	set_obj(c, cb.raw(), "presentDrawable:", drawable)
+	commit(c, cb.raw())
+}
+
+/// Whether the device has BC-compressed textures (macOS 11 and later
+/// say; every Mac GPU there has them).
+pub fn supports_bc(c: Context) -> bool {
+	let f := c.rt.msg as extern fn(*any, *any) -> bool
+	f(c.device.raw(), c.rt.sel("supportsBCTextureCompression"))
+}
+
+/// Whether the device is of a GPU family (`MTLGPUFamily`: 1002 is
+/// Apple2, the first with ASTC and ETC2 textures).
+pub fn supports_family(c: Context, family: u64) -> bool {
+	let f := c.rt.msg as extern fn(*any, *any, u64) -> bool
+	f(c.device.raw(), c.rt.sel("supportsFamily:"), family)
+}
+
+// --- Copies
+// ---------------------------------------------------------------------------------
+
+/// MTLOrigin: three `NSUInteger`s (as `Size`).
+pub extern struct Origin {
+	pub x: u64
+	pub y: u64
+	pub z: u64
+}
+
+/// Copies a box of texels from one texture to another on `cb`:
+/// a slice (an array's layer), a level, a corner and the size on the
+/// source's side; a slice, a level and a corner on the other.
+pub fn copy_texture(c: Context, cb: *any, src: *any, src_slice: u64, src_level: u64, src_at: Origin, size: Size, dst: *any, dst_slice: u64, dst_level: u64, dst_at: Origin) {
+	let _pool := c.rt.pool()
+	let blit := get(c, cb, "blitCommandEncoder")
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64, Origin, Size, *any, u64, u64, Origin)
+	f(blit, c.rt.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), src, src_slice, src_level, src_at, size, dst, dst_slice, dst_level, dst_at)
+	end_encoding(c, blit)
+}
+
+/// Copies rows of `bytes_per_row` bytes from `offset` of a buffer into a
+/// box of a texture.
+pub fn copy_buffer_to_texture(c: Context, cb: *any, src: *any, offset: u64, bytes_per_row: u64, rows: u64, size: Size, dst: *any, dst_slice: u64, dst_level: u64, dst_at: Origin) {
+	let _pool := c.rt.pool()
+	let blit := get(c, cb, "blitCommandEncoder")
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64, u64, Size, *any, u64, u64, Origin)
+	f(blit, c.rt.sel("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), src, offset, bytes_per_row, bytes_per_row * rows, size, dst, dst_slice, dst_level, dst_at)
+	end_encoding(c, blit)
+}
+
+/// Copies a box of a texture into a buffer from `offset`, in rows of
+/// `bytes_per_row` bytes.
+pub fn copy_texture_to_buffer(c: Context, cb: *any, src: *any, src_slice: u64, src_level: u64, src_at: Origin, size: Size, dst: *any, offset: u64, bytes_per_row: u64, rows: u64) {
+	let _pool := c.rt.pool()
+	let blit := get(c, cb, "blitCommandEncoder")
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, u64, Origin, Size, *any, u64, u64, u64)
+	f(blit, c.rt.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"), src, src_slice, src_level, src_at, size, dst, offset, bytes_per_row, bytes_per_row * rows)
+	end_encoding(c, blit)
+}
+
+/// Copies `size` bytes from one buffer to another on `cb` (a blit encoder
+/// for just that copy).
+pub fn copy_buffer(c: Context, cb: *any, src: *any, src_offset: u64, dst: *any, dst_offset: u64, size: u64) {
+	let _pool := c.rt.pool()
+	let blit := get(c, cb, "blitCommandEncoder")
+	let f := c.rt.msg as extern fn(*any, *any, *any, u64, *any, u64, u64)
+	f(blit, c.rt.sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"), src, src_offset, dst, dst_offset, size)
+	end_encoding(c, blit)
+}

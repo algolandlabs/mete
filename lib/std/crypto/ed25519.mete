@@ -1,0 +1,390 @@
+// Ed25519 signatures (RFC 8032).
+//
+//     const ed := @import("std").crypto.ed25519
+//
+//     let key := ed.PrivateKey.generate()            // or from_seed(32 bytes)
+//     let sig := key.sign(message)                   // 64 bytes
+//     ed.verify(key.public(), message, sig)          // true
+//
+// The curve is the twisted Edwards curve -x² + y² = 1 + d·x²·y² over
+// GF(2^255 - 19) (field25519.mete), its points in extended coordinates
+// (X : Y : Z : T) with x = X/Z, y = Y/Z, x·y = T/Z, so adding and doubling
+// need no inversion (the formulas of Hisil, Wong, Carter and Dawson, 2008,
+// for a = -1). Scalars are numbers modulo the group order L.
+//
+// Signing works on secrets and runs in constant time: the scalar
+// multiplication always adds and keeps one of two points by a mask, and
+// scalars are reduced modulo L by a branch-free long division. Verifying
+// works on public data only. Verification is the cofactorless check of
+// RFC 8032 §5.1.7 ([S]B = R + [k]A, compared on R's encoding), as Go's;
+// S must be under L (signatures are not malleable).
+
+const f := @import("field25519.mete")
+const Fe := f.Fe
+const mac := @import("mac.mete")
+const random := @import("random.mete")
+const sha512 := @import("sha512.mete")
+
+/// The sizes, in bytes: a seed (the private key), a public key, a
+/// signature.
+pub const SEED_SIZE := 32
+/// The size of a public key in bytes.
+pub const PUBLIC_SIZE := 32
+/// The size of a signature in bytes.
+pub const SIGNATURE_SIZE := 64
+
+/// What can be wrong with an Ed25519 input.
+pub error Ed25519Error {
+	BadLength(got: i64)
+}
+
+/// A private key: its seed and what is derived from it.
+pub struct PrivateKey {
+	seed_bytes: [..]u8
+	// The secret scalar a (clamped), the nonce prefix, the public key.
+	scalar: [..]u8
+	prefix: [..]u8
+	public_key: [..]u8
+	@invariant(len(self.scalar) == 32 and len(self.prefix) == 32 and len(self.public_key) == 32)
+
+	/// A new key from the operating system's random source.
+	pub fn generate() -> PrivateKey {
+		key_of(random.bytes(32))
+	}
+
+	/// The key of a 32-byte seed (RFC 8032's private key).
+	pub fn from_seed(seed: []u8) -> Ed25519Error!PrivateKey {
+		if len(seed) != 32 {
+			return Ed25519Error.BadLength(len(seed))
+		}
+		key_of(seed)
+	}
+
+	/// The seed (secret).
+	pub fn seed(self) -> [..]u8 {
+		self.seed_bytes.clone()
+	}
+
+	/// The public key, 32 bytes.
+	pub fn public(self) -> [..]u8 {
+		self.public_key.clone()
+	}
+
+	/// The signature of `message`, 64 bytes (RFC 8032 §5.1.6): R = [r]B with
+	/// r = H(prefix ‖ M) mod L, S = r + H(R ‖ A ‖ M)·a mod L.
+	pub fn sign(self, message: []u8) -> [..]u8 {
+		let r := reduce(hash3(self.prefix, [], message))
+		let big_r := scalar_mul(r, base()).encode()
+		let k := reduce(hash3(big_r, self.public_key, message))
+		let s := mul_add(k, self.scalar, r)
+		let mut sig := big_r.clone()
+		sig.append_all(s)
+		sig
+	}
+}
+
+/// True when `signature` is `public`'s signature of `message` (RFC 8032
+/// §5.1.7). Malformed keys and signatures are false.
+pub fn verify(public: []u8, message: []u8, signature: []u8) -> bool {
+	if len(public) != 32 or len(signature) != 64 {
+		return false
+	}
+	let a := Point.decode(public) else {
+		return false
+	}
+	let s := signature[32..64].clone()
+	if not below_l(s) {
+		return false
+	}
+	let k := reduce(hash3(signature[0..32], public, message))
+	// [S]B - [k]A must be R.
+	let check := scalar_mul(s, base()).add(scalar_mul(k, a.neg()))
+	mac.constant_time_eq(check.encode(), signature[0..32])
+}
+
+// The key of a seed (RFC 8032 §5.1.5): its SHA-512's first half clamped is
+// the scalar, the second half the nonce prefix.
+fn key_of(seed: []u8) -> PrivateKey {
+	let d := sha512.sum(seed)
+	let mut a := d[0..32].clone()
+	a[0] &= 248
+	a[31] &= 127
+	a[31] |= 64
+	let public := scalar_mul(a, base()).encode()
+	PrivateKey{seed_bytes: seed.clone(), scalar: a, prefix: d[32..64].clone(), public_key: public}
+}
+
+// SHA-512 of three byte strings one after another.
+fn hash3(a: []u8, b: []u8, c: []u8) -> [..]u8 {
+	@ensures(len(@result) == 64)
+	let mut h := sha512.Sha512.new()
+	h.write(a)
+	h.write(b)
+	h.write(c)
+	h.sum()
+}
+
+// --- the curve ---
+
+/// A point in extended coordinates.
+pub struct Point {
+	pub x: Fe
+	pub y: Fe
+	pub z: Fe
+	pub t: Fe
+
+	/// The neutral point (0, 1).
+	pub fn identity() -> Point {
+		Point{x: Fe.zero(), y: Fe.one(), z: Fe.one(), t: Fe.zero()}
+	}
+
+	/// The point of a 32-byte encoding (RFC 8032 §5.1.3): y, and x's sign in
+	/// the top bit. None for y ≥ p, an x that does not exist, or -0.
+	pub fn decode(b: []u8) -> ?Point {
+		@requires(len(b) == 32)
+		let sign := (b[31] >> 7) as i64
+		let mut yb := b.clone()
+		yb[31] &= 127
+		let y := Fe.from_bytes(yb)
+		// y must be the canonical encoding (under p).
+		if not mac.constant_time_eq(y.to_bytes(), yb) {
+			return none
+		}
+		// x² = (y² - 1) / (d·y² + 1) = u / v; x = u·v³·(u·v⁷)^((p-5)/8).
+		let yy := y.square()
+		let u := yy.sub(Fe.one())
+		let v := yy.mul(d()).add(Fe.one())
+		let v3 := v.square().mul(v)
+		let v7 := v3.square().mul(v)
+		let mut x := u.mul(v3).mul(u.mul(v7).pow22523())
+		let vxx := v.mul(x.square())
+		if not vxx.equals(u) {
+			if not vxx.equals(u.neg()) {
+				return none
+			}
+			x = x.mul(sqrt_m1())
+		}
+		if x.is_zero() and sign == 1 {
+			return none
+		}
+		let neg := if x.is_negative() { 1 } else { 0 }
+		if neg != sign {
+			x = x.neg()
+		}
+		Point{x: x, y: y, z: Fe.one(), t: x.mul(y)}
+	}
+
+	/// The 32-byte encoding: y with x's sign in the top bit.
+	pub fn encode(self) -> [..]u8 {
+		@ensures(len(@result) == 32)
+		let zi := self.z.invert()
+		let x := self.x.mul(zi)
+		let y := self.y.mul(zi)
+		let mut out := y.to_bytes()
+		if x.is_negative() {
+			out[31] |= 128
+		}
+		out
+	}
+
+	/// self + o (add-2008-hwcd-3, a = -1): complete, the same for doubling.
+	pub fn add(self, o: Point) -> Point {
+		let a := self.y.sub(self.x).mul(o.y.sub(o.x))
+		let b := self.y.add(self.x).mul(o.y.add(o.x))
+		let c := self.t.mul(d2()).mul(o.t)
+		let dd := self.z.add(self.z).mul(o.z)
+		let e := b.sub(a)
+		let ff := dd.sub(c)
+		let g := dd.add(c)
+		let h := b.add(a)
+		Point{x: e.mul(ff), y: g.mul(h), z: ff.mul(g), t: e.mul(h)}
+	}
+
+	/// 2·self (dbl-2008-hwcd, a = -1).
+	pub fn double(self) -> Point {
+		let a := self.x.square()
+		let b := self.y.square()
+		let c := self.z.square().add(self.z.square())
+		// D = a·A = -A.
+		let dd := a.neg()
+		let e := self.x.add(self.y).square().sub(a).sub(b)
+		let g := dd.add(b)
+		let ff := g.sub(c)
+		let h := dd.sub(b)
+		Point{x: e.mul(ff), y: g.mul(h), z: ff.mul(g), t: e.mul(h)}
+	}
+
+	/// -self.
+	pub fn neg(self) -> Point {
+		Point{x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg()}
+	}
+}
+
+/// [k]P for a 32-byte little-endian scalar, in constant time: every bit
+/// doubles and adds, and a mask keeps the sum or not.
+pub fn scalar_mul(k: []u8, p: Point) -> Point {
+	@requires(len(k) == 32)
+	let mut r := Point.identity()
+	let mut i := 255
+	while i >= 0 {
+		@invariant(i <= 255)
+		r = r.double()
+		let s := r.add(p)
+		let bit := ((k[i / 8] >> (i % 8) as u8) & 1) as u64
+		r = Point{x: f.select(bit, r.x, s.x), y: f.select(bit, r.y, s.y), z: f.select(bit, r.z, s.z), t: f.select(bit, r.t, s.t)}
+		i -= 1
+	}
+	r
+}
+
+/// The base point B (y = 4/5, x positive).
+pub fn base() -> Point {
+	let mut b: [..]u8
+	b.append(0x58)
+	for k in 0..31 {
+		@invariant(len(b) == 1 + k)
+		b.append(0x66)
+	}
+	Point.decode(b) else panic("unreachable: the base point decodes")
+}
+
+// d = -121665/121666, 2d, and sqrt(-1), as little-endian bytes.
+fn d() -> Fe {
+	Fe.from_bytes(from_hex("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"))
+}
+
+fn d2() -> Fe {
+	d().add(d())
+}
+
+fn sqrt_m1() -> Fe {
+	Fe.from_bytes(from_hex("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"))
+}
+
+// --- scalars modulo L = 2^252 + 27742317777372353535851937790883648493 ---
+
+// L as four little-endian 64-bit limbs.
+fn l_limbs() -> [4]u64 {
+	[0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000]
+}
+
+// A little-endian byte string (up to 64 bytes) reduced modulo L, as 32
+// bytes: a long division, one bit at a time from the top, subtracting L
+// whenever the remainder reaches it — by a mask, the same work every bit.
+fn reduce(b: []u8) -> [..]u8 {
+	@ensures(len(@result) == 32)
+	let l := l_limbs()
+	// r < 2L < 2^254 fits four limbs with room.
+	let mut r: [4]u64 = [0, 0, 0, 0]
+	let mut i := len(b) * 8 - 1
+	while i >= 0 {
+		let bit := ((b[i / 8] >> (i % 8) as u8) & 1) as u64
+		// r = 2r + bit.
+		r[3] = r[3] << 1 | r[2] >> 63
+		r[2] = r[2] << 1 | r[1] >> 63
+		r[1] = r[1] << 1 | r[0] >> 63
+		r[0] = r[0] << 1 | bit
+		// t = r - L; keep it when there was no borrow.
+		let mut t: [4]u64 = [0, 0, 0, 0]
+		let mut borrow: u64 = 0
+		for k in 0..4 {
+			// In i128 so a borrow is a negative number, read off its sign bit
+			// (no branch).
+			let diff := (r[k] as i128) - (l[k] as i128) - (borrow as i128)
+			t[k] = (diff & 0xFFFF_FFFF_FFFF_FFFF) as u64
+			borrow = ((diff >> 127) & 1) as u64
+		}
+		let keep: u64 = 0xFFFF_FFFF_FFFF_FFFF * (1 - borrow)
+		for k in 0..4 {
+			r[k] = (t[k] & keep) | (r[k] & ~keep)
+		}
+		i -= 1
+	}
+	limbs_to_bytes(r)
+}
+
+// (k·a + r) mod L for 32-byte little-endian scalars: the 512-bit product
+// and sum, then `reduce`.
+fn mul_add(k: []u8, a: []u8, r: []u8) -> [..]u8 {
+	@requires(len(k) == 32 and len(a) == 32 and len(r) == 32)
+	@ensures(len(@result) == 32)
+	let x := bytes_to_limbs(k)
+	let y := bytes_to_limbs(a)
+	let z := bytes_to_limbs(r)
+	let mut prod: [9]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+	for i in 0..4 {
+		let mut carry: u128 = 0
+		for j in 0..4 {
+			let t := (x[i] as u128) * (y[j] as u128) + (prod[i + j] as u128) + carry
+			prod[i + j] = t as u64
+			carry = t >> 64
+		}
+		prod[i + 4] = carry as u64
+	}
+	let mut carry: u128 = 0
+	for i in 0..9 {
+		@invariant(carry <= 1)
+		let t := (prod[i] as u128) + (if i < 4 { z[i] as u128 } else { 0 }) + carry
+		prod[i] = t as u64
+		carry = t >> 64
+	}
+	let mut bytes: [..]u8
+	for i in 0..9 {
+		for k in 0..8 {
+			bytes.append((prod[i] >> (8 * k) as u64) as u8)
+		}
+	}
+	reduce(bytes)
+}
+
+// True when a 32-byte little-endian scalar is under L.
+fn below_l(s: []u8) -> bool {
+	@requires(len(s) == 32)
+	let x := bytes_to_limbs(s)
+	let l := l_limbs()
+	let mut k := 3
+	while k >= 0 {
+		if x[k] != l[k] {
+			return x[k] < l[k]
+		}
+		k -= 1
+	}
+	false
+}
+
+fn bytes_to_limbs(b: []u8) -> [4]u64 {
+	@requires(len(b) == 32)
+	let mut out: [4]u64 = [0, 0, 0, 0]
+	for i in 0..32 {
+		out[i / 8] |= (b[i] as u64) << (8 * (i % 8)) as u64
+	}
+	out
+}
+
+fn limbs_to_bytes(r: [4]u64) -> [..]u8 {
+	@ensures(len(@result) == 32)
+	let mut out: [..]u8
+	for k in 0..4 {
+		@invariant(len(out) == 8 * k)
+		for j in 0..8 {
+			@invariant(len(out) == 8 * k + j)
+			out.append((r[k] >> (8 * j) as u64) as u8)
+		}
+	}
+	out
+}
+
+fn from_hex(s: str) -> [..]u8 {
+	let b := s.bytes()
+	let mut out: [..]u8
+	let mut i := 0
+	while i + 1 < len(b) {
+		out.append(nibble(b[i]) << 4 | nibble(b[i + 1]))
+		i += 2
+	}
+	out
+}
+
+fn nibble(c: u8) -> u8 {
+	if c >= 97 { c - 87 } else { c - 48 }
+}

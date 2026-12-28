@@ -1,0 +1,608 @@
+// Reading HTTP/1.1 messages (RFC 9112).
+//
+// The parser is strict where leniency has been a security hole: a request
+// with both `Content-Length` and `Transfer-Encoding`, two different
+// `Content-Length`s, a space before a header's colon, an obsolete folded
+// header, a bare `\n` as a line end, or a control character is refused
+// (request smuggling and response splitting rest on servers that guess).
+// Sizes are limited (`Limits`) so no client can make the server hold more
+// than it chose to.
+//
+//     let mut r := io.buf_reader(conn)
+//     let mut req := try parse.read_head(r, limits)
+//     try parse.read_body(r, req, limits)
+//
+// Everything works on any `io.BufRead`, so it is tested without a socket.
+
+const headers := @import("headers.mete")
+const message := @import("message.mete")
+const status := @import("status.mete")
+const io := @import("std/io")
+const mem := @import("std/mem")
+const sys := @import("sys.mete")
+const url := @import("url.mete")
+
+/// What the server accepts from one client. The defaults are meant for an
+/// API; raise `max_body` for uploads.
+pub struct Limits {
+	/// Bytes of the request line and the headers together (431 above).
+	pub max_head: i64 = 16384
+	/// The number of header fields (431 above).
+	pub max_headers: i64 = 100
+	/// Bytes of the request target (414 above).
+	pub max_target: i64 = 8192
+	/// Bytes of the body (413 above).
+	pub max_body: i64 = 1048576
+}
+
+/// Why a request could not be read.
+pub error ParseError {
+	// The other end closed the connection between two requests: not an error
+	// to answer, just the end.
+	Closed
+	// The connection broke, or closed in the middle of a message.
+	Failed(what: str)
+	// The other end was too slow: a read waited longer than the time allowed.
+	Timeout
+	// The message is not valid HTTP; `why` says what is wrong.
+	BadRequest(why: str)
+	UriTooLong
+	HeadersTooLarge
+	BodyTooLarge
+	// A method, or a transfer coding, this server does not do.
+	NotImplemented(what: str)
+	VersionNotSupported
+	ExpectationFailed
+}
+
+/// The status to answer a parse error with; 0 for `Closed` and `Failed`, which
+/// are not answered.
+pub fn code_of(e: ParseError) -> i64 {
+	match e {
+		Closed => 0
+		Failed(_) => 0
+		Timeout => status.REQUEST_TIMEOUT
+		BadRequest(_) => status.BAD_REQUEST
+		UriTooLong => status.URI_TOO_LONG
+		HeadersTooLarge => status.HEADERS_TOO_LARGE
+		BodyTooLarge => status.PAYLOAD_TOO_LARGE
+		NotImplemented(_) => status.NOT_IMPLEMENTED
+		VersionNotSupported => status.VERSION_NOT_SUPPORTED
+		ExpectationFailed => status.EXPECTATION_FAILED
+	}
+}
+
+/// A line for a log or a response body.
+pub fn describe(e: ParseError) -> str {
+	match e {
+		Closed => "connection closed"
+		Failed(what) => "connection failed: {what}"
+		Timeout => "request timeout"
+		BadRequest(why) => "bad request: {why}"
+		UriTooLong => "request target too long"
+		HeadersTooLarge => "request headers too large"
+		BodyTooLarge => "request body too large"
+		NotImplemented(what) => "not implemented: {what}"
+		VersionNotSupported => "HTTP version not supported"
+		ExpectationFailed => "expectation failed"
+	}
+}
+
+fn failed(e: io.IoError) -> ParseError {
+	match e {
+		TimedOut(_) => ParseError.Timeout
+		_ => ParseError.Failed(io.describe(e))
+	}
+}
+
+const MORE: i64 = 0
+const DONE: i64 = 1
+const ENDED: i64 = 2
+
+// --- The head ---------------------------------------------------------------------
+
+/// The head of the next message (everything up to and including the blank
+/// line) as text. `Closed` when the input ends before its first byte.
+pub fn read_head_text[B: io.BufRead](b: mut B, max: i64) -> ParseError!str {
+	// RFC 9112 §2.2: empty lines before the request line are ignored. They
+	// are used up here, so that the blank line that ends a head is not
+	// taken for the head of an empty message.
+	while true {
+		let skipped := try skip_blank_round(b)
+		if skipped == ENDED {
+			return ParseError.Closed
+		}
+		if skipped == DONE {
+			break
+		}
+	}
+	// Most heads arrive whole in one read: then the text is made straight
+	// from the reader's buffer, with no copy in between.
+	let state, text := try head_in_buffer(b, max)
+	if state == DONE {
+		return text
+	}
+	if state == ENDED {
+		return ParseError.Closed
+	}
+	let mut head: [..]u8
+	while true {
+		let round := try head_round(b, head, max)
+		if round == ENDED {
+			return ParseError.Failed("the connection closed in the middle of a head")
+		}
+		if round == DONE {
+			break
+		}
+	}
+	str.from_utf8(head) else return ParseError.BadRequest("the head is not UTF-8")
+}
+
+// One round of skipping: uses up CR and LF bytes at the front of the
+// buffer. `MORE` when the whole buffer was such bytes (look again), `DONE`
+// when another byte is next, `ENDED` at the end of the input.
+fn skip_blank_round[B: io.BufRead](b: mut B) -> ParseError!i64 {
+	let view := match b.fill_buf() {
+		ok(v) => v
+		err(e) => return failed(e)
+	}
+	if len(view) == 0 {
+		return ENDED
+	}
+	let mut i := 0
+	while i < len(view) and (view[i] == 13 or view[i] == 10) {
+		i += 1
+	}
+	let all := i == len(view)
+	b.consume(i)
+	if all {
+		MORE
+	} else {
+		DONE
+	}
+}
+
+// Looks for the end of the head (a blank line) in what the reader has
+// buffered. `DONE` with the head (used up), `ENDED` at the end of the input,
+// `MORE` when the head is not complete yet (nothing is used up).
+fn head_in_buffer[B: io.BufRead](b: mut B, max: i64) -> ParseError!(i64, str) {
+	let view := match b.fill_buf() {
+		ok(v) => v
+		err(e) => return failed(e)
+	}
+	if len(view) == 0 {
+		return (ENDED, "")
+	}
+	let mut end := -1
+	let mut i := 0
+	while i < len(view) {
+		if view[i] == '\n' {
+			// A line end is CRLF. A bare LF is refused at once, not after
+			// waiting for a blank line that may never come.
+			if i == 0 or view[i - 1] != '\r' {
+				return ParseError.BadRequest("a line ends with a bare LF")
+			}
+			if i >= 3 and view[i - 2] == '\n' and view[i - 3] == '\r' {
+				end = i + 1
+				break
+			}
+		}
+		i += 1
+	}
+	if end < 0 {
+		return (MORE, "")
+	}
+	if end > max {
+		return ParseError.HeadersTooLarge
+	}
+	let text := str.from_utf8(view[0..end]) else return ParseError.BadRequest("the head is not UTF-8")
+	b.consume(end)
+	(DONE, text)
+}
+
+// One round of the slow way: moves the buffered bytes up to the end of the
+// head to `head`.
+fn head_round[B: io.BufRead](b: mut B, head: mut [..]u8, max: i64) -> ParseError!i64 {
+	let view := match b.fill_buf() {
+		ok(v) => v
+		err(e) => return failed(e)
+	}
+	if len(view) == 0 {
+		return ENDED
+	}
+	let mut used := len(view)
+	let mut state := MORE
+	for i in 0..len(view) {
+		head.append(view[i])
+		let n := len(head)
+		if n > max {
+			return ParseError.HeadersTooLarge
+		}
+		if view[i] == '\n' and (n < 2 or head[n - 2] != 13) {
+			return ParseError.BadRequest("a line ends with a bare LF")
+		}
+		if view[i] == '\n' and n >= 4 and head[n - 2] == 13 and head[n - 3] == 10 and head[n - 4] == 13 {
+			used = i + 1
+			state = DONE
+			break
+		}
+	}
+	b.consume(used)
+	state
+}
+
+// Checks the bytes of a head: line ends are CRLF only, and there are no NUL
+// or other control characters (HT is allowed in values).
+fn check_head_bytes(text: str) -> ParseError! {
+	let b := text.bytes()
+	let n := len(b)
+	for i in 0..n {
+		let c := b[i]
+		if c == '\n' {
+			if i == 0 or b[i - 1] != '\r' {
+				return ParseError.BadRequest("a line ends with a bare LF")
+			}
+		} else if c == '\r' {
+			if i + 1 >= n or b[i + 1] != '\n' {
+				return ParseError.BadRequest("a bare CR in the head")
+			}
+		} else if (c < 32 and c != '\t') or c == 127 {
+			return ParseError.BadRequest("a control character in the head")
+		}
+	}
+}
+
+/// Reads the header fields in `text[from..]` (each line ends with CRLF, the
+/// last one is empty).
+pub fn parse_fields(text: str, from: i64, limits: Limits) -> ParseError!headers.Headers {
+	let b := text.bytes()
+	let n := len(b)
+	let mut fields := headers.Headers.new()
+	let mut pos := from
+	while true {
+		// The end of this line.
+		let mut end := pos
+		while end + 1 < n and not (b[end] == '\r' and b[end + 1] == '\n') {
+			end += 1
+		}
+		if end + 1 >= n {
+			return ParseError.BadRequest("the head ends in the middle of a line")
+		}
+		if end == pos {
+			break
+		}
+		if fields.len() >= limits.max_headers {
+			return ParseError.HeadersTooLarge
+		}
+		if b[pos] == ' ' or b[pos] == '\t' {
+			return ParseError.BadRequest("a folded header line (obsolete, and a smuggling risk)")
+		}
+		let mut colon := pos
+		while colon < end and b[colon] != ':' {
+			colon += 1
+		}
+		if colon >= end {
+			return ParseError.BadRequest("a header line without a colon")
+		}
+		let name := text[pos..colon]
+		if not headers.is_valid_name(name) {
+			return ParseError.BadRequest("a header name that is not a token (a space before the colon?)")
+		}
+		fields.add(name, text[colon + 1..end].trim())
+		pos = end + 2
+	}
+	fields
+}
+
+/// Reads the head of a request from the reader; `read_body` reads the body.
+pub fn read_head[B: io.BufRead](b: mut B, limits: Limits) -> ParseError!message.Request {
+	let text := try read_head_text(b, limits.max_head)
+	parse_head(text, limits)
+}
+
+/// Reads a request head from its text.
+pub fn parse_head(raw: str, limits: Limits) -> ParseError!message.Request {
+	// RFC 9112 §2.2: empty lines before the request line are ignored.
+	let mut text := raw
+	while text.starts_with("\r\n") {
+		text = text[2..len(text)]
+	}
+	try check_head_bytes(text)
+	let b := text.bytes()
+	let mut line_end := 0
+	while line_end + 1 < len(b) and not (b[line_end] == '\r' and b[line_end + 1] == '\n') {
+		line_end += 1
+	}
+	if line_end + 1 >= len(b) {
+		return ParseError.BadRequest("no request line")
+	}
+	let line := text[0..line_end]
+	let pieces := line.split(" ")
+	if len(pieces) != 3 {
+		return ParseError.BadRequest("the request line must be: method target version")
+	}
+	let method_text := pieces[0]
+	let target := pieces[1]
+	let version := pieces[2]
+	if not headers.is_valid_name(method_text) {
+		return ParseError.BadRequest("the method is not a token")
+	}
+	let minor := match version {
+		"HTTP/1.1" => 1
+		"HTTP/1.0" => 0
+		_ => -1
+	}
+	if minor < 0 {
+		if version.starts_with("HTTP/") and len(version) == 8 {
+			return ParseError.VersionNotSupported
+		}
+		return ParseError.BadRequest("the version is not HTTP/1.x")
+	}
+	let method, path_and_query := try request_line(method_text, target, limits)
+	let fields := try parse_fields(text, line_end + 2, limits)
+	if minor == 1 {
+		let hosts := fields.get_all("host")
+		if len(hosts) != 1 {
+			return ParseError.BadRequest("HTTP/1.1 needs exactly one Host header")
+		}
+	}
+	let mut req := message.Request.new(method, path_and_query)
+	req.minor = minor
+	req.headers = fields
+	req
+}
+
+/// The request whose head HTTP/2 brought, in fields that are apart and
+/// checked already (`h2.fields.read_request`): held to the same limits as one
+/// that came as text. A body that says it is too large is refused here too.
+pub fn request_of(method: str, target: str, fields: own headers.Headers, limits: Limits) -> ParseError!message.Request {
+	let known, path_and_query := try request_line(method, target, limits)
+	if fields.len() > limits.max_headers {
+		return ParseError.HeadersTooLarge
+	}
+	// As many bytes as HTTP/1.1 would have needed.
+	let mut size := len(method) + len(target) + 12
+	for i in 0..fields.len() {
+		size += len(fields.name_at(i)) + len(fields.value_at(i)) + 4
+	}
+	if size > limits.max_head {
+		return ParseError.HeadersTooLarge
+	}
+	let _ := try framing_of(fields, limits)
+	let mut req := message.Request.new(known, path_and_query)
+	req.major = 2
+	req.minor = 0
+	req.headers = fields
+	req
+}
+
+// The method and the target of a request, checked; of the target what a
+// handler sees, the path and the query.
+fn request_line(method_text: str, target: str, limits: Limits) -> ParseError!(status.Method, str) {
+	let method := status.Method.parse(method_text) else return ParseError.NotImplemented("method {method_text}")
+	if method == status.Method.Connect {
+		return ParseError.NotImplemented("method CONNECT")
+	}
+	if len(target) > limits.max_target {
+		return ParseError.UriTooLong
+	}
+	let mut path_and_query := target
+	if target == "*" {
+		if method != status.Method.Options {
+			return ParseError.BadRequest("`*` is only for OPTIONS")
+		}
+	} else if target.starts_with("/") {
+		path_and_query = target
+	} else if let u := url.Url.parse(target) {
+		// An absolute-form target (a proxy request): the path is what counts.
+		path_and_query = u.target()
+	} else {
+		return ParseError.BadRequest("the target must start with `/`")
+	}
+	if path_and_query.contains("#") {
+		return ParseError.BadRequest("a fragment in the request target")
+	}
+	(method, path_and_query)
+}
+
+// --- The body ---------------------------------------------------------------------
+
+/// How the body of a message is framed (RFC 9112 §6.3).
+pub enum Framing {
+	// No body.
+	None
+	// `n` bytes.
+	Length(n: i64)
+	Chunked
+}
+
+/// Works out the framing from the header fields; the errors are the ones for
+/// a request (a response uses the same rules plus "until close").
+pub fn framing_of(fields: headers.Headers, limits: Limits) -> ParseError!Framing {
+	let encodings := fields.get_list("transfer-encoding")
+	if len(encodings) > 0 {
+		// Both fields: one of them is lying (RFC 9112 §6.3 rule 3).
+		if fields.has("content-length") {
+			return ParseError.BadRequest("both Transfer-Encoding and Content-Length")
+		}
+		let last := encodings[len(encodings) - 1]
+		if not headers.equal_fold(last, "chunked") {
+			return ParseError.BadRequest("the transfer coding must end with chunked")
+		}
+		if len(encodings) > 1 {
+			return ParseError.NotImplemented("transfer coding other than chunked")
+		}
+		return Framing.Chunked
+	}
+	let lengths := fields.get_list("content-length")
+	if len(lengths) == 0 {
+		return Framing.None
+	}
+	// Several fields (or a list) are accepted only if every one is the same
+	// number.
+	let first := headers.parse_digits(lengths[0]) else return ParseError.BadRequest("Content-Length is not a number")
+	for i in 1..len(lengths) {
+		let other := headers.parse_digits(lengths[i]) else return ParseError.BadRequest("Content-Length is not a number")
+		if other != first {
+			return ParseError.BadRequest("different Content-Length values")
+		}
+	}
+	if first > limits.max_body {
+		return ParseError.BodyTooLarge
+	}
+	if first == 0 {
+		return Framing.None
+	}
+	Framing.Length(first)
+}
+
+/// Reads the body of `req` as its headers say and stores it in `req.body`.
+pub fn read_body[B: io.BufRead](b: mut B, req: mut message.Request, limits: Limits) -> ParseError! {
+	let framing := try framing_of(req.headers, limits)
+	match framing {
+		None => {}
+		Length(n) => {
+			req.body = try read_exact(b, n)
+		}
+		Chunked => {
+			req.body = try read_chunked(b, limits.max_body)
+		}
+	}
+}
+
+/// Exactly `n` bytes.
+pub fn read_exact[B: io.BufRead](b: mut B, n: i64) -> ParseError![..]u8 {
+	let mut out := mem.uninit_array[u8](n)
+	let mut got := 0
+	while got < n {
+		let taken := try body_round(b, out, got)
+		if taken == 0 {
+			return ParseError.Failed("the connection closed in the middle of the body")
+		}
+		got += taken
+	}
+	out
+}
+
+// One round of `read_exact`: copies what the reader has buffered, up to the
+// room left in `out`, to `out` at `at`. The bytes copied; 0 at the end of
+// the input.
+fn body_round[B: io.BufRead](b: mut B, out: mut [..]u8, at: i64) -> ParseError!i64 {
+	let view := match b.fill_buf() {
+		ok(v) => v
+		err(e) => return failed(e)
+	}
+	let take := if len(view) < len(out) - at { len(view) } else { len(out) - at }
+	sys.copy(out, at, view, 0, take)
+	b.consume(take)
+	take
+}
+
+// The size line of a chunk: hex digits, an optional `;extension`, CRLF.
+fn read_chunk_size[B: io.BufRead](b: mut B) -> ParseError!i64 {
+	let line := match io.read_until(b, '\n') {
+		ok(bytes) => bytes
+		Eof => return ParseError.Failed("the connection closed in a chunked body")
+		err(e) => return failed(e)
+	}
+	if len(line) < 3 or len(line) > 4096 or line[len(line) - 1] != 10 or line[len(line) - 2] != 13 {
+		return ParseError.BadRequest("a bad chunk size line")
+	}
+	let mut size := 0
+	let mut digits := 0
+	for i in 0..len(line) - 2 {
+		let c := line[i]
+		if c == ';' {
+			break
+		}
+		let v := if c >= '0' and c <= '9' {
+			(c - '0') as i64
+		} else if c >= 'a' and c <= 'f' {
+			(c - 'a') as i64 + 10
+		} else if c >= 'A' and c <= 'F' {
+			(c - 'A') as i64 + 10
+		} else {
+			-1
+		}
+		if v < 0 {
+			return ParseError.BadRequest("a chunk size is not hex")
+		}
+		size = size * 16 + v
+		digits += 1
+		if digits > 12 {
+			return ParseError.BodyTooLarge
+		}
+	}
+	if digits == 0 {
+		return ParseError.BadRequest("a chunk size is empty")
+	}
+	size
+}
+
+/// A body in chunks (RFC 9112 §7.1), up to `max` bytes in all. Trailer fields
+/// are read and dropped.
+pub fn read_chunked[B: io.BufRead](b: mut B, max: i64) -> ParseError![..]u8 {
+	let mut out: [..]u8
+	while true {
+		let size := try read_chunk_size(b)
+		if size == 0 {
+			try skip_trailer(b)
+			break
+		}
+		// Looked at before the chunk is read: its room is made from the size
+		// the other side wrote, which may be any number.
+		if size > max - len(out) {
+			return ParseError.BodyTooLarge
+		}
+		out.append_all(try read_exact(b, size))
+		try end_chunk(b)
+	}
+	out
+}
+
+// The CRLF after a chunk's data.
+fn end_chunk[B: io.BufRead](b: mut B) -> ParseError! {
+	let after := try read_exact(b, 2)
+	if after[0] != 13 or after[1] != 10 {
+		return ParseError.BadRequest("a chunk does not end with CRLF")
+	}
+}
+
+/// The next piece of a chunked body (RFC 9112 §7.1), at most 64 KiB, none
+/// after the last chunk (its trailer fields read and dropped): a body read
+/// piece by piece (`Client.open`). `left` is what is still to come of the
+/// chunk being read; it begins as 0 and is kept between the calls.
+pub fn next_chunk[B: io.BufRead](b: mut B, left: mut i64) -> ParseError!?[..]u8 {
+	if left == 0 {
+		left = try read_chunk_size(b)
+		if left == 0 {
+			try skip_trailer(b)
+			return none
+		}
+	}
+	let piece := try read_exact(b, if left < 65536 { left } else { 65536 })
+	left -= len(piece)
+	if left == 0 {
+		try end_chunk(b)
+	}
+	piece
+}
+
+// Trailer fields, up to the empty line: read and dropped.
+fn skip_trailer[B: io.BufRead](b: mut B) -> ParseError! {
+	let mut trailer_bytes := 0
+	while true {
+		let line := match io.read_until(b, '\n') {
+			ok(bytes) => bytes
+			Eof => return ParseError.Failed("the connection closed in the trailer")
+			err(e) => return failed(e)
+		}
+		trailer_bytes += len(line)
+		if trailer_bytes > 8192 {
+			return ParseError.HeadersTooLarge
+		}
+		if len(line) == 2 and line[0] == 13 and line[1] == 10 {
+			break
+		}
+	}
+}

@@ -1,0 +1,1052 @@
+// `std.gpu`'s backend in a browser: the page's own WebGPU, through
+// `std.web.js`. The interface is `backend_macos.mete`'s; here it is close to
+// the JavaScript API itself: WGSL goes to the browser as it is (no MSL),
+// formats and usages already have WebGPU's values.
+//
+// What differs from Metal:
+//   * Objects are JavaScript values kept for the `Handle`'s life (a
+//     buffer or texture is also `destroy()`ed then).
+//   * Bind groups are made at each dispatch or draw from what was bound,
+//     with the pipeline's own layout (`getBindGroupLayout`, layout "auto").
+//   * Reading a buffer copies it into a buffer the CPU may map, then waits
+//     for `mapAsync` (a Promise: the export gives JavaScript a Promise
+//     while it waits).
+//   * Errors of object creation arrive in an error scope, which is waited
+//     for: a shader that does not compile is the browser's message.
+//   * A surface is a canvas: the page's (`create_surface(canvas.native())`)
+//     or an `OffscreenCanvas`.
+
+const js := @import("std/web").js
+const wgsl := @import("./wgsl")
+const shapes := @import("shapes.mete")
+const task := @import("std/task")
+
+/// A device and its queue.
+pub struct Context {
+	device: js.Value
+	queue: js.Value
+	/// A name for messages and `Device.name`.
+	pub name: str
+	/// The largest buffer the device makes, in bytes.
+	pub max_buffer: u64
+	/// A GPU in software (Mesa's llvmpipe, SwiftShader): one that draws on
+	/// the CPU.
+	pub software: bool = false
+	// What the program gave `Device.on_error` / `on_lost`; the device's
+	// listeners read it.
+	handlers: task.Mutex[Handlers]
+
+	// The last reference to the device: it is destroyed and its values let go
+	// (every device stayed for the page's life).
+	fn drop(mut self) {
+		let _ := self.device.call("destroy", [])
+		self.queue.release()
+		self.device.release()
+	}
+}
+
+/// What is called for an error outside any call (its kind: "validation",
+/// "out-of-memory" or "internal", and its message) and for a lost device
+/// (its message). Without one, the console says it.
+struct Handlers {
+	on_error: ?fn(str, str) = none
+	on_lost: ?fn(str) = none
+}
+
+/// One GPU object: a JavaScript value kept for the handle's life.
+pub struct Handle {
+	v: js.Value
+	// Buffers and textures are destroyed with their last handle.
+	destroy: bool
+
+	/// Another handle to the same object (the object stays until both end).
+	pub fn retain(self) -> Handle {
+		Handle{v: self.v.keep(), destroy: false}
+	}
+
+	fn drop(mut self) {
+		if self.destroy {
+			let _ := self.v.call("destroy", [])
+		}
+		self.v.release()
+	}
+}
+
+/// What the backend refused, with its message.
+pub error BackendError {
+	Refused(message: str)
+}
+
+/// A shader for the backend: WGSL (the browser compiles it), its MSL
+/// kept for the shared interface, and its overridable constants.
+pub struct Code {
+	pub wgsl: str
+	pub msl: str
+	pub constants: map[str]f64
+	/// The SPIR-V words (Vulkan) and the resources' layout.
+	pub spirv: [..]u32 = []
+	pub resources: [..]shapes.Binding = []
+}
+
+/// The entry points of a shader (their reflection, which the checks need)
+/// and its translation for this backend: none, the browser compiles the
+/// WGSL itself (the MSL writer was in every web module).
+pub fn translate(checked: wgsl.Checked, options: wgsl.MslOptions) -> (wgsl.Msl, [..]u32) {
+	let no_words: [..]u32 = []
+	(wgsl.reflect(checked, options), no_words)
+}
+
+/// WebGPU zero-fills a new texture itself; writing the zeros would also
+/// need TEX_COPY_DST, which the texture may not have.
+pub const ZEROES_TEXTURES: bool = true
+
+// A handle for `v`, with a number that tells it apart (`key`).
+fn handle(v: js.Value, destroy: bool) -> Handle {
+	let counter := js.global("globalThis")
+	let next := counter.get("__meteGpuKeys")
+	let n := if next.is_undefined() { 1.0 } else { next.as_f64() + 1.0 }
+	counter.set("__meteGpuKeys", js.number(n))
+	v.set("__meteKey", js.number(n))
+	Handle{v: v.keep(), destroy: destroy}
+}
+
+/// A number that tells GPU objects apart.
+pub fn key(h: Handle) -> usize {
+	h.v.get("__meteKey").as_i64() as usize
+}
+
+/// Whether the page has a GPU: `navigator.gpu` gives an adapter. No device
+/// is made (`gpu.available()` made one each call).
+pub fn probe() -> bool {
+	let gpu := js.global("navigator").get("gpu")
+	if gpu.is_undefined() {
+		return false
+	}
+	let adapter := gpu.call("requestAdapter", []).wait() else { return false }
+	not adapter.is_null()
+}
+
+/// The page's GPU: `navigator.gpu`'s adapter and device; `none` without.
+pub fn open() -> ?Context {
+	let gpu := js.global("navigator").get("gpu")
+	if gpu.is_undefined() {
+		return none
+	}
+	let adapter := gpu.call("requestAdapter", []).wait() else { return none }
+	if adapter.is_null() {
+		return none
+	}
+	// The compressed texture formats the adapter has are asked for, so that
+	// `has_feature` can say yes.
+	let mut wanted: [..]js.Value
+	let features := adapter.get("features")
+	if not features.is_undefined() {
+		for name in ["texture-compression-bc", "texture-compression-etc2", "texture-compression-astc"] {
+			if features.call("has", [js.text(name)]).as_bool() {
+				wanted.append(js.text(name))
+			}
+		}
+	}
+	let request := js.object()
+	request.set("requiredFeatures", js.array(wanted))
+	let device := adapter.call("requestDevice", [request]).wait() else { return none }
+	let info := adapter.get("info")
+	let vendor := if info.is_undefined() { "" } else { info.get("vendor").as_str() }
+	let max := device.get("limits").get("maxBufferSize").as_f64()
+	let handlers := task.Mutex[Handlers].new(Handlers{})
+	listen(device, handlers)
+	Context{
+		handlers: handlers,
+		device: device.keep(),
+		queue: device.get("queue").keep(),
+		name: if vendor == "" { "WebGPU" } else { "WebGPU ({vendor})" },
+		max_buffer: max as u64,
+	}
+}
+
+// WebGPU's reports of what goes wrong outside the error scopes of object
+// creation (writes, copies, passes, submits: the `uncapturederror` event) and
+// of a lost device (`device.lost`), to the program's handlers. A device lost
+// because its context destroyed it is not reported.
+fn listen(device: js.Value, handlers: task.Mutex[Handlers]) {
+	let on_error := handlers.clone()
+	let _ := device.call("addEventListener", [js.text("uncapturederror"), js.function(fn(args: []js.Value) -> js.Value {
+		let e := args[0].get("error")
+		let kind := match e.get("constructor").get("name").as_str() {
+			"GPUOutOfMemoryError" => "out-of-memory"
+			"GPUInternalError" => "internal"
+			_ => "validation"
+		}
+		report_error(on_error, kind, e.get("message").as_str())
+		js.undef()
+	})])
+	let on_lost := handlers.clone()
+	let _ := device.get("lost").call("then", [js.function(fn(args: []js.Value) -> js.Value {
+		let info := args[0]
+		if info.get("reason").as_str() != "destroyed" {
+			report_lost(on_lost, info.get("message").as_str())
+		}
+		js.undef()
+	})])
+}
+
+fn report_error(handlers: task.Mutex[Handlers], kind: str, message: str) {
+	// The handler is called with the lock let go: it may use the device.
+	let handler := error_handler(handlers)
+	if let f := handler {
+		f(kind, message)
+	} else {
+		let _ := js.global("console").call("error", [js.text("gpu: uncaptured {kind} error: {message}")])
+	}
+}
+
+fn report_lost(handlers: task.Mutex[Handlers], message: str) {
+	let handler := lost_handler(handlers)
+	if let f := handler {
+		f(message)
+	} else {
+		let _ := js.global("console").call("error", [js.text("gpu: the device was lost: {message}")])
+	}
+}
+
+// The handlers are copied out with `clone()`: a reference of their own, so one
+// replaced while it runs stays alive.
+fn error_handler(handlers: task.Mutex[Handlers]) -> ?fn(str, str) {
+	let held := handlers.lock()
+	held.on_error.clone()
+}
+
+fn lost_handler(handlers: task.Mutex[Handlers]) -> ?fn(str) {
+	let held := handlers.lock()
+	held.on_lost.clone()
+}
+
+/// `f` is called for each error outside a call (kind, message).
+pub fn set_error_handler(c: Context, f: own fn(str, str)) {
+	let mut held := c.handlers.lock()
+	held.on_error = f
+}
+
+/// `f` is called when the device is lost (message).
+pub fn set_lost_handler(c: Context, f: own fn(str)) {
+	let mut held := c.handlers.lock()
+	held.on_lost = f
+}
+
+// Runs `make` in a validation error scope: its value, or the browser's
+// message.
+fn scoped(c: Context, make: fn() -> js.Value) -> BackendError!js.Value {
+	let _ := c.device.call("pushErrorScope", [js.text("validation")])
+	let v := make()
+	let err := c.device.call("popErrorScope", []).wait() else |e| {
+		return BackendError.Refused("{e}")
+	}
+	if not err.is_null() {
+		return BackendError.Refused(err.get("message").as_str())
+	}
+	v
+}
+
+// `n` bytes at `p` in the module's memory, as a slice.
+fn memory(p: *any, n: u64) -> []mut u8 {
+	@intrinsic("slice_from_ptr", p as *u8, n as i64)
+}
+
+// --- Buffers -----------------------------------------------------------------------------------
+
+const MAP_READ: u32 = 0x1
+const COPY_SRC: u32 = 0x4
+const COPY_DST: u32 = 0x8
+
+/// A buffer of `size` bytes rounded up to a multiple of 4, for the
+/// `usage` flags; WebGPU zero-fills it.
+pub fn new_buffer(c: Context, size: u64, usage: u32) -> ?Handle {
+	let d := js.object()
+	// A size is a multiple of 4 for mapping and copies; WebGPU zero-fills.
+	d.set("size", js.number(((size + 3) / 4 * 4) as f64))
+	d.set("usage", js.number(usage as f64))
+	let b := c.device.call("createBuffer", [d])
+	b.set("__meteUsage", js.number(usage as f64))
+	handle(b, true)
+}
+
+/// A zero-filled buffer the CPU reaches with no copy (`write_now`,
+/// `peek_buffer`).
+pub fn new_buffer_shared(c: Context, size: u64, usage: u32) -> ?Handle {
+	new_buffer(c, size, usage)
+}
+
+/// `n` bytes into the buffer: ordered after the work submitted so far.
+pub fn write_buffer(c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	let _ := c.queue.call("writeBuffer", [b.v, js.number(offset as f64), js.bytes(memory(from, n))])
+}
+
+/// A buffer of `size` bytes for a kernel to fill (a browser zero-fills
+/// every buffer: the same as `new_buffer`).
+pub fn new_buffer_uninit(c: Context, size: u64, usage: u32) -> ?Handle {
+	new_buffer(c, size, usage)
+}
+
+/// Nothing is pooled in a browser: the buffer is released.
+pub fn recycle_buffer(_c: Context, _b: own Handle, _size: u64) {}
+
+/// A buffer of `size` bytes that starts with the `n` bytes at `from`.
+pub fn new_buffer_with(c: Context, size: u64, usage: u32, from: *any, n: u64) -> ?Handle {
+	let b := new_buffer(c, size, usage) else { return none }
+	if n > 0 {
+		write_buffer(c, b, 0, from, n)
+	}
+	b
+}
+
+/// Waits until everything submitted so far is done
+/// (`onSubmittedWorkDone`).
+pub fn wait(c: Context) {
+	// A failed wait leaves nothing to do here: the next read reports it.
+	let _ := c.queue.call("onSubmittedWorkDone", []).wait() else { return }
+}
+
+/// `n` bytes into a part of the buffer nothing uses yet: in a browser
+/// every write is queued, which is in order too.
+pub fn write_now(c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	write_buffer(c, b, offset, from, n)
+}
+
+/// `n` bytes of the buffer as they are now: in a browser a read always
+/// maps the buffer, so this is `read_buffer`.
+pub fn peek_buffer(c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	read_buffer(c, b, offset, into, n)
+}
+
+/// `n` bytes of the buffer, once the work submitted so far is done: a
+/// buffer the CPU may map is mapped; any other is first copied into one.
+pub fn read_buffer(c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	let size := (n + 3) / 4 * 4
+	let usage := b.v.get("__meteUsage").as_i64() as u32
+	let mut source := b.v
+	let mut start := offset
+	let mut staging := js.undef()
+	if usage & MAP_READ == 0 {
+		let d := js.object()
+		d.set("size", js.number(size as f64))
+		d.set("usage", js.number((MAP_READ | COPY_DST) as f64))
+		staging = c.device.call("createBuffer", [d])
+		let enc := c.device.call("createCommandEncoder", [])
+		let _ := enc.call("copyBufferToBuffer", [b.v, js.number(offset as f64), staging, js.number(0.0), js.number(size as f64)])
+		let _ := c.queue.call("submit", [js.array([enc.call("finish", [])])])
+		source = staging
+		start = 0
+	}
+	let mapped := source.call("mapAsync", [js.number(1.0), js.number(start as f64), js.number(size as f64)]).wait() else |e| {
+		panic("std.gpu: mapping a buffer failed: {e}")
+	}
+	let _ := mapped
+	let range := source.call("getMappedRange", [js.number(start as f64), js.number(size as f64)])
+	let bytes := js.global("Uint8Array").new([range]).as_bytes()
+	let dst := memory(into, n)
+	for i in 0..n as i64 {
+		dst[i] = bytes[i]
+	}
+	let _ := source.call("unmap", [])
+	if not staging.is_undefined() {
+		let _ := staging.call("destroy", [])
+	}
+}
+
+/// Records a copy of `n` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
+pub fn copy_buffer(_c: Context, enc: Handle, src: Handle, src_offset: u64, dst: Handle, dst_offset: u64, n: u64) {
+	let _ := enc.v.call("copyBufferToBuffer", [src.v, js.number(src_offset as f64), dst.v, js.number(dst_offset as f64), js.number(n as f64)])
+}
+
+/// Whether the device has a feature of WebGPU's names.
+pub fn has_feature(c: Context, name: str) -> bool {
+	let features := c.device.get("features")
+	if features.is_undefined() {
+		return false
+	}
+	features.call("has", [js.text(name)]).as_bool()
+}
+
+// A size in whole blocks of a compressed format: WebGPU wants the
+// physical size of a level (the last block may hang over its edge).
+fn in_blocks(n: u64, block: u64) -> u64 {
+	(n + block - 1) / block * block
+}
+
+// One side of a copy as WebGPU's `GPUTexelCopyTextureInfo`: the texture,
+// the level, the corner (an array's layer is the corner's z).
+fn copy_side(t: Handle, r: shapes.Region) -> js.Value {
+	let o := js.object()
+	o.set("texture", t.v)
+	if r.mip != 0 {
+		o.set("mipLevel", js.number(r.mip as f64))
+	}
+	let z := if r.volume { r.z } else { r.layer }
+	o.set("origin", js.array([js.number(r.x as f64), js.number(r.y as f64), js.number(z as f64)]))
+	o
+}
+
+// A buffer's side: where the rows start and how far apart they are.
+fn buffer_side(b: Handle, offset: u64, bytes_per_row: u64, r: shapes.Region) -> js.Value {
+	let o := js.object()
+	o.set("buffer", b.v)
+	o.set("offset", js.number(offset as f64))
+	// One row of one image needs neither (and a pitch said must be a
+	// multiple of 256, which one packed row's is not). A compressed
+	// format's rows are rows of blocks.
+	let rows := (r.h + r.block_h - 1) / r.block_h
+	if rows > 1 or r.d > 1 {
+		o.set("bytesPerRow", js.number(bytes_per_row as f64))
+		o.set("rowsPerImage", js.number(rows as f64))
+	}
+	o
+}
+
+fn extent(r: shapes.Region) -> js.Value {
+	js.array([js.number(in_blocks(r.w, r.block_w) as f64), js.number(in_blocks(r.h, r.block_h) as f64), js.number(r.d as f64)])
+}
+
+/// Copies `from` of `src` to the corner `to` of `dst`.
+pub fn copy_texture(_c: Context, enc: Handle, src: Handle, from: shapes.Region, dst: Handle, to: shapes.Region) {
+	let _ := enc.v.call("copyTextureToTexture", [copy_side(src, from), copy_side(dst, to), extent(from)])
+}
+
+/// Copies rows of `bytes_per_row` bytes from `offset` of `buffer` into
+/// `to` of `texture`.
+pub fn copy_buffer_to_texture(_c: Context, enc: Handle, buffer: Handle, offset: u64, bytes_per_row: u64, texture: Handle, to: shapes.Region) {
+	let _ := enc.v.call("copyBufferToTexture", [buffer_side(buffer, offset, bytes_per_row, to), copy_side(texture, to), extent(to)])
+}
+
+/// Copies `from` of `texture` into `buffer` from `offset`, in rows of
+/// `bytes_per_row` bytes.
+pub fn copy_texture_to_buffer(_c: Context, enc: Handle, texture: Handle, from: shapes.Region, buffer: Handle, offset: u64, bytes_per_row: u64) {
+	let _ := enc.v.call("copyTextureToBuffer", [copy_side(texture, from), buffer_side(buffer, offset, bytes_per_row, from), extent(from)])
+}
+
+// --- Textures and samplers -------------------------------------------------------------------
+
+fn size_of(w: u64, h: u64) -> js.Value {
+	js.array([js.number(w as f64), js.number(h as f64)])
+}
+
+/// A texture: 2D with its layers, or 3D.
+pub fn new_texture(c: Context, shape: shapes.TextureShape) -> ?Handle {
+	let format := shape.format
+	let d := js.object()
+	// WebGPU's defaults (2D, one layer, level and sample) are said only
+	// when they are not meant.
+	if shape.line {
+		d.set("size", js.array([js.number(shape.w as f64)]))
+		d.set("dimension", js.text("1d"))
+	} else if shape.layers != 1 {
+		d.set("size", js.array([js.number(shape.w as f64), js.number(shape.h as f64), js.number(shape.layers as f64)]))
+	} else {
+		d.set("size", size_of(shape.w, shape.h))
+	}
+	if shape.volume {
+		d.set("dimension", js.text("3d"))
+	}
+	d.set("format", js.text(format))
+	d.set("usage", js.number(shape.usage as f64))
+	if shape.mips != 1 {
+		d.set("mipLevelCount", js.number(shape.mips as f64))
+	}
+	if shape.samples != 1 {
+		d.set("sampleCount", js.number(shape.samples as f64))
+	}
+	let t := c.device.call("createTexture", [d])
+	// For the view of a binding (`bind`: a depth-stencil texture is bound
+	// by its depth).
+	t.set("__meteFormat", js.text(format))
+	handle(t, true)
+}
+
+/// A view of some levels and layers of `t`, of a dimension (a
+/// `GPUTextureView`, marked so that `view_of` gives it as it is).
+pub fn new_view(_c: Context, t: Handle, shape: shapes.ViewShape) -> ?Handle {
+	let d := js.object()
+	d.set("dimension", js.text(shape.dim))
+	d.set("baseMipLevel", js.number(shape.base_mip as f64))
+	d.set("mipLevelCount", js.number(shape.mips as f64))
+	// A 3D texture has no layers, nor a 1D one.
+	if shape.dim != "3d" and shape.dim != "1d" {
+		d.set("baseArrayLayer", js.number(shape.base_layer as f64))
+		d.set("arrayLayerCount", js.number(shape.layers as f64))
+	}
+	let v := t.v.call("createView", [d])
+	v.set("__meteView", js.boolean(true))
+	v.set("__meteFormat", t.v.get("__meteFormat"))
+	handle(v, false)
+}
+
+// The view to bind or draw into for `h`: a view as it is, a texture's
+// view of all of it (by its depth when it also has stencil and `depth`
+// says the binding wants depth).
+fn view_of(h: Handle, depth_only: bool) -> js.Value {
+	if not h.v.get("__meteView").is_undefined() {
+		return h.v
+	}
+	let format := h.v.get("__meteFormat")
+	if depth_only and not format.is_undefined() and format.as_str().starts_with("depth") and format.as_str().ends_with("stencil8") {
+		let d := js.object()
+		d.set("aspect", js.text("depth-only"))
+		return h.v.call("createView", [d])
+	}
+	h.v.call("createView", [])
+}
+
+// Where a write or a read is in a texture: its level, and its layer or
+// depth slice as the corner's z.
+fn slice_of(t: Handle, s: shapes.Slice) -> js.Value {
+	let o := js.object()
+	o.set("texture", t.v)
+	if s.mip != 0 {
+		o.set("mipLevel", js.number(s.mip as f64))
+	}
+	if s.layer != 0 {
+		o.set("origin", js.array([js.number(0.0), js.number(0.0), js.number(s.layer as f64)]))
+	}
+	o
+}
+
+/// The texels of `s` (one level of one layer or depth slice), written.
+pub fn write_texture(c: Context, t: Handle, s: shapes.Slice, data: *any, bytes_per_row: u64) {
+	// (Of a compressed format: the level in whole blocks, rows of blocks.)
+	let w := in_blocks(s.w, s.block_w)
+	let h := in_blocks(s.h, s.block_h)
+	let rows := h / s.block_h
+	let dst := slice_of(t, s)
+	let layout := js.object()
+	layout.set("bytesPerRow", js.number(bytes_per_row as f64))
+	let _ := c.queue.call("writeTexture", [dst, js.bytes(memory(data, bytes_per_row * rows)), layout, size_of(w, h)])
+}
+
+/// The texture's rows, copied through a buffer whose rows are 256-byte
+/// aligned (WebGPU's rule for texture copies), then packed.
+pub fn read_texture(c: Context, t: Handle, s: shapes.Slice, into: *any, bytes_per_row: u64) {
+	// (Of a compressed format: the level in whole blocks; `h` counts
+	// the rows of the data, which are rows of blocks.)
+	let w := in_blocks(s.w, s.block_w)
+	let tall := in_blocks(s.h, s.block_h)
+	let h := tall / s.block_h
+	let pitch := (bytes_per_row + 255) / 256 * 256
+	let d := js.object()
+	d.set("size", js.number((pitch * h) as f64))
+	d.set("usage", js.number((MAP_READ | COPY_DST) as f64))
+	let staging := c.device.call("createBuffer", [d])
+	let enc := c.device.call("createCommandEncoder", [])
+	let src := slice_of(t, s)
+	let dst := js.object()
+	dst.set("buffer", staging)
+	dst.set("bytesPerRow", js.number(pitch as f64))
+	let _ := enc.call("copyTextureToBuffer", [src, dst, size_of(w, tall)])
+	let _ := c.queue.call("submit", [js.array([enc.call("finish", [])])])
+	let _ := staging.call("mapAsync", [js.number(1.0)]).wait() else |e| {
+		panic("std.gpu: mapping a texture's copy failed: {e}")
+	}
+	let bytes := js.global("Uint8Array").new([staging.call("getMappedRange", [])]).as_bytes()
+	let out := memory(into, bytes_per_row * h)
+	for y in 0..h as i64 {
+		for x in 0..bytes_per_row as i64 {
+			out[y * bytes_per_row as i64 + x] = bytes[y * pitch as i64 + x]
+		}
+	}
+	let _ := staging.call("unmap", [])
+	let _ := staging.call("destroy", [])
+}
+
+/// The texture's width and height in texels.
+pub fn texture_size(_c: Context, t: Handle) -> (u64, u64) {
+	(t.v.get("width").as_i64() as u64, t.v.get("height").as_i64() as u64)
+}
+
+/// A sampler with the filters, address modes and compare function of `s`.
+pub fn new_sampler(c: Context, s: shapes.SamplerShape) -> ?Handle {
+	let d := js.object()
+	d.set("minFilter", js.text(s.min))
+	d.set("magFilter", js.text(s.mag))
+	d.set("mipmapFilter", js.text(s.mipmap))
+	d.set("addressModeU", js.text(s.address_u))
+	d.set("addressModeV", js.text(s.address_v))
+	if s.address_w != "clamp-to-edge" {
+		d.set("addressModeW", js.text(s.address_w))
+	}
+	if s.compare != "" {
+		d.set("compare", js.text(s.compare))
+	}
+	// WebGPU's defaults (0, 32, 1) are said only when they are not meant.
+	if s.lod_min != 0.0 {
+		d.set("lodMinClamp", js.number(s.lod_min))
+	}
+	if s.lod_max != 32.0 {
+		d.set("lodMaxClamp", js.number(s.lod_max))
+	}
+	if s.anisotropy != 1 {
+		d.set("maxAnisotropy", js.number(s.anisotropy as f64))
+	}
+	handle(c.device.call("createSampler", [d]), false)
+}
+
+// --- Pipelines ---------------------------------------------------------------------------------
+
+fn constants_of(code: Code) -> js.Value {
+	let o := js.object()
+	for name, value in code.constants {
+		o.set(name, js.number(value))
+	}
+	o
+}
+
+// One programmable stage: module, entry point, override values.
+fn stage(module: js.Value, entry: str, code: Code) -> js.Value {
+	let s := js.object()
+	s.set("module", module)
+	s.set("entryPoint", js.text(entry))
+	s.set("constants", constants_of(code))
+	s
+}
+
+fn shader_module(c: Context, code: Code) -> js.Value {
+	let d := js.object()
+	d.set("code", js.text(code.wgsl))
+	c.device.call("createShaderModule", [d])
+}
+
+/// A compute pipeline of the WGSL entry point `entry`; `Refused` with
+/// the browser's validation message.
+pub fn new_compute_pipeline(c: Context, code: Code, entry: str, _msl_entry: str) -> BackendError!Handle {
+	let p := try scoped(c, fn() -> js.Value {
+		let d := js.object()
+		d.set("layout", js.text("auto"))
+		d.set("compute", stage(shader_module(c, code), entry, code))
+		c.device.call("createComputePipeline", [d])
+	})
+	handle(p, false)
+}
+
+// The depth and stencil tests as WebGPU's `GPUDepthStencilState`.
+fn depth_stencil_of(d: shapes.DepthShape) -> js.Value {
+	let o := js.object()
+	o.set("format", js.text(d.format))
+	o.set("depthWriteEnabled", js.boolean(d.write))
+	o.set("depthCompare", js.text(d.compare))
+	if let st := d.stencil {
+		o.set("stencilFront", stencil_face_of(st.front))
+		o.set("stencilBack", stencil_face_of(st.back))
+		o.set("stencilReadMask", js.number(st.read_mask as f64))
+		o.set("stencilWriteMask", js.number(st.write_mask as f64))
+	}
+	if d.bias != 0 or d.bias_slope != 0.0 or d.bias_clamp != 0.0 {
+		o.set("depthBias", js.number(d.bias as f64))
+		o.set("depthBiasSlopeScale", js.number(d.bias_slope))
+		o.set("depthBiasClamp", js.number(d.bias_clamp))
+	}
+	o
+}
+
+fn stencil_face_of(f: shapes.StencilFaceShape) -> js.Value {
+	let o := js.object()
+	o.set("compare", js.text(f.compare))
+	o.set("failOp", js.text(f.fail))
+	o.set("depthFailOp", js.text(f.depth_fail))
+	o.set("passOp", js.text(f.pass))
+	o
+}
+
+/// The browser's pipeline holds its depth and stencil tests itself.
+pub fn new_depth_state(_c: Context, _d: shapes.DepthShape) -> ?Handle {
+	none
+}
+
+/// The browser's pipeline holds its depth and stencil tests itself.
+pub fn set_depth_state(_c: Context, _pass: Handle, _state: Handle, _bias: i64, _slope: f64, _clamp: f64) {}
+
+/// The stencil reference value of the draws that follow.
+pub fn set_stencil_reference(_c: Context, pass: Handle, value: u32) {
+	let _ := pass.v.get("pass").call("setStencilReference", [js.number(value as f64)])
+}
+
+/// The browser's pipeline holds its front face and culled side itself.
+pub fn set_raster(_c: Context, _pass: Handle, _front: str, _cull: str) {}
+
+// One color target as WebGPU's `GPUColorTargetState`.
+fn target_of(t: shapes.Target) -> js.Value {
+	let target := js.object()
+	target.set("format", js.text(t.format))
+	if let b := t.blend {
+		let blend := js.object()
+		blend.set("color", blend_part(b.color))
+		blend.set("alpha", blend_part(b.alpha))
+		target.set("blend", blend)
+	}
+	// All four channels is WebGPU's default: said only when it is not.
+	if t.write_mask != 0xF {
+		target.set("writeMask", js.number(t.write_mask as f64))
+	}
+	target
+}
+
+fn blend_part(p: shapes.BlendPart) -> js.Value {
+	let o := js.object()
+	o.set("srcFactor", js.text(p.src))
+	o.set("dstFactor", js.text(p.dst))
+	o.set("operation", js.text(p.op))
+	o
+}
+
+/// A render pipeline of `shape`; `Refused` with the browser's
+/// validation message.
+pub fn new_render_pipeline(c: Context, code: Code, shape: shapes.RenderShape) -> BackendError!Handle {
+	let p := try scoped(c, fn() -> js.Value {
+		let module := shader_module(c, code)
+		let vertex := stage(module, shape.vs, code)
+		let mut layouts: [..]js.Value
+		for b in shape.buffers {
+			let l := js.object()
+			l.set("arrayStride", js.number(b.stride as f64))
+			l.set("stepMode", js.text(if b.instance { "instance" } else { "vertex" }))
+			let mut attrs: [..]js.Value
+			for (location, format, offset) in b.attributes {
+				let a := js.object()
+				a.set("shaderLocation", js.number(location as f64))
+				a.set("format", js.text(format))
+				a.set("offset", js.number(offset as f64))
+				attrs.append(a)
+			}
+			l.set("attributes", js.array(attrs))
+			layouts.append(l)
+		}
+		vertex.set("buffers", js.array(layouts))
+		let d := js.object()
+		// A pipeline that only writes depth has no fragment stage.
+		if shape.fs != "" {
+			let fragment := stage(module, shape.fs, code)
+			let mut targets: [..]js.Value
+			for t in shape.targets {
+				targets.append(target_of(t))
+			}
+			fragment.set("targets", js.array(targets))
+			d.set("fragment", fragment)
+		}
+		if let depth := shape.depth {
+			d.set("depthStencil", depth_stencil_of(depth))
+		}
+		// One sample is WebGPU's default: said only when there are more.
+		if shape.samples != 1 or shape.sample_mask != 0xFFFFFFFF {
+			let ms := js.object()
+			ms.set("count", js.number(shape.samples as f64))
+			if shape.alpha_to_coverage {
+				ms.set("alphaToCoverageEnabled", js.boolean(true))
+			}
+			if shape.sample_mask != 0xFFFFFFFF {
+				ms.set("mask", js.number(shape.sample_mask as f64))
+			}
+			d.set("multisample", ms)
+		}
+		let primitive := js.object()
+		primitive.set("topology", js.text(shape.topology))
+		// WebGPU: a strip drawn with indices names their format here.
+		if shape.strip_index != "" {
+			primitive.set("stripIndexFormat", js.text(shape.strip_index))
+		}
+		// WebGPU's defaults (counter-clockwise, nothing culled) are said
+		// only when they are not meant.
+		if shape.front_face != "ccw" {
+			primitive.set("frontFace", js.text(shape.front_face))
+		}
+		if shape.cull != "none" {
+			primitive.set("cullMode", js.text(shape.cull))
+		}
+		d.set("layout", js.text("auto"))
+		d.set("vertex", vertex)
+		d.set("primitive", primitive)
+		c.device.call("createRenderPipeline", [d])
+	})
+	handle(p, false)
+}
+
+// --- Encoders and passes -----------------------------------------------------------------------
+//
+// A pass handle is a small JavaScript object: the pass encoder, its
+// pipeline, and the resources bound since the last dispatch or draw, by
+// group and binding.
+
+/// A command encoder.
+pub fn new_encoder(c: Context) -> Handle {
+	handle(c.device.call("createCommandEncoder", []), false)
+}
+
+fn pass_state(pass: js.Value) -> js.Value {
+	let s := js.object()
+	s.set("pass", pass)
+	s.set("groups", js.object())
+	s
+}
+
+/// A compute pass recorded into `enc`.
+pub fn begin_compute(_c: Context, enc: Handle) -> Handle {
+	handle(pass_state(enc.v.call("beginComputePass", [])), false)
+}
+
+/// A render pass into `targets` (each started as `loads` says, and
+/// resolved into `resolves[loads[i].resolve]` when it names one) and the
+/// depth attachment `depth` (started as `depth_load` says).
+/// `queries`: the query set its occlusion queries write.
+pub fn begin_render(_c: Context, enc: Handle, targets: []Handle, loads: []shapes.ColorLoad, resolves: []Handle, depth: own ?Handle, depth_load: shapes.DepthLoad, queries: own ?Handle) -> Handle {
+	let mut colors: [..]js.Value
+	for i, target in targets {
+		let l := loads[i]
+		let a := js.object()
+		a.set("view", view_of(target, false))
+		if l.resolve >= 0 {
+			a.set("resolveTarget", view_of(resolves[l.resolve], false))
+		}
+		a.set("loadOp", js.text(if l.clear { "clear" } else { "load" }))
+		a.set("storeOp", js.text("store"))
+		let cv := js.object()
+		cv.set("r", js.number(l.color[0]))
+		cv.set("g", js.number(l.color[1]))
+		cv.set("b", js.number(l.color[2]))
+		cv.set("a", js.number(l.color[3]))
+		a.set("clearValue", cv)
+		colors.append(a)
+	}
+	let d := js.object()
+	d.set("colorAttachments", js.array(colors))
+	if let t := depth {
+		d.set("depthStencilAttachment", depth_attachment(t, depth_load))
+	}
+	if let q := queries {
+		d.set("occlusionQuerySet", q.v)
+	}
+	handle(pass_state(enc.v.call("beginRenderPass", [d])), false)
+}
+
+// WebGPU's `depthStencilAttachment`: each part the format has is loaded
+// or cleared and stored, or read only.
+fn depth_attachment(t: Handle, l: shapes.DepthLoad) -> js.Value {
+	let a := js.object()
+	a.set("view", view_of(t, false))
+	if l.has_depth {
+		if l.read_only {
+			a.set("depthReadOnly", js.boolean(true))
+		} else {
+			a.set("depthLoadOp", js.text(if l.clear != none { "clear" } else { "load" }))
+			a.set("depthStoreOp", js.text("store"))
+			if let v := l.clear {
+				a.set("depthClearValue", js.number(v))
+			}
+		}
+	}
+	if l.has_stencil {
+		if l.read_only {
+			a.set("stencilReadOnly", js.boolean(true))
+		} else {
+			a.set("stencilLoadOp", js.text(if l.stencil_clear != none { "clear" } else { "load" }))
+			a.set("stencilStoreOp", js.text("store"))
+			if let v := l.stencil_clear {
+				a.set("stencilClearValue", js.number(v as f64))
+			}
+		}
+	}
+	a
+}
+
+/// The compute pipeline of the dispatches that follow in the pass.
+pub fn set_compute_pipeline(_c: Context, pass: Handle, p: Handle) {
+	let _ := pass.v.get("pass").call("setPipeline", [p.v])
+	pass.v.set("pipeline", p.v)
+}
+
+/// The render pipeline of the draws that follow in the pass.
+pub fn set_render_pipeline(c: Context, pass: Handle, p: Handle) {
+	set_compute_pipeline(c, pass, p)
+}
+
+/// Remembers the resource for `@group(group) @binding(binding)`; the bind
+/// groups are made before the next dispatch or draw.
+/// Of a buffer the `size` bytes from `offset` (0: to its end).
+pub fn bind(_c: Context, pass: Handle, _stage: str, group: i64, binding: i64, _slot: i64, kind: str, h: Handle, offset: u64, size: u64) {
+	let groups := pass.v.get("groups")
+	let mut g := groups.get("{group}")
+	if g.is_undefined() {
+		g = js.object()
+		groups.set("{group}", g)
+	}
+	let entry := js.object()
+	entry.set("binding", js.number(binding as f64))
+	if kind == "buffer" {
+		let r := js.object()
+		r.set("buffer", h.v)
+		// The whole buffer is WebGPU's default: a part is said.
+		if offset != 0 {
+			r.set("offset", js.number(offset as f64))
+		}
+		if size != 0 {
+			r.set("size", js.number(size as f64))
+		}
+		entry.set("resource", r)
+	} else if kind == "texture" {
+		// A texture with depth and stencil is bound by its depth.
+		entry.set("resource", view_of(h, true))
+	} else {
+		entry.set("resource", h.v)
+	}
+	g.set("{binding}", entry)
+}
+
+/// WebGPU knows the sizes of runtime-sized arrays itself.
+pub fn set_sizes(_c: Context, _pass: Handle, _stage: str, _slot: i64, _sizes: []u32) {}
+
+// The bind groups of what was bound, with the pipeline's layout, set on
+// the pass.
+fn flush(c: Context, pass: Handle) {
+	let groups := pass.v.get("groups")
+	let names := js.global("Object").call("keys", [groups])
+	let pipeline := pass.v.get("pipeline")
+	for i in 0..names.length() {
+		let name := names.at(i)
+		let index := js.global("Number").invoke([name])
+		let d := js.object()
+		d.set("layout", pipeline.call("getBindGroupLayout", [index]))
+		d.set("entries", js.global("Object").call("values", [groups.get(name.as_str())]))
+		let bg := c.device.call("createBindGroup", [d])
+		let _ := pass.v.get("pass").call("setBindGroup", [index, bg])
+	}
+	pass.v.set("groups", js.object())
+}
+
+/// Vertex buffer `index` of the pipeline.
+pub fn set_vertex_buffer(_c: Context, pass: Handle, index: u64, b: Handle) {
+	let _ := pass.v.get("pass").call("setVertexBuffer", [js.number(index as f64), b.v])
+}
+
+/// Runs `x` by `y` by `z` workgroups, after making the bind groups.
+pub fn dispatch(c: Context, pass: Handle, x: u32, y: u32, z: u32, _workgroup: [3]i64) {
+	flush(c, pass)
+	let _ := pass.v.get("pass").call("dispatchWorkgroups", [js.number(x as f64), js.number(y as f64), js.number(z as f64)])
+}
+
+/// Draws `count` vertices from `first`, `instances` times from `first_instance`.
+pub fn draw(c: Context, pass: Handle, _topology: str, first: u64, count: u64, instances: u64, first_instance: u64) {
+	flush(c, pass)
+	let _ := pass.v.get("pass").call("draw", [js.number(count as f64), js.number(instances as f64), js.number(first as f64), js.number(first_instance as f64)])
+}
+
+/// `count` indices of `index_buffer` from byte `offset` (`format`
+/// `"uint16"` or `"uint32"`), each plus `base_vertex` a vertex.
+pub fn draw_indexed(c: Context, pass: Handle, _topology: str, index_buffer: Handle, format: str, offset: u64, count: u64, instances: u64, base_vertex: i64, first_instance: u64) {
+	flush(c, pass)
+	let p := pass.v.get("pass")
+	let _ := p.call("setIndexBuffer", [index_buffer.v, js.text(format), js.number(offset as f64)])
+	let _ := p.call("drawIndexed", [js.number(count as f64), js.number(instances as f64), js.number(0.0), js.number(base_vertex as f64), js.number(first_instance as f64)])
+}
+
+/// The color of the `constant` blend factors, from the next draw on.
+pub fn set_blend_constant(_c: Context, pass: Handle, color: [4]f64) {
+	let o := js.object()
+	o.set("r", js.number(color[0]))
+	o.set("g", js.number(color[1]))
+	o.set("b", js.number(color[2]))
+	o.set("a", js.number(color[3]))
+	let _ := pass.v.get("pass").call("setBlendConstant", [o])
+}
+
+/// A draw whose numbers the GPU reads from `args` at `offset`.
+pub fn draw_indirect(c: Context, pass: Handle, _topology: str, args: Handle, offset: u64) {
+	flush(c, pass)
+	let _ := pass.v.get("pass").call("drawIndirect", [args.v, js.number(offset as f64)])
+}
+
+/// The same with the indices of `index_buffer` from byte `ib_offset`.
+pub fn draw_indexed_indirect(c: Context, pass: Handle, _topology: str, index_buffer: Handle, format: str, ib_offset: u64, args: Handle, offset: u64) {
+	flush(c, pass)
+	let p := pass.v.get("pass")
+	let _ := p.call("setIndexBuffer", [index_buffer.v, js.text(format), js.number(ib_offset as f64)])
+	let _ := p.call("drawIndexedIndirect", [args.v, js.number(offset as f64)])
+}
+
+/// A dispatch whose workgroup counts the GPU reads from `args`.
+pub fn dispatch_indirect(c: Context, pass: Handle, args: Handle, offset: u64, _workgroup: [3]i64) {
+	flush(c, pass)
+	let _ := pass.v.get("pass").call("dispatchWorkgroupsIndirect", [args.v, js.number(offset as f64)])
+}
+
+/// A set of `count` occlusion queries.
+pub fn new_query_set(c: Context, count: u64) -> ?Handle {
+	let d := js.object()
+	d.set("type", js.text("occlusion"))
+	d.set("count", js.number(count as f64))
+	handle(c.device.call("createQuerySet", [d]), true)
+}
+
+/// What is drawn until `end_query` is counted for query `index`.
+pub fn begin_query(_c: Context, pass: Handle, index: u64) {
+	let _ := pass.v.get("pass").call("beginOcclusionQuery", [js.number(index as f64)])
+}
+
+/// Ends the occlusion query begun by `begin_query`.
+pub fn end_query(_c: Context, pass: Handle, _index: u64) {
+	let _ := pass.v.get("pass").call("endOcclusionQuery", [])
+}
+
+/// `count` results from query `first`, eight bytes each, into `dst`.
+pub fn resolve_queries(_c: Context, enc: Handle, set: Handle, first: u64, count: u64, dst: Handle, offset: u64) {
+	let _ := enc.v.call("resolveQuerySet", [set.v, js.number(first as f64), js.number(count as f64), dst.v, js.number(offset as f64)])
+}
+
+/// Ends the pass; its encoder records on.
+pub fn end_pass(_c: Context, pass: Handle) {
+	let _ := pass.v.get("pass").call("end", [])
+}
+
+/// The recorded commands, ready to submit.
+pub fn finish(_c: Context, enc: Handle) -> Handle {
+	handle(enc.v.call("finish", []), false)
+}
+
+/// Sends the recorded commands to the queue.
+pub fn submit(c: Context, cb: Handle) {
+	let _ := c.queue.call("submit", [js.array([cb.v])])
+}
+
+// --- Surfaces ------------------------------------------------------------------------------------
+//
+// A surface is a canvas's "webgpu" context: the page's `<canvas>` given
+// as the native view (`canvas.native()`, std.web), or, without a view, an
+// `OffscreenCanvas`.
+
+/// A surface: the "webgpu" context of the `<canvas>` `view`, or of an
+/// `OffscreenCanvas` without one; `none` when the canvas has none.
+pub fn new_surface(_c: Context, view: ?*any) -> ?Handle {
+	let canvas := if let v := view { js.from_native(v) } else { js.global("OffscreenCanvas").new([js.number(1.0), js.number(1.0)]) }
+	let ctx := canvas.call("getContext", [js.text("webgpu")])
+	if ctx.is_null() {
+		return none
+	}
+	ctx.set("__meteCanvas", canvas)
+	handle(ctx, false)
+}
+
+/// Sizes the canvas to `w` by `h` and configures its context for `format`.
+pub fn configure_surface(c: Context, s: Handle, format: str, w: u64, h: u64) {
+	let canvas := s.v.get("__meteCanvas")
+	canvas.set("width", js.number(w as f64))
+	canvas.set("height", js.number(h as f64))
+	let d := js.object()
+	d.set("device", c.device)
+	d.set("format", js.text(format))
+	// TEXTURE_BINDING is not needed; COPY_SRC lets a frame be read back.
+	d.set("usage", js.number((0x10 | 0x1) as f64))
+	d.set("alphaMode", js.text("opaque"))
+	let _ := s.v.call("configure", [d])
+}
+
+/// The next frame: (the context, its current texture).
+pub fn next_frame(_c: Context, s: Handle) -> ?(Handle, Handle) {
+	let t := s.v.call("getCurrentTexture", [])
+	(handle(s.v, false), handle(t, false))
+}
+
+/// A canvas's frame is shown when the task that drew it returns.
+pub fn present(_c: Context, _frame: Handle) {}

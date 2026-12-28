@@ -1,0 +1,607 @@
+// C source text to preprocessing tokens ("lex"; C17 5.1.1.2 phases 1–3 and
+// 6.4).
+//
+// Input: a file's text. Output: its preprocessing tokens, ending with
+// `Eof`. Each token keeps its spelling, where it starts in the file, and
+// two flags the preprocessor needs: first on its line (directives) and
+// whitespace before it (`#` stringizing, and not pasting `-` `-`).
+//
+// Phase 2 first: every backslash-newline is removed, so a splice may
+// fall anywhere, even inside a token or a `//` comment. Positions still
+// point into the file as written.
+//
+// Not done on purpose: trigraphs (C17 has them, but compilers disable
+// them by default and real headers do not use them); C23 digit
+// separators (`1'000`), not in C17.
+
+const diag := @import("diag.mete")
+const utf8 := @import("std/unicode").utf8
+const Pos := diag.Pos
+
+/// What a preprocessing token is (C17 6.4).
+pub enum Kind {
+	Ident
+	Number
+	Char
+	String
+	Punct
+	// "each non-white-space character that cannot be one of the above"
+	// (6.4p3): `@`, a backtick, a stray `\`. Not an error here; only if
+	// it reaches a declaration.
+	Other
+	Eof
+}
+
+/// One preprocessing token.
+pub struct Token {
+	pub kind: Kind
+	/// The spelling, with splices removed (a digraph keeps its own
+	/// spelling: `#` of `<:` is `"<:"`).
+	pub text: str
+	pub pos: Pos
+	pub line_start: bool
+	pub space_before: bool
+	/// The macros this token may no longer expand (its "hide set", an
+	/// id into the preprocessor's table; 0 is empty). Set by pp.mete.
+	pub hide: i64
+
+	/// Whether this is the punctuator or identifier `text`; a digraph is
+	/// the punctuator it stands for (`<:` is `[`, `%:` is `#`).
+	pub fn is(self, text: str) -> bool {
+		if self.kind == Kind.Ident {
+			return self.text == text
+		}
+		self.kind == Kind.Punct and canonical(self.text) == text
+	}
+}
+
+/// The punctuator a digraph stands for (6.4.6p3); others are themselves.
+pub fn canonical(p: str) -> str {
+	match p {
+		"<:" => "["
+		":>" => "]"
+		"<%" => "\{"
+		"%>" => "\}"
+		"%:" => "#"
+		"%:%:" => "##"
+		_ => p
+	}
+}
+
+// Punctuators by length, longest first (6.4.6): the lexer takes the
+// longest that matches ("maximal munch", 6.4p4).
+const PUNCT4 := ["%:%:"]
+const PUNCT3 := ["...", "<<=", ">>="]
+const PUNCT2 := ["->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "<:", ":>", "<%", "%>", "%:"]
+const PUNCT1 := "[]()\{\}.&*+-~!/%<>^|?:;=,#"
+
+/// The text after phase 2, and where each of its bytes was in the file.
+struct Logical {
+	bytes: [..]u8
+	// `orig[i]`: the file offset of byte `i`; empty when the file has no
+	// splice (then the offsets are the same).
+	orig: [..]i64
+	// File offset of the start of each line, for line / column.
+	line_starts: [..]i64
+}
+
+/// Phase 2: drops every backslash-newline (`\` `\n` or `\` `\r\n`).
+fn splice(text: str) -> Logical {
+	let file := text.bytes()
+	let mut line_starts: [..]i64 = [0]
+	let mut spliced := false
+	for i in 0..len(file) {
+		if file[i] == '\n' {
+			line_starts.append(i + 1)
+			if i > 0 and (file[i - 1] == '\\' or (file[i - 1] == '\r' and i > 1 and file[i - 2] == '\\')) {
+				spliced = true
+			}
+		}
+	}
+	if not spliced {
+		return Logical{bytes: file.clone(), orig: [], line_starts: line_starts}
+	}
+	let mut bytes: [..]u8 = []
+	let mut orig: [..]i64 = []
+	let mut i := 0
+	while i < len(file) {
+		if file[i] == '\\' and i + 1 < len(file) and file[i + 1] == '\n' {
+			i += 2
+			continue
+		}
+		if file[i] == '\\' and i + 2 < len(file) and file[i + 1] == '\r' and file[i + 2] == '\n' {
+			i += 3
+			continue
+		}
+		bytes.append(file[i])
+		orig.append(i)
+		i += 1
+	}
+	Logical{bytes: bytes, orig: orig, line_starts: line_starts}
+}
+
+struct Lexer {
+	file: str
+	src: Logical
+	// The whole file's text when it has no splice: token spellings are
+	// slices of it (no copy).
+	text: str
+	at: i64
+	line_start: bool
+	space: bool
+	out: [..]Token
+
+	fn peek(self, off: i64) -> u8 {
+		let i := self.at + off
+		if i < len(self.src.bytes) { self.src.bytes[i] } else { 0 }
+	}
+
+	/// The position of logical byte `i`, as line and column in the file.
+	fn pos(self, i: i64) -> Pos {
+		let offset := if len(self.src.orig) == 0 {
+			i
+		} else if i < len(self.src.orig) {
+			self.src.orig[i]
+		} else if len(self.src.orig) > 0 {
+			self.src.orig[len(self.src.orig) - 1] + 1
+		} else {
+			0
+		}
+		// Binary search: the last line start at or before `offset`.
+		let mut lo := 0
+		let mut hi := len(self.src.line_starts) - 1
+		while lo < hi {
+			let mid := (lo + hi + 1) / 2
+			if self.src.line_starts[mid] <= offset { lo = mid } else { hi = mid - 1 }
+		}
+		Pos{file: self.file, line: lo + 1, col: offset - self.src.line_starts[lo] + 1}
+	}
+
+	fn spelling(self, start: i64, end: i64) -> str {
+		if len(self.src.orig) == 0 {
+			return self.text[start..end]
+		}
+		utf8.from_bytes_lossy(self.src.bytes[start..end])
+	}
+
+	fn push(mut self, kind: Kind, start: i64) {
+		let t := Token{kind: kind, text: self.spelling(start, self.at), pos: self.pos(start), line_start: self.line_start, space_before: self.space, hide: 0}
+		self.out.append(t)
+		self.line_start = false
+		self.space = false
+	}
+
+	/// Skips whitespace and comments (each comment is one space, phase 3);
+	/// a line break makes the next token first on its line.
+	fn skip_blank(mut self, ds: *diag.Diags) {
+		while self.at < len(self.src.bytes) {
+			let b := self.peek(0)
+			if b == '\n' {
+				self.at += 1
+				self.line_start = true
+				self.space = false
+			} else if b == ' ' or b == '\t' or b == '\r' or b == 0x0B or b == 0x0C {
+				self.at += 1
+				self.space = true
+			} else if b == '/' and self.peek(1) == '/' {
+				while self.at < len(self.src.bytes) and self.peek(0) != '\n' {
+					self.at += 1
+				}
+				self.space = true
+			} else if b == '/' and self.peek(1) == '*' {
+				let start := self.at
+				self.at += 2
+				while self.at < len(self.src.bytes) and not (self.peek(0) == '*' and self.peek(1) == '/') {
+					self.at += 1
+				}
+				if self.at >= len(self.src.bytes) {
+					ds.add_error(self.pos(start), "unterminated comment")
+				} else {
+					self.at += 2
+				}
+				self.space = true
+			} else {
+				return
+			}
+		}
+	}
+
+	/// An identifier: letters, digits, `_`, `$` (a GNU extension every C
+	/// compiler here accepts), UTF-8 letters, and `\u` / `\U` names
+	/// (6.4.3).
+	fn ident(mut self) {
+		while self.at < len(self.src.bytes) {
+			let b := self.peek(0)
+			if is_ident_byte(b) {
+				self.at += 1
+			} else if b == '\\' and (self.peek(1) == 'u' or self.peek(1) == 'U') {
+				let digits := if self.peek(1) == 'u' { 4 } else { 8 }
+				let mut ok := true
+				for k in 0..digits {
+					ok = ok and is_hex(self.peek(2 + k))
+				}
+				if not ok {
+					return
+				}
+				self.at += 2 + digits
+			} else {
+				return
+			}
+		}
+	}
+
+	/// A pp-number (6.4.8): a digit (or `.` digit), then digits, letters,
+	/// `_`, `.`, and `+` / `-` right after `e`, `E`, `p` or `P`.
+	fn number(mut self) {
+		self.at += 1
+		while self.at < len(self.src.bytes) {
+			let b := self.peek(0)
+			let prev := self.src.bytes[self.at - 1]
+			if (b == '+' or b == '-') and (prev == 'e' or prev == 'E' or prev == 'p' or prev == 'P') {
+				self.at += 1
+			} else if is_ident_byte(b) or b == '.' {
+				self.at += 1
+			} else {
+				return
+			}
+		}
+	}
+
+	/// A character or string literal from its opening quote; an escape
+	/// takes the next byte whatever it is. Unterminated at the line's end:
+	/// an error, and the token ends there.
+	fn literal(mut self, start: i64, ds: *diag.Diags) -> Kind {
+		let quote := self.peek(0)
+		let kind := if quote == '"' { Kind.String } else { Kind.Char }
+		self.at += 1
+		let body := self.at
+		while self.at < len(self.src.bytes) and self.peek(0) != quote and self.peek(0) != '\n' {
+			if self.peek(0) == '\\' and self.peek(1) != '\n' {
+				self.at += 1
+			}
+			self.at += 1
+		}
+		if self.peek(0) == quote {
+			if kind == Kind.Char and self.at == body {
+				ds.add_error(self.pos(start), "empty character literal")
+			}
+			self.at += 1
+		} else {
+			let what := if kind == Kind.String { "string" } else { "character" }
+			ds.add_error(self.pos(start), "unterminated {what} literal")
+		}
+		kind
+	}
+
+	fn punct_len(self) -> i64 {
+		for p in PUNCT4 {
+			if self.starts_with(p) {
+				return 4
+			}
+		}
+		for p in PUNCT3 {
+			if self.starts_with(p) {
+				return 3
+			}
+		}
+		for p in PUNCT2 {
+			if self.starts_with(p) {
+				return 2
+			}
+		}
+		let b := self.peek(0)
+		for c in PUNCT1.bytes() {
+			if c == b {
+				return 1
+			}
+		}
+		0
+	}
+
+	fn starts_with(self, p: str) -> bool {
+		let pb := p.bytes()
+		for k in 0..len(pb) {
+			if self.peek(k) != pb[k] {
+				return false
+			}
+		}
+		true
+	}
+
+	fn token(mut self, ds: *diag.Diags) {
+		let start := self.at
+		let b := self.peek(0)
+		if is_ident_start(b) or (b == '\\' and (self.peek(1) == 'u' or self.peek(1) == 'U')) {
+			self.ident()
+			// `L`, `u`, `U`, `u8` right before a quote are a literal's
+			// prefix (6.4.4.4, 6.4.5): `L'x'`, `u8"s"`.
+			let q := self.peek(0)
+			if (q == '"' or q == '\'') and self.at > start and is_prefix(self.spelling(start, self.at)) {
+				self.push(self.literal(start, ds), start)
+				return
+			}
+			if self.at == start {
+				// A `\` not starting a valid `\u` name: one Other byte.
+				self.at += 1
+				self.push(Kind.Other, start)
+				return
+			}
+			self.push(Kind.Ident, start)
+		} else if is_digit(b) or (b == '.' and is_digit(self.peek(1))) {
+			self.number()
+			self.push(Kind.Number, start)
+		} else if b == '"' or b == '\'' {
+			self.push(self.literal(start, ds), start)
+		} else {
+			let n := self.punct_len()
+			if n > 0 {
+				self.at += n
+				self.push(Kind.Punct, start)
+			} else {
+				// One character; a UTF-8 sequence stays whole.
+				self.at += utf8_len(b)
+				self.push(Kind.Other, start)
+			}
+		}
+	}
+}
+
+fn is_ident_start(b: u8) -> bool {
+	(b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or b == '$' or b >= 0x80
+}
+
+fn is_ident_byte(b: u8) -> bool {
+	is_ident_start(b) or is_digit(b)
+}
+
+fn is_digit(b: u8) -> bool {
+	b >= '0' and b <= '9'
+}
+
+fn is_hex(b: u8) -> bool {
+	is_digit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+}
+
+fn is_prefix(s: str) -> bool {
+	s == "L" or s == "u" or s == "U" or s == "u8"
+}
+
+/// The length of the UTF-8 sequence a byte starts (1 for a stray byte).
+fn utf8_len(b: u8) -> i64 {
+	if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+/// The tokens of `text` (the file `file`), ending with `Eof`. Problems
+/// (an unterminated comment or literal, an empty character literal) are
+/// reported and lexing goes on.
+pub fn lex(file: str, text: str, ds: *diag.Diags) -> [..]Token {
+	let mut l := Lexer{file: file, src: splice(text), text: text, at: 0, line_start: true, space: false, out: []}
+	while true {
+		l.skip_blank(ds)
+		if l.at >= len(l.src.bytes) {
+			break
+		}
+		l.token(ds)
+	}
+	let end := l.pos(len(l.src.bytes))
+	l.out.append(Token{kind: Kind.Eof, text: "", pos: end, line_start: true, space_before: l.space, hide: 0})
+	l.out
+}
+
+/// The bytes of string literal `text` as written (its pieces, `"a" "b"`,
+/// concatenated, 6.4.5p5), with no terminating zero; none for a wide one
+/// (`L`, `u`, `U`). Escapes as 6.4.4.4p3–9 (`\e` is GNU's), a `\u`
+/// character in UTF-8.
+/// The text of narrow string literal `text`, its escapes read
+/// (`string_bytes` as a string; bytes that are no UTF-8 replaced).
+pub fn string_text(text: str) -> ?str {
+	let b := string_bytes(text) else return none
+	utf8.from_bytes_lossy(b[..])
+}
+
+pub fn string_bytes(text: str) -> ?[..]u8 {
+	let b := text.bytes()
+	let mut out: [..]u8 = []
+	let mut i := 0
+	while i < len(b) {
+		if b[i] != '"' {
+			// A prefix: `u8` is bytes, the others are wide.
+			if b[i] == 'L' or b[i] == 'U' or (b[i] == 'u' and not (i + 1 < len(b) and b[i + 1] == '8')) {
+				return none
+			}
+			i += 1
+			continue
+		}
+		i += 1
+		while i < len(b) and b[i] != '"' {
+			if b[i] != '\\' {
+				out.append(b[i])
+				i += 1
+				continue
+			}
+			i += 1
+			let ch := b[i]
+			i += 1
+			match ch {
+				'n' => out.append(10)
+				't' => out.append(9)
+				'r' => out.append(13)
+				'a' => out.append(7)
+				'b' => out.append(8)
+				'f' => out.append(12)
+				'v' => out.append(11)
+				'e' => out.append(27)
+				'x' => {
+					let mut v := 0
+					while i < len(b) and hex_value(b[i]) >= 0 {
+						v = v * 16 + hex_value(b[i])
+						i += 1
+					}
+					out.append((v & 255) as u8)
+				}
+				// A universal character name (6.4.3): the character in
+				// UTF-8, as clang stores it in a narrow string.
+				'u', 'U' => {
+					let most := if ch == 'u' { 4 } else { 8 }
+					let mut v := 0
+					let mut n := 0
+					while n < most and i < len(b) and hex_value(b[i]) >= 0 {
+						v = v * 16 + hex_value(b[i])
+						i += 1
+						n += 1
+					}
+					for byte in utf8_of(v) {
+						out.append(byte)
+					}
+				}
+				_ => {
+					if ch >= '0' and ch <= '7' {
+						let mut v := (ch - '0') as i64
+						let mut n := 1
+						while n < 3 and i < len(b) and b[i] >= '0' and b[i] <= '7' {
+							v = v * 8 + (b[i] - '0') as i64
+							i += 1
+							n += 1
+						}
+						out.append((v & 255) as u8)
+					} else {
+						// `\\`, `\'`, `\"`, `\?` and the others: the character.
+						out.append(ch)
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+/// The prefix of a wide string literal `text` (`L`, `u`, `U`; one
+/// piece's makes the others', 6.4.5p5) and its code units (6.4.5p6:
+/// `L` and `U` in UTF-32, `u` in UTF-16; an escape is a unit of its
+/// value, `\u`/`\U` a character); none for a narrow one or pieces of
+/// two wide prefixes.
+pub fn wide_units(text: str) -> ?(str, [..]i64) {
+	let b := text.bytes()
+	let mut prefix := ""
+	let mut units: [..]i64 = []
+	let mut i := 0
+	while i < len(b) {
+		if b[i] != '"' {
+			let mut p := ""
+			while i < len(b) and b[i] != '"' {
+				p = "{p}{(b[i] as char)}"
+				i += 1
+			}
+			let word := p.trim()
+			if word == "L" or word == "u" or word == "U" {
+				if prefix != "" and prefix != word {
+					return none
+				}
+				prefix = word
+			}
+			continue
+		}
+		i += 1
+		while i < len(b) and b[i] != '"' {
+			if b[i] != '\\' {
+				// A source character: its code point.
+				let c := b[i] as i64
+				let n := if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+				let mut cp := if n == 1 { c } else if n == 2 { c & 0x1F } else if n == 3 { c & 0x0F } else { c & 0x07 }
+				for k in 1..n {
+					if i + k < len(b) {
+						cp = cp * 64 + (b[i + k] as i64 & 0x3F)
+					}
+				}
+				units.append(cp)
+				i += n
+				continue
+			}
+			i += 1
+			let ch := b[i]
+			i += 1
+			match ch {
+				'n' => units.append(10)
+				't' => units.append(9)
+				'r' => units.append(13)
+				'a' => units.append(7)
+				'b' => units.append(8)
+				'f' => units.append(12)
+				'v' => units.append(11)
+				'e' => units.append(27)
+				'x', 'u', 'U' => {
+					let most := if ch == 'u' { 4 } else if ch == 'U' { 8 } else { 16 }
+					let mut v := 0
+					let mut n := 0
+					while n < most and i < len(b) and hex_value(b[i]) >= 0 {
+						v = v * 16 + hex_value(b[i])
+						i += 1
+						n += 1
+					}
+					// `\u` names a character (a code point); `\x` a unit.
+					units.append(if ch == 'x' { v } else { -1 - v })
+				}
+				_ => {
+					if ch >= '0' and ch <= '7' {
+						let mut v := (ch - '0') as i64
+						let mut n := 1
+						while n < 3 and i < len(b) and b[i] >= '0' and b[i] <= '7' {
+							v = v * 8 + (b[i] - '0') as i64
+							i += 1
+							n += 1
+						}
+						units.append(v)
+					} else {
+						units.append(ch as i64)
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	if prefix == "" {
+		return none
+	}
+	// Characters to units: UTF-16's surrogate pairs for `u`. A `\u`
+	// character came as `-1 - cp` above; a `\x` unit stays as written.
+	let mut out: [..]i64 = []
+	for v in units {
+		let cp := if v < 0 { -1 - v } else { v }
+		if prefix == "u" and cp >= 0x10000 and (v < 0 or cp > 0xFFFF) {
+			let rest := cp - 0x10000
+			out.append(0xD800 + (rest >> 10))
+			out.append(0xDC00 + (rest & 0x3FF))
+		} else {
+			out.append(cp)
+		}
+	}
+	(prefix, out)
+}
+
+/// Code point `cp` in UTF-8.
+fn utf8_of(cp: i64) -> [..]u8 {
+	if cp < 0x80 {
+		return [cp as u8]
+	}
+	if cp < 0x800 {
+		return [(0xC0 | (cp >> 6)) as u8, (0x80 | (cp & 0x3F)) as u8]
+	}
+	if cp < 0x10000 {
+		return [(0xE0 | (cp >> 12)) as u8, (0x80 | ((cp >> 6) & 0x3F)) as u8, (0x80 | (cp & 0x3F)) as u8]
+	}
+	[(0xF0 | (cp >> 18)) as u8, (0x80 | ((cp >> 12) & 0x3F)) as u8, (0x80 | ((cp >> 6) & 0x3F)) as u8, (0x80 | (cp & 0x3F)) as u8]
+}
+/// The value of hex digit `c`, or -1.
+fn hex_value(c: u8) -> i64 {
+	if c >= '0' and c <= '9' {
+		return (c - '0') as i64
+	}
+	if c >= 'a' and c <= 'f' {
+		return (c - 'a') as i64 + 10
+	}
+	if c >= 'A' and c <= 'F' {
+		return (c - 'A') as i64 + 10
+	}
+	-1
+}

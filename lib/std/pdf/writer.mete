@@ -1,0 +1,274 @@
+// writer.mete — the file structure of a PDF (ISO 32000-2 §7.5): the
+// header, numbered indirect objects, the cross-reference table and the
+// trailer.
+//
+// Input: objects written one by one under numbers handed out by `reserve`.
+// Output: the bytes of the whole file, from `finish`. The writer records
+// where each object starts, so the cross-reference data it writes at the
+// end is exact; that is what lets a reader jump to any object.
+//
+// Compact mode (PDF 1.5 §7.5.7, §7.5.8): objects that are not streams are
+// gathered into compressed object streams, a hundred to each, and the
+// cross-reference table becomes a compressed cross-reference stream (binary
+// rows, the PNG Up predictor), which makes files smaller.
+
+const compress := @import("std/compress")
+const crypto := @import("std/crypto")
+const sha256 := crypto.sha256
+const crypt := @import("crypt.mete")
+const object := @import("object.mete")
+const lex := @import("read_lex.mete")
+
+/// Writes a PDF file object by object.
+pub struct Writer {
+	out: [..]u8
+	// offsets[n] is where object n starts; -1 while it is not written.
+	// Entry 0 is the head of the free list and never an object.
+	offsets: [..]i64
+	/// Gather plain objects into object streams and end with a
+	/// cross-reference stream.
+	pub compact: bool = false
+	// Objects waiting for an object stream: their numbers and bodies.
+	pending: [..]i64 = []
+	bodies: [..][..]u8 = []
+	/// The AES-256 file key; empty: nothing is encrypted.
+	pub key: [..]u8 = []
+	/// The /Encrypt dictionary's object, named in the trailer; -1: none.
+	pub encrypt_obj: i64 = -1
+	/// Where the IVs of encrypted strings and streams come from.
+	pub ivs: crypt.Ivs = crypt.Ivs{}
+
+	/// A writer with the header already written: the version, then a
+	/// comment of four bytes above 127 that tells transfer tools the file
+	/// is binary (§7.5.2).
+	pub fn new() -> Writer {
+		let mut w := Writer{out: [], offsets: [0]}
+		w.out.append_all("%PDF-1.7\n%".bytes())
+		w.out.append_all([0xE2, 0xE3, 0xCF, 0xD3])
+		w.out.append('\n')
+		w
+	}
+
+	/// A new object number, to refer to before the object is written.
+	pub fn reserve(mut self) -> i64 {
+		self.offsets.append(-1)
+		len(self.offsets) - 1
+	}
+
+	/// Writes object `n` whose body is `body` (a dictionary, an array, any
+	/// value's text).
+	pub fn object(mut self, n: i64, body: []u8) {
+		if self.compact {
+			// Encrypted, if at all, with its object stream.
+			self.pending.append(n)
+			self.bodies.append(body.clone())
+			return
+		}
+		if len(self.key) > 0 {
+			let sealed := crypt.encrypt_strings(self.key, body, self.ivs)
+			self.object_plain(n, sealed)
+			return
+		}
+		self.object_plain(n, body)
+	}
+
+	/// Writes object `n` at an offset even in compact mode, encrypted like
+	/// any other: the document catalog of an encrypted file, which viewers
+	/// (PDFKit) read before a password is given, so it may not hide in an
+	/// encrypted object stream.
+	pub fn object_loose(mut self, n: i64, body: []u8) {
+		if len(self.key) > 0 {
+			let sealed := crypt.encrypt_strings(self.key, body, self.ivs)
+			self.object_plain(n, sealed)
+			return
+		}
+		self.object_plain(n, body)
+	}
+
+	/// Writes object `n` as it is, at an offset: never in an object stream
+	/// and never encrypted (the /Encrypt dictionary itself, §7.5.7).
+	pub fn object_plain(mut self, n: i64, body: []u8) {
+		self.begin(n)
+		self.out.append_all(body)
+		self.out.append_all("\nendobj\n".bytes())
+	}
+
+	/// Writes object `n` as a stream of `data`. `dict` holds the stream's
+	/// own entries without the brackets (may be empty); `/Length` and, when
+	/// `deflate`, `/Filter /FlateDecode` are added here. Flate in PDF is the
+	/// zlib format (§7.4.4).
+	pub fn stream(mut self, n: i64, dict: str, data: []u8, deflate: bool) {
+		self.write_stream(n, dict, data, deflate, len(self.key) > 0)
+	}
+
+	// A stream, encrypted when `seal` (after compression, as readers undo
+	// it first): its data with a fresh IV, and any string in its dictionary.
+	fn write_stream(mut self, n: i64, dict_in: str, data: []u8, deflate: bool, seal: bool) {
+		self.begin(n)
+		let mut body: [..]u8
+		if deflate {
+			body = compress.zlib_compress(data, 6)
+		} else {
+			body.append_all(data)
+		}
+		let mut dict := dict_in
+		if seal {
+			body = crypt.encrypt(self.key, self.ivs.next(), body)
+			if dict.contains("(") or dict.contains("<") {
+				let sealed := crypt.encrypt_strings(self.key, "<< {dict} >>".bytes(), self.ivs)
+				let text := str.from_utf8(sealed) else "<< >>"
+				dict = text[3..len(text) - 3]
+			}
+		}
+		self.out.append_all("<< /Length {len(body)}".bytes())
+		if deflate {
+			self.out.append_all(" /Filter /FlateDecode".bytes())
+		}
+		if dict != "" {
+			self.out.append(' ')
+			self.out.append_all(dict.bytes())
+		}
+		self.out.append_all(" >>\nstream\n".bytes())
+		self.out.append_all(body)
+		self.out.append_all("\nendstream\nendobj\n".bytes())
+	}
+
+	fn begin(mut self, n: i64) {
+		self.offsets[n] = len(self.out)
+		self.out.append_all("{n} 0 obj\n".bytes())
+	}
+
+	/// The finished file: the cross-reference table, the trailer naming the
+	/// catalog `root` and the information dictionary `info`, and the
+	/// offset of the table. The file `/ID` is the SHA-256 of everything
+	/// before the table, cut to 16 bytes, so the same document always gives
+	/// the same bytes.
+	pub fn finish(own self, root: i64, info: i64) -> [..]u8 {
+		if self.compact {
+			return self.finish_compact(root, info)
+		}
+		// The offsets are copied out first: taking `out` moves `self`.
+		let offsets := self.offsets.clone()
+		let enc := if self.encrypt_obj >= 0 { " /Encrypt {self.encrypt_obj} 0 R" } else { "" }
+		let mut out := self.out
+		let digest := sha256.sum(out)
+		let start := len(out)
+		let count := len(offsets)
+		out.append_all("xref\n0 {count}\n".bytes())
+		// Each entry is exactly 20 bytes: ten digits of offset, five of
+		// generation, the type, and a two-byte line end (§7.5.4).
+		out.append_all("0000000000 65535 f\r\n".bytes())
+		for n in 1..count {
+			let at := offsets[n]
+			if at < 0 {
+				// Reserved and never written: a free entry keeps the table
+				// valid. Document never does this; the test below does.
+				out.append_all("0000000000 00000 f\r\n".bytes())
+			} else {
+				out.append_all("{pad10(at)} 00000 n\r\n".bytes())
+			}
+		}
+		out.append_all("trailer\n<< /Size {count} /Root {root} 0 R /Info {info} 0 R{enc} /ID [".bytes())
+		object.write_hex_string(out, digest[0..16])
+		object.write_hex_string(out, digest[0..16])
+		out.append_all("] >>\nstartxref\n{start}\n%%EOF\n".bytes())
+		out
+	}
+
+	// Compact mode's end: the pending objects in object streams of at most
+	// a hundred each (a header of number–offset pairs, then the bodies),
+	// then the cross-reference stream: rows of type (1 byte), offset or
+	// object stream (4), generation or index (2), Flate-compressed after
+	// the PNG Up predictor, its dictionary the trailer.
+	fn finish_compact(own self, root: i64, info: i64) -> [..]u8 {
+		let pending := self.pending.clone()
+		let bodies := self.bodies.clone()
+		let mut w := self
+		w.compact = false
+		// Where each compressed object went: (object stream, index).
+		let mut in_stream: map[i64]i64 = {}
+		let mut index_of: map[i64]i64 = {}
+		let mut start := 0
+		while start < len(pending) {
+			let end := if start + 100 < len(pending) { start + 100 } else { len(pending) }
+			let stm := w.reserve()
+			let mut header := ""
+			let mut data: [..]u8
+			for k in start..end {
+				header = "{header}{pending[k]} {len(data)} "
+				data.append_all(bodies[k])
+				data.append(10)
+				in_stream[pending[k]] = stm
+				index_of[pending[k]] = k - start
+			}
+			let mut body: [..]u8
+			body.append_all(header.bytes())
+			let first := len(body)
+			body.append_all(data)
+			w.stream(stm, "/Type /ObjStm /N {end - start} /First {first}", body, true)
+			start = end
+		}
+		let xref := w.reserve()
+		let offsets := w.offsets.clone()
+		let count := len(offsets)
+		let digest := sha256.sum(w.out)
+		let at := len(w.out)
+		// The rows, then the Up predictor: each row prefixed with filter 2
+		// and turned into its difference from the row above.
+		let mut rows: [..]u8
+		for n in 0..count {
+			let mut kind := 1
+			let mut a := offsets[n]
+			let mut b := 0
+			if n == 0 {
+				kind = 0
+				a = 0
+				b = 65535
+			} else if n == xref {
+				a = at
+			} else if n in in_stream {
+				kind = 2
+				a = in_stream[n]
+				b = index_of[n]
+			} else if a < 0 {
+				kind = 0
+				a = 0
+			}
+			rows.append(kind as u8)
+			for shift in [24, 16, 8, 0] {
+				rows.append(((a >> shift) & 0xFF) as u8)
+			}
+			rows.append(((b >> 8) & 0xFF) as u8)
+			rows.append((b & 0xFF) as u8)
+		}
+		let mut predicted: [..]u8
+		for n in 0..count {
+			predicted.append(2)
+			for j in 0..7 {
+				let cur := rows[7 * n + j] as i64
+				let up := if n > 0 { rows[7 * (n - 1) + j] as i64 } else { 0 }
+				predicted.append(((cur - up) & 0xFF) as u8)
+			}
+		}
+		let mut id: [..]u8
+		object.write_hex_string(id, digest[0..16])
+		let ids := str.from_utf8(id) else "<>"
+		// The cross-reference stream is never encrypted (§7.6.1).
+		let enc := if w.encrypt_obj >= 0 { " /Encrypt {w.encrypt_obj} 0 R" } else { "" }
+		w.write_stream(xref, "/Type /XRef /Size {count} /W [1 4 2] /Root {root} 0 R /Info {info} 0 R{enc} /ID [{ids}{ids}] /DecodeParms << /Predictor 12 /Columns 7 >>", predicted, true, false)
+		let mut out := w.out
+		out.append_all("startxref\n{at}\n%%EOF\n".bytes())
+		out
+	}
+}
+
+// `n` with zeros in front up to ten digits.
+fn pad10(n: i64) -> str {
+	let digits := "{n}"
+	let mut b: [..]u8
+	for _ in len(digits)..10 {
+		b.append('0')
+	}
+	b.append_all(digits.bytes())
+	str.from_utf8(b) else digits
+}

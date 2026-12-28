@@ -1,0 +1,414 @@
+// A lazily built DFA for searches that need no captures (RE2's approach; Russ
+// Cox, "Regular Expression Matching in the Wild").
+//
+// A DFA state is the ordered list of the Pike VM's threads (program
+// counters, pike.mete) at one position: the threads that consume a
+// character or match, after following jumps, splits and saves. The
+// transition from a state on a character is computed once, the first
+// time it is needed, and kept: a search then costs one table lookup per
+// character instead of one step per thread.
+//
+// Two searches use it (lib.mete):
+//
+// - forward, leftmost-first: the program with an unanchored restart as
+//   the lowest-priority thread. A state that holds `MATCH` drops the
+//   threads after it (they could only give a worse match, as the Pike
+//   VM's `break`), and no restart is added once a match was seen; the
+//   last position with a `MATCH` is the end of the leftmost-first match;
+// - backward, longest: the reversed program (compile.reverse), anchored
+//   at that end, read right to left; the last position with a `MATCH` is
+//   the match's start (the earliest start of a match ending there, which
+//   is the leftmost one).
+//
+// Characters below 128 index a table through byte classes: characters
+// every instruction treats alike share a column, so a state's row is a
+// few entries. Other characters are looked up in a map. The cache is
+// bounded (RE2's 2 MB): when full it is flushed; a search that flushes
+// with few characters read per state built gives up, and the caller runs
+// the Pike VM, so the time stays linear in the text either way.
+//
+// Patterns with assertions (`^`, `$`, `\b`) are not run here (their
+// states would depend on the neighbouring characters): `eligible` says
+// no, and the Pike VM runs them.
+
+const utf8 := @import("std/unicode").utf8
+const compile := @import("compile.mete")
+const literal := @import("literal.mete")
+
+/// The memory a DFA's transitions may use before a flush (RE2's default).
+pub const BUDGET: i64 = 2097152
+
+/// What a search found when it found nothing, or gave up.
+pub const NONE: i64 = -1
+/// The search gave up (too many states); another matcher must answer.
+pub const GAVE_UP: i64 = -2
+
+// One state: its threads in priority order; whether one of them is
+// `MATCH`; and whether a match was seen on the way here (no restart then).
+struct DState {
+	pcs: [..]i64
+	has_match: bool
+	matched: bool
+}
+
+/// Can `prog` run in a DFA? Not with assertions (see the top).
+pub fn eligible(prog: compile.Prog) -> bool {
+	for inst in prog.insts {
+		if inst.op == compile.ASSERT {
+			return false
+		}
+	}
+	true
+}
+
+// Does instruction `pc` consume `c`?
+fn consumes(prog: compile.Prog, pc: i64, c: char) -> bool {
+	let op := prog.insts[pc].op
+	if op == compile.CHAR {
+		return c == prog.insts[pc].c
+	}
+	if op == compile.CLASS {
+		return prog.classes[prog.insts[pc].x].contains(c)
+	}
+	if op == compile.ANY {
+		return true
+	}
+	if op == compile.ANYNL {
+		return c != '\n'
+	}
+	false
+}
+
+/// The byte class of each character below 128: two characters share one
+/// when every consuming instruction answers the same for both. The number
+/// of classes is the result's maximum + 1.
+pub fn byte_classes(prog: compile.Prog) -> [..]i64 {
+	let mut ids: map[str]i64 = {}
+	let mut out: [..]i64
+	for b in 0..128 {
+		let c := b as char
+		let mut sig: [..]u8
+		for pc in 0..len(prog.insts) {
+			let op := prog.insts[pc].op
+			if op == compile.CHAR or op == compile.CLASS or op == compile.ANY or op == compile.ANYNL {
+				sig.append(if consumes(prog, pc, c) { '1' } else { '0' })
+			}
+		}
+		let key := utf8.from_bytes_lossy(sig)
+		if let id := ids.get(key) {
+			out.append(id)
+		} else {
+			let id := len(ids)
+			ids[key] = id
+			out.append(id)
+		}
+	}
+	out
+}
+
+/// A lazily built DFA over a `Prog`: its states are made as the text needs them.
+pub struct Dfa {
+	// Backward-longest (true) or forward-leftmost-first (false).
+	longest: bool
+	// No restart thread (an anchored pattern, or the backward search).
+	anchored: bool
+	classes: [..]i64
+	ncls: i64
+	states: [..]DState
+	// By state: whether it holds a match or has no threads, so a search
+	// has something to do there.
+	stops: [..]bool
+	keys: map[str]i64
+	// `states × ncls` entries: the next state, or -1 not computed yet.
+	trans: [..]i64
+	// Transitions on characters from 128 up: state × 0x110000 + char.
+	wide: map[i64]i64
+	// The most states before a flush, from `BUDGET`.
+	limit: i64
+	// Characters read since the last flush (for the give-up rule).
+	read: i64
+	// The start state's index.
+	start: i64
+	// Scratch for building a state: `seen[pc] == gen` once `pc` is in.
+	seen: [..]i64
+	gen: i64
+	/// A search gave up (thrashing): the caller runs the Pike VM.
+	pub gave_up: bool
+
+	// Adds `pc` and what it leads to without consuming (jumps, splits,
+	// saves) to `list`, in priority order, each pc once.
+	fn closure(mut self, prog: compile.Prog, pc: i64, list: mut [..]i64) {
+		if self.seen[pc] == self.gen {
+			return
+		}
+		self.seen[pc] = self.gen
+		let op := prog.insts[pc].op
+		if op == compile.JMP {
+			self.closure(prog, prog.insts[pc].x, list)
+		} else if op == compile.SPLIT {
+			self.closure(prog, prog.insts[pc].x, list)
+			self.closure(prog, prog.insts[pc].y, list)
+		} else if op == compile.SAVE {
+			self.closure(prog, pc + 1, list)
+		} else {
+			list.append(pc)
+		}
+	}
+
+	// The state of the threads `list`, made once: leftmost-first drops
+	// the threads after a `MATCH`.
+	fn intern(mut self, list: own [..]i64, matched_before: bool) -> i64 {
+		let mut pcs: [..]i64
+		let mut has_match := false
+		for pc in list {
+			pcs.append(pc)
+			if self.longest == false and self.prog_match(pc) {
+				has_match = true
+				break
+			}
+		}
+		if self.longest {
+			for pc in pcs {
+				has_match = has_match or self.prog_match(pc)
+			}
+		}
+		let matched := matched_before or has_match
+		let mut key := if matched { "m" } else { "-" }
+		for pc in pcs {
+			key = "{key},{pc}"
+		}
+		if let at := self.keys.get(key) {
+			return at
+		}
+		self.stops.append(has_match or len(pcs) == 0)
+		self.states.append(DState{pcs: pcs, has_match: has_match, matched: matched})
+		for _ in 0..self.ncls {
+			self.trans.append(-1)
+		}
+		let at := len(self.states) - 1
+		self.keys[key] = at
+		at
+	}
+
+	// `MATCH` pcs, remembered from the program at `new` (a struct cannot
+	// hold the program; `intern` needs to know them).
+	match_pcs: [..]bool
+
+	fn prog_match(self, pc: i64) -> bool {
+		self.match_pcs[pc]
+	}
+
+	// The state after `s` reads `c` (computed now if not known).
+	fn step(mut self, prog: compile.Prog, s: i64, c: char) -> i64 {
+		self.gen += 1
+		let mut list: [..]i64
+		let count := len(self.states[s].pcs)
+		for i in 0..count {
+			let pc := self.states[s].pcs[i]
+			if consumes(prog, pc, c) {
+				self.closure(prog, pc + 1, list)
+			}
+		}
+		// The unanchored restart, last: a match may start at the next
+		// position, unless one was seen already (it would start later).
+		let matched := self.states[s].matched
+		if not self.anchored and not matched {
+			self.closure(prog, 0, list)
+		}
+		self.intern(list, matched)
+	}
+
+	// Empties the cache, keeping state `s` (the search goes on from it);
+	// its new index.
+	fn flush(mut self, prog: compile.Prog, s: i64) -> i64 {
+		let keep := self.states[s].pcs.clone()
+		let matched := self.states[s].matched
+		self.states.clear()
+		self.stops.clear()
+		self.keys = {}
+		self.trans.clear()
+		self.wide = {}
+		self.read = 0
+		self.start = self.start_state(prog)
+		self.intern(keep, matched)
+	}
+
+	fn start_state(mut self, prog: compile.Prog) -> i64 {
+		self.gen += 1
+		let mut list: [..]i64
+		self.closure(prog, 0, list)
+		self.intern(list, false)
+	}
+
+	// The next state from `s` on `c`, through the cache.
+	fn next(mut self, prog: compile.Prog, s: i64, c: char) -> i64 {
+		self.read += 1
+		let code := c as i64
+		if code < 128 {
+			let at := s * self.ncls + self.classes[code]
+			let known := self.trans[at]
+			if known >= 0 {
+				return known
+			}
+		} else if let known := self.wide.get(s * 0x110000 + code) {
+			return known
+		}
+		let mut from := s
+		if len(self.states) >= self.limit {
+			// Thrashing: states are made faster than they are used. RE2
+			// gives up when a flush comes before ten characters per state.
+			if self.read < 10 * self.limit {
+				self.gave_up = true
+				return s
+			}
+			from = self.flush(prog, s)
+		}
+		let to := self.step(prog, from, c)
+		if code < 128 {
+			self.trans[from * self.ncls + self.classes[code]] = to
+		} else {
+			self.wide[from * 0x110000 + code] = to
+		}
+		to
+	}
+
+	/// Forward, leftmost-first, from byte `from`: the end of the match, or
+	/// `NONE`, or `GAVE_UP`. `any`: the first match end found will do
+	/// (`is_match`). The finder of what every match starts with lets the
+	/// search skip to the next candidate while no thread is alive.
+	pub fn search_forward(mut self, prog: compile.Prog, text: str, from: i64, starts: mut literal.Finder, any: bool) -> i64 {
+		let bytes := text.bytes()
+		let n := len(bytes)
+		let mut s := self.start
+		let mut last := NONE
+		if self.states[s].has_match {
+			last = from
+			if any {
+				return last
+			}
+		}
+		let skips := starts.works()
+		let mut pos := from
+		while pos < n {
+			if skips and s == self.start {
+				pos = starts.next(text, pos)
+				if pos < 0 {
+					break
+				}
+			}
+			// Characters below 128 between states that ask for nothing: most
+			// of a text, so without the checks further down.
+			let begun := pos
+			while pos < n {
+				let b := bytes[pos]
+				if b >= 128 {
+					break
+				}
+				let to := self.trans[s * self.ncls + self.classes[b as i64]]
+				if to < 0 or self.stops[to] {
+					break
+				}
+				s = to
+				pos += 1
+				if skips and s == self.start {
+					break
+				}
+			}
+			self.read += pos - begun
+			if pos >= n or (skips and s == self.start and pos > begun) {
+				continue
+			}
+			let b := bytes[pos]
+			let mut c := b as char
+			let mut width := 1
+			if b >= 128 {
+				let d := utf8.decode(bytes[pos..n])
+				c = d.ch
+				width = d.width
+			}
+			s = self.next(prog, s, c)
+			if self.gave_up {
+				return GAVE_UP
+			}
+			pos += width
+			if self.states[s].has_match {
+				last = pos
+				if any {
+					return last
+				}
+			}
+			if len(self.states[s].pcs) == 0 {
+				break
+			}
+		}
+		last
+	}
+
+	/// Backward, longest, anchored at byte `end`, not before byte `lo`:
+	/// the earliest start of a match ending at `end`, or `NONE`, or
+	/// `GAVE_UP`. The program is the reversed one.
+	pub fn search_backward(mut self, prog: compile.Prog, text: str, end: i64, lo: i64) -> i64 {
+		let bytes := text.bytes()
+		let mut s := self.start
+		let mut best := if self.states[s].has_match { end } else { NONE }
+		let mut pos := end
+		while pos > lo {
+			let b := bytes[pos - 1]
+			let mut c := b as char
+			let mut width := 1
+			if b >= 128 {
+				let d := utf8.decode_last(bytes[lo..pos])
+				c = d.ch
+				width = d.width
+			}
+			s = self.next(prog, s, c)
+			if self.gave_up {
+				return GAVE_UP
+			}
+			pos -= width
+			if self.states[s].has_match {
+				best = pos
+			}
+			if len(self.states[s].pcs) == 0 {
+				break
+			}
+		}
+		best
+	}
+}
+
+/// A DFA that is never used (a pattern the DFA cannot run): no states.
+pub fn empty() -> Dfa {
+	Dfa{longest: false, anchored: true, classes: [], ncls: 1, states: [], stops: [], keys: {}, trans: [], wide: {}, limit: 64, read: 0, start: 0, seen: [], gen: 0, gave_up: true, match_pcs: []}
+}
+
+/// A DFA for `prog`: forward leftmost-first (`longest` false; unanchored
+/// unless `anchored`), or backward longest over a reversed program
+/// (`longest` and `anchored` true).
+pub fn new(prog: compile.Prog, longest: bool, anchored: bool) -> Dfa {
+	with_classes(prog, byte_classes(prog), longest, anchored)
+}
+
+/// `new` with the byte classes made already (a `Regex` keeps them).
+pub fn with_classes(prog: compile.Prog, classes: own [..]i64, longest: bool, anchored: bool) -> Dfa {
+	let mut ncls := 0
+	for c in classes {
+		if c + 1 > ncls {
+			ncls = c + 1
+		}
+	}
+	let mut seen: [..]i64
+	let mut match_pcs: [..]bool
+	for inst in prog.insts {
+		seen.append(-1)
+		match_pcs.append(inst.op == compile.MATCH)
+	}
+	// Each state costs its row of `ncls` 8-byte entries.
+	let mut limit := BUDGET / (8 * ncls)
+	if limit < 64 {
+		limit = 64
+	}
+	let mut d := Dfa{longest: longest, anchored: anchored, classes: classes, ncls: ncls, states: [], stops: [], keys: {}, trans: [], wide: {}, limit: limit, read: 0, start: 0, seen: seen, gen: 0, gave_up: false, match_pcs: match_pcs}
+	d.start = d.start_state(prog)
+	d
+}

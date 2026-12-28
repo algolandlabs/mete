@@ -1,0 +1,375 @@
+// Things that happen later or again: `after`, `Timer`, `Ticker`, `timeout`, and
+// a `Stopwatch`.
+//
+// A timer is a channel that gets a value when its time comes (Go's
+// `time.After`, `Timer` and `Ticker`), so it is one more case of
+// `task.select` next to the channels a task already waits for:
+//
+//     let tick := time.Ticker.new(time.Duration.secs(2))
+//     match task.select([events.ready(), tick.ready()]) {
+//         0 => handle(events.try_recv())
+//         _ => if tick.try_recv() != none { refresh() }
+//     }
+//
+// Behind each one is a task that waits in `task.select` for its time or for a
+// word from its owner (`stop`, `reset`), whichever comes first: a stopped
+// timer's task ends at once, it does not sleep to the end. A `Timer` and a
+// `Ticker` stop themselves when they go out of scope (they have a destructor,
+// so each has one owner).
+
+const task := @import("std/task")
+const Duration := @import("duration.mete").Duration
+const Instant := @import("instant.mete").Instant
+
+// A word from a ticker's owner to its task.
+struct Change {
+	// Stop for good.
+	stop: bool
+	// Otherwise: start again with this period, in nanoseconds.
+	ns: i64
+}
+
+// The longest wait handed to `task.select`: a negative timeout there means
+// "without end", so a wait is never below zero.
+fn at_least_zero(ns: i64) -> i64 {
+	if ns < 0 { 0 } else { ns }
+}
+
+/// A channel that gets the time once, `d` from now (at once for zero or
+/// less). For a wait that can be cancelled or started again: `Timer`.
+pub fn after(d: Duration) -> task.Channel[Instant] {
+	let ch := task.Channel[Instant].new(capacity: 1)
+	let ns := at_least_zero(d.as_nanos())
+	let _ := task.spawn(fn() {
+		let _ := task.select([], timeout_ns: ns)
+		ch.send(Instant.now())
+	})
+	ch
+}
+
+// What a `Timer` and the task of its current wait agree on.
+struct TimerState {
+	// Counts the waits: a task whose number is not this one was
+	// cancelled or replaced, and stays silent.
+	wait: i64
+	// Ends the current wait's task early; `none` when nothing waits.
+	cancel: ?task.Channel[bool]
+	stopped: bool
+}
+
+/// One later moment that can be stopped and set again (Go's `time.Timer`).
+/// It has one owner and stops when its owner goes.
+pub struct Timer {
+	ch: task.Channel[Instant]
+	state: task.Mutex[TimerState]
+
+	/// A timer that fires `d` from now.
+	pub fn new(d: Duration) -> Timer {
+		let t := Timer{
+			ch: task.Channel[Instant].new(capacity: 1),
+			state: task.Mutex[TimerState].new(TimerState{wait: 0, cancel: none, stopped: false}),
+		}
+		t.arm(d)
+		t
+	}
+
+	/// The timer as a case of `task.select`: ready once it has fired.
+	pub fn ready(self) -> task.Ready {
+		self.ch.ready()
+	}
+
+	/// Waits for the timer and gives the moment it fired; `none` when it
+	/// was stopped first.
+	pub fn recv(self) -> ?Instant {
+		self.ch.recv()
+	}
+
+	/// The moment it fired, if it has; no wait.
+	pub fn try_recv(self) -> ?Instant {
+		self.ch.try_recv()
+	}
+
+	/// Fires `d` from now instead, whether it has fired already or not. A
+	/// moment not yet taken from a fired timer is dropped. A stopped timer
+	/// cannot be set again (a panic).
+	pub fn reset(self, d: Duration) {
+		self.arm(d)
+	}
+
+	/// The timer never fires (again); a task waiting in `recv` gets `none`.
+	/// Stopping twice does nothing.
+	pub fn stop(self) {
+		let mut s := self.state.lock()
+		if s.stopped {
+			return
+		}
+		s.stopped = true
+		s.wait += 1
+		if let c := s.cancel {
+			c.send(true)
+		}
+		s.cancel = none
+		self.ch.close()
+	}
+
+	// Starts a wait of `d`, in place of the current one.
+	fn arm(self, d: Duration) {
+		let mut s := self.state.lock()
+		if s.stopped {
+			panic("time.Timer.reset: the timer was stopped")
+		}
+		// The old wait is over, and what it may have delivered is stale.
+		// Its task takes this lock before it delivers, so nothing of it
+		// arrives after this point.
+		s.wait += 1
+		if let c := s.cancel {
+			c.send(true)
+		}
+		let _ := self.ch.try_recv()
+		let cancel := task.Channel[bool].new(capacity: 1)
+		s.cancel = cancel
+		let number := s.wait
+		let ch := self.ch
+		let state := self.state
+		let ns := at_least_zero(d.as_nanos())
+		let _ := task.spawn(fn() {
+			if task.select([cancel.ready()], timeout_ns: ns) >= 0 {
+				return
+			}
+			let s := state.lock()
+			if s.wait == number {
+				ch.send(Instant.now())
+			}
+		})
+	}
+
+	// The owner is gone: nobody will take the moment, so the wait ends.
+	fn drop(mut self) {
+		self.stop()
+	}
+}
+
+// A moment again and again, a period apart (Go's `time.Ticker`): for
+// `for now in ticker { ... }` or as a case of `task.select`. It has one
+// owner and stops when its owner goes (a `for` over it owns it: leaving
+// the loop stops it).
+//
+/// The ticks are counted from the start, not from one another, so the work
+/// done between them does not make them drift. A receiver too slow for the
+/// period misses ticks: one waits for it, the ones meanwhile are dropped,
+/// never queued up.
+pub struct Ticker {
+	ch: task.Channel[Instant]
+	orders: task.Channel[Change]
+	// 1 while a tick waits in `ch` to be taken.
+	waiting: task.Atomic[i64]
+	// 1 once `stop` was called.
+	stopped: task.Atomic[i64]
+
+	/// A ticker with a tick every `period`, the first one a period from
+	/// now. A period of zero or less is a panic.
+	pub fn new(period: Duration) -> Ticker {
+		if period.as_nanos() <= 0 {
+			panic("time.Ticker: a period of {period}")
+		}
+		let t := Ticker{
+			ch: task.Channel[Instant].new(capacity: 1),
+			orders: task.Channel[Change].new(capacity: 4),
+			waiting: task.Atomic[i64].new(0),
+			stopped: task.Atomic[i64].new(0),
+		}
+		let ch := t.ch
+		let orders := t.orders
+		let waiting := t.waiting
+		let ns := period.as_nanos()
+		let _ := task.spawn(fn() {
+			run_ticker(ch, orders, waiting, ns)
+		})
+		t
+	}
+
+	/// The ticker as a case of `task.select`: ready when a tick waits.
+	pub fn ready(self) -> task.Ready {
+		self.ch.ready()
+	}
+
+	/// Waits for the next tick; `none` once the ticker is stopped.
+	pub fn recv(self) -> ?Instant {
+		let tick := self.ch.recv()
+		self.waiting.store(0)
+		tick
+	}
+
+	/// A tick if one waits; no wait.
+	pub fn try_recv(self) -> ?Instant {
+		let tick := self.ch.try_recv()
+		if tick != none {
+			self.waiting.store(0)
+		}
+		tick
+	}
+
+	/// `for now in ticker`: every tick until `stop`.
+	pub fn next(mut self) -> ?Instant {
+		self.recv()
+	}
+
+	/// A new period, counted from now. Zero or less is a panic.
+	pub fn reset(self, period: Duration) {
+		if period.as_nanos() <= 0 {
+			panic("time.Ticker: a period of {period}")
+		}
+		if self.stopped.load() == 1 {
+			panic("time.Ticker.reset: the ticker was stopped")
+		}
+		self.orders.send(Change{stop: false, ns: period.as_nanos()})
+	}
+
+	/// No more ticks; a `for` over the ticker ends. Stopping twice does
+	/// nothing.
+	pub fn stop(self) {
+		if self.stopped.compare_exchange(0, 1) {
+			self.orders.send(Change{stop: true, ns: 0})
+		}
+	}
+
+	// The owner is gone: the ticker's task ends.
+	fn drop(mut self) {
+		self.stop()
+	}
+}
+
+// The task of a `Ticker`.
+fn run_ticker(
+	ch: task.Channel[Instant],
+	orders: task.Channel[Change],
+	waiting: task.Atomic[i64],
+	first_period: i64,
+) {
+	let mut period := first_period
+	let mut start := Instant.now().as_nanos()
+	// How many ticks of this period are behind.
+	let mut done := 0
+	while true {
+		let next := start + (done + 1) * period
+		let wait := at_least_zero(next - Instant.now().as_nanos())
+		if task.select([orders.ready()], timeout_ns: wait) < 0 {
+			// Ticks whose time has passed while the task was late count
+			// as done: the next one is on the grid again.
+			let late := (Instant.now().as_nanos() - start) / period
+			done = if late > done + 1 { late } else { done + 1 }
+			// One tick may wait for the receiver; with one waiting
+			// already this one is dropped (the channel has one place, so
+			// the send below never waits).
+			if waiting.compare_exchange(0, 1) {
+				ch.send(Instant.now())
+			}
+			continue
+		}
+		let order := orders.try_recv() else continue
+		if order.stop {
+			ch.close()
+			return
+		}
+		period = order.ns
+		start = Instant.now().as_nanos()
+		done = 0
+	}
+}
+
+/// The result of `f`, or `none` when it takes longer than `d`. `f` runs on
+/// a task of its own, so what it uses moves into it. A run that is too
+/// slow is not stopped (nothing can stop a running task): it goes on and
+/// its result is dropped. `none` too when `f` panics.
+pub fn timeout[T](d: Duration, f: own fn() -> T) -> ?T {
+	let result := task.Channel[T].new(capacity: 1)
+	let _ := task.spawn(fn() {
+		// Closed when the task ends, however: a panic then wakes the
+		// waiter at once instead of after the whole of `d`.
+		defer result.close()
+		result.send(f())
+	})
+	if task.select([result.ready()], timeout_ns: at_least_zero(d.as_nanos())) < 0 {
+		return none
+	}
+	result.try_recv()
+}
+
+/// Waits until the monotonic clock reaches `at` (not at all when it has).
+pub fn sleep_until(at: Instant) {
+	let left := at.as_nanos() - Instant.now().as_nanos()
+	if left > 0 {
+		let _ := task.select([], timeout_ns: left)
+	}
+}
+
+/// Measures time that can be paused and split into laps: the time a game
+/// was played, the phases of a build.
+pub struct Stopwatch {
+	// The time counted before the last `resume`.
+	before: i64
+	// When it last started running; meaningless while paused.
+	since: i64
+	running: bool
+	// The elapsed time at the last `lap`.
+	lap_at: i64
+
+	/// A running stopwatch at zero.
+	pub fn start() -> Stopwatch {
+		Stopwatch{before: 0, since: Instant.now().as_nanos(), running: true, lap_at: 0}
+	}
+
+	/// A paused stopwatch at zero: `resume` starts it.
+	pub fn new() -> Stopwatch {
+		Stopwatch{before: 0, since: 0, running: false, lap_at: 0}
+	}
+
+	fn total(self) -> i64 {
+		if self.running {
+			self.before + Instant.now().as_nanos() - self.since
+		} else {
+			self.before
+		}
+	}
+
+	/// The time it has run, pauses left out.
+	pub fn elapsed(self) -> Duration {
+		Duration.nanos(self.total())
+	}
+
+	/// The time it has run since the last `lap` (or the start).
+	pub fn lap(mut self) -> Duration {
+		let now := self.total()
+		let d := now - self.lap_at
+		self.lap_at = now
+		Duration.nanos(d)
+	}
+
+	/// Stops counting until `resume`; nothing when paused already.
+	pub fn pause(mut self) {
+		if self.running {
+			self.before = self.total()
+			self.running = false
+		}
+	}
+
+	/// Counts again; nothing when running already.
+	pub fn resume(mut self) {
+		if not self.running {
+			self.since = Instant.now().as_nanos()
+			self.running = true
+		}
+	}
+
+	/// Whether the stopwatch is counting (not paused).
+	pub fn is_running(self) -> bool {
+		self.running
+	}
+
+	/// Back to zero, running or paused as it was.
+	pub fn reset(mut self) {
+		self.before = 0
+		self.since = Instant.now().as_nanos()
+		self.lap_at = 0
+	}
+}

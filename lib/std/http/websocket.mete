@@ -1,0 +1,660 @@
+// WebSockets (RFC 6455): a message connection over
+// an upgraded HTTP request, for chat, live updates, games.
+//
+//     app.get("/chat", fn(req: http.Request) -> http.Response {
+//         http.websocket.upgrade(req, http.websocket.Options{}, fn(ws: mut http.websocket.Conn) {
+//             while true {
+//                 match ws.read() {
+//                     ok(m) => match m {
+//                         Text(text) => ws.send_text("you said {text}") else break
+//                         Binary(data) => ws.send_binary(data) else break
+//                         Close(_, _) => break
+//                     }
+//                     err(_) => break
+//                 }
+//             }
+//         })
+//     })
+//
+//     let mut ws := try http.websocket.connect("ws://127.0.0.1:8080/chat", http.websocket.Options{})
+//     try ws.send_text("hello")
+//     let reply := try ws.read()                      // Text("you said hello")
+//
+// Pushing while reading (a chat room, live updates): `ws.writer()` is a
+// `Writer` of the same connection that another task may use while the
+// connection's own task waits in `read`; every frame is written whole under
+// one lock, so frames of several writers never mix.
+//
+// What it does for you: the handshake (version 13, the accept key, one
+// subprotocol); a same-origin check (a page of another site cannot open a
+// socket with the user's cookies: `allowed_origins`); fragmented messages put
+// together; pings answered and sent (`ping_interval`: a quiet connection is
+// pinged, and closed when it does not answer); text checked to be UTF-8; the
+// size of a message bounded (`max_message`: 1009 and close); the close
+// handshake with its codes; masking (clients mask, servers do not) with a
+// random key per frame. A peer that breaks the protocol is sent a close with
+// the code that says so, and `read` returns the error.
+//
+// Not here: compression (permessage-deflate) and other extensions; `wss://`
+// (TLS).
+
+const crypto := @import("std/crypto")
+const base64 := @import("std/encoding").base64
+const headers := @import("headers.mete")
+const message := @import("message.mete")
+const parse := @import("parse.mete")
+const status := @import("status.mete")
+const io := @import("std/io")
+const net := @import("std/net")
+const task := @import("std/task")
+const time := @import("std/time")
+const tls := @import("std/tls")
+const timeouts := @import("timeouts.mete")
+const url := @import("url.mete")
+const wires := @import("wire.mete")
+
+// RFC 6455 §1.3: what the key is joined with before it is hashed.
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// What went wrong on a WebSocket.
+pub error WsError {
+	// The connection is closed (the close handshake is done, or the peer went).
+	Closed
+	// The peer broke the protocol; it was sent a close with code 1002.
+	Protocol(why: str)
+	// A message longer than `max_message` (close 1009).
+	TooLarge
+	// A text message that is not UTF-8 (close 1007).
+	BadText
+	// A ping went unanswered.
+	Timeout
+	// The connection failed.
+	Failed(what: str)
+	// The client's handshake was refused or the answer was wrong.
+	Handshake(why: str)
+}
+
+/// The error in words.
+pub fn describe(e: WsError) -> str {
+	match e {
+		Closed => "the connection is closed"
+		Protocol(why) => "protocol error: {why}"
+		TooLarge => "message too large"
+		BadText => "text is not UTF-8"
+		Timeout => "ping not answered"
+		Failed(what) => "connection failed: {what}"
+		Handshake(why) => "handshake failed: {why}"
+	}
+}
+
+/// What `Conn.read` gives.
+pub enum Message {
+	Text(text: str)
+	Binary(data: [..]u8)
+	// The peer closes: its code (1000 normal, 1001 going away, 1005 none was
+	// given, ...) and reason. The close is answered; `read` after it is `Closed`.
+	Close(code: i64, reason: str)
+}
+
+/// The settings of a WebSocket connection.
+pub struct Options {
+	/// The longest message accepted, in bytes (all fragments together).
+	pub max_message: i64 = 1048576
+	/// The subprotocols this side speaks, most wanted first: the server picks the
+	/// first the client offered; the client offers them all.
+	pub protocols: [..]str = []
+	/// Origins allowed to open the socket (`https://app.example`); `*` allows
+	/// any. Empty: only a page of this server's own origin (the `Origin` host
+	/// equals `Host`), and a request with no `Origin` (not from a browser).
+	pub allowed_origins: [..]str = []
+	/// A connection quiet this long is pinged; one that does not answer within
+	/// as long again is closed. Zero turns it off.
+	pub ping_interval: time.Duration = timeouts.PING
+	/// Of a client: the certificates a `wss://` server is checked against; none
+	/// takes the system's.
+	pub roots: ?tls.x509.Pool = none
+}
+
+// One message in pieces on the wire.
+struct Frame {
+	fin: bool
+	opcode: i64
+	payload: [..]u8
+}
+
+const OP_CONT: i64 = 0
+const OP_TEXT: i64 = 1
+const OP_BINARY: i64 = 2
+const OP_CLOSE: i64 = 8
+const OP_PING: i64 = 9
+const OP_PONG: i64 = 10
+
+/// The sending side of a connection: a handle, so copies (one per
+/// task) write to the same socket. Each frame is written whole while the
+/// lock is held, so frames of several tasks never mix; the lock also holds
+/// whether the close frame went out, after which only a close may follow.
+pub struct Writer {
+	sock: wires.Wire
+	client: bool
+	sent_close: task.Mutex[bool]
+
+	/// Sends a text message.
+	pub fn send_text(self, text: str) -> WsError! {
+		try self.frame(OP_TEXT, text.bytes())
+	}
+
+	/// Sends a binary message.
+	pub fn send_binary(self, data: []u8) -> WsError! {
+		try self.frame(OP_BINARY, data)
+	}
+
+	/// A ping (up to 125 bytes of `data`); the peer answers with the same bytes.
+	pub fn ping(self, data: []u8) -> WsError! {
+		if len(data) > 125 {
+			return WsError.Protocol("a ping carries at most 125 bytes")
+		}
+		try self.frame(OP_PING, data)
+	}
+
+	/// Starts closing: sends a close frame with `code` (1000 normal, 1001 going
+	/// away, 4000-4999 for the program's own) and `reason` (at most 123 bytes).
+	/// The connection's `read` goes on until the peer's close arrives. A second
+	/// call does nothing.
+	pub fn close(self, code: i64, reason: str) -> WsError! {
+		let mut payload: [..]u8
+		payload.append((code >> 8) as u8)
+		payload.append(code as u8)
+		let r := reason.bytes()
+		for i in 0..(if len(r) > 123 { 123 } else { len(r) }) {
+			payload.append(r[i])
+		}
+		try self.frame(OP_CLOSE, payload)
+	}
+
+	// True once the close frame went out.
+	fn closed(self) -> bool {
+		let g := self.sent_close.lock()
+		g.*
+	}
+
+	// One frame: head (FIN set), the mask when this is a client, the payload;
+	// built first, then written under the lock.
+	fn frame(self, opcode: i64, payload: []u8) -> WsError! {
+		let out := self.encode(opcode, payload)
+		let mut g := self.sent_close.lock()
+		if g.* {
+			// After our close only nothing: a second close is quietly dropped.
+			if opcode == OP_CLOSE {
+				return
+			}
+			return WsError.Closed
+		}
+		if not self.sock.write_all(out) {
+			return WsError.Failed("write")
+		}
+		if opcode == OP_CLOSE {
+			g.* = true
+		}
+	}
+
+	fn encode(self, opcode: i64, payload: []u8) -> [..]u8 {
+		let n := len(payload)
+		let mut out: [..]u8
+		out.reserve(n + 14)
+		out.append((128 + opcode) as u8)
+		let mask_bit: i64 = if self.client { 128 } else { 0 }
+		if n < 126 {
+			out.append((mask_bit + n) as u8)
+		} else if n < 65536 {
+			out.append((mask_bit + 126) as u8)
+			out.append((n >> 8) as u8)
+			out.append(n as u8)
+		} else {
+			out.append((mask_bit + 127) as u8)
+			for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+				out.append((n >> shift) as u8)
+			}
+		}
+		if self.client {
+			let key := crypto.random.bytes(4)
+			for b in key {
+				out.append(b)
+			}
+			for i in 0..n {
+				out.append(payload[i] ^ key[i % 4])
+			}
+		} else {
+			for b in payload {
+				out.append(b)
+			}
+		}
+		out
+	}
+}
+
+/// A WebSocket connection, of a server or a client. `read` is used by one
+/// task at a time; sending may happen from any task through `writer()`
+/// while that task reads.
+pub struct Conn {
+	up: message.Upgraded
+	w: Writer
+	max_message: i64
+	ping_interval: time.Duration
+	proto: str
+	inbuf: [..]u8
+	at: i64
+	got_close: bool
+	waiting_pong: bool
+
+	fn make(up: own message.Upgraded, client: bool, options: Options, proto: str) -> Conn {
+		up.set_read_timeout(options.ping_interval)
+		let w := Writer{sock: up.wire(), client: client, sent_close: task.Mutex[bool].new(false)}
+		Conn{up: up, w: w, max_message: options.max_message, ping_interval: options.ping_interval, proto: proto, inbuf: [], at: 0, got_close: false, waiting_pong: false}
+	}
+
+	/// A writer of this connection, for another task: it may send while this
+	/// connection's task waits in `read`.
+	pub fn writer(self) -> Writer {
+		self.w
+	}
+
+	/// The subprotocol agreed on ("" for none).
+	pub fn subprotocol(self) -> str {
+		self.proto
+	}
+
+	/// The address of the other end.
+	pub fn peer_addr(self) -> str {
+		self.up.peer_addr()
+	}
+
+	// --- Sending (through the writer) ----------------------------------------------------
+
+	/// Sends a text message.
+	pub fn send_text(mut self, text: str) -> WsError! {
+		try self.w.send_text(text)
+	}
+
+	/// Sends a binary message.
+	pub fn send_binary(mut self, data: []u8) -> WsError! {
+		try self.w.send_binary(data)
+	}
+
+	/// A ping (up to 125 bytes of `data`); the peer answers with the same bytes.
+	pub fn ping(mut self, data: []u8) -> WsError! {
+		try self.w.ping(data)
+	}
+
+	/// Starts closing (see `Writer.close`); `read` goes on until the peer's
+	/// close arrives. A second call does nothing.
+	pub fn close(mut self, code: i64, reason: str) -> WsError! {
+		try self.w.close(code, reason)
+	}
+
+	fn frame(mut self, opcode: i64, payload: []u8) -> WsError! {
+		try self.w.frame(opcode, payload)
+	}
+
+	// --- Receiving --------------------------------------------------------------------
+
+	/// The next message. Pings and pongs are dealt with inside; fragments are
+	/// joined.
+	pub fn read(mut self) -> WsError!Message {
+		if self.got_close {
+			return WsError.Closed
+		}
+		let mut kind: i64 = 0
+		let mut whole: [..]u8
+		while true {
+			let f := try self.next_frame()
+			if f.opcode == OP_PING {
+				try self.frame(OP_PONG, f.payload)
+				continue
+			}
+			if f.opcode == OP_PONG {
+				continue
+			}
+			if f.opcode == OP_CLOSE {
+				return try self.on_close(f.payload)
+			}
+			if f.opcode == OP_TEXT or f.opcode == OP_BINARY {
+				if kind != 0 {
+					return self.fail(1002, "a new message began before the last one ended")
+				}
+				kind = f.opcode
+			} else if f.opcode == OP_CONT {
+				if kind == 0 {
+					return self.fail(1002, "a continuation with nothing to continue")
+				}
+			} else {
+				return self.fail(1002, "an unknown opcode")
+			}
+			if len(whole) + len(f.payload) > self.max_message {
+				return self.fail(1009, "message too large")
+			}
+			for b in f.payload {
+				whole.append(b)
+			}
+			if f.fin {
+				if kind == OP_TEXT {
+					let text := str.from_utf8(whole) else {
+						return self.fail(1007, "text is not UTF-8")
+					}
+					return Message.Text(text)
+				}
+				return Message.Binary(whole)
+			}
+		}
+		WsError.Closed
+	}
+
+	// A close frame arrived: answer it (when we have not closed first) and tell.
+	fn on_close(mut self, payload: []u8) -> WsError!Message {
+		let mut code: i64 = 1005
+		let mut reason := ""
+		if len(payload) == 1 {
+			return self.fail(1002, "a close frame with one byte")
+		}
+		if len(payload) >= 2 {
+			code = (payload[0] as i64) * 256 + payload[1] as i64
+			// RFC 6455 §7.4 and IANA's registry: 1012 (service restart), 1013
+			// (try again later) and 1014 (bad gateway) were given out after it.
+			let valid := (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014) or (code >= 3000 and code <= 4999)
+			if not valid {
+				return self.fail(1002, "a close code that must not be sent")
+			}
+			reason = str.from_utf8(payload[2..len(payload)]) else {
+				return self.fail(1007, "the close reason is not UTF-8")
+			}
+		}
+		if not self.w.closed() {
+			self.close(if code == 1005 { 1000 } else { code }, "") else {}
+		}
+		self.got_close = true
+		Message.Close(code, reason)
+	}
+
+	// Closes with `code` because the peer broke a rule, and says so.
+	fn fail(mut self, code: i64, why: str) -> WsError {
+		self.close(code, "") else {}
+		self.got_close = true
+		if code == 1009 {
+			return WsError.TooLarge
+		}
+		if code == 1007 {
+			return WsError.BadText
+		}
+		WsError.Protocol(why)
+	}
+
+	// At least `n` bytes in `inbuf` from `at`. A quiet connection is pinged.
+	fn have(mut self, n: i64) -> WsError! {
+		while len(self.inbuf) - self.at < n {
+			// What was used goes, so the buffer does not grow for ever.
+			if self.at > 65536 {
+				let mut rest: [..]u8
+				for i in self.at..len(self.inbuf) {
+					rest.append(self.inbuf[i])
+				}
+				self.inbuf = rest
+				self.at = 0
+			}
+			let mut chunk: [4096]u8
+			match self.up.read(chunk) {
+				ok(count) => {
+					if count == 0 {
+						self.got_close = true
+						return WsError.Closed
+					}
+					for i in 0..count {
+						self.inbuf.append(chunk[i])
+					}
+					self.waiting_pong = false
+				}
+				TimedOut => {
+					if self.waiting_pong {
+						self.close(1001, "ping timeout") else {}
+						self.got_close = true
+						return WsError.Timeout
+					}
+					self.frame(OP_PING, []) else {
+						return WsError.Failed("ping")
+					}
+					self.waiting_pong = true
+				}
+				err(_) => {
+					self.got_close = true
+					return WsError.Failed("read")
+				}
+			}
+		}
+	}
+
+	fn next_frame(mut self) -> WsError!Frame {
+		try self.have(2)
+		let b0 := self.inbuf[self.at] as i64
+		let b1 := self.inbuf[self.at + 1] as i64
+		self.at += 2
+		let fin := b0 >= 128
+		let rsv := (b0 / 16) % 8
+		let opcode := b0 % 16
+		let masked := b1 >= 128
+		let mut n := b1 % 128
+		if rsv != 0 {
+			return self.fail(1002, "reserved bits set (no extension was negotiated)")
+		}
+		// A server must get masked frames, a client unmasked ones (§5.1).
+		if masked == self.w.client {
+			return self.fail(1002, if self.w.client { "a masked frame from the server" } else { "an unmasked frame from the client" })
+		}
+		let control := opcode >= 8
+		if control and (not fin or n > 125) {
+			return self.fail(1002, "a control frame that is fragmented or longer than 125 bytes")
+		}
+		if n == 126 {
+			try self.have(2)
+			n = (self.inbuf[self.at] as i64) * 256 + self.inbuf[self.at + 1] as i64
+			self.at += 2
+		} else if n == 127 {
+			try self.have(8)
+			n = 0
+			for i in 0..8 {
+				n = n * 256 + self.inbuf[self.at + i] as i64
+				if n > self.max_message * 2 + 1024 {
+					return self.fail(1009, "message too large")
+				}
+			}
+			self.at += 8
+		}
+		if n > self.max_message and not control {
+			return self.fail(1009, "message too large")
+		}
+		let mut key: [4]u8 = [0, 0, 0, 0]
+		if masked {
+			try self.have(4)
+			for i in 0..4 {
+				key[i] = self.inbuf[self.at + i]
+			}
+			self.at += 4
+		}
+		try self.have(n)
+		let mut payload: [..]u8
+		payload.reserve(n)
+		if masked {
+			for i in 0..n {
+				payload.append(self.inbuf[self.at + i] ^ key[i % 4])
+			}
+		} else {
+			for i in 0..n {
+				payload.append(self.inbuf[self.at + i])
+			}
+		}
+		self.at += n
+		Frame{fin: fin, opcode: opcode, payload: payload}
+	}
+}
+
+// --- The handshake (RFC 6455 §4) ----------------------------------------------------------
+
+/// `Sec-WebSocket-Accept` for a key: Base64 of the SHA-1 of the key and the GUID.
+pub fn accept_key(key: str) -> str {
+	base64.encode(crypto.sha1.sum("{key}{GUID}".bytes()))
+}
+
+fn bad(code: i64, why: str) -> message.Response {
+	message.Response.problem(code, status.reason(code), why)
+}
+
+// Whether an `Origin` may open the socket.
+fn origin_allowed(req: message.Request, options: Options) -> bool {
+	let origin := req.headers.get("origin") else return true
+	for allowed in options.allowed_origins {
+		if allowed == "*" or allowed == origin {
+			return true
+		}
+	}
+	if len(options.allowed_origins) > 0 {
+		return false
+	}
+	// The same origin: the host of the `Origin` is this request's `Host`.
+	let u := url.Url.parse(origin) else return false
+	let host := req.headers.get("host") else return false
+	host == u.authority()
+}
+
+/// Answers a request that asks to become a WebSocket: `101` and, after it,
+/// `run` gets the connection (in a task of its own; a panic ends only it), and
+/// the connection is closed when `run` returns. A request that is not a valid
+/// handshake is answered `400`, a wrong version `426`, a foreign origin `403`.
+pub fn upgrade(req: message.Request, options: own Options, run: own fn(mut Conn)) -> message.Response {
+	if req.method != status.Method.Get {
+		return bad(status.METHOD_NOT_ALLOWED, "a WebSocket handshake is a GET")
+	}
+	if not req.headers.has_token("connection", "upgrade") or not req.headers.has_token("upgrade", "websocket") {
+		return bad(status.BAD_REQUEST, "not a WebSocket handshake: Upgrade and Connection are missing")
+	}
+	if req.headers.get_or("sec-websocket-version", "") != "13" {
+		return bad(status.UPGRADE_REQUIRED, "only WebSocket version 13").header("Sec-WebSocket-Version", "13")
+	}
+	let key := req.headers.get("sec-websocket-key") else {
+		return bad(status.BAD_REQUEST, "Sec-WebSocket-Key is missing")
+	}
+	let raw := base64.decode(key) else {
+		return bad(status.BAD_REQUEST, "Sec-WebSocket-Key is not Base64")
+	}
+	if len(raw) != 16 {
+		return bad(status.BAD_REQUEST, "Sec-WebSocket-Key is not 16 bytes")
+	}
+	if not origin_allowed(req, options) {
+		return bad(status.FORBIDDEN, "this origin may not open a WebSocket")
+	}
+	// The first subprotocol the client offered that we speak.
+	let mut chosen := ""
+	if len(options.protocols) > 0 {
+		for offered in req.headers.get_list("sec-websocket-protocol") {
+			if chosen == "" {
+				for mine in options.protocols {
+					if mine == offered {
+						chosen = offered
+					}
+				}
+			}
+		}
+	}
+	let proto := chosen
+	let mut res := message.Response.new(status.SWITCHING_PROTOCOLS)
+	res = res.header("Upgrade", "websocket").header("Connection", "Upgrade").header("Sec-WebSocket-Accept", accept_key(key))
+	if len(proto) > 0 {
+		res = res.header("Sec-WebSocket-Protocol", proto)
+	}
+	res.body = message.Body.Upgrade(fn(up: own message.Upgraded) {
+		let mut ws := Conn.make(up, false, options, proto)
+		run(ws)
+		ws.close(1000, "") else {}
+		// Let the peer's close arrive before the socket goes, up to a moment.
+		ws.up.set_read_timeout(time.MILLISECOND * 500)
+		while not ws.got_close {
+			match ws.read() {
+				ok(_) => {}
+				err(_) => break
+			}
+		}
+	})
+	res
+}
+
+// --- The client ---------------------------------------------------------------------------------
+
+/// Connects to `ws://host[:port]/path?query`, or over TLS to `wss://…`, and
+/// shakes hands.
+pub fn connect(target: str, options: own Options) -> WsError!Conn {
+	let u := url.Url.parse(target) else return WsError.Handshake("not a URL: {target}")
+	if u.scheme != "ws" and u.scheme != "wss" {
+		return WsError.Handshake("the scheme {u.scheme} (only ws and wss)")
+	}
+	let host := if u.host.contains(":") { "[{u.host}]" } else { u.host }
+	// (`default_port` knows the port of https only.)
+	let port := if u.port < 0 and u.scheme == "wss" { 443 } else { u.default_port() }
+	let addr := "{host}:{port}"
+	let tcp := match net.connect_timeout(addr, time.SECOND * 10) {
+		ok(c) => c
+		err(_) => return WsError.Handshake("cannot connect to {addr}")
+	}
+	tcp.set_timeout(time.SECOND * 10)
+	let conn := if u.scheme == "ws" {
+		wires.Wire.Plain(tcp)
+	} else {
+		match tls.client(tcp, u.host, tls.Config{roots: options.roots.clone(), alpn: ["http/1.1"]}) {
+			ok(c) => wires.Wire.Secure(c.into_duplex())
+			err(e) => return WsError.Handshake("TLS: {e}")
+		}
+	}
+	let key := base64.encode(crypto.random.bytes(16))
+	let mut head := "GET {u.target()} HTTP/1.1\r\nHost: {u.authority()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+	if len(options.protocols) > 0 {
+		head = "{head}Sec-WebSocket-Protocol: {options.protocols.join(", ")}\r\n"
+	}
+	head = "{head}\r\n"
+	if not conn.write_all(head.bytes()) {
+		return WsError.Handshake("the request could not be sent")
+	}
+	let mut reader := io.buf_reader(wires.Reader{wire: conn})
+	let text := match parse.read_head_text(reader, 65536) {
+		ok(t) => t
+		err(e) => return WsError.Handshake(parse.describe(e))
+	}
+	let line_end := text.find("\r\n") else return WsError.Handshake("no status line")
+	let line := text[0..line_end]
+	if not line.starts_with("HTTP/1.1 101") {
+		return WsError.Handshake("the server answered: {line}")
+	}
+	let fields := match parse.parse_fields(text, line_end + 2, parse.Limits{}) {
+		ok(f) => f
+		err(e) => return WsError.Handshake(parse.describe(e))
+	}
+	if not fields.has_token("upgrade", "websocket") or not fields.has_token("connection", "upgrade") {
+		return WsError.Handshake("the answer is not an upgrade")
+	}
+	if fields.get_or("sec-websocket-accept", "") != accept_key(key) {
+		return WsError.Handshake("Sec-WebSocket-Accept is wrong")
+	}
+	let proto := fields.get_or("sec-websocket-protocol", "")
+	if len(proto) > 0 {
+		let mut known := false
+		for p in options.protocols {
+			if p == proto {
+				known = true
+			}
+		}
+		if not known {
+			return WsError.Handshake("the server chose a subprotocol we did not offer: {proto}")
+		}
+	}
+	// What the server sent right after the head is already in the reader.
+	let mut ahead: [..]u8
+	for b in reader.buffered() {
+		ahead.append(b)
+	}
+	tcp.clear_deadlines()
+	Conn.make(message.Upgraded.new(conn, ahead), true, options, proto)
+}

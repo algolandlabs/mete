@@ -1,0 +1,1198 @@
+// Tar archives (POSIX.1-2001 pax, USTAR, GNU,
+// old V7), read in one pass and written in one pass.
+//
+//     let mut r := tar.reader(file)
+//     while true {
+//         let h := (try r.next()) else break
+//         print("{h.name} {h.size}")
+//         let data := try r.read_entry(1 << 20)     // or `r` as an io.Reader
+//     }
+//
+//     let mut w := tar.writer(io.Buffer.new())
+//     try w.write_header(tar.Header.file("notes.txt", len(text)))
+//     try io.write_all(w, text.bytes())
+//     try w.close()
+//     let packed := compress.gzip(w.inner.bytes(), 6)  // a .tar.gz
+//
+// A large .tar.gz is read from its file with a little memory:
+// `tar.reader(compress.GzipReader[fs.File].new(file))`.
+//
+// The layout: a 512-byte header, the data padded to 512, and so on; two
+// zero blocks end it. A header's name holds 100 bytes (USTAR adds a
+// 155-byte prefix); longer names, large numbers, fractional times and
+// UTF-8 user names go in a pax header before it (`x`, or `g` for all that
+// follow), or in GNU's `L` / `K` entries. All of these are read; the
+// writer uses pax by default, only when a field does not fit.
+//
+// Names, link targets and pax values are the archive's bytes, UTF-8 or not:
+// `h.name.bytes()` is what was written, as with the names of `std.fs`.
+//
+// Sparse files (holes that read as zeros) are read in GNU's three
+// layouts: the old `S` header with its extension blocks, and pax 0.0 / 0.1
+// / 1.0 (`GNU.sparse.*` records). They are not written.
+
+const compress := @import("std/compress")
+const io := @import("std/io")
+
+/// What can be wrong with an archive, or with what is written into one.
+pub error TarError {
+	// Reading or writing the stream failed.
+	Io(err: io.IoError)
+	// A header that is not one: a number field that is not octal, a type
+	// the reader cannot take apart. `offset` is the header's byte offset.
+	BadHeader(offset: i64, what: str)
+	// The header's checksum does not match its bytes (not a tar, or a
+	// damaged one).
+	BadChecksum(offset: i64)
+	// The stream ends inside a header or an entry's data.
+	Truncated(offset: i64)
+	// A pax record that does not follow `<length> <key>=<value>\n`.
+	BadPax(what: str)
+	// A sparse map that is out of order, overlaps, or does not add up.
+	BadSparse(what: str)
+	// The writer's format cannot hold a field (`Format.Ustar` with a long
+	// name, a uid above 2^21, ...): use `Format.Pax`.
+	TooLong(field: str, len: i64)
+	// An entry was given fewer or more data bytes than its header said.
+	WrongSize(name: str, expected: i64, written: i64)
+	// A gzip stream that does not open (`open_gz`).
+	Gzip(err: compress.Error)
+}
+
+/// What an entry is.
+pub enum Kind {
+	File
+	Dir
+	Symlink
+	// Another name for a file earlier in the archive (`link_name`).
+	Hardlink
+	CharDevice
+	BlockDevice
+	Fifo
+	// A type flag this reader does not know; `Header.typeflag` has it.
+	Other
+
+	fn flag(self) -> u8 {
+		match self {
+			Kind.File => 48
+			Kind.Hardlink => 49
+			Kind.Symlink => 50
+			Kind.CharDevice => 51
+			Kind.BlockDevice => 52
+			Kind.Dir => 53
+			Kind.Fifo => 54
+			Kind.Other => 0
+		}
+	}
+}
+
+/// The header layout an entry was read with, or the writer's choice.
+pub enum Format {
+	// Before POSIX: no magic, no user names.
+	V7
+	// POSIX.1-1988: names up to 255 bytes (in two parts), numbers in octal.
+	Ustar
+	// POSIX.1-2001: USTAR plus pax records for what does not fit.
+	Pax
+	// GNU tar's: `L` / `K` entries for long names, base-256 numbers.
+	Gnu
+}
+
+/// One entry's header. Times are nanoseconds since 1970-01-01 UTC.
+pub struct Header {
+	pub name: str
+	pub kind: Kind = Kind.File
+	/// The data's length (for a sparse file, the length with its holes).
+	pub size: i64 = 0
+	/// Permission bits (0o644), plus setuid / setgid / sticky.
+	pub mode: i64 = 0o644
+	pub uid: i64 = 0
+	pub gid: i64 = 0
+	pub uname: str = ""
+	pub gname: str = ""
+	pub mtime: i64 = 0
+	/// Only pax (and GNU) archives carry these; 0 when absent.
+	pub atime: i64 = 0
+	pub ctime: i64 = 0
+	/// A link's target.
+	pub link_name: str = ""
+	pub dev_major: i64 = 0
+	pub dev_minor: i64 = 0
+	/// The raw type byte (`0`, `5`, ...), for `Kind.Other`.
+	pub typeflag: u8 = 0
+	/// Pax records not turned into a field above (`comment`, vendor keys);
+	/// the writer writes them back. (No default: a map default is not a
+	/// constant; the constructors below fill it.)
+	pub pax: map[str]str
+	pub format: Format = Format.Pax
+	/// Read from a sparse entry (holes read as zeros).
+	pub sparse: bool = false
+
+	/// A regular file of `size` bytes.
+	pub fn file(name: str, size: i64) -> Header {
+		Header{name: name, size: size, pax: {}}
+	}
+
+	/// A folder.
+	pub fn dir(name: str) -> Header {
+		Header{name: name, kind: Kind.Dir, mode: 0o755, pax: {}}
+	}
+
+	/// A symbolic link to `target`.
+	pub fn symlink(name: str, target: str) -> Header {
+		Header{name: name, kind: Kind.Symlink, mode: 0o777, link_name: target, pax: {}}
+	}
+
+	/// A character or block device, or a FIFO (`kind`), with its numbers.
+	pub fn device(name: str, kind: Kind, major: i64, minor: i64) -> Header {
+		Header{name: name, kind: kind, dev_major: major, dev_minor: minor, pax: {}}
+	}
+
+	/// A hard link: another name for the earlier entry `target`.
+	pub fn hardlink(name: str, target: str) -> Header {
+		Header{name: name, kind: Kind.Hardlink, link_name: target, pax: {}}
+	}
+}
+
+// --- Fields -----------------------------------------------------------------------------
+
+const BLOCK := 512
+
+// Bytes as a `str` just as they are, as `std.fs` gives names: a name on a
+// Unix system is bytes, and an extended attribute's value
+// (`SCHILY.xattr.security.capability`) is no text at all. Made into valid
+// UTF-8 they would be another name and a broken value.
+fn raw(b: []u8) -> str {
+	@intrinsic("str_from_bytes", b)
+}
+
+// The bytes of a NUL-terminated field.
+fn text(b: []u8, at: i64, n: i64) -> str {
+	let mut end := at
+	while end < at + n and b[end] != 0 {
+		end += 1
+	}
+	raw(b[at..end])
+}
+
+// A number field: octal digits (with leading spaces and a NUL or space
+// after them), or, when the first byte has its top bit set, GNU's
+// base-256 (big-endian two's complement in the rest of the field).
+fn number(b: []u8, at: i64, n: i64, offset: i64, field: str) -> TarError!i64 {
+	if b[at] & 0x80 != 0 {
+		// 0xFF starts a negative number, 0x80 a positive one.
+		let negative := b[at] == 0xFF
+		let mut v: i64 = if negative { -1 } else { 0 }
+		for i in 0..n {
+			let byte: u8 = if i == 0 { if negative { 0xFF } else { 0 } } else { b[at + i] }
+			if i > 0 and n - i > 8 and byte != (if negative { 0xFF } else { 0 }) {
+				return TarError.BadHeader(offset, "{field}: a base-256 number above 64 bits")
+			}
+			v = (v << 8) | (byte as i64)
+		}
+		return v
+	}
+	let mut i := at
+	while i < at + n and (b[i] == 32 or b[i] == 0) {
+		i += 1
+	}
+	let mut v: i64 = 0
+	while i < at + n and b[i] != 0 and b[i] != 32 {
+		let c := b[i]
+		if c < 48 or c > 55 {
+			return TarError.BadHeader(offset, "{field}: `{text(b, at, n)}` is not octal")
+		}
+		if v > (0x7FFFFFFFFFFFFFFF >> 3) {
+			return TarError.BadHeader(offset, "{field}: an octal number above 63 bits")
+		}
+		v = v * 8 + (c - 48) as i64
+		i += 1
+	}
+	// After the digits only NULs and spaces may follow.
+	while i < at + n {
+		if b[i] != 0 and b[i] != 32 {
+			return TarError.BadHeader(offset, "{field}: `{text(b, at, n)}` is not octal")
+		}
+		i += 1
+	}
+	v
+}
+
+// The header's checksum: the sum of its bytes with the checksum field
+// read as eight spaces. Old tars summed signed bytes; both are accepted.
+fn sums(b: []u8) -> (i64, i64) {
+	let mut unsigned: i64 = 0
+	let mut signed: i64 = 0
+	for i in 0..BLOCK {
+		let c := if i >= 148 and i < 156 { 32 } else { b[i] }
+		unsigned += c as i64
+		signed += if c >= 128 { (c as i64) - 256 } else { c as i64 }
+	}
+	(unsigned, signed)
+}
+
+fn is_zero(b: []u8) -> bool {
+	for c in b {
+		if c != 0 {
+			return false
+		}
+	}
+	true
+}
+
+fn kind_of(flag: u8) -> Kind {
+	match flag {
+		// `0`, NUL (old tars) and `7` (contiguous) are all plain files.
+		48, 0, 55 => Kind.File
+		49 => Kind.Hardlink
+		50 => Kind.Symlink
+		51 => Kind.CharDevice
+		52 => Kind.BlockDevice
+		53 => Kind.Dir
+		54 => Kind.Fifo
+		_ => Kind.Other
+	}
+}
+
+// --- Pax records ------------------------------------------------------------------------
+
+// A pax time `seconds[.fraction]` (possibly negative) in nanoseconds.
+fn pax_time(v: str) -> TarError!i64 {
+	let negative := v.starts_with("-")
+	let body := if negative { v[1..len(v)] } else { v }
+	let parts := body.split(".")
+	if len(parts) > 2 or len(parts[0]) == 0 {
+		return TarError.BadPax("`{v}` is not a time")
+	}
+	let secs := parts[0].parse_int() else {
+		return TarError.BadPax("`{v}` is not a time")
+	}
+	let mut ns: i64 = 0
+	if len(parts) == 2 {
+		// Nanoseconds: the first nine digits of the fraction.
+		let digits := parts[1].bytes()
+		for k in 0..9 {
+			let d := if k < len(digits) { digits[k] } else { 48 }
+			if d < 48 or d > 57 {
+				return TarError.BadPax("`{v}` is not a time")
+			}
+			ns = ns * 10 + (d - 48) as i64
+		}
+	}
+	let total := secs * 1000000000 + ns
+	if negative { -total } else { total }
+}
+
+fn pax_int(key: str, v: str) -> TarError!i64 {
+	let n := v.parse_int() else {
+		return TarError.BadPax("{key}=`{v}` is not a number")
+	}
+	n
+}
+
+// The records of a pax header's data, in order (GNU sparse 0.0 repeats its
+// keys, so a map would lose them).
+fn pax_records(data: []u8) -> TarError![..](str, str) {
+	let mut out: [..](str, str)
+	let mut at := 0
+	while at < len(data) {
+		// `<length> <key>=<value>\n`, the length counting the whole record.
+		let mut sp := at
+		let mut length: i64 = 0
+		while sp < len(data) and data[sp] >= 48 and data[sp] <= 57 {
+			length = length * 10 + (data[sp] - 48) as i64
+			sp += 1
+			if length > len(data) {
+				return TarError.BadPax("a record longer than the header")
+			}
+		}
+		if sp == at or sp >= len(data) or data[sp] != 32 or length < sp - at + 4 or at + length > len(data) or data[at + length - 1] != 10 {
+			return TarError.BadPax("a record that is not `<length> <key>=<value>\\n`")
+		}
+		let mut eq := sp + 1
+		while eq < at + length - 1 and data[eq] != 61 {
+			eq += 1
+		}
+		if eq == at + length - 1 or eq == sp + 1 {
+			return TarError.BadPax("a record with no `key=`")
+		}
+		let key := raw(data[sp + 1..eq])
+		let value := raw(data[eq + 1..at + length - 1])
+		out.append((key, value))
+		at += length
+	}
+	out
+}
+
+// --- Reader -----------------------------------------------------------------------------
+
+// One run of data in a sparse file: `length` bytes at `offset`.
+struct Region {
+	offset: i64
+	length: i64
+}
+
+// What the extended headers before an entry said.
+struct Pending {
+	records: [..](str, str)
+	long_name: ?str
+	long_link: ?str
+}
+
+/// Reads a tar archive from any `io.Reader`, entry by entry. Between
+/// `next` calls the reader is the current entry's data (`read`).
+pub struct Reader[R: io.Reader] {
+	pub inner: R
+	// Bytes taken from `inner`: the offsets in errors.
+	offset: i64
+	// The current entry's bytes still in the stream, and its padding.
+	left: i64
+	pad: i64
+	// The current entry as a file: its regions (one for a plain file),
+	// the position and the length.
+	regions: [..]Region
+	region: i64
+	pos: i64
+	size: i64
+	// Global pax records (`g`), for every entry after them.
+	global: [..](str, str)
+	ended: bool
+
+	/// A reader of the archive in `inner`, before its first entry.
+	pub fn new(inner: own R) -> Reader[R] {
+		Reader{inner: inner, offset: 0, left: 0, pad: 0, regions: [], region: 0, pos: 0, size: 0, global: [], ended: false}
+	}
+
+	// Fills `buf` from the stream; 0 at its end, `Truncated` if it ends
+	// part way.
+	fn fill(mut self, buf: []mut u8) -> TarError!i64 {
+		let mut got := 0
+		while got < len(buf) {
+			let n := match self.inner.read(buf[got..len(buf)]) {
+				ok(v) => v
+				err(e) => return TarError.Io(e)
+			}
+			if n == 0 {
+				break
+			}
+			got += n
+		}
+		self.offset += got
+		if got != 0 and got != len(buf) {
+			return TarError.Truncated(self.offset)
+		}
+		got
+	}
+
+	// The next 512-byte block, or `none` at the end of the stream.
+	fn block(mut self) -> TarError!?[512]u8 {
+		let mut b: [512]u8
+		let n := try self.fill(b)
+		let nothing: ?[512]u8 = none
+		if n == 0 {
+			return nothing
+		}
+		b
+	}
+
+	// Skips `n` bytes of the stream.
+	fn skip(mut self, n: i64) -> TarError! {
+		let mut scratch: [512]u8
+		let mut rest := n
+		while rest > 0 {
+			let take := if rest < 512 { rest } else { 512 }
+			let got := try self.fill(scratch[0..take])
+			if got == 0 {
+				return TarError.Truncated(self.offset)
+			}
+			rest -= take
+		}
+	}
+
+	// The whole data of an extended header (`x`, `g`, `L`, `K`), with its
+	// padding read.
+	fn body(mut self, size: i64, offset: i64) -> TarError![..]u8 {
+		if size < 0 or size > 1 << 24 {
+			return TarError.BadHeader(offset, "an extended header of {size} bytes")
+		}
+		let mut data: [..]u8
+		for _ in 0..size {
+			data.append(0)
+		}
+		if size > 0 and (try self.fill(data)) == 0 {
+			return TarError.Truncated(self.offset)
+		}
+		try self.skip((BLOCK - size % BLOCK) % BLOCK)
+		data
+	}
+
+	/// The next entry's header, or `none` after the last. What is left of
+	/// the current entry is skipped.
+	pub fn next(mut self) -> TarError!?Header {
+		// A typed `none` (`return none` is refused here).
+		let nothing: ?Header = none
+		if self.ended {
+			return nothing
+		}
+		try self.skip(self.left + self.pad)
+		self.left = 0
+		self.pad = 0
+		let records: [..](str, str) = []
+		let mut pending := Pending{records: records, long_name: none, long_link: none}
+		while true {
+			let offset := self.offset
+			let b := (try self.block()) else {
+				// The end of the stream without the two zero blocks: GNU
+				// tar and Go accept it at a block boundary.
+				self.ended = true
+				return nothing
+			}
+			if is_zero(b) {
+				// The end: a second zero block may follow (or the stream ends).
+				let _ := try self.block()
+				self.ended = true
+				return nothing
+			}
+			let stored := number(b, 148, 8, offset, "checksum") else {
+				return TarError.BadChecksum(offset)
+			}
+			let unsigned, signed := sums(b)
+			if stored != unsigned and stored != signed {
+				return TarError.BadChecksum(offset)
+			}
+			let flag := b[156]
+			let size := try number(b, 124, 12, offset, "size")
+			if flag == 120 or flag == 103 {
+				// `x`: pax records for the next entry; `g`: for all after.
+				let recs := try pax_records(try self.body(size, offset))
+				for r in recs {
+					if flag == 120 {
+						pending.records.append(r)
+					} else {
+						self.global.append(r)
+					}
+				}
+				continue
+			}
+			if flag == 76 or flag == 75 {
+				// GNU `L` (the next name) and `K` (the next link target).
+				let data := try self.body(size, offset)
+				let value := text(data, 0, len(data))
+				if flag == 76 {
+					pending.long_name = value
+				} else {
+					pending.long_link = value
+				}
+				continue
+			}
+			return try self.entry(b, offset, size, pending)
+		}
+		nothing
+	}
+
+	// The header of an ordinary entry, with what the extended headers set.
+	fn entry(mut self, b: [512]u8, offset: i64, size: i64, pending: Pending) -> TarError!Header {
+		let flag := b[156]
+		let magic := text(b, 257, 6)
+		let gnu := b[257] == 117 and b[262] == 32 and b[263] == 32
+		let format := if gnu { Format.Gnu } else if magic == "ustar" { Format.Ustar } else { Format.V7 }
+		let mut h := Header{name: text(b, 0, 100), kind: kind_of(flag), typeflag: flag, format: format, size: size, pax: {}}
+		h.mode = try number(b, 100, 8, offset, "mode")
+		h.uid = try number(b, 108, 8, offset, "uid")
+		h.gid = try number(b, 116, 8, offset, "gid")
+		h.mtime = (try number(b, 136, 12, offset, "mtime")) * 1000000000
+		h.link_name = text(b, 157, 100)
+		if format != Format.V7 {
+			h.uname = text(b, 265, 32)
+			h.gname = text(b, 297, 32)
+			h.dev_major = try number(b, 329, 8, offset, "devmajor")
+			h.dev_minor = try number(b, 337, 8, offset, "devminor")
+		}
+		if format == Format.Ustar {
+			// The prefix holds the leading folders of a long name.
+			let prefix := text(b, 345, 155)
+			if len(prefix) > 0 {
+				h.name = "{prefix}/{h.name}"
+			}
+		}
+		if gnu {
+			h.atime = (try number(b, 345, 12, offset, "atime")) * 1000000000
+			h.ctime = (try number(b, 357, 12, offset, "ctime")) * 1000000000
+		}
+		if let n := pending.long_name {
+			h.name = n
+		}
+		if let l := pending.long_link {
+			h.link_name = l
+		}
+		let mut regions: [..]Region
+		let mut stored := size
+		if flag == 83 {
+			// GNU old sparse: four regions here, more in extension blocks.
+			regions = try self.old_sparse(b, offset)
+			h.size = try number(b, 483, 12, offset, "realsize")
+			h.kind = Kind.File
+			h.sparse = true
+		}
+		let mut sparse_map: [..]Region
+		let mut sparse_major := -1
+		let mut sparse_size := -1
+		let mut sparse_offset := -1
+		// Global records first, then this entry's: the later one wins.
+		let mut all := self.global.clone()
+		for r in pending.records {
+			all.append(r)
+		}
+		if len(all) > 0 {
+			h.format = Format.Pax
+		}
+		for rec in all {
+			let key, v := rec
+			match key {
+				"path" => h.name = v
+				"linkpath" => h.link_name = v
+				"size" => {
+					stored = try pax_int(key, v)
+					h.size = stored
+				}
+				"uid" => h.uid = try pax_int(key, v)
+				"gid" => h.gid = try pax_int(key, v)
+				"uname" => h.uname = v
+				"gname" => h.gname = v
+				"mtime" => h.mtime = try pax_time(v)
+				"atime" => h.atime = try pax_time(v)
+				"ctime" => h.ctime = try pax_time(v)
+				// GNU sparse in pax: 0.0 repeats offset / numbytes, 0.1 has
+				// one map, 1.0 puts the map in the data.
+				"GNU.sparse.major" => sparse_major = try pax_int(key, v)
+				"GNU.sparse.minor" => {}
+				"GNU.sparse.name" => h.name = v
+				"GNU.sparse.size" => sparse_size = try pax_int(key, v)
+				"GNU.sparse.realsize" => sparse_size = try pax_int(key, v)
+				"GNU.sparse.numblocks" => {}
+				"GNU.sparse.offset" => sparse_offset = try pax_int(key, v)
+				"GNU.sparse.numbytes" => {
+					if sparse_offset < 0 {
+						return TarError.BadSparse("GNU.sparse.numbytes without an offset before it")
+					}
+					sparse_map.append(Region{offset: sparse_offset, length: try pax_int(key, v)})
+					sparse_offset = -1
+				}
+				"GNU.sparse.map" => sparse_map = try sparse_list(v)
+				_ => h.pax[key] = v
+			}
+		}
+		if sparse_size >= 0 {
+			h.sparse = true
+			h.kind = Kind.File
+			h.size = sparse_size
+			if sparse_major == 1 {
+				// 1.0: the map is decimal lines at the start of the data,
+				// padded to a block.
+				let map, used := try self.data_map(stored)
+				sparse_map = map
+				stored -= used
+			}
+			regions = sparse_map
+		}
+		if not h.sparse {
+			regions = [Region{offset: 0, length: stored}]
+		}
+		try check_regions(regions, h.size, stored)
+		// Links, folders and devices have no data, whatever the size says
+		// (some old tars set it for hard links).
+		let has_data := h.kind == Kind.File or h.kind == Kind.Other
+		self.left = if has_data { stored } else { 0 }
+		self.pad = if has_data { (BLOCK - stored % BLOCK) % BLOCK } else { 0 }
+		if not has_data {
+			// The bytes, if any, are skipped with the next header.
+			self.pad = (BLOCK - stored % BLOCK) % BLOCK + stored
+			self.left = 0
+			h.size = if h.kind == Kind.Hardlink { 0 } else { h.size }
+			regions = []
+		}
+		self.regions = regions
+		self.region = 0
+		self.pos = 0
+		self.size = if has_data { h.size } else { 0 }
+		h
+	}
+
+	fn old_sparse(mut self, b: [512]u8, offset: i64) -> TarError![..]Region {
+		let mut out: [..]Region
+		try add_regions(out, b, 386, 4, offset)
+		let mut extended := b[482] != 0
+		while extended {
+			let at := self.offset
+			let e := (try self.block()) else {
+				return TarError.Truncated(self.offset)
+			}
+			try add_regions(out, e, 0, 21, at)
+			extended = e[504] != 0
+		}
+		out
+	}
+
+	// GNU sparse 1.0: `count\n` then `offset\n length\n` for each region,
+	// read from the data and padded to a block. Returns the map and the
+	// bytes it took.
+	fn data_map(mut self, stored: i64) -> TarError!([..]Region, i64) {
+		let mut numbers: [..]i64
+		let mut used := 0
+		let mut want := -1
+		let mut current: i64 = 0
+		let mut digits := 0
+		while want < 0 or len(numbers) < 1 + 2 * want {
+			if used % BLOCK == 0 {
+				if used >= stored {
+					return TarError.BadSparse("the sparse map runs past the data")
+				}
+			}
+			let mut one: [1]u8
+			if (try self.fill(one)) == 0 {
+				return TarError.Truncated(self.offset)
+			}
+			used += 1
+			let c := one[0]
+			if c == 10 {
+				if digits == 0 {
+					return TarError.BadSparse("an empty line in the sparse map")
+				}
+				numbers.append(current)
+				if len(numbers) == 1 {
+					want = current
+				}
+				current = 0
+				digits = 0
+			} else if c >= 48 and c <= 57 and digits < 18 {
+				current = current * 10 + (c - 48) as i64
+				digits += 1
+			} else {
+				return TarError.BadSparse("the sparse map is not decimal lines")
+			}
+		}
+		let pad := (BLOCK - used % BLOCK) % BLOCK
+		try self.skip(pad)
+		let mut map: [..]Region
+		for i in 0..want {
+			map.append(Region{offset: numbers[1 + 2 * i], length: numbers[2 + 2 * i]})
+		}
+		(map, used + pad)
+	}
+
+	/// Reads the current entry's data (an `io.Reader`): holes of a sparse
+	/// file come as zeros.
+	pub fn read(mut self, buf: []mut u8) -> io.IoError!i64 {
+		if len(buf) == 0 or self.pos >= self.size {
+			return 0
+		}
+		let want := if len(buf) < self.size - self.pos { len(buf) } else { self.size - self.pos }
+		// Skip past regions that are done.
+		while self.region < len(self.regions) and self.pos >= self.regions[self.region].offset + self.regions[self.region].length {
+			self.region += 1
+		}
+		if self.region >= len(self.regions) or self.pos < self.regions[self.region].offset {
+			// A hole: zeros up to the next region (or the end).
+			let next := if self.region < len(self.regions) { self.regions[self.region].offset } else { self.size }
+			let n := if want < next - self.pos { want } else { next - self.pos }
+			for i in 0..n {
+				buf[i] = 0
+			}
+			self.pos += n
+			return n
+		}
+		let r := self.regions[self.region]
+		let room := r.offset + r.length - self.pos
+		let n := if want < room { want } else { room }
+		let got := try self.inner.read(buf[0..n])
+		if got == 0 {
+			return io.IoError.UnexpectedEof
+		}
+		self.offset += got
+		self.left -= got
+		self.pos += got
+		got
+	}
+
+	/// The current entry's data, refused when it is longer than `max_size`.
+	pub fn read_entry(mut self, max_size: i64) -> TarError![..]u8 {
+		if self.size - self.pos > max_size {
+			return TarError.Io(io.IoError.TooLong(max_size))
+		}
+		let mut out: [..]u8
+		for _ in 0..self.size - self.pos {
+			out.append(0)
+		}
+		let mut at := 0
+		while at < len(out) {
+			let n := match self.read(out[at..len(out)]) {
+				ok(v) => v
+				err(e) => return if e == io.IoError.UnexpectedEof { TarError.Truncated(self.offset) } else { TarError.Io(e) }
+			}
+			at += n
+		}
+		out
+	}
+}
+
+// The regions of an old GNU sparse header: `count` pairs of 12-byte octal
+// numbers from `at`; an empty offset ends the list.
+fn add_regions(out: mut [..]Region, b: []u8, at: i64, count: i64, offset: i64) -> TarError! {
+	for i in 0..count {
+		let o := at + 24 * i
+		if b[o] == 0 {
+			return
+		}
+		out.append(Region{offset: try number(b, o, 12, offset, "sparse offset"), length: try number(b, o + 12, 12, offset, "sparse length")})
+	}
+}
+
+// `GNU.sparse.map`: "offset,length,offset,length,...".
+fn sparse_list(v: str) -> TarError![..]Region {
+	let mut out: [..]Region
+	if len(v) == 0 {
+		return out
+	}
+	let parts := v.split(",")
+	if len(parts) % 2 != 0 {
+		return TarError.BadSparse("GNU.sparse.map has an odd count")
+	}
+	let mut i := 0
+	while i < len(parts) {
+		let o := parts[i].parse_int() else {
+			return TarError.BadSparse("`{parts[i]}` in GNU.sparse.map")
+		}
+		let n := parts[i + 1].parse_int() else {
+			return TarError.BadSparse("`{parts[i + 1]}` in GNU.sparse.map")
+		}
+		out.append(Region{offset: o, length: n})
+		i += 2
+	}
+	out
+}
+
+// Regions must be in order, apart, inside the file, and their lengths
+// must add up to the bytes stored.
+fn check_regions(regions: []Region, size: i64, stored: i64) -> TarError! {
+	let mut end: i64 = 0
+	let mut total: i64 = 0
+	for r in regions {
+		if r.offset < end or r.length < 0 {
+			return TarError.BadSparse("regions out of order or overlapping")
+		}
+		end = r.offset + r.length
+		total += r.length
+		if end > size {
+			return TarError.BadSparse("a region past the end of the file")
+		}
+	}
+	if total != stored {
+		return TarError.BadSparse("the regions hold {total} bytes, the entry {stored}")
+	}
+}
+
+/// A tar reader of `inner` (`Reader[R].new` without writing `R`).
+pub fn reader[R: io.Reader](inner: own R) -> Reader[R] {
+	Reader[R].new(inner)
+}
+
+/// A tar writer to `inner` in the pax format.
+pub fn writer[W: io.Writer](inner: own W) -> Writer[W] {
+	Writer[W].new(inner)
+}
+
+/// A reader of a `.tar.gz` held in memory (at most `max_size` bytes once
+/// opened).
+pub fn open_gz(data: []u8, max_size: i64) -> TarError!Reader[io.BytesReader] {
+	let raw := match compress.gunzip(data, max_size) {
+		ok(v) => v
+		err(e) => return TarError.Gzip(e)
+	}
+	reader(io.BytesReader.new(raw))
+}
+
+// --- Writer -----------------------------------------------------------------------------
+
+/// Writes a tar archive to any `io.Writer`: `write_header`, then exactly
+/// `size` bytes of data (`write`, an `io.Writer`), and `close` at the end.
+pub struct Writer[W: io.Writer] {
+	pub inner: W
+	format: Format
+	// The current entry: its name, the bytes still owed, and its size.
+	name: str
+	left: i64
+	size: i64
+	closed: bool
+
+	/// A writer that uses pax records when a field does not fit USTAR.
+	pub fn new(inner: own W) -> Writer[W] {
+		Writer[W].with_format(inner, Format.Pax)
+	}
+
+	/// A writer of one format: `Ustar` refuses what does not fit (`TooLong`),
+	/// `Gnu` uses `L` / `K` entries and base-256 numbers, `Pax` (`V7` is
+	/// taken as `Pax`) adds records.
+	pub fn with_format(inner: own W, format: Format) -> Writer[W] {
+		Writer{inner: inner, format: if format == Format.V7 { Format.Pax } else { format }, name: "", left: 0, size: 0, closed: false}
+	}
+
+	fn put(mut self, data: []u8) -> TarError! {
+		match io.write_all(self.inner, data) {
+			ok => {}
+			err(e) => return TarError.Io(e)
+		}
+	}
+
+	// Ends the current entry: its padding, or `WrongSize` if data is owed.
+	fn finish(mut self) -> TarError! {
+		if self.left > 0 {
+			return TarError.WrongSize(self.name, self.size, self.size - self.left)
+		}
+		let pad := (BLOCK - self.size % BLOCK) % BLOCK
+		let mut zeros: [512]u8
+		try self.put(zeros[0..pad])
+		self.size = 0
+	}
+
+	/// Starts an entry. Its data (`h.size` bytes, for files) follows with
+	/// `write`.
+	pub fn write_header(mut self, h: Header) -> TarError! {
+		try self.finish()
+		let mut records: [..](str, str)
+		let mut b := try self.ustar_block(h, records)
+		if self.format == Format.Pax and (len(records) > 0 or len(h.pax) > 0) {
+			for key, value in h.pax {
+				records.append((key, value))
+			}
+			try self.pax_entry(h.name, records)
+		}
+		set_checksum(b)
+		try self.put(b)
+		let has_data := h.kind == Kind.File or h.kind == Kind.Other
+		self.name = h.name
+		self.size = if has_data { h.size } else { 0 }
+		self.left = self.size
+	}
+
+	// The USTAR block for `h`. What does not fit goes to `records` (pax),
+	// to GNU entries written here, or is `TooLong`.
+	fn ustar_block(mut self, h: Header, records: mut [..](str, str)) -> TarError![512]u8 {
+		let mut b: [512]u8
+		let gnu := self.format == Format.Gnu
+		// The name: in the name field, or split at a `/` into prefix and
+		// name (USTAR), or a GNU `L` entry, or a pax `path`.
+		let name := h.name.bytes()
+		let mut placed := false
+		if len(name) <= 100 {
+			copy_into(b, 0, name)
+			placed = true
+		} else if not gnu {
+			let mut cut := len(name) - 1
+			while cut > 0 {
+				if name[cut] == 47 and cut <= 155 and len(name) - cut - 1 <= 100 and len(name) - cut - 1 > 0 {
+					copy_into(b, 345, name[0..cut])
+					copy_into(b, 0, name[cut + 1..len(name)])
+					placed = true
+					break
+				}
+				cut -= 1
+			}
+		}
+		if not placed {
+			match self.format {
+				Format.Gnu => try self.gnu_long(76, name)
+				Format.Pax => {
+					records.append(("path", h.name))
+					copy_into(b, 0, name[0..100])
+				}
+				_ => return TarError.TooLong("name", len(name))
+			}
+		}
+		if not is_ascii(name) and self.format == Format.Pax {
+			// Readers decode pax paths as UTF-8 for sure; the raw field is
+			// bytes in no known encoding.
+			if placed {
+				records.append(("path", h.name))
+			}
+		}
+		let link := h.link_name.bytes()
+		if len(link) <= 100 {
+			copy_into(b, 157, link)
+		} else {
+			match self.format {
+				Format.Gnu => try self.gnu_long(75, link)
+				Format.Pax => records.append(("linkpath", h.link_name))
+				_ => return TarError.TooLong("link_name", len(link))
+			}
+		}
+		try self.numeric(b, 100, 8, h.mode & 0o7777777, "mode", records)
+		try self.numeric(b, 108, 8, h.uid, "uid", records)
+		try self.numeric(b, 116, 8, h.gid, "gid", records)
+		let has_data := h.kind == Kind.File or h.kind == Kind.Other
+		try self.numeric(b, 124, 12, if has_data { h.size } else { 0 }, "size", records)
+		let secs := floor_div(h.mtime, 1000000000)
+		try self.numeric(b, 136, 12, secs, "mtime", records)
+		if h.mtime % 1000000000 != 0 and self.format == Format.Pax {
+			records.append(("mtime", pax_time_text(h.mtime)))
+		}
+		b[156] = if h.kind == Kind.Other { h.typeflag } else { h.kind.flag() }
+		if gnu {
+			copy_into(b, 257, "ustar  ".bytes())
+		} else {
+			copy_into(b, 257, "ustar".bytes())
+			copy_into(b, 263, "00".bytes())
+		}
+		try self.user(b, 265, h.uname, "uname", records)
+		try self.user(b, 297, h.gname, "gname", records)
+		try self.numeric(b, 329, 8, h.dev_major, "devmajor", records)
+		try self.numeric(b, 337, 8, h.dev_minor, "devminor", records)
+		b
+	}
+
+	// A number in octal when it fits, else base-256 (GNU), a pax record
+	// (for the fields pax has), or `TooLong`.
+	fn numeric(mut self, b: mut [512]u8, at: i64, n: i64, v: i64, field: str, records: mut [..](str, str)) -> TarError! {
+		// n - 1 octal digits and a NUL.
+		let max := (1 << (3 * (n - 1))) - 1
+		if v >= 0 and v <= max {
+			put_octal(b, at, n, v)
+			return
+		}
+		if self.format == Format.Gnu {
+			put_base256(b, at, n, v)
+			return
+		}
+		let pax_key := match field {
+			"uid" => "uid"
+			"gid" => "gid"
+			"size" => "size"
+			"mtime" => "mtime"
+			_ => ""
+		}
+		if self.format == Format.Pax and len(pax_key) > 0 {
+			records.append((pax_key, if field == "mtime" { "{v}" } else { "{v}" }))
+			put_octal(b, at, n, if v < 0 { 0 } else { max })
+			return
+		}
+		// `return`: a tail error value is dropped in a `-> E!`.
+		return TarError.TooLong(field, v)
+	}
+
+	fn user(mut self, b: mut [512]u8, at: i64, name: str, field: str, records: mut [..](str, str)) -> TarError! {
+		let bytes := name.bytes()
+		if len(bytes) <= 32 and (is_ascii(bytes) or self.format != Format.Pax) {
+			copy_into(b, at, bytes)
+			return
+		}
+		if self.format == Format.Pax {
+			records.append((field, name))
+			copy_into(b, at, bytes[0..if len(bytes) < 32 { len(bytes) } else { 32 }])
+			return
+		}
+		return TarError.TooLong(field, len(bytes))
+	}
+
+	// A GNU `L` (name) or `K` (link) entry holding `value`.
+	fn gnu_long(mut self, flag: u8, value: []u8) -> TarError! {
+		let mut b: [512]u8
+		copy_into(b, 0, "././@LongLink".bytes())
+		put_octal(b, 100, 8, 0o644)
+		put_octal(b, 108, 8, 0)
+		put_octal(b, 116, 8, 0)
+		put_octal(b, 124, 12, len(value) + 1)
+		put_octal(b, 136, 12, 0)
+		b[156] = flag
+		copy_into(b, 257, "ustar  ".bytes())
+		set_checksum(b)
+		try self.put(b)
+		let mut data: [..]u8
+		for c in value {
+			data.append(c)
+		}
+		data.append(0)
+		try self.put(data)
+		let mut zeros: [512]u8
+		try self.put(zeros[0..(BLOCK - len(data) % BLOCK) % BLOCK])
+	}
+
+	// A pax `x` entry with `records`, sorted by key, before the entry.
+	fn pax_entry(mut self, name: str, records: [..](str, str)) -> TarError! {
+		// Later records of the same key replace earlier ones.
+		let mut by_key: map[str]str = {}
+		for rec in records {
+			let k, v := rec
+			by_key[k] = v
+		}
+		let mut keys: [..]str
+		for k, _ in by_key {
+			keys.append(k)
+		}
+		keys.sort()
+		let mut data: [..]u8
+		for k in keys {
+			for c in pax_record(k, by_key[k]).bytes() {
+				data.append(c)
+			}
+		}
+		let mut b: [512]u8
+		// Go's and GNU's name for it: the folder, `PaxHeaders.0`, the base.
+		let base := last_part(name)
+		let shown := "PaxHeaders.0/{base}".bytes()
+		copy_into(b, 0, shown[0..if len(shown) < 100 { len(shown) } else { 100 }])
+		put_octal(b, 100, 8, 0o644)
+		put_octal(b, 108, 8, 0)
+		put_octal(b, 116, 8, 0)
+		put_octal(b, 124, 12, len(data))
+		put_octal(b, 136, 12, 0)
+		b[156] = 120
+		copy_into(b, 257, "ustar".bytes())
+		copy_into(b, 263, "00".bytes())
+		set_checksum(b)
+		try self.put(b)
+		try self.put(data)
+		let mut zeros: [512]u8
+		try self.put(zeros[0..(BLOCK - len(data) % BLOCK) % BLOCK])
+	}
+
+	/// The current entry's data (an `io.Writer`); more than its size is an
+	/// error.
+	pub fn write(mut self, data: []u8) -> io.IoError!i64 {
+		if len(data) > self.left {
+			return io.IoError.InvalidData("tar: {self.name} is {self.size} bytes, more were written")
+		}
+		try io.write_all(self.inner, data)
+		self.left -= len(data)
+		len(data)
+	}
+
+	/// Flushes the writer underneath.
+	pub fn flush(mut self) -> io.IoError! {
+		self.inner.flush()
+	}
+
+	/// A whole entry: the header and its data (whose length sets the size).
+	pub fn add(mut self, h: Header, data: []u8) -> TarError! {
+		let mut head := h.clone()
+		if head.kind == Kind.File or head.kind == Kind.Other {
+			head.size = len(data)
+		}
+		try self.write_header(head)
+		match self.write(data) {
+			ok(_) => {}
+			err(e) => return TarError.Io(e)
+		}
+	}
+
+	/// Ends the archive: the last entry's padding and two zero blocks, then
+	/// a flush. Nothing may be written after.
+	pub fn close(mut self) -> TarError! {
+		if self.closed {
+			return
+		}
+		try self.finish()
+		let mut zeros: [512]u8
+		try self.put(zeros)
+		try self.put(zeros)
+		self.closed = true
+		match self.inner.flush() {
+			ok => {}
+			err(e) => return TarError.Io(e)
+		}
+	}
+}
+
+fn copy_into(b: mut [512]u8, at: i64, data: []u8) {
+	for i in 0..len(data) {
+		b[at + i] = data[i]
+	}
+}
+
+fn is_ascii(data: []u8) -> bool {
+	for c in data {
+		if c >= 128 {
+			return false
+		}
+	}
+	true
+}
+
+// n - 1 octal digits, zero-padded, and a NUL.
+fn put_octal(b: mut [512]u8, at: i64, n: i64, v: i64) {
+	let mut x := v
+	let mut i := n - 2
+	while i >= 0 {
+		b[at + i] = (48 + x % 8) as u8
+		x /= 8
+		i -= 1
+	}
+	b[at + n - 1] = 0
+}
+
+// GNU base-256: 0x80 (or 0xFF for a negative number) then the value big
+// endian in the other bytes.
+fn put_base256(b: mut [512]u8, at: i64, n: i64, v: i64) {
+	let mut x := v
+	let mut i := n - 1
+	while i >= 1 {
+		b[at + i] = (x & 0xFF) as u8
+		x >>= 8
+		i -= 1
+	}
+	b[at] = if v < 0 { 0xFF } else { 0x80 }
+}
+
+fn set_checksum(b: mut [512]u8) {
+	for i in 148..156 {
+		b[i] = 32
+	}
+	let sum, _ := sums(b)
+	// Six digits, a NUL and a space: what every tar writes.
+	put_octal(b, 148, 7, sum)
+	b[155] = 32
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+	let q := a / b
+	if a % b != 0 and a < 0 { q - 1 } else { q }
+}
+
+// Nanoseconds as a pax time: seconds, and the fraction without trailing
+// zeros. A time before 1970 is a minus sign and the distance: -1.5 s is
+// "-1.5" (not floor -2 plus .5).
+fn pax_time_text(ns: i64) -> str {
+	if ns < 0 {
+		return "-{pax_time_text(-ns)}"
+	}
+	let secs := floor_div(ns, 1000000000)
+	let mut frac := ns - secs * 1000000000
+	if frac == 0 {
+		return "{secs}"
+	}
+	let mut digits := 9
+	while frac % 10 == 0 {
+		frac /= 10
+		digits -= 1
+	}
+	let text := "{frac}"
+	let mut zeros := ""
+	for _ in 0..digits - len(text) {
+		zeros = "{zeros}0"
+	}
+	"{secs}.{zeros}{text}"
+}
+
+// `<length> <key>=<value>\n`, where the length counts its own digits.
+fn pax_record(key: str, value: str) -> str {
+	let rest := len(key) + len(value) + 3
+	let mut length := rest + 1
+	while len("{length}") + rest != length {
+		length = len("{length}") + rest
+	}
+	"{length} {key}={value}\n"
+}
+
+fn last_part(name: str) -> str {
+	let trimmed := if name.ends_with("/") { name[0..len(name) - 1] } else { name }
+	let parts := trimmed.split("/")
+	parts[len(parts) - 1]
+}

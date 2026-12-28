@@ -1,0 +1,437 @@
+// `multipart/form-data` (RFC 7578): forms with
+// files, the way browsers upload them, read and written.
+//
+//     app.post("/upload", fn(req: http.Request) -> http.Response {
+//         let form := req.multipart() else return http.Response.text("not a form").status(400)
+//         let title := form.field("title") else "untitled"
+//         if let photo := form.file("photo") {
+//             fs.write(path.join(["uploads", photo.safe_filename()]), photo.data) else {}
+//         }
+//         http.Response.text("got {title}")
+//     })
+//
+// The whole body is in memory: raise `ServerOptions.limits.max_body` for
+// uploads (1 MiB by default) and bound the parts in `Limits` here. The file
+// name a browser sends is the user's text, not a path to trust: `safe_filename`
+// gives a plain name (no folders, no `..`, no control characters), and the
+// program decides where it goes.
+//
+// Writing: `Builder` makes a body and its `Content-Type` for the client
+// (`Client.post_multipart`).
+
+const headers := @import("headers.mete")
+const names := @import("names.mete")
+const crypto := @import("std/crypto")
+
+/// Why a multipart body could not be read.
+pub error Error {
+	// The request is not `multipart/form-data`.
+	NotMultipart
+	// The `Content-Type` has no usable `boundary`.
+	MissingBoundary
+	// The body is not well formed; `why` says where it breaks.
+	Malformed(why: str)
+	// More parts than `Limits.max_parts`.
+	TooManyParts
+	// A part's head longer than `Limits.max_head`.
+	HeadTooLarge
+}
+
+/// The error in words.
+pub fn describe(e: Error) -> str {
+	match e {
+		NotMultipart => "not a multipart/form-data body"
+		MissingBoundary => "the Content-Type has no boundary"
+		Malformed(why) => "malformed multipart body: {why}"
+		TooManyParts => "too many parts"
+		HeadTooLarge => "a part's headers are too large"
+	}
+}
+
+/// The limits a form is read with.
+pub struct Limits {
+	/// The most parts a form may have.
+	pub max_parts: i64 = 1000
+	/// The most bytes of the headers of one part.
+	pub max_head: i64 = 8192
+}
+
+/// One part of a form: a field, or a file.
+pub struct Part {
+	/// The field name (`name="..."` of `Content-Disposition`).
+	pub name: str
+	/// The file name the client gave; "" for a plain field. Not to be trusted:
+	/// see `safe_filename`.
+	pub filename: str
+	/// The part's `Content-Type`; "" when it has none (a plain field).
+	pub content_type: str
+	pub data: [..]u8
+	/// Whether it has a file name (`filename="..."`): a file input of a form.
+	pub is_file: bool
+	pub headers: headers.Headers
+
+	/// The data as text; none when it is not UTF-8.
+	pub fn text(self) -> ?str {
+		let t := str.from_utf8(self.data) else return none
+		t
+	}
+
+	/// The file name with nothing in it that could reach another folder: no
+	/// directory part (either slash), no `..`, no control characters, no leading
+	/// dots; "upload" when nothing is left. On Windows no device's name
+	/// (`nul.txt` becomes `_nul.txt`) and no dots at the end either.
+	pub fn safe_filename(self) -> str {
+		let mut name := self.filename
+		// Only what follows the last slash of either kind.
+		for sep in ["/", "\\"] {
+			if let at := last_index(name, sep) {
+				name = name[at + 1..len(name)]
+			}
+		}
+		let mut out: [..]u8
+		for c in name.bytes() {
+			if c >= 32 and c != 127 and c != ':' and c != '*' and c != '?' and c != '"' and c != '<' and c != '>' and c != '|' {
+				out.append(c)
+			}
+		}
+		let cleaned := str.from_utf8(out) else ""
+		let mut start := 0
+		let b := cleaned.bytes()
+		while start < len(b) and b[start] == '.' {
+			start += 1
+		}
+		let result := names.to_save(cleaned[start..len(cleaned)].trim())
+		if len(result) == 0 {
+			return "upload"
+		}
+		result
+	}
+}
+
+fn last_index(text: str, needle: str) -> ?i64 {
+	let mut found: ?i64 = none
+	let mut from := 0
+	while from < len(text) {
+		let rest := text[from..len(text)]
+		let at := rest.find(needle) else break
+		found = from + at
+		from = from + at + 1
+	}
+	found
+}
+
+/// The parts of a form, in the order they came.
+pub struct Form {
+	pub parts: [..]Part
+
+	/// The text of the first plain field with this name.
+	pub fn field(self, name: str) -> ?str {
+		for p in self.parts {
+			if p.name == name and not p.is_file {
+				return p.text()
+			}
+		}
+		none
+	}
+
+	/// The texts of every plain field with this name (a multiple select).
+	pub fn fields(self, name: str) -> [..]str {
+		let mut out: [..]str
+		for p in self.parts {
+			if p.name == name and not p.is_file {
+				if let t := p.text() {
+					out.append(t)
+				}
+			}
+		}
+		out
+	}
+
+	/// The first file of this field name, copied.
+	pub fn file(self, name: str) -> ?Part {
+		for p in self.parts {
+			if p.name == name and p.is_file {
+				return p.clone()
+			}
+		}
+		none
+	}
+
+	/// Every file, copied.
+	pub fn files(self) -> [..]Part {
+		let mut out: [..]Part
+		for p in self.parts {
+			if p.is_file {
+				out.append(p.clone())
+			}
+		}
+		out
+	}
+}
+
+// Where `needle` starts in `hay` at or after `from`.
+fn find_bytes(hay: []u8, needle: []u8, from: i64) -> ?i64 {
+	let n := len(needle)
+	if n == 0 {
+		return from
+	}
+	let last := len(hay) - n
+	let first := needle[0]
+	let mut i := from
+	while i <= last {
+		if hay[i] == first {
+			let mut same := true
+			for j in 1..n {
+				if hay[i + j] != needle[j] {
+					same = false
+					break
+				}
+			}
+			if same {
+				return i
+			}
+		}
+		i += 1
+	}
+	none
+}
+
+// The next real delimiter, `\r\n--boundary`, at or after `from`: what follows
+// it must be `--` (the end) or optional spaces and a line break, so that
+// `\r\n--boundaryX` in the data of a part is only data (RFC 2046 §5.1.1).
+fn find_delimiter(body: []u8, sep: []u8, from: i64) -> ?i64 {
+	let mut i := from
+	while true {
+		let at := find_bytes(body, sep, i) else return none
+		let mut j := at + len(sep)
+		if j + 1 < len(body) and body[j] == '-' and body[j + 1] == '-' {
+			return at
+		}
+		while j < len(body) and (body[j] == ' ' or body[j] == 9) {
+			j += 1
+		}
+		if j + 1 < len(body) and body[j] == 13 and body[j + 1] == 10 {
+			return at
+		}
+		// A delimiter that is the very last bytes of the body (no line break).
+		if j >= len(body) {
+			return at
+		}
+		i = at + 1
+	}
+	none
+}
+
+// The `boundary` of a `Content-Type` value (`multipart/form-data; boundary=x`).
+fn boundary_of(content_type: str) -> Error!str {
+	let pieces := content_type.split(";")
+	let kind := pieces[0].trim().lower()
+	if kind != "multipart/form-data" {
+		return Error.NotMultipart
+	}
+	for i in 1..len(pieces) {
+		let piece := pieces[i].trim()
+		if let eq := piece.find("=") {
+			if headers.equal_fold(piece[0..eq].trim(), "boundary") {
+				let raw := piece[eq + 1..len(piece)].trim()
+				let value := if len(raw) >= 2 and raw.starts_with("\"") and raw.ends_with("\"") { raw[1..len(raw) - 1] } else { raw }
+				// RFC 2046: 1 to 70 characters.
+				if len(value) == 0 or len(value) > 70 {
+					return Error.MissingBoundary
+				}
+				return value
+			}
+		}
+	}
+	Error.MissingBoundary
+}
+
+// A parameter of a header value: `form-data; name="a"; filename="b"` has `name`
+// "a". Quotes are removed and `\"` and `\\` inside them undone.
+fn param_of(value: str, name: str) -> str {
+	let b := value.bytes()
+	let mut i := 0
+	// After the first `;`: the parameters.
+	while i < len(b) and b[i] != ';' {
+		i += 1
+	}
+	while i < len(b) {
+		i += 1
+		while i < len(b) and b[i] == ' ' {
+			i += 1
+		}
+		let start := i
+		while i < len(b) and b[i] != '=' and b[i] != ';' {
+			i += 1
+		}
+		let key := value[start..i].trim()
+		if i >= len(b) or b[i] != '=' {
+			continue
+		}
+		i += 1
+		let mut out: [..]u8
+		if i < len(b) and b[i] == '"' {
+			i += 1
+			while i < len(b) and b[i] != '"' {
+				if b[i] == '\\' and i + 1 < len(b) {
+					i += 1
+				}
+				out.append(b[i])
+				i += 1
+			}
+			i += 1
+		} else {
+			while i < len(b) and b[i] != ';' {
+				out.append(b[i])
+				i += 1
+			}
+		}
+		if headers.equal_fold(key, name) {
+			return str.from_utf8(out) else ""
+		}
+	}
+	""
+}
+
+/// Reads a form from a body. `content_type` is the whole header value.
+pub fn parse(content_type: str, body: []u8, limits: Limits) -> Error!Form {
+	let boundary := try boundary_of(content_type)
+	let delim := "--{boundary}".bytes()
+	// Each part is preceded by `\r\n--boundary` (the first by `--boundary` at
+	// the start, after a preamble that is ignored).
+	let sep := "\r\n--{boundary}".bytes()
+	let mut at := match find_bytes(body, delim, 0) {
+		some(p) => p
+		none => return Error.Malformed("no boundary in the body")
+	}
+	// The first delimiter must start a line (or the body).
+	if at > 0 and not (at >= 2 and body[at - 2] == 13 and body[at - 1] == 10) {
+		return Error.Malformed("the first boundary does not start a line")
+	}
+	at += len(delim)
+	let mut parts: [..]Part
+	while true {
+		// After a delimiter: `--` ends the form; else a line break, and a part.
+		if at + 1 < len(body) and body[at] == '-' and body[at + 1] == '-' {
+			return Form{parts: parts}
+		}
+		// Spaces may follow a delimiter (RFC 2046 §5.1.1).
+		while at < len(body) and (body[at] == ' ' or body[at] == 9) {
+			at += 1
+		}
+		if at + 1 >= len(body) or body[at] != 13 or body[at + 1] != 10 {
+			return Error.Malformed("a boundary is not followed by a line break")
+		}
+		at += 2
+		if len(parts) >= limits.max_parts {
+			return Error.TooManyParts
+		}
+		// The part's head: lines up to a blank line.
+		let head_end := match find_bytes(body, "\r\n\r\n".bytes(), at - 2) {
+			some(p) => p
+			none => return Error.Malformed("a part has no end of headers")
+		}
+		// The blank line may be the very next thing (no headers at all).
+		let head_text := if head_end < at { "" } else { str.from_utf8(body[at..head_end]) else return Error.Malformed("a part's headers are not UTF-8") }
+		if len(head_text) > limits.max_head {
+			return Error.HeadTooLarge
+		}
+		let data_start := if head_end < at { at } else { head_end + 4 }
+		let mut h := headers.Headers.new()
+		if len(head_text) > 0 {
+			for line in head_text.split("\r\n") {
+				let colon := line.find(":") else return Error.Malformed("a header line without a colon")
+				h.add(line[0..colon].trim(), line[colon + 1..len(line)].trim())
+			}
+		}
+		let end := match find_delimiter(body, sep, data_start - 2) {
+			some(p) => p
+			none => return Error.Malformed("a part is not closed by a boundary")
+		}
+		let data_stop := if end < data_start { data_start } else { end }
+		let disposition := h.get("content-disposition") else {
+			return Error.Malformed("a part has no Content-Disposition")
+		}
+		if not headers.equal_fold(disposition.split(";")[0].trim(), "form-data") {
+			return Error.Malformed("a part that is not form-data")
+		}
+		let name := param_of(disposition, "name")
+		let has_filename := disposition.lower().contains("filename")
+		let mut data: [..]u8
+		data.reserve(data_stop - data_start)
+		for i in data_start..data_stop {
+			data.append(body[i])
+		}
+		parts.append(Part{name: name, filename: param_of(disposition, "filename"), content_type: h.get("content-type") else "", data: data, is_file: has_filename, headers: h})
+		at = end + len(sep)
+	}
+	Error.Malformed("the form is not closed")
+}
+
+/// Builds a form body for the client.
+pub struct Builder {
+	boundary: str
+	body: [..]u8
+
+	/// An empty form with a random boundary.
+	pub fn new() -> Builder {
+		Builder{boundary: "mete-{crypto.random.token(18)}", body: []}
+	}
+
+	fn put(mut self, text: str) {
+		for b in text.bytes() {
+			self.body.append(b)
+		}
+	}
+
+	fn open_part(mut self, disposition: str, content_type: str) {
+		self.put("--{self.boundary}\r\nContent-Disposition: form-data; {disposition}\r\n")
+		if len(content_type) > 0 {
+			self.put("Content-Type: {content_type}\r\n")
+		}
+		self.put("\r\n")
+	}
+
+	/// A plain field.
+	pub fn field(mut self, name: str, value: str) {
+		self.open_part("name=\"{quote(name)}\"", "")
+		self.put(value)
+		self.put("\r\n")
+	}
+
+	/// A file; `content_type` "" means `application/octet-stream`.
+	pub fn file(mut self, name: str, filename: str, content_type: str, data: []u8) {
+		self.open_part("name=\"{quote(name)}\"; filename=\"{quote(filename)}\"", if len(content_type) > 0 { content_type } else { "application/octet-stream" })
+		for b in data {
+			self.body.append(b)
+		}
+		self.put("\r\n")
+	}
+
+	/// The `Content-Type` to send.
+	pub fn content_type(self) -> str {
+		"multipart/form-data; boundary={self.boundary}"
+	}
+
+	/// The body, closed.
+	pub fn finish(mut self) -> [..]u8 {
+		self.put("--{self.boundary}--\r\n")
+		self.body.clone()
+	}
+}
+
+// A value inside quotes of a header parameter: `"` and `\` escaped, line breaks
+// removed.
+fn quote(text: str) -> str {
+	let mut out: [..]u8
+	for c in text.bytes() {
+		if c == 13 or c == 10 {
+			continue
+		}
+		if c == '"' or c == '\\' {
+			out.append('\\')
+		}
+		out.append(c)
+	}
+	str.from_utf8(out) else ""
+}

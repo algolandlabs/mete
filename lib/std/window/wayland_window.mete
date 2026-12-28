@@ -1,0 +1,2567 @@
+// The windows of a Wayland compositor (several): `WAYLAND_DISPLAY`'s
+// compositor, spoken to in Mete over its socket (`wayland.mete`); no C library.
+//
+// One connection holds every window (`WlDisplay`): its globals, the seat,
+// the pointer and the keyboard, the outputs, the cursors made are shared
+// (`Sh`); each window (`WlWin`) is a surface and what it shows. The
+// pointer's and the keyboard's events are the window they entered (its
+// surface, in their `enter`); a window's events wait in its `pending`
+// until the display hands them on, with its id.
+//
+// The objects: the registry's globals bound (wl_compositor, wl_shm,
+// xdg_wm_base, wl_seat, and xdg-decoration's manager when there is one),
+// each window a surface made an xdg_toplevel. The compositor configures it (its
+// size, whether it is active) and the window answers each configure
+// (`ack_configure`) with a frame: the last pixels, or a `Redraw` asked
+// of the program. The close button is xdg_toplevel's `close`.
+//
+// Pixels: each buffer a file in `XDG_RUNTIME_DIR` (a tmpfs; removed as soon as
+// it is open, so only the descriptor names it) handed to the compositor
+// (`wl_shm.create_pool`, the descriptor beside the bytes), which maps it. A
+// frame is written into a buffer the compositor has given back, and committed
+// when the last frame's callback is done (`buffers.mete`): no frame is written
+// into pixels being read.
+//
+// Keys: the compositor sends its keymap (XKB's text, read by `xkb.mete`)
+// and each key's code and the modifiers in force; the window works out
+// the keysym, a dead key's letter, and repeats a held key itself (the
+// compositor says how fast).
+//
+// The scale: the compositor's fractional one (wp_fractional_scale_v1, in
+// 120ths) where it offers that and wp_viewporter: buffers of round(points *
+// scale) pixels at buffer scale 1, the viewport's destination the surface's
+// size in points. Else whole pixels a point: the compositor's preferred one
+// (wl_compositor v6), else the largest of the outputs' the surface is on (of
+// all of them before it is on one: its first frame), the buffers given it
+// (`set_buffer_scale`). Sizes, places and the window's geometry are points; the
+// frame is drawn at the scale; a cursor at the whole scale at or above it.
+//
+// The pointer's shape: cursor-shape-v1's when the compositor offers it (no
+// files read), else a picture on a surface of its own
+// (`wl_pointer.set_cursor`): the Xcursor theme's (`xcursor.mete`), else one std
+// draws (`cursors.mete`), at the window's scale. Over the window's own frame
+// the resize arrows and the arrow; over the content the program's shape.
+//
+// The title bar: the compositor's when it offers xdg-decoration and
+// answers "server side"; otherwise the window's own (`decor.mete`): a
+// frame round the program's pixels, its bar moving the window
+// (`xdg_toplevel.move`), its edges resizing it (`resize`), its buttons
+// minimizing, maximizing and closing it; the program sees only its
+// content (sizes, the pointer's places).
+
+const buffers := @import("buffers.mete")
+const compose := @import("compose.mete")
+const cursors := @import("cursors.mete")
+const decor := @import("decor.mete")
+const ev := @import("event.mete")
+const keysym := @import("keysym.mete")
+const pop := @import("popup.mete")
+const q := @import("queue.mete")
+const fs := @import("std/fs")
+const image := @import("std/image")
+const io := @import("std/io")
+const net := @import("std/net")
+const os := @import("std/os")
+const term := @import("std/term")
+const time := @import("std/time")
+const wl := @import("wayland.mete")
+// STRING's Latin-1, as X11 has it.
+const x11 := @import("x11.mete")
+const xcursor := @import("xcursor.mete")
+const xkb := @import("xkb.mete")
+
+// pointer-constraints-v1's lock_pointer, a lock's destroy, and
+// relative-pointer-v1's get_relative_pointer.
+const CONSTRAINTS_LOCK: u16 = 1
+const LOCKED_DESTROY: u16 = 0
+const RELATIVES_GET: u16 = 1
+
+// The pointer's buttons, Linux's input codes.
+const BTN_LEFT: u32 = 0x110
+const BTN_RIGHT: u32 = 0x111
+const BTN_MIDDLE: u32 = 0x112
+const BTN_SIDE: u32 = 0x113
+const BTN_EXTRA: u32 = 0x114
+
+// A global the registry announced: its name, interface, version.
+struct Global {
+	name: u32
+	iface: str
+	version: u32
+}
+
+// A pointer's picture made into a buffer: its shape and scale, the
+// buffer (pixels, whole points), its hot spot in pixels.
+struct CursorPic {
+	cursor: ev.Cursor
+	scale: i64
+	buffer: u32
+	w: i64
+	h: i64
+	hot_x: i64
+	hot_y: i64
+}
+
+// An output (a screen): its global's name, its object, its scale.
+struct Output {
+	name: u32
+	id: u32
+	scale: i64 = 1
+}
+
+// The connection: bytes and descriptors read, ids handed out.
+struct Conn {
+	sock: net.unix.UnixConn
+	inbox: [..]u8
+	fds: [..]i64
+	ids: u32 = 1
+	lost: bool = false
+
+	fn id(mut self) -> u32 {
+		self.ids += 1
+		self.ids
+	}
+
+	fn send(mut self, req: []u8) {
+		let mut at := 0
+		while at < len(req) {
+			let n := self.sock.write(req[at..]) else {
+				self.lost = true
+				return
+			}
+			at += n
+		}
+	}
+
+	// A request with a descriptor beside it.
+	fn send_fd(mut self, req: []u8, fd: i64) {
+		let fds: [1]i64 = [fd]
+		let n := self.sock.send_fds(req, fds[..]) else {
+			self.lost = true
+			return
+		}
+		if n < len(req) {
+			self.send(req[n..])
+		}
+	}
+
+	// The next event (its object, opcode, arguments), reading within
+	// `ns` nanoseconds (below 0: for ever); `none` when none came.
+	fn event(mut self, ns: i64) -> ?(u32, u16, wl.Args) {
+		while not self.lost {
+			if let whole := wl.head(self.inbox[..], 0) {
+				let obj, op, size := whole
+				let args := wl.Args.of(self.inbox[..], 0, size)
+				let mut rest: [..]u8
+				rest.append_all(self.inbox[size..])
+				self.inbox = rest
+				return (obj, op, args)
+			}
+			// Zero is "for ever" to the socket: a wait of none is a nanosecond.
+			self.sock.set_read_timeout(time.Duration.nanos(if ns < 0 { 0 } else if ns == 0 { 1 } else { ns }))
+			let mut buf: [4096]u8
+			let got := self.sock.recv_fds(buf, 8) else |e| {
+				if "{e}" != "NetError.TimedOut" {
+					self.lost = true
+				}
+				return none
+			}
+			if got.len <= 0 {
+				self.lost = true
+				return none
+			}
+			self.inbox.append_all(buf[..got.len])
+			self.fds.append_all(got.fds[..])
+		}
+		none
+	}
+
+	// Whether a whole event is read and waiting (`event(0)` gives it
+	// without reading).
+	fn has_event(self) -> bool {
+		wl.head(self.inbox[..], 0) != none
+	}
+
+	// The oldest descriptor received (the one an event just read came
+	// with); -1 for none.
+	fn take_fd(mut self) -> i64 {
+		if len(self.fds) == 0 {
+			return -1
+		}
+		let fd := self.fds[0]
+		self.fds.remove(0)
+		fd
+	}
+}
+
+/// A window of a Wayland compositor.
+// An offer of data the compositor made (its object, the forms it has):
+// the selection's, or a drag's.
+struct Offer {
+	id: u32
+	mimes: [..]str
+}
+
+// What the windows share: the connection, the globals, the seat with
+// its pointer and keyboard, the outputs, the pointer's pictures.
+struct Sh {
+	c: Conn
+	registry: u32
+	compositor: u32
+	// wl_compositor's version (3: buffers scaled; 6: a preferred scale).
+	compositor_v: u32
+	shm: u32
+	wm_base: u32
+	seat: u32
+	// xdg-decoration's manager (0: none).
+	decorations: u32
+	pointer: u32 = 0
+	keyboard: u32 = 0
+	// The surfaces the pointer and the keyboard are in (0: none).
+	pointer_on: u32 = 0
+	key_on: u32 = 0
+	// The last press's serial (a move or resize names it); a button
+	// pressed in the content keeps the pointer's events the program's
+	// until it is let go.
+	serial: u32 = 0
+	grab: bool = false
+	// The pointer: its place in its surface, the buttons held, whether a
+	// wheel turns.
+	px: f64 = 0.0
+	py: f64 = 0.0
+	held: i64 = 0
+	wheel: bool = false
+	// The keyboard: its keymap, the modifiers and group in force, a
+	// Compose sequence or dead key being typed, the key repeated while it is held (XKB's
+	// code, its event) and when it repeats next; the compositor's rate
+	// (a second's repeats, 0: none) and delay.
+	keymap: [..]xkb.Keymap
+	mods: u32 = 0
+	group: i64 = 0
+	typing: compose.Typing
+	repeat_code: i64 = 0
+	repeat_event: [..]ev.Event
+	repeat_at: i64 = 0
+	repeat_rate: i64 = 25
+	repeat_delay: i64 = 600
+	// The outputs.
+	outputs: [..]Output
+	// cursor-shape-v1's manager and the pointer's device (0: none); the
+	// surface pictures are shown on; the last enter's serial; the shape
+	// and scale shown ("": to set); the pictures made.
+	shape_manager: u32 = 0
+	// A locked pointer: pointer-constraints-v1 and relative-pointer-v1's
+	// managers (0: not offered), the pointer's relative pointer, the lock, the
+	// window it is of (0: none).
+	constraints: u32 = 0
+	relatives: u32 = 0
+	relative: u32 = 0
+	lock: u32 = 0
+	locked_win: i64 = 0
+	// Fractional scales: wp_viewporter and wp_fractional_scale_manager_v1 (0:
+	// not offered; both needed).
+	viewporter: u32 = 0
+	fraction_manager: u32 = 0
+	shape_device: u32 = 0
+	cursor_surface: u32 = 0
+	enter_serial: u32 = 0
+	shown_cursor: str = ""
+	pics: [..]CursorPic
+	// How far the pointer went at its last motion.
+	moved_x: f64 = 0.0
+	moved_y: f64 = 0.0
+	// The latest input's serial (a press, a key, an entry): setting the
+	// selection names it.
+	input_serial: u32 = 0
+	// The clipboard: the data device manager and the seat's data device (0:
+	// none), the offers the compositor made (their forms), the selection's
+	// offer (0: none), our source and the text it offers.
+	data_manager: u32 = 0
+	data_device: u32 = 0
+	offers: [..]Offer
+	selection: u32 = 0
+	source: u32 = 0
+	owned: [..]u8
+	// A drag begun here: its source (0: none), its forms, the window it began
+	// from.
+	drag_source: u32 = 0
+	drag_forms: [..]ev.ClipItem = []
+	drag_from: i64 = -1
+	// The forms offered, each served as it is; the names of all forms our
+	// source offers; whether the compositor told a selection since it was set
+	// (until then it is ours).
+	owned_forms: [..]ev.ClipItem = []
+	offered: [..]str = []
+	announced: bool = false
+	// A drag from another program over a window: its offer (0: none, or none
+	// taken), the surface it is over, the form taken and what it carries, read
+	// when it came on.
+	drag_offer: u32 = 0
+	drag_surface: u32 = 0
+	drag_mime: str = ""
+	drag_files: [..]str = []
+	drag_text: str = ""
+	// Input methods: the seat's zwp_text_input_v3 (0: the compositor has none),
+	// the surface it is on (0: none), what the input method said.
+	text_input: u32 = 0
+	text_surface: u32 = 0
+	text: wl.TextState
+
+	// A buffer of `w` x `h` pixels of `format` in file `f` (its size).
+	fn shm_buffer(mut self, f: fs.File, w: i64, h: i64, format: u32) -> u32 {
+		let pool := self.c.id()
+		self.c.send_fd(wl.msg(self.shm, wl.SHM_CREATE_POOL).uint(pool).int(w * h * 4).done()[..], f.raw_fd())
+		let buffer := self.c.id()
+		self.c.send(wl.msg(pool, wl.POOL_CREATE_BUFFER).uint(buffer).int(0).int(w).int(h).int(w * 4).uint(format).done()[..])
+		// The buffer keeps the memory; the pool is not needed again.
+		self.c.send(wl.msg(pool, wl.POOL_DESTROY).done()[..])
+		buffer
+	}
+
+	// The place of shape `c`'s picture at scale `scale`, made when it is
+	// not yet: the theme's, else a drawn one; none when neither could be
+	// made.
+	fn cursor_pic(mut self, c: ev.Cursor, scale: i64) -> ?i64 {
+		let k := if self.compositor_v >= 3 { scale } else { 1 }
+		for i in 0..len(self.pics) {
+			if self.pics[i].cursor == c and self.pics[i].scale == k {
+				return i
+			}
+		}
+		let img := xcursor.load(c, xcursor.env_size() * k) else {
+			cursors.draw(c, k) else { return none }
+		}
+		// Whole points: the buffer's sides a multiple of the scale.
+		let w := (img.w + k - 1) / k * k
+		let h := (img.h + k - 1) / k * k
+		let mut px: [..]u8
+		px.resize(w * h * 4, 0)
+		for y in 0..img.h {
+			for i in 0..img.w * 4 {
+				px[y * w * 4 + i] = img.bgra[(y * img.w) * 4 + i]
+			}
+		}
+		let mut f := shm_file(w * h * 4) else { return none }
+		let _ := io.write_all(f, px[..])
+		let buffer := self.shm_buffer(f, w, h, wl.ARGB8888)
+		// The compositor holds the memory now: the file is closed.
+		let _ := f.close()
+		self.pics.append(CursorPic{cursor: c, scale: k, buffer: buffer, w: w, h: h, hot_x: img.hot_x, hot_y: img.hot_y})
+		len(self.pics) - 1
+	}
+}
+
+// A window: std's id for it, its surface and its roles, what it shows.
+struct WlWin {
+	id: i64
+	surface: u32
+	// Text input: whether keys go to the input method; where the text being
+	// typed is (content points).
+	text_on: bool = false
+	area_x: i64 = 0
+	area_y: i64 = 0
+	area_w: i64 = 0
+	area_h: i64 = 0
+	xdg_surface: u32
+	toplevel: u32
+	// The content's size, and the one the compositor asked for (the
+	// whole window's; 0: ours).
+	w: i64
+	h: i64
+	asked_w: i64 = 0
+	asked_h: i64 = 0
+	configured: bool = false
+	focused: bool = false
+	// The title bar: whether the window draws its own; xdg-decoration's
+	// object (0: none); the title; the toplevel's states; the button the
+	// pointer is over and the one pressed (decor.Hit's, as `button_of`
+	// numbers them; 0: none); the last press on the bar (a double click
+	// maximizes); the program's last pixels (BGRX) and the bar drawn for
+	// them (kept while its look is the same: `bar_key`).
+	csd: bool = true
+	deco: u32 = 0
+	// Whether the program draws its own bar (no frame of ours, the compositor
+	// asked for none); full screen; the state last told.
+	own_bar: bool = false
+	full: bool = false
+	state_now: ev.WindowState = ev.WindowState{}
+	title: str = ""
+	maximized: bool = false
+	normal_w: i64 = 0
+	normal_h: i64 = 0
+	activated: bool = false
+	hover: i64 = 0
+	pressed: i64 = 0
+	bar_click: i64 = 0
+	content: [..]u8
+	bar_img: [..]image.Image
+	bar_key: str = ""
+	// The buffers and their files (the same places), the frame callback;
+	// the last frame's size; the program's last pixels' size.
+	turns: buffers.Turns
+	// Whether the pointer was last told to be on the content.
+	on_content: bool = false
+	// Whether a `Frame` was asked for (`request_frame`).
+	asked: bool = false
+	files: [..]fs.File
+	buffer_w: i64 = 0
+	buffer_h: i64 = 0
+	shown_w: i64 = 0
+	shown_h: i64 = 0
+	// The events not yet handed on.
+	pending: [..]ev.Event
+	// Where a drag from another program was last over the content.
+	drag_x: f64 = 0.0
+	drag_y: f64 = 0.0
+	// The outputs the surface is on (their objects), the compositor's
+	// preferred scale (0: none sent); the scale in force and the one the
+	// buffers were last given.
+	entered: [..]u32
+	preferred: i64 = 0
+	scale_now: f64 = 1.0
+	scale_sent: i64 = 1
+	// Fractional scales: the surface's wp_viewport and wp_fractional_scale_v1
+	// (0: none: whole scales, `set_buffer_scale`), the scale the compositor
+	// prefers (120ths; 0: none sent), the viewport's destination given last
+	// (points).
+	viewport: u32 = 0
+	fractional: u32 = 0
+	fraction: i64 = 0
+	dest_w: i64 = 0
+	dest_h: i64 = 0
+	// The pointer's shape over the content; whether the pointer is in
+	// the window.
+	cursor: ev.Cursor = ev.Cursor.Arrow
+	inside: bool = false
+	// A popup's xdg_popup (0: a toplevel's window; its `toplevel` is 0
+	// then), its parent's id; whether the compositor closed it.
+	popup: u32 = 0
+	parent: i64 = 0
+	dismissed: bool = false
+
+	// Whether `obj` is one of the window's own objects.
+	fn owns(self, obj: u32) -> bool {
+		obj == self.surface or obj == self.xdg_surface or (self.fractional != 0 and obj == self.fractional) or (self.toplevel != 0 and obj == self.toplevel) or (self.deco != 0 and obj == self.deco) or (self.popup != 0 and obj == self.popup)
+	}
+
+	// An event of one of the window's own objects.
+	fn event(mut self, d: mut Sh, obj: u32, op: u16, args: own wl.Args) {
+		let mut a := args
+		if obj == self.surface {
+			self.surface_event(d, op, a)
+		} else if obj == self.fractional {
+			if op == wl.FRACTIONAL_PREFERRED {
+				self.fraction = a.uint() as i64
+				self.rescale(d)
+			}
+		} else if obj == self.popup {
+			// popup_done: the compositor closed it (a press outside a
+			// menu); its configure's place is the compositor's business.
+			if op == wl.POPUP_DONE and not self.dismissed {
+				self.dismissed = true
+				ev.queue(self.pending, ev.Event.Close)
+			}
+		} else if obj == self.toplevel {
+			self.toplevel_event(op, a)
+		} else if obj == self.xdg_surface and op == 0 {
+			self.configure(d, a.uint())
+		} else if obj == self.deco and op == 0 {
+			// The decoration's mode: server side (2), or ours to draw (not when
+			// the program draws its own).
+			let csd := a.uint() != wl.SERVER_SIDE and not self.own_bar
+			if csd != self.csd {
+				self.csd = csd
+				self.min_size(d)
+			}
+		}
+	}
+
+	// Whether a `Frame` asked for (`asked`) is due: the last frame's
+	// callback is done; asked no more then.
+	fn frame_due(mut self) -> bool {
+		if not self.asked or not self.turns.ready() {
+			return false
+		}
+		self.asked = false
+		true
+	}
+
+	// Buffer `obj` given back, or the frame callback `obj` done (each's
+	// one event): a frame kept goes out. False when `obj` is neither.
+	fn buffer_event(mut self, d: mut Sh, obj: u32) -> bool {
+		if not self.turns.release(obj) and not self.turns.done(obj) {
+			return false
+		}
+		self.drop_stale(d, self.buffer_w, self.buffer_h)
+		if self.turns.kept and self.turns.ready() {
+			self.present(d)
+		}
+		if self.frame_due() {
+			ev.queue(self.pending, ev.Event.Frame)
+		}
+		true
+	}
+
+	// The title shown.
+	fn set_title(mut self, d: mut Sh, title: str) {
+		self.title = title.clone()
+		if self.toplevel == 0 {
+			return
+		}
+		d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_SET_TITLE).string(title).done()[..])
+		if self.csd and len(self.content) > 0 {
+			self.present(d)
+		}
+	}
+
+	// The pixels shown: `w` x `h`, RGBA, written into the frame's file as
+	// XRGB8888 (a popup's as ARGB8888, its alpha kept) and committed.
+	fn show(mut self, d: mut Sh, w: i64, h: i64, rgba: []u8) {
+		if len(rgba) < w * h * 4 or w <= 0 or h <= 0 {
+			return
+		}
+		let mut bgrx: [..]u8
+		bgrx.resize(w * h * 4, 0)
+		for i in 0..w * h {
+			bgrx[i * 4] = rgba[i * 4 + 2]
+			bgrx[i * 4 + 1] = rgba[i * 4 + 1]
+			bgrx[i * 4 + 2] = rgba[i * 4]
+			if self.popup != 0 {
+				bgrx[i * 4 + 3] = rgba[i * 4 + 3]
+			}
+		}
+		self.content = bgrx
+		self.shown_w = w
+		self.shown_h = h
+		self.present(d)
+	}
+
+	// The last pixels shown again: in the window's frame when it draws
+	// its own, the window's geometry the whole surface.
+	fn present(mut self, d: mut Sh) {
+		let w := self.shown_w
+		let h := self.shown_h
+		if len(self.content) < w * h * 4 or w <= 0 or h <= 0 {
+			return
+		}
+		// The last frame's callback outstanding: this one waits for it.
+		if not self.turns.ready() {
+			self.turns.kept = true
+			return
+		}
+		// The window in points; its buffer in pixels, the program's
+		// stretched to them when it drew for another size.
+		let k := self.scale_now
+		let gw, gh := if self.csd { decor.outer(self.w, self.h) } else { (self.w, self.h) }
+		let sw, sh := if self.csd { decor.outer_pixels(self.w, self.h, k) } else { (decor.pixels(self.w, k), decor.pixels(self.h, k)) }
+		let px := decor.stretch(self.content[..], w, h, decor.pixels(self.w, k), decor.pixels(self.h, k))
+		self.drop_stale(d, sw, sh)
+		let at := match self.turns.pick(sw, sh) {
+			Use(i) => i
+			Make => {
+				if not self.new_buffer(d, sw, sh) {
+					return
+				}
+				len(self.turns.slots) - 1
+			}
+			Wait => {
+				// Every buffer held: the frame goes out at a release.
+				self.turns.kept = true
+				return
+			}
+		}
+		let _ := self.files[at].seek(io.Seek.Start(0))
+		if self.csd {
+			let top := self.bar(gw)
+			let framed := decor.compose(px[..], self.w, self.h, top, self.active(), k)
+			let _ := io.write_all(self.files[at], framed[..])
+			d.c.send(wl.msg(self.xdg_surface, wl.XDG_SURFACE_SET_WINDOW_GEOMETRY).int(0).int(0).int(gw).int(gh).done()[..])
+		} else {
+			let _ := io.write_all(self.files[at], px[..])
+		}
+		self.commit(d, at)
+	}
+
+	// The buffers given back that are not `w` x `h` destroyed.
+	fn drop_stale(mut self, d: mut Sh, w: i64, h: i64) {
+		for i in self.turns.stale(w, h) {
+			d.c.send(wl.msg(self.turns.slots[i].id, wl.BUFFER_DESTROY).done()[..])
+			self.turns.slots.remove(i)
+			self.files.remove(i)
+		}
+	}
+
+	// The bar `w` points wide as it looks now: the one drawn last when its
+	// look is the same.
+	fn bar(mut self, w: i64) -> image.Image {
+		let key := "{w} {self.scale_now} {self.active()} {self.maximized} {self.hover} {self.title}"
+		if key != self.bar_key or len(self.bar_img) == 0 {
+			self.bar_img.clear()
+			self.bar_img.append(decor.bar(w, self.title, self.active(), self.maximized, hit_of(self.hover), self.scale_now))
+			self.bar_key = key
+		}
+		self.bar_img[0].clone()
+	}
+
+	// Whether the window looks active: the compositor's state, else the
+	// keyboard's focus.
+	fn active(self) -> bool {
+		self.activated or self.focused
+	}
+
+	// The smallest window: the bar's buttons and a little title.
+	fn min_size(mut self, d: mut Sh) {
+		if self.csd {
+			let w, h := decor.outer(3 * decor.BUTTON + 48, 1)
+			d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_SET_MIN_SIZE).int(w).int(h).done()[..])
+		}
+	}
+
+	// The surface's viewport and fractional scale, when the compositor offers
+	// both: its scale the compositor's preferred one.
+	fn fractional_scale(mut self, d: mut Sh) {
+		if d.viewporter == 0 or d.fraction_manager == 0 {
+			return
+		}
+		self.viewport = d.c.id()
+		d.c.send(wl.msg(d.viewporter, wl.VIEWPORTER_GET_VIEWPORT).uint(self.viewport).uint(self.surface).done()[..])
+		self.fractional = d.c.id()
+		d.c.send(wl.msg(d.fraction_manager, wl.FRACTIONAL_GET).uint(self.fractional).uint(self.surface).done()[..])
+	}
+
+	// The window's objects destroyed, its buffers with them.
+	fn destroy(mut self, d: mut Sh) {
+		for b in self.turns.slots {
+			d.c.send(wl.msg(b.id, wl.BUFFER_DESTROY).done()[..])
+		}
+		if self.deco != 0 {
+			d.c.send(wl.msg(self.deco, wl.DECORATION_DESTROY).done()[..])
+		}
+		if self.popup != 0 {
+			d.c.send(wl.msg(self.popup, wl.POPUP_DESTROY).done()[..])
+		} else {
+			d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_DESTROY).done()[..])
+		}
+		d.c.send(wl.msg(self.xdg_surface, wl.XDG_SURFACE_DESTROY).done()[..])
+		if self.fractional != 0 {
+			d.c.send(wl.msg(self.fractional, wl.FRACTIONAL_DESTROY).done()[..])
+			d.c.send(wl.msg(self.viewport, wl.VIEWPORT_DESTROY).done()[..])
+		}
+		d.c.send(wl.msg(self.surface, wl.SURFACE_DESTROY).done()[..])
+		self.pending.clear()
+	}
+
+	// A buffer of `w` x `h` in a new file, appended to the buffers; false
+	// when none could be made.
+	fn new_buffer(mut self, d: mut Sh, w: i64, h: i64) -> bool {
+		let f := shm_file(w * h * 4) else { return false }
+		let buffer := d.shm_buffer(f, w, h, if self.popup != 0 { wl.ARGB8888 } else { wl.XRGB8888 })
+		self.files.append(f)
+		self.turns.slots.append(buffers.Slot{id: buffer, w: w, h: h})
+		true
+	}
+
+	// The pointer's shape set when it changed: the program's over the
+	// content (and while a button pressed there is held), the frame's
+	// over the frame.
+	fn update_cursor(mut self, d: mut Sh) {
+		if not self.inside or d.pointer == 0 {
+			return
+		}
+		let c := if d.locked_win == self.id { ev.Cursor.Hidden } else if self.csd and not d.grab { decor.cursor_for(self.hit_here(d), self.cursor) } else { self.cursor }
+		let key := "{c} {self.scale_now}"
+		if key == d.shown_cursor {
+			return
+		}
+		d.shown_cursor = key
+		let serial := d.enter_serial
+		if c == ev.Cursor.Hidden {
+			d.c.send(wl.msg(d.pointer, wl.POINTER_SET_CURSOR).uint(serial).uint(0).int(0).int(0).done()[..])
+			return
+		}
+		if d.shape_device != 0 {
+			d.c.send(wl.msg(d.shape_device, wl.CURSOR_SHAPE_SET_SHAPE).uint(serial).uint(wl.shape_code(c)).done()[..])
+			return
+		}
+		let at := d.cursor_pic(c, wl.whole_scale(self.scale_now)) else { return }
+		let p := d.pics[at]
+		let k := p.scale
+		if d.cursor_surface == 0 {
+			d.cursor_surface = d.c.id()
+			d.c.send(wl.msg(d.compositor, wl.COMPOSITOR_CREATE_SURFACE).uint(d.cursor_surface).done()[..])
+		}
+		let s := d.cursor_surface
+		if d.compositor_v >= 3 {
+			d.c.send(wl.msg(s, wl.SURFACE_SET_BUFFER_SCALE).int(k).done()[..])
+		}
+		d.c.send(wl.msg(s, wl.SURFACE_ATTACH).uint(p.buffer).int(0).int(0).done()[..])
+		d.c.send(wl.msg(s, wl.SURFACE_DAMAGE).int(0).int(0).int(p.w).int(p.h).done()[..])
+		d.c.send(wl.msg(s, wl.SURFACE_COMMIT).done()[..])
+		d.c.send(wl.msg(d.pointer, wl.POINTER_SET_CURSOR).uint(serial).uint(s).int(p.hot_x / k).int(p.hot_y / k).done()[..])
+	}
+
+	// The buffer at `at` attached, all of it damaged, a frame callback
+	// asked, committed.
+	fn commit(mut self, d: mut Sh, at: i64) {
+		let b := self.turns.slots[at]
+		if self.viewport != 0 {
+			// The buffer's pixels (scale 1) shown at the surface's size in
+			// points.
+			let gw, gh := if self.csd { decor.outer(self.w, self.h) } else { (self.w, self.h) }
+			if gw != self.dest_w or gh != self.dest_h {
+				self.dest_w = gw
+				self.dest_h = gh
+				d.c.send(wl.msg(self.viewport, wl.VIEWPORT_SET_DESTINATION).int(gw).int(gh).done()[..])
+			}
+		} else {
+			let whole := self.scale_now as i64
+			if self.scale_sent != whole {
+				self.scale_sent = whole
+				d.c.send(wl.msg(self.surface, wl.SURFACE_SET_BUFFER_SCALE).int(whole).done()[..])
+			}
+		}
+		d.c.send(wl.msg(self.surface, wl.SURFACE_ATTACH).uint(b.id).int(0).int(0).done()[..])
+		d.c.send(wl.msg(self.surface, wl.SURFACE_DAMAGE).int(0).int(0).int(b.w).int(b.h).done()[..])
+		let callback := d.c.id()
+		d.c.send(wl.msg(self.surface, wl.SURFACE_FRAME).uint(callback).done()[..])
+		d.c.send(wl.msg(self.surface, wl.SURFACE_COMMIT).done()[..])
+		self.turns.committed(at, callback)
+		self.buffer_w = b.w
+		self.buffer_h = b.h
+	}
+
+	// wl_surface: enter and leave an output, the preferred scale (v6).
+	fn surface_event(mut self, d: mut Sh, op: u16, args: own wl.Args) {
+		let mut a := args
+		match op {
+			0 => {
+				let id := a.uint()
+				if not self.entered.contains(id) {
+					self.entered.append(id)
+				}
+				self.rescale(d)
+			}
+			1 => self.left(d, a.uint())
+			2 => {
+				self.preferred = a.int()
+				self.rescale(d)
+			}
+			_ => {}
+		}
+	}
+
+	// The surface is no longer on output `id`.
+	fn left(mut self, d: mut Sh, id: u32) {
+		for i in 0..len(self.entered) {
+			if self.entered[i] == id {
+				self.entered.remove(i)
+				self.rescale(d)
+				return
+			}
+		}
+	}
+
+	// The scale worked out again; a new one is drawn for (the last pixels
+	// shown stretched to it until the program has).
+	fn rescale(mut self, d: mut Sh) {
+		if d.compositor_v < 3 and self.fractional == 0 {
+			return
+		}
+		// Before the surface is on any output (its first frame): the
+		// largest of all, so the first frame is drawn at it.
+		let mut scales: [..]i64
+		for o in d.outputs {
+			if len(self.entered) == 0 or self.entered.contains(o.id) {
+				scales.append(o.scale)
+			}
+		}
+		let s := wl.window_scale(self.fraction, self.preferred, scales[..])
+		if s == self.scale_now {
+			return
+		}
+		self.scale_now = s
+		ev.queue(self.pending, ev.Event.Redraw)
+		self.update_cursor(d)
+		if len(self.content) > 0 {
+			self.present(d)
+		}
+	}
+
+	// xdg_toplevel: configure (the size asked, its states), close.
+	fn toplevel_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		if op == 0 {
+			self.asked_w = a.int()
+			self.asked_h = a.int()
+			let states := a.array()
+			let maximized := wl.has_state(states[..], wl.STATE_MAXIMIZED)
+			// The size before it was maximized, to go back to (the
+			// compositor then asks for none: 0 x 0).
+			if maximized and not self.maximized {
+				self.normal_w = self.w
+				self.normal_h = self.h
+			}
+			self.maximized = maximized
+			self.full = wl.has_state(states[..], wl.STATE_FULLSCREEN)
+			self.activated = wl.has_state(states[..], wl.STATE_ACTIVATED)
+			// Full screen or maximized: told when it changed.
+			let st := ev.WindowState{full_screen: self.full, maximized: maximized and not self.full}
+			if st.full_screen != self.state_now.full_screen or st.maximized != self.state_now.maximized {
+				self.state_now = st
+				ev.queue(self.pending, ev.Event.State(st))
+			}
+		} else if op == 1 {
+			ev.queue(self.pending, ev.Event.Close)
+		}
+	}
+
+	// xdg_surface's configure: the size asked taken, answered, drawn.
+	fn configure(mut self, d: mut Sh, serial: u32) {
+		d.c.send(wl.msg(self.xdg_surface, wl.XDG_SURFACE_ACK_CONFIGURE).uint(serial).done()[..])
+		let first := not self.configured
+		self.configured = true
+		// The size asked is the whole window's: the frame's taken off.
+		let aw, ah := if self.csd and self.asked_w > 0 and self.asked_h > 0 { decor.inner(self.asked_w, self.asked_h) } else { (self.asked_w, self.asked_h) }
+		let back := not self.maximized and self.normal_w > 0
+		let w := if aw > 0 { aw } else if back { self.normal_w } else { self.w }
+		let h := if ah > 0 { ah } else if back { self.normal_h } else { self.h }
+		if aw <= 0 {
+			self.normal_w = 0
+			self.normal_h = 0
+		}
+		if w != self.w or h != self.h {
+			self.w = w
+			self.h = h
+			ev.queue(self.pending, ev.Event.Resize(w, h))
+			ev.queue(self.pending, ev.Event.Redraw)
+		} else if first or len(self.turns.slots) == 0 {
+			ev.queue(self.pending, ev.Event.Redraw)
+		} else {
+			// The same size: the last frame answers (its bar as the window
+			// looks now).
+			self.present(d)
+		}
+	}
+
+	// The keyboard came (or went).
+	fn focus(mut self, gained: bool) {
+		if gained != self.focused {
+			self.focused = gained
+			ev.queue(self.pending, if gained { ev.Event.FocusGained } else { ev.Event.FocusLost })
+		}
+	}
+
+	// A mouse event at the pointer, in the content's coordinates.
+	fn mouse(mut self, d: Sh, kind: ev.MouseKind, b: term.MouseButton) {
+		let x, y := self.content_point(d)
+		if ev.mouse_for_content(kind, x, y, self.w, self.h) {
+			// None when it comes onto the content.
+			let moved := (kind == ev.MouseKind.Move or kind == ev.MouseKind.Drag) and self.on_content
+			let dx := if moved { d.moved_x } else { 0.0 }
+			let dy := if moved { d.moved_y } else { 0.0 }
+			ev.queue(self.pending, ev.Event.Mouse(ev.Mouse{kind: kind, button: b, x: x, y: y, dx: dx, dy: dy}))
+			self.on_content = true
+		}
+	}
+
+	// The pointer is off the content (the surface left, or on the window's
+	// own frame): told once.
+	fn pointer_left(mut self) {
+		if self.on_content {
+			self.on_content = false
+			ev.queue(self.pending, ev.Event.PointerLeft)
+		}
+	}
+
+	// The pointer's place in the content.
+	fn content_point(self, d: Sh) -> (f64, f64) {
+		if self.csd { (d.px - decor.BORDER as f64, d.py - decor.TITLE as f64) } else { (d.px, d.py) }
+	}
+
+	// What the pointer is over in the window's own frame.
+	fn hit_here(self, d: Sh) -> decor.Hit {
+		let sw, sh := decor.outer(self.w, self.h)
+		decor.hit(d.px, d.py, sw, sh, self.maximized)
+	}
+
+	fn in_content(self, d: Sh) -> bool {
+		match self.hit_here(d) {
+			Content(_, _) => true
+			_ => false
+		}
+	}
+
+	// The pointer moved: the button lit under it updated; whether its
+	// events are the program's (in the content, or a button held there).
+	fn over(mut self, d: mut Sh) -> bool {
+		if not self.csd {
+			return true
+		}
+		let lit := if d.grab { 0 } else { button_of(self.hit_here(d)) }
+		if lit != self.hover {
+			self.hover = lit
+			self.present(d)
+		}
+		d.grab or self.in_content(d)
+	}
+
+	// A press or release of pointer button `code` on the frame: the bar
+	// moves the window (a double click maximizes, the right button opens
+	// the compositor's menu), an edge resizes it, a button acts when let
+	// go over it. False when the pointer is over the content.
+	fn frame_button(mut self, d: mut Sh, code: u32, pressed: bool) -> bool {
+		let h := self.hit_here(d)
+		match h {
+			Content(_, _) => {
+				// A release with no press in the content (one on the bar or
+				// a button, the pointer moved off it): the window's.
+				if not pressed and d.held == 0 {
+					self.pressed = 0
+					return true
+				}
+				return false
+			}
+			Title => {
+				if pressed and code == BTN_LEFT {
+					let now := time.now()
+					if now - self.bar_click < 400000000 {
+						self.bar_click = 0
+						self.toggle_maximized(d)
+					} else {
+						self.bar_click = now
+						d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_MOVE).uint(d.seat).uint(d.serial).done()[..])
+					}
+				} else if pressed and code == BTN_RIGHT {
+					d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_SHOW_WINDOW_MENU).uint(d.seat).uint(d.serial).int(d.px as i64).int(d.py as i64).done()[..])
+				}
+			}
+			Edge(edges) => {
+				if pressed and code == BTN_LEFT {
+					d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_RESIZE).uint(d.seat).uint(d.serial).uint(edges).done()[..])
+				}
+			}
+			_ => {
+				let b := button_of(h)
+				if pressed and code == BTN_LEFT {
+					self.pressed = b
+				} else if not pressed and self.pressed == b {
+					self.pressed = 0
+					match h {
+						Close => ev.queue(self.pending, ev.Event.Close)
+						Maximize => self.toggle_maximized(d)
+						_ => d.c.send(wl.msg(self.toplevel, wl.TOPLEVEL_SET_MINIMIZED).done()[..])
+					}
+				} else if not pressed {
+					self.pressed = 0
+				}
+			}
+		}
+		true
+	}
+
+	// Made `w` x `h` points when it is free to choose (not maximized): a
+	// resize and a frame, as a configure of that size would.
+	fn resize_to(mut self, w: i64, h: i64) {
+		if self.maximized or (w == self.w and h == self.h) {
+			return
+		}
+		self.w = w
+		self.h = h
+		ev.queue(self.pending, ev.Event.Resize(w, h))
+		ev.queue(self.pending, ev.Event.Redraw)
+	}
+
+	// Maximized, or back to its size: asked of the compositor (its
+	// configure brings the size).
+	fn toggle_maximized(mut self, d: mut Sh) {
+		let op := if self.maximized { wl.TOPLEVEL_UNSET_MAXIMIZED } else { wl.TOPLEVEL_SET_MAXIMIZED }
+		d.c.send(wl.msg(self.toplevel, op).done()[..])
+	}
+}
+
+/// A Wayland compositor's display: one connection, its windows.
+pub struct WlDisplay {
+	sh: Sh
+	wins: [..]WlWin
+	// The menus open, a chain (a submenu's parent stays open).
+	menus: pop.Menus
+
+	/// `WAYLAND_DISPLAY`'s compositor, connected and its globals bound;
+	/// `none` without one (or one without xdg-shell).
+	pub fn open() -> ?WlDisplay {
+		let display := os.env("WAYLAND_DISPLAY") else { return none }
+		let runtime := os.env("XDG_RUNTIME_DIR") else ""
+		let socket := wl.socket_path(display, runtime) else { return none }
+		let sock := net.unix.UnixConn.connect(socket) else { return none }
+		let mut c := Conn{sock: sock, inbox: [], fds: []}
+		// The globals, all of them announced before a sync is done.
+		let registry := c.id()
+		c.send(wl.msg(wl.DISPLAY, wl.DISPLAY_GET_REGISTRY).uint(registry).done()[..])
+		let globals := roundtrip(c, registry)
+		let compositor, compositor_v := bind_at(c, registry, globals, "wl_compositor", 6)
+		let shm := bind(c, registry, globals, "wl_shm", 1)
+		let wm_base := bind(c, registry, globals, "xdg_wm_base", 1)
+		if compositor == 0 or shm == 0 or wm_base == 0 {
+			return none
+		}
+		let seat := bind(c, registry, globals, "wl_seat", 5)
+		let decorations := bind(c, registry, globals, "zxdg_decoration_manager_v1", 1)
+		let shape_manager := bind(c, registry, globals, "wp_cursor_shape_manager_v1", 1)
+		let viewporter := bind(c, registry, globals, "wp_viewporter", 1)
+		let fraction_manager := bind(c, registry, globals, "wp_fractional_scale_manager_v1", 1)
+		let constraints := bind(c, registry, globals, "zwp_pointer_constraints_v1", 1)
+		let relatives := bind(c, registry, globals, "zwp_relative_pointer_manager_v1", 1)
+		let data_manager := bind(c, registry, globals, "wl_data_device_manager", 3)
+		let mut data_device: u32 = 0
+		if data_manager != 0 and seat != 0 {
+			data_device = c.id()
+			c.send(wl.msg(data_manager, wl.DATA_MANAGER_GET_DEVICE).uint(data_device).uint(seat).done()[..])
+		}
+		let text_manager := bind(c, registry, globals, "zwp_text_input_manager_v3", 1)
+		let mut text_input: u32 = 0
+		if text_manager != 0 and seat != 0 {
+			text_input = c.id()
+			c.send(wl.msg(text_manager, wl.TEXT_INPUT_MANAGER_GET).uint(text_input).uint(seat).done()[..])
+		}
+		let mut outputs: [..]Output
+		for g in globals {
+			if g.iface == "wl_output" {
+				outputs.append(bind_output(c, registry, g))
+			}
+		}
+		if c.lost {
+			return none
+		}
+		let sh := Sh{c: c, registry: registry, compositor: compositor, compositor_v: compositor_v, shm: shm, wm_base: wm_base, seat: seat, decorations: decorations, keymap: [], typing: compose.Typing.new(compose.load()), repeat_event: [], outputs: outputs, shape_manager: shape_manager, viewporter: viewporter, fraction_manager: fraction_manager, constraints: constraints, relatives: relatives, pics: [], data_manager: data_manager, data_device: data_device, offers: [], owned: [], text_input: text_input, text: wl.TextState.new()}
+		WlDisplay{sh: sh, wins: [], menus: pop.Menus{}}
+	}
+
+	/// A window titled `title`, `w` x `h` points, known as `id`, waited
+	/// for until the compositor configured it (two seconds at most; the
+	/// other windows' events meanwhile kept in `out`); false when it was
+	/// not.
+	pub fn open_window(mut self, id: i64, title: str, w: i64, h: i64, out: mut q.Queue) -> bool {
+		let surface := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.compositor, wl.COMPOSITOR_CREATE_SURFACE).uint(surface).done()[..])
+		let xdg_surface := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.wm_base, wl.WM_BASE_GET_XDG_SURFACE).uint(xdg_surface).uint(surface).done()[..])
+		let toplevel := self.sh.c.id()
+		self.sh.c.send(wl.msg(xdg_surface, wl.XDG_SURFACE_GET_TOPLEVEL).uint(toplevel).done()[..])
+		self.sh.c.send(wl.msg(toplevel, wl.TOPLEVEL_SET_APP_ID).string("mete").done()[..])
+		// The compositor's title bar when it offers one (its answer, the
+		// decoration's configure, says whether it draws it).
+		let mut deco: u32 = 0
+		if self.sh.decorations != 0 {
+			deco = self.sh.c.id()
+			self.sh.c.send(wl.msg(self.sh.decorations, wl.DECORATION_MANAGER_GET).uint(deco).uint(toplevel).done()[..])
+			self.sh.c.send(wl.msg(deco, wl.DECORATION_SET_MODE).uint(wl.SERVER_SIDE).done()[..])
+		}
+		// The first commit, without pixels, asks for the first configure.
+		self.sh.c.send(wl.msg(surface, wl.SURFACE_COMMIT).done()[..])
+		let mut win := WlWin{id: id, surface: surface, xdg_surface: xdg_surface, toplevel: toplevel, w: w, h: h, csd: deco == 0, deco: deco, content: [], bar_img: [], turns: buffers.Turns{slots: []}, files: [], pending: [], entered: []}
+		win.fractional_scale(self.sh)
+		win.set_title(self.sh, title)
+		win.min_size(self.sh)
+		// The scale before the surface is on an output: the largest.
+		win.rescale(self.sh)
+		win.pending.clear()
+		self.wins.append(win)
+		self.settle(out)
+	}
+
+	/// A popup of window `parent`, known as `id`: `w` x `h` points, its
+	/// top left at (`x`, `y`) of the parent's content; an xdg_popup
+	/// placed by a positioner (flipped, then slid, onto the screen). A
+	/// menu grabs the pointer and the keys (the last press's serial; `out`
+	/// gets the `Close` of a menu open before); a tooltip's input region
+	/// is empty (the pointer goes through it). Waited for as `open_window`
+	/// is; false when the parent is not open or it was not configured.
+	pub fn open_popup(mut self, id: i64, parent: i64, x: i64, y: i64, w: i64, h: i64, kind: ev.PopupKind, out: mut q.Queue) -> bool {
+		// A submenu keeps the menus it was opened from (its xdg_popup's
+		// grab nests in its parent's); any other menu closes those open.
+		if kind == ev.PopupKind.Menu {
+			for d in self.menus.opening(parent, id) {
+				self.dismiss(d, out)
+			}
+		}
+		let pi := self.at(parent)
+		if pi < 0 {
+			return false
+		}
+		// The point in the parent's window geometry: its own frame's bar
+		// and border before the content.
+		let ax := if self.wins[pi].csd { x + decor.BORDER } else { x }
+		let ay := if self.wins[pi].csd { y + decor.TITLE } else { y }
+		let pos := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.wm_base, wl.WM_BASE_CREATE_POSITIONER).uint(pos).done()[..])
+		for r in wl.positioner(pos, ax, ay, w, h) {
+			self.sh.c.send(r[..])
+		}
+		let surface := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.compositor, wl.COMPOSITOR_CREATE_SURFACE).uint(surface).done()[..])
+		let xdg_surface := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.wm_base, wl.WM_BASE_GET_XDG_SURFACE).uint(xdg_surface).uint(surface).done()[..])
+		let popup := self.sh.c.id()
+		self.sh.c.send(wl.msg(xdg_surface, wl.XDG_SURFACE_GET_POPUP).uint(popup).uint(self.wins[pi].xdg_surface).uint(pos).done()[..])
+		self.sh.c.send(wl.msg(pos, wl.POSITIONER_DESTROY).done()[..])
+		if kind == ev.PopupKind.Tooltip {
+			let region := self.sh.c.id()
+			self.sh.c.send(wl.msg(self.sh.compositor, wl.COMPOSITOR_CREATE_REGION).uint(region).done()[..])
+			self.sh.c.send(wl.msg(surface, wl.SURFACE_SET_INPUT_REGION).uint(region).done()[..])
+			self.sh.c.send(wl.msg(region, wl.REGION_DESTROY).done()[..])
+		} else {
+			self.sh.c.send(wl.msg(popup, wl.POPUP_GRAB).uint(self.sh.seat).uint(self.sh.serial).done()[..])
+		}
+		// The first commit, without pixels, asks for the first configure.
+		self.sh.c.send(wl.msg(surface, wl.SURFACE_COMMIT).done()[..])
+		let mut win := WlWin{id: id, surface: surface, xdg_surface: xdg_surface, toplevel: 0, w: w, h: h, csd: false, content: [], bar_img: [], turns: buffers.Turns{slots: []}, files: [], pending: [], entered: [], popup: popup, parent: parent}
+		win.fractional_scale(self.sh)
+		win.rescale(self.sh)
+		win.pending.clear()
+		self.wins.append(win)
+		self.settle(out)
+	}
+
+	// The window opened last waited for (two seconds at most) until the
+	// compositor configured it (or closed it: a popup), the others'
+	// events meanwhile kept in `out`; false, and it destroyed, when
+	// neither came.
+	fn settle(mut self, out: mut q.Queue) -> bool {
+		let at := len(self.wins) - 1
+		let deadline := time.now() + 2000000000
+		while not self.wins[at].configured and not self.wins[at].dismissed and not self.sh.c.lost {
+			let left := deadline - time.now()
+			if left <= 0 {
+				break
+			}
+			let obj, op, args := self.sh.c.event(left) else { continue }
+			self.dispatch(obj, op, args)
+		}
+		if not self.wins[at].configured and not self.wins[at].dismissed {
+			let _ := self.close(self.wins[at].id)
+			return false
+		}
+		self.hand_on(out)
+		true
+	}
+
+	// Popup `id` closed by us for the system (another menu opened): its
+	// `Close` kept in `out`, the window gone.
+	fn dismiss(mut self, id: i64, out: mut q.Queue) {
+		let _ := self.close(id)
+		out.push(id, ev.Event.Close)
+	}
+
+	/// The connection's descriptor, -1 once it is lost.
+	pub fn fd(self) -> i64 {
+		if self.sh.c.lost { -1 } else { self.sh.c.sock.raw_fd() }
+	}
+
+	/// The nanoseconds until a held key repeats (0: it is due), -1 when no
+	/// key is held.
+	pub fn due(self) -> i64 {
+		if self.sh.repeat_code == 0 {
+			return -1
+		}
+		let left := self.sh.repeat_at - time.now()
+		if left > 0 { left } else { 0 }
+	}
+
+	/// The id of the first window (not a popup), 0 for none.
+	pub fn first(self) -> i64 {
+		for w in self.wins {
+			if w.parent == 0 {
+				return w.id
+			}
+		}
+		0
+	}
+
+	/// The events of what the compositor sends next within `ns`
+	/// nanoseconds (below 0: for ever), or of a held key's repeat, kept in
+	/// `out` for their windows; false when none came.
+	pub fn pump(mut self, ns: i64, out: mut q.Queue) -> bool {
+		if self.sh.c.lost {
+			return false
+		}
+		// A held key's repeat is due: it is the event.
+		let now := time.now()
+		if self.sh.repeat_code != 0 and now >= self.sh.repeat_at {
+			self.sh.repeat_at = self.sh.repeat_at + 1000000000 / self.sh.repeat_rate
+			let at := self.at_surface(self.sh.key_on)
+			if at >= 0 {
+				out.push(self.wins[at].id, self.sh.repeat_event[0].clone())
+			}
+			return true
+		}
+		// Waiting no longer than the next repeat.
+		let mut wait := ns
+		if self.sh.repeat_code != 0 {
+			let until := self.sh.repeat_at - now
+			wait = if wait < 0 or until < wait { until } else { wait }
+		}
+		let obj, op, args := self.sh.c.event(wait) else {
+			return self.sh.repeat_code != 0 and time.now() >= self.sh.repeat_at
+		}
+		self.dispatch(obj, op, args)
+		// The rest of what came with it (a leave and an enter together).
+		while self.sh.c.has_event() {
+			let o, p, more := self.sh.c.event(0) else { break }
+			self.dispatch(o, p, more)
+		}
+		self.hand_on(out)
+		true
+	}
+
+	// The keyboard's focus as the windows have it: a toplevel's while the
+	// keyboard is on it or on one of its popups (a menu's grab moves it
+	// there); a popup has none.
+	fn settle_focus(mut self) {
+		let mut root := self.at_surface(self.sh.key_on)
+		while root >= 0 and self.wins[root].parent != 0 {
+			root = self.at(self.wins[root].parent)
+		}
+		for i in 0..len(self.wins) {
+			if self.wins[i].popup == 0 {
+				// A locked pointer let go with the keyboard.
+				if i != root and self.sh.locked_win == self.wins[i].id {
+					let _ := self.lock_pointer(self.wins[i].id, false)
+				}
+				self.wins[i].focus(i == root)
+			}
+		}
+	}
+
+	// Every window's events handed on to `out`; a popup the compositor
+	// closed destroyed after its `Close`.
+	fn hand_on(mut self, out: mut q.Queue) {
+		self.settle_focus()
+		let mut done: [..]i64
+		for i in 0..len(self.wins) {
+			for e in self.wins[i].pending {
+				out.push(self.wins[i].id, e)
+			}
+			self.wins[i].pending.clear()
+			if self.wins[i].dismissed {
+				done.append(self.wins[i].id)
+			}
+		}
+		for id in done {
+			let _ := self.close(id)
+		}
+	}
+
+	/// Whether the connection was lost.
+	pub fn lost(self) -> bool {
+		self.sh.c.lost
+	}
+
+	/// How many windows are open.
+	pub fn count(self) -> i64 {
+		len(self.wins)
+	}
+
+	// The place of window `id`; -1 when it is not open.
+	fn at(self, id: i64) -> i64 {
+		for i in 0..len(self.wins) {
+			if self.wins[i].id == id {
+				return i
+			}
+		}
+		-1
+	}
+
+	// The place of the window of surface `s`; -1 when it is none of ours.
+	fn at_surface(self, s: u32) -> i64 {
+		if s == 0 {
+			return -1
+		}
+		for i in 0..len(self.wins) {
+			if self.wins[i].surface == s {
+				return i
+			}
+		}
+		-1
+	}
+
+	/// Whether window `id` is open.
+	pub fn is_open(self, id: i64) -> bool {
+		self.at(id) >= 0
+	}
+
+	/// The content's size in points.
+	pub fn size(self, id: i64) -> (i64, i64) {
+		let i := self.at(id)
+		if i < 0 { (0, 0) } else { (self.wins[i].w, self.wins[i].h) }
+	}
+
+	/// Window `id`'s size and whether it is maximized (its size before
+	/// that, to go back to); where it is a Wayland window cannot know.
+	pub fn place(self, id: i64) -> ev.Place {
+		let i := self.at(id)
+		if i < 0 {
+			return ev.Place{placed: false}
+		}
+		let max := self.wins[i].maximized
+		let back := max and self.wins[i].normal_w > 0
+		let w := if back { self.wins[i].normal_w } else { self.wins[i].w }
+		let h := if back { self.wins[i].normal_h } else { self.wins[i].h }
+		ev.Place{w: w, h: h, maximized: max, placed: false}
+	}
+
+	/// Window `id` sized to `p` (a Wayland window chooses its own size
+	/// until it is maximized), then maximized if `p` says so; where it goes
+	/// is the compositor's.
+	pub fn set_place(mut self, id: i64, p: ev.Place) {
+		let i := self.at(id)
+		if i < 0 or p.w <= 0 or p.h <= 0 {
+			return
+		}
+		self.wins[i].resize_to(p.w, p.h)
+		if p.maximized and not self.wins[i].maximized {
+			self.wins[i].toggle_maximized(self.sh)
+		}
+	}
+
+	/// Pixels a point: the compositor's preferred scale, else the
+	/// largest of the outputs' the window is on (whole numbers).
+	pub fn scale(self, id: i64) -> f64 {
+		let i := self.at(id)
+		if i < 0 { 1.0 } else { self.wins[i].scale_now }
+	}
+
+	/// Whether keys go to the input method (zwp_text_input_v3): told
+	/// the compositor when the window has the keys; off, a text being
+	/// composed ends.
+	pub fn set_text_input(mut self, id: i64, on: bool) {
+		let at := self.at(id)
+		if at < 0 or self.wins[at].text_on == on {
+			return
+		}
+		self.wins[at].text_on = on
+		if self.sh.text_input == 0 or self.sh.text_surface != self.wins[at].surface {
+			return
+		}
+		if on {
+			self.text_on(at)
+		} else {
+			for r in wl.text_input_off(self.sh.text_input) {
+				self.sh.c.send(r[..])
+			}
+			for e in self.sh.text.reset() {
+				ev.queue(self.wins[at].pending, e)
+			}
+		}
+	}
+
+	/// Where the text being typed is (content points).
+	pub fn set_text_area(mut self, id: i64, x: i64, y: i64, w: i64, h: i64) {
+		let at := self.at(id)
+		if at < 0 {
+			return
+		}
+		self.wins[at].area_x = x
+		self.wins[at].area_y = y
+		self.wins[at].area_w = w
+		self.wins[at].area_h = h
+		if self.wins[at].text_on and self.sh.text_input != 0 and self.sh.text_surface == self.wins[at].surface {
+			let ax, ay := self.surface_point(at, x, y)
+			for r in wl.text_input_area(self.sh.text_input, ax, ay, w, h) {
+				self.sh.c.send(r[..])
+			}
+		}
+	}
+
+	// Text input turned on for window `at` (it has the keys).
+	fn text_on(mut self, at: i64) {
+		let ax, ay := self.surface_point(at, self.wins[at].area_x, self.wins[at].area_y)
+		for r in wl.text_input_on(self.sh.text_input, ax, ay, self.wins[at].area_w, self.wins[at].area_h) {
+			self.sh.c.send(r[..])
+		}
+	}
+
+	// A content point in window `at`'s surface (its own frame before the
+	// content).
+	fn surface_point(self, at: i64, x: i64, y: i64) -> (i64, i64) {
+		if self.wins[at].csd { (x + decor.BORDER, y + decor.TITLE) } else { (x, y) }
+	}
+
+	// zwp_text_input_v3: the keys' surface entered (text input on for its
+	// window: told again, the compositor forgot) or left; the input
+	// method's composed and given text, applied at `done` as the window's
+	// events.
+	fn text_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		match op {
+			0 => {
+				self.sh.text_surface = a.uint()
+				let at := self.at_surface(self.sh.text_surface)
+				if at >= 0 and self.wins[at].text_on {
+					self.text_on(at)
+				}
+			}
+			1 => {
+				let at := self.at_surface(self.sh.text_surface)
+				let ends := self.sh.text.reset()
+				if at >= 0 {
+					for e in ends {
+						ev.queue(self.wins[at].pending, e)
+					}
+				}
+				self.sh.text_surface = 0
+			}
+			2 => {
+				let text := a.string()
+				let begin := a.int()
+				self.sh.text.preedit(text, begin)
+			}
+			3 => self.sh.text.commit(a.string())
+			5 => {
+				let events := self.sh.text.done()
+				let at := self.at_surface(self.sh.text_surface)
+				if at >= 0 and self.wins[at].text_on {
+					for e in events {
+						ev.queue(self.wins[at].pending, e)
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+
+	/// Nothing to do: a Wayland compositor shows only the buffers the
+	/// program attached, and the program is told every new size.
+	pub fn set_background(mut self, id: i64, r: u8, g: u8, b: u8) {
+		let _ := id + (r as i64) + (g as i64) + (b as i64)
+	}
+
+	/// The pointer of window `id` locked.
+	pub fn lock_pointer(mut self, id: i64, on: bool) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		if not on {
+			if self.sh.locked_win == id {
+				if self.sh.lock != 0 {
+					self.sh.c.send(wl.msg(self.sh.lock, LOCKED_DESTROY).done()[..])
+				}
+				self.sh.lock = 0
+				self.sh.locked_win = 0
+				self.sh.shown_cursor = ""
+				self.wins[i].update_cursor(self.sh)
+			}
+			return true
+		}
+		if self.sh.constraints == 0 or self.sh.relative == 0 or self.sh.pointer == 0 {
+			return false
+		}
+		if self.sh.locked_win == id {
+			return true
+		}
+		// Locked on its surface, once (lifetime 1), no region: anywhere on it.
+		self.sh.lock = self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.constraints, CONSTRAINTS_LOCK).uint(self.sh.lock).uint(self.wins[i].surface).uint(self.sh.pointer).uint(0).uint(1).done()[..])
+		self.sh.locked_win = id
+		self.sh.shown_cursor = ""
+		self.wins[i].update_cursor(self.sh)
+		true
+	}
+
+	// relative-pointer's motion: told, unaccelerated, while the pointer is
+	// locked (its place stays; wl_pointer tells no motion then).
+	fn relative_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		if op != 0 or self.sh.locked_win == 0 {
+			return
+		}
+		let _hi := a.uint()
+		let _lo := a.uint()
+		let _dx := a.fixed()
+		let _dy := a.fixed()
+		let dx := a.fixed()
+		let dy := a.fixed()
+		let at := self.at(self.sh.locked_win)
+		if at < 0 {
+			return
+		}
+		let held := self.sh.held
+		let kind := if held != 0 { ev.MouseKind.Drag } else { ev.MouseKind.Move }
+		let b := if held & 1 != 0 { term.MouseButton.Left } else if held & 2 != 0 { term.MouseButton.Right } else if held & 4 != 0 { term.MouseButton.Middle } else { term.MouseButton.None }
+		let x, y := self.wins[at].content_point(self.sh)
+		ev.queue(self.wins[at].pending, ev.Event.Mouse(ev.Mouse{kind: kind, button: b, x: x, y: y, dx: dx, dy: dy}))
+	}
+
+	/// The pointer's shape over window `id`'s content.
+	pub fn set_cursor(mut self, id: i64, c: ev.Cursor) {
+		let i := self.at(id)
+		if i >= 0 {
+			self.wins[i].cursor = c
+			self.wins[i].update_cursor(self.sh)
+		}
+	}
+
+	/// Window `id`'s frame gone, the program drawing its own bar:
+	/// the compositor asked for none (xdg-decoration's client side) and
+	/// std's own not drawn; or given back.
+	pub fn set_title_bar(mut self, id: i64, on: bool) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.wins[i].own_bar = on
+		let deco := self.wins[i].deco
+		if deco != 0 {
+			// Client side (1): the compositor draws no frame.
+			self.sh.c.send(wl.msg(deco, wl.DECORATION_SET_MODE).uint(if on { 1 } else { wl.SERVER_SIDE }).done()[..])
+		}
+		self.wins[i].csd = not on and deco == 0
+		self.wins[i].min_size(self.sh)
+		ev.queue(self.wins[i].pending, ev.Event.Redraw)
+		true
+	}
+
+	/// With its own bar the program draws the buttons too.
+	pub fn bar_insets(mut self, id: i64) -> ev.BarInsets {
+		let i := self.at(id)
+		ev.BarInsets{buttons: i >= 0 and self.wins[i].own_bar}
+	}
+
+	/// Window `id` moved by the compositor from the last press.
+	pub fn start_move(mut self, id: i64) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.sh.c.send(wl.msg(self.wins[i].toplevel, wl.TOPLEVEL_MOVE).uint(self.sh.seat).uint(self.sh.serial).done()[..])
+		true
+	}
+
+	/// Window `id` sized by `edge` by the compositor from the last press.
+	pub fn start_resize(mut self, id: i64, edge: ev.Edge) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.sh.c.send(wl.msg(self.wins[i].toplevel, wl.TOPLEVEL_RESIZE).uint(self.sh.seat).uint(self.sh.serial).uint(resize_edges(edge)).done()[..])
+		true
+	}
+
+	/// A double click on a title bar zooms.
+	pub fn bar_double_click(mut self, id: i64) {
+		let _ := self.zoom(id)
+	}
+
+	/// Window `id` full screen (on the output the compositor picks), or
+	/// back.
+	pub fn set_full_screen(mut self, id: i64, on: bool) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		if on {
+			self.sh.c.send(wl.msg(self.wins[i].toplevel, wl.TOPLEVEL_SET_FULLSCREEN).uint(0).done()[..])
+		} else {
+			self.sh.c.send(wl.msg(self.wins[i].toplevel, wl.TOPLEVEL_UNSET_FULLSCREEN).done()[..])
+		}
+		true
+	}
+
+	/// Window `id` minimized (the compositor says nothing back).
+	pub fn minimize(mut self, id: i64) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.sh.c.send(wl.msg(self.wins[i].toplevel, wl.TOPLEVEL_SET_MINIMIZED).done()[..])
+		true
+	}
+
+	/// Window `id` maximized, or back.
+	pub fn zoom(mut self, id: i64) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.wins[i].toggle_maximized(self.sh)
+		true
+	}
+
+	/// Wayland keeps no window on top for a program.
+	pub fn set_on_top(mut self, id: i64, _on: bool) -> bool {
+		id < 0 and false
+	}
+
+	/// How window `id` is shown, as the compositor last said.
+	pub fn state(mut self, id: i64) -> ev.WindowState {
+		let i := self.at(id)
+		if i < 0 { ev.WindowState{} } else { self.wins[i].state_now }
+	}
+
+	/// Wayland tells no program where its outputs are: none.
+	pub fn screens(mut self) -> [..]ev.Screen {
+		[..][]
+	}
+
+	/// The title shown.
+	pub fn set_title(mut self, id: i64, title: str) {
+		let i := self.at(id)
+		if i >= 0 {
+			self.wins[i].set_title(self.sh, title)
+		}
+	}
+
+	/// A `Frame` for window `id` when the compositor has taken the last
+	/// frame: now, or when its callback is done.
+	pub fn request_frame(mut self, id: i64, queue: mut q.Queue) -> bool {
+		let i := self.at(id)
+		if i < 0 {
+			return false
+		}
+		self.wins[i].asked = true
+		if self.wins[i].frame_due() {
+			queue.push(id, ev.Event.Frame)
+		}
+		true
+	}
+
+	/// The pixels shown in window `id`: `w` x `h`, RGBA.
+	pub fn show(mut self, id: i64, w: i64, h: i64, rgba: []u8) {
+		let i := self.at(id)
+		if i >= 0 {
+			self.wins[i].show(self.sh, w, h, rgba)
+		}
+	}
+
+	/// Window `id`'s surface (its id as an address-sized number), for a
+	/// GPU surface.
+	pub fn view(self, id: i64) -> *any {
+		let i := self.at(id)
+		if i < 0 {
+			return @ptr(0)
+		}
+		@ptr(self.wins[i].surface as usize)
+	}
+
+	/// Window `id` closed: its popups first (the topmost destroyed
+	/// first, as xdg-shell asks), then its objects; the ids of all of
+	/// them.
+	pub fn close(mut self, id: i64) -> [..]i64 {
+		let mut gone: [..]i64
+		if self.at(id) < 0 {
+			return gone
+		}
+		let mut j := 0
+		while j < len(self.wins) {
+			if self.wins[j].parent == id {
+				gone.append_all(self.close(self.wins[j].id)[..])
+				j = 0
+			} else {
+				j += 1
+			}
+		}
+		self.menus.closed(id)
+		let i := self.at(id)
+		if self.sh.pointer_on == self.wins[i].surface {
+			self.sh.pointer_on = 0
+		}
+		if self.sh.key_on == self.wins[i].surface {
+			self.sh.key_on = 0
+			self.sh.repeat_code = 0
+		}
+		self.wins[i].destroy(self.sh)
+		self.wins.remove(i)
+		gone.append(id)
+		gone
+	}
+
+	/// The clipboard's text: ours when we offer it; else the selection's
+	/// offer read in its best form of text through a pipe (the other
+	/// client writes, then closes its end; until then it waits).
+	/// `none` without an offer of text: the compositor tells only a
+	/// client the keys go to what the selection is.
+	pub fn clipboard(mut self, out: mut q.Queue) -> ?str {
+		self.catch_up(out)
+		if self.ours() {
+			let t := str.from_utf8(self.sh.owned[..]) else { return none }
+			return t
+		}
+		let at := self.offer_at(self.sh.selection)
+		if at < 0 {
+			return none
+		}
+		let mime := wl.text_mime(self.sh.offers[at].mimes[..]) else { return none }
+		// A pipe (a socket's close would shut the other client's copy too): its
+		// write end handed over, ours closed, the read end read to its end.
+		let mine, theirs := os.pipe() else { return none }
+		self.sh.c.send_fd(wl.msg(self.sh.selection, wl.OFFER_RECEIVE).string(mime).done()[..], theirs.raw_fd())
+		let _ := theirs.close()
+		let data := read_all(mine) else { return none }
+		if mime == "STRING" {
+			return x11.from_latin1(data[..])
+		}
+		let t := str.from_utf8(data[..]) else { return none }
+		t
+	}
+
+	/// The clipboard's bytes in form `mime`: ours when we offer it; else
+	/// the selection's offer of that form read through a pipe.
+	pub fn clipboard_data(mut self, mime: str, out: mut q.Queue) -> ?[..]u8 {
+		self.catch_up(out)
+		if self.ours() {
+			for f in self.sh.owned_forms {
+				if f.mime == mime {
+					return f.data.clone()
+				}
+			}
+			return none
+		}
+		let at := self.offer_at(self.sh.selection)
+		if at < 0 or not (mime in self.sh.offers[at].mimes) {
+			return none
+		}
+		let mine, theirs := os.pipe() else { return none }
+		self.sh.c.send_fd(wl.msg(self.sh.selection, wl.OFFER_RECEIVE).string(mime).done()[..], theirs.raw_fd())
+		let _ := theirs.close()
+		let data := read_all(mine) else { return none }
+		data
+	}
+
+	/// The clipboard made `items`: a data source offering each form (a
+	/// text form in every form of text too), set as the selection.
+	pub fn set_clipboard_data(mut self, items: [..]ev.ClipItem) {
+		if self.sh.data_manager == 0 or self.sh.data_device == 0 {
+			return
+		}
+		self.drop_source()
+		let source := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.data_manager, wl.DATA_MANAGER_CREATE_SOURCE).uint(source).done()[..])
+		let mut texts := false
+		for it in items {
+			if it.mime == "text/plain;charset=utf-8" {
+				texts = true
+				self.sh.owned.append_all(it.data[..])
+			} else {
+				self.sh.c.send(wl.msg(source, wl.SOURCE_OFFER).string(it.mime).done()[..])
+				self.sh.offered.append(it.mime)
+			}
+		}
+		if texts {
+			for m in wl.TEXT_MIMES {
+				self.sh.c.send(wl.msg(source, wl.SOURCE_OFFER).string(m).done()[..])
+				self.sh.offered.append(m)
+			}
+		}
+		self.sh.c.send(wl.msg(self.sh.data_device, wl.DEVICE_SET_SELECTION).uint(source).uint(self.sh.input_serial).done()[..])
+		self.sh.source = source
+		self.sh.announced = false
+		self.sh.owned_forms = items.clone()
+	}
+
+	/// The clipboard's text made `text`: a data source offering it in
+	/// every form of text, set as the selection (naming the latest
+	/// input), handed to whoever asks while the program reads its
+	/// events.
+	pub fn set_clipboard(mut self, text: str) {
+		if self.sh.data_manager == 0 or self.sh.data_device == 0 {
+			return
+		}
+		self.drop_source()
+		let source := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.data_manager, wl.DATA_MANAGER_CREATE_SOURCE).uint(source).done()[..])
+		for m in wl.TEXT_MIMES {
+			self.sh.c.send(wl.msg(source, wl.SOURCE_OFFER).string(m).done()[..])
+			self.sh.offered.append(m)
+		}
+		self.sh.c.send(wl.msg(self.sh.data_device, wl.DEVICE_SET_SELECTION).uint(source).uint(self.sh.input_serial).done()[..])
+		self.sh.source = source
+		self.sh.announced = false
+		self.sh.owned.clear()
+		self.sh.owned.append_all(text.bytes())
+	}
+
+	/// A drag of `items` to other programs begun from window `id`, while a
+	/// button pressed on it is down (the press's serial): a data source
+	/// offering each form (a text in every form of text), as a copy. No
+	/// picture follows the pointer here. Its end is a `DragEnded`.
+	pub fn start_drag(mut self, id: i64, items: [..]ev.ClipItem, icon: ?image.Image) -> bool {
+		let _ := icon == none
+		let at := self.at(id)
+		if at < 0 or self.sh.data_manager == 0 or self.sh.data_device == 0 or self.sh.drag_source != 0 or len(items) == 0 {
+			return false
+		}
+		let source := self.sh.c.id()
+		self.sh.c.send(wl.msg(self.sh.data_manager, wl.DATA_MANAGER_CREATE_SOURCE).uint(source).done()[..])
+		let mut forms: [..]ev.ClipItem = []
+		for it in items {
+			if it.mime == "text/plain;charset=utf-8" {
+				for m in wl.TEXT_MIMES {
+					forms.append(ev.ClipItem{mime: m, data: it.data.clone()})
+				}
+			} else {
+				forms.append(it.clone())
+			}
+		}
+		for f in forms {
+			self.sh.c.send(wl.msg(source, wl.SOURCE_OFFER).string(f.mime).done()[..])
+		}
+		self.sh.c.send(wl.msg(source, wl.SOURCE_SET_ACTIONS).uint(wl.ACTION_COPY).done()[..])
+		self.sh.c.send(wl.msg(self.sh.data_device, wl.DEVICE_START_DRAG).uint(source).uint(self.wins[at].surface).uint(0).uint(self.sh.serial).done()[..])
+		self.sh.drag_source = source
+		self.sh.drag_forms = forms
+		self.sh.drag_from = id
+		true
+	}
+
+	// The drag's data source: `send` (the form asked for written into the
+	// descriptor that came with it), `cancelled` (not taken), `dnd_finished`
+	// (taken); its end told to its window.
+	fn drag_source_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		if op == wl.SOURCE_SEND {
+			let mime := a.string()
+			let fd := self.sh.c.take_fd()
+			if fd < 0 {
+				return
+			}
+			let mut f := fs.from_fd(io.Fd{fd: fd})
+			for form in self.sh.drag_forms {
+				if form.mime == mime {
+					let _ := io.write_all(f, form.data[..])
+				}
+			}
+			let _ := f.close()
+		} else if op == wl.SOURCE_CANCELLED {
+			self.drag_out_end(false)
+		} else if op == wl.SOURCE_FINISHED {
+			self.drag_out_end(true)
+		}
+	}
+
+	// The drag begun here over: its source destroyed, `DragEnded` told.
+	fn drag_out_end(mut self, dropped: bool) {
+		self.sh.c.send(wl.msg(self.sh.drag_source, wl.SOURCE_DESTROY).done()[..])
+		self.sh.drag_source = 0
+		self.sh.drag_forms = []
+		let at := self.at(self.sh.drag_from)
+		self.sh.drag_from = -1
+		if at >= 0 {
+			ev.queue(self.wins[at].pending, ev.Event.DragEnded(dropped))
+		}
+	}
+
+	// What came meanwhile read: the selection may be new.
+	fn catch_up(mut self, out: mut q.Queue) {
+		while self.sh.c.has_event() {
+			let o, p, more := self.sh.c.event(0) else { break }
+			self.dispatch(o, p, more)
+		}
+		self.hand_on(out)
+	}
+
+	// Whether the selection is our source's: set and not yet told, or
+	// told as an offer of just the forms it offers. (A compositor may take
+	// the selection without cancelling our source: weston's clipboard
+	// keeps a copy of one form, offered as its own.) Reading our own
+	// offer through a pipe would wait on ourselves.
+	fn ours(self) -> bool {
+		if self.sh.source == 0 {
+			return false
+		}
+		if not self.sh.announced {
+			return true
+		}
+		let at := self.offer_at(self.sh.selection)
+		at >= 0 and self.sh.offers[at].mimes == self.sh.offered
+	}
+
+	// Our data source destroyed (another took the selection, or a new
+	// text replaces it).
+	fn drop_source(mut self) {
+		if self.sh.source != 0 {
+			self.sh.c.send(wl.msg(self.sh.source, wl.SOURCE_DESTROY).done()[..])
+			self.sh.source = 0
+			self.sh.owned.clear()
+			self.sh.owned_forms = []
+			self.sh.offered = []
+		}
+	}
+
+	// The place of offer `id` among those made; -1 when it is none.
+	fn offer_at(self, id: u32) -> i64 {
+		if id == 0 {
+			return -1
+		}
+		for i in 0..len(self.sh.offers) {
+			if self.sh.offers[i].id == id {
+				return i
+			}
+		}
+		-1
+	}
+
+	// Offer `id` destroyed and forgotten.
+	fn drop_offer(mut self, id: u32) {
+		let i := self.offer_at(id)
+		if i >= 0 {
+			self.sh.c.send(wl.msg(id, wl.OFFER_DESTROY).done()[..])
+			self.sh.offers.remove(i)
+		}
+	}
+
+	// wl_data_device: an offer made (its id the compositor's), a drag's
+	// enter, motion, leave and drop (`Drag` events of the window it is
+	// over), the selection (its offer kept, the last let go).
+	fn device_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		match op {
+			0 => self.sh.offers.append(Offer{id: a.uint(), mimes: []})
+			1 => {
+				let serial := a.uint()
+				let surface := a.uint()
+				let x := a.fixed()
+				let y := a.fixed()
+				let offer := a.uint()
+				self.drag_enter(serial, surface, offer)
+				self.drag_tell(ev.DragKind.Over, x, y)
+			}
+			2 => {
+				self.drag_tell(ev.DragKind.Left, 0.0, 0.0)
+				self.drag_end(false)
+			}
+			3 => {
+				let _time := a.uint()
+				let x := a.fixed()
+				let y := a.fixed()
+				self.drag_tell(ev.DragKind.Over, x, y)
+			}
+			4 => {
+				self.drag_tell(ev.DragKind.Dropped, -1.0, -1.0)
+				self.drag_end(true)
+			}
+			5 => {
+				let offer := a.uint()
+				if self.sh.selection != 0 and self.sh.selection != offer {
+					self.drop_offer(self.sh.selection)
+				}
+				self.sh.selection = offer
+				self.sh.announced = true
+			}
+			_ => {}
+		}
+	}
+
+	// A drag came over `surface` with `offer` (0: one of no data): taken
+	// (as a copy) when it carries files or a text, and read now (as the
+	// clipboard is); else let go.
+	fn drag_enter(mut self, serial: u32, surface: u32, offer: u32) {
+		self.drag_end(false)
+		let at := self.offer_at(offer)
+		if at < 0 or offer == self.sh.selection {
+			return
+		}
+		// Nothing we take: not accepted (no accept is a refusal).
+		let mime := wl.drag_mime(self.sh.offers[at].mimes[..]) else {
+			// A drag begun here goes on while over us: its offer kept (the
+			// compositor cancels a drag whose offer is destroyed).
+			if self.sh.drag_source == 0 {
+				self.drop_offer(offer)
+			}
+			return
+		}
+		self.sh.drag_offer = offer
+		self.sh.drag_surface = surface
+		self.sh.drag_mime = mime
+		self.sh.c.send(wl.msg(offer, wl.OFFER_ACCEPT).uint(serial).string(mime).done()[..])
+		self.sh.c.send(wl.msg(offer, wl.OFFER_SET_ACTIONS).uint(wl.ACTION_COPY).uint(wl.ACTION_COPY).done()[..])
+		// A drag begun here: its forms are ours (reading them through a pipe
+		// would wait on ourselves).
+		let mut data: [..]u8 = []
+		if self.sh.drag_source != 0 {
+			for f in self.sh.drag_forms {
+				if f.mime == mime {
+					data = f.data.clone()
+				}
+			}
+		} else {
+			let mine, theirs := os.pipe() else { return }
+			self.sh.c.send_fd(wl.msg(offer, wl.OFFER_RECEIVE).string(mime).done()[..], theirs.raw_fd())
+			let _ := theirs.close()
+			data = read_all(mine) else { return }
+		}
+		let t := if mime == "STRING" { x11.from_latin1(data[..]) } else { str.from_utf8(data[..]) else "" }
+		if mime == "text/uri-list" {
+			self.sh.drag_files = ev.uri_paths(t)
+		} else {
+			self.sh.drag_text = t
+		}
+	}
+
+	// The drag taken told to its window as a `Drag` of `kind` at (`x`,
+	// `y`) on the surface (below 0: where it last was).
+	fn drag_tell(mut self, kind: ev.DragKind, x: f64, y: f64) {
+		if self.sh.drag_offer == 0 {
+			return
+		}
+		let at := self.at_surface(self.sh.drag_surface)
+		if at < 0 {
+			return
+		}
+		let cx, cy := if x < 0.0 { (self.wins[at].drag_x, self.wins[at].drag_y) } else if self.wins[at].csd { (x - decor.BORDER as f64, y - decor.TITLE as f64) } else { (x, y) }
+		self.wins[at].drag_x = cx
+		self.wins[at].drag_y = cy
+		let d := if kind == ev.DragKind.Left { ev.Drag{kind: kind} } else { ev.Drag{kind: kind, x: cx, y: cy, files: self.sh.drag_files.clone(), text: self.sh.drag_text} }
+		ev.queue(self.wins[at].pending, ev.Event.Drag(d))
+	}
+
+	// The drag over: its offer finished (`dropped`, as a copy) and let go.
+	fn drag_end(mut self, dropped: bool) {
+		let offer := self.sh.drag_offer
+		if offer == 0 {
+			return
+		}
+		if dropped {
+			self.sh.c.send(wl.msg(offer, wl.OFFER_FINISH).done()[..])
+		}
+		self.drop_offer(offer)
+		self.sh.drag_offer = 0
+		self.sh.drag_files = []
+		self.sh.drag_text = ""
+	}
+
+	// wl_data_source: `send` (the text written into the descriptor that
+	// came with it, then closed), `cancelled` (another took the
+	// selection).
+	fn source_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		if op == wl.SOURCE_SEND {
+			let mime := a.string()
+			let fd := self.sh.c.take_fd()
+			if fd < 0 {
+				return
+			}
+			let mut f := fs.from_fd(io.Fd{fd: fd})
+			let mut form := -1
+			for i in 0..len(self.sh.owned_forms) {
+				if self.sh.owned_forms[i].mime == mime {
+					form = i
+				}
+			}
+			if form >= 0 {
+				let _ := io.write_all(f, self.sh.owned_forms[form].data[..])
+			} else if mime == "STRING" {
+				let b := x11.latin1(str.from_utf8(self.sh.owned[..]) else "")
+				let _ := io.write_all(f, b[..])
+			} else {
+				let _ := io.write_all(f, self.sh.owned[..])
+			}
+			let _ := f.close()
+		} else if op == wl.SOURCE_CANCELLED {
+			self.drop_source()
+		}
+	}
+
+	/// Every window closed, the connection closed.
+	pub fn close_all(mut self) {
+		while len(self.wins) > 0 {
+			let _ := self.close(self.wins[0].id)
+		}
+		if not self.sh.c.lost {
+			self.sh.c.sock.close()
+			self.sh.c.lost = true
+		}
+	}
+
+	// An event of one of the connection's objects.
+	fn dispatch(mut self, obj: u32, op: u16, args: own wl.Args) {
+		let mut a := args
+		if obj == wl.DISPLAY {
+			// An error: the compositor ends the connection after it.
+			if op == 0 {
+				self.sh.c.lost = true
+			}
+			return
+		}
+		// A buffer given back, a frame callback done: its window's.
+		if op == 0 {
+			for i in 0..len(self.wins) {
+				if self.wins[i].buffer_event(self.sh, obj) {
+					return
+				}
+			}
+		}
+		if obj == self.sh.registry {
+			self.registry_event(op, a)
+			return
+		}
+		for i in 0..len(self.sh.outputs) {
+			if obj == self.sh.outputs[i].id {
+				// wl_output.scale: the output's scale.
+				if op == 3 {
+					self.sh.outputs[i].scale = a.int()
+					for j in 0..len(self.wins) {
+						self.wins[j].rescale(self.sh)
+					}
+				}
+				return
+			}
+		}
+		if obj == self.sh.wm_base and op == 0 {
+			let serial := a.uint()
+			self.sh.c.send(wl.msg(self.sh.wm_base, wl.WM_BASE_PONG).uint(serial).done()[..])
+		} else if obj == self.sh.seat and op == 0 {
+			self.seat_caps(a.uint())
+		} else if obj == self.sh.pointer and self.sh.pointer != 0 {
+			self.pointer_event(op, a)
+		} else if obj == self.sh.relative and self.sh.relative != 0 {
+			self.relative_event(op, a)
+		} else if obj == self.sh.lock and self.sh.lock != 0 {
+			// Unlocked by the compositor (a lock is once): let go.
+			if op == 1 {
+				let _ := self.lock_pointer(self.sh.locked_win, false)
+			}
+		} else if obj == self.sh.keyboard and self.sh.keyboard != 0 {
+			self.keyboard_event(op, a)
+		} else if obj == self.sh.text_input and self.sh.text_input != 0 {
+			self.text_event(op, a)
+		} else if obj == self.sh.data_device and self.sh.data_device != 0 {
+			self.device_event(op, a)
+		} else if obj == self.sh.drag_source and self.sh.drag_source != 0 {
+			self.drag_source_event(op, a)
+		} else if obj == self.sh.source and self.sh.source != 0 {
+			self.source_event(op, a)
+		} else if self.offer_at(obj) >= 0 {
+			// An offer's form (the only event of it read).
+			if op == wl.OFFER_OFFER {
+				let i := self.offer_at(obj)
+				self.sh.offers[i].mimes.append(a.string())
+			}
+		} else {
+			for i in 0..len(self.wins) {
+				if self.wins[i].owns(obj) {
+					self.wins[i].event(self.sh, obj, op, a)
+					return
+				}
+			}
+		}
+	}
+
+	// The seat's capabilities: a pointer (1), a keyboard (2).
+	fn seat_caps(mut self, caps: u32) {
+		if caps & 1 != 0 and self.sh.pointer == 0 {
+			self.sh.pointer = self.sh.c.id()
+			self.sh.c.send(wl.msg(self.sh.seat, wl.SEAT_GET_POINTER).uint(self.sh.pointer).done()[..])
+			// Its motion unaccelerated, told while it is locked.
+			if self.sh.relatives != 0 {
+				self.sh.relative = self.sh.c.id()
+				self.sh.c.send(wl.msg(self.sh.relatives, RELATIVES_GET).uint(self.sh.relative).uint(self.sh.pointer).done()[..])
+			}
+			if self.sh.shape_manager != 0 {
+				self.sh.shape_device = self.sh.c.id()
+				self.sh.c.send(wl.msg(self.sh.shape_manager, wl.CURSOR_SHAPE_GET_POINTER).uint(self.sh.shape_device).uint(self.sh.pointer).done()[..])
+			}
+		}
+		if caps & 2 != 0 and self.sh.keyboard == 0 {
+			self.sh.keyboard = self.sh.c.id()
+			self.sh.c.send(wl.msg(self.sh.seat, wl.SEAT_GET_KEYBOARD).uint(self.sh.keyboard).done()[..])
+		}
+	}
+
+	// wl_registry: an output added (global) or removed (global_remove).
+	fn registry_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		if op == 0 {
+			let name := a.uint()
+			let iface := a.string()
+			if iface == "wl_output" {
+				self.sh.outputs.append(bind_output(self.sh.c, self.sh.registry, Global{name: name, iface: iface, version: a.uint()}))
+			}
+		} else if op == 1 {
+			let name := a.uint()
+			for i in 0..len(self.sh.outputs) {
+				if self.sh.outputs[i].name == name {
+					let id := self.sh.outputs[i].id
+					self.sh.outputs.remove(i)
+					for j in 0..len(self.wins) {
+						self.wins[j].left(self.sh, id)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	// wl_pointer: enter, leave, motion, button, axis, frame, axis_source,
+	// axis_discrete; each for the window the pointer entered.
+	fn pointer_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		match op {
+			0 => {
+				self.sh.enter_serial = a.uint()
+				self.sh.input_serial = self.sh.enter_serial
+				self.sh.pointer_on = a.uint()
+				self.sh.px = a.fixed()
+				self.sh.py = a.fixed()
+				let at := self.at_surface(self.sh.pointer_on)
+				if at < 0 {
+					return
+				}
+				let _ := self.wins[at].over(self.sh)
+				// Entered: its shape set afresh (the compositor's is shown).
+				self.wins[at].inside = true
+				self.sh.shown_cursor = ""
+				self.wins[at].update_cursor(self.sh)
+			}
+			1 => {
+				let _serial := a.uint()
+				let at := self.at_surface(a.uint())
+				self.sh.pointer_on = 0
+				if at < 0 {
+					return
+				}
+				self.wins[at].inside = false
+				self.wins[at].pointer_left()
+				// Left: no button lit.
+				if self.wins[at].hover != 0 {
+					self.wins[at].hover = 0
+					self.wins[at].present(self.sh)
+				}
+			}
+			2 => {
+				let _time := a.uint()
+				let ox, oy := self.sh.px, self.sh.py
+				self.sh.px = a.fixed()
+				self.sh.py = a.fixed()
+				self.sh.moved_x = self.sh.px - ox
+				self.sh.moved_y = self.sh.py - oy
+				let at := self.at_surface(self.sh.pointer_on)
+				if at < 0 {
+					return
+				}
+				let held := self.sh.held
+				let kind := if held != 0 { ev.MouseKind.Drag } else { ev.MouseKind.Move }
+				let b := if held & 1 != 0 { term.MouseButton.Left } else if held & 2 != 0 { term.MouseButton.Right } else if held & 4 != 0 { term.MouseButton.Middle } else { term.MouseButton.None }
+				if self.wins[at].over(self.sh) {
+					self.wins[at].mouse(self.sh, kind, b)
+				} else if held == 0 {
+					self.wins[at].pointer_left()
+				}
+				self.wins[at].update_cursor(self.sh)
+			}
+			3 => {
+				let serial := a.uint()
+				let _time := a.uint()
+				let code := a.uint()
+				let pressed := a.uint() == 1
+				self.sh.input_serial = serial
+				// A menu's grab, a move and a resize name a press: a release
+				// read with it, before the program opens the menu, is not one
+				// (the compositor closed the menu at once).
+				if pressed {
+					self.sh.serial = serial
+				}
+				let at := self.at_surface(self.sh.pointer_on)
+				if at < 0 {
+					return
+				}
+				// Menus open and a press on another of our windows (the
+				// compositor hands it to them, not closing the menus): they
+				// close, the last first, the press spent on that.
+				if pressed and self.menus.any() and not self.menus.holds(self.wins[at].id) {
+					let mut closed := false
+					for d in self.menus.from_top() {
+						let mi := self.at(d)
+						if mi >= 0 and not self.wins[mi].dismissed {
+							self.wins[mi].dismissed = true
+							ev.queue(self.wins[mi].pending, ev.Event.Close)
+							closed = true
+						}
+					}
+					if closed {
+						return
+					}
+				}
+				// A press on the frame is the window's; its release too.
+				if self.wins[at].csd and not self.sh.grab and self.wins[at].frame_button(self.sh, code, pressed) {
+					return
+				}
+				let b, bit := match code {
+					BTN_LEFT => (term.MouseButton.Left, 1)
+					BTN_RIGHT => (term.MouseButton.Right, 2)
+					BTN_MIDDLE => (term.MouseButton.Middle, 4)
+					BTN_SIDE => (term.MouseButton.Back, 8)
+					BTN_EXTRA => (term.MouseButton.Forward, 16)
+					_ => (term.MouseButton.None, 0)
+				}
+				self.sh.held = if pressed { self.sh.held | bit } else { self.sh.held & ~bit }
+				self.sh.grab = self.sh.held != 0
+				self.wins[at].update_cursor(self.sh)
+				self.wins[at].mouse(self.sh, if pressed { ev.MouseKind.Down } else { ev.MouseKind.Up }, b)
+			}
+			4 => {
+				// Down and right are positive here; ours are up and left. A
+				// wheel's notch is 10 units: a line.
+				let _time := a.uint()
+				let axis := a.uint()
+				let v := -a.fixed()
+				let d := if self.sh.wheel { v / 10.0 } else { v }
+				let at := self.at_surface(self.sh.pointer_on)
+				// Over the frame: not the program's.
+				if at < 0 or (self.wins[at].csd and not self.sh.grab and not self.wins[at].in_content(self.sh)) {
+					return
+				}
+				let e := if axis == 0 { ev.Event.Scroll(0.0, d, not self.sh.wheel) } else { ev.Event.Scroll(d, 0.0, not self.sh.wheel) }
+				ev.queue(self.wins[at].pending, e)
+			}
+			// A frame ends the pointer's events of one moment; the source of
+			// its scrolling (0: a wheel) and a wheel's notches (axis_discrete)
+			// say whether its axis events are lines.
+			5 => self.sh.wheel = false
+			6 => self.sh.wheel = a.uint() == 0
+			8 => self.sh.wheel = true
+			_ => {}
+		}
+	}
+
+	// wl_keyboard: keymap, enter, leave, key, modifiers, repeat_info; keys
+	// for the window the keyboard entered.
+	fn keyboard_event(mut self, op: u16, args: own wl.Args) {
+		let mut a := args
+		match op {
+			0 => {
+				// XKB's text (format 1) in a file the descriptor names.
+				let format := a.uint()
+				let fd := self.sh.c.take_fd()
+				let size := a.uint() as i64
+				if fd >= 0 {
+					self.read_keymap(fd, size, format)
+				}
+			}
+			// Enter and leave: the windows' focus settled when what came
+			// with them is read (`settle_focus`).
+			1 => {
+				self.sh.input_serial = a.uint()
+				self.sh.key_on = a.uint()
+			}
+			2 => {
+				let _serial := a.uint()
+				if a.uint() == self.sh.key_on {
+					self.sh.key_on = 0
+				}
+				self.sh.repeat_code = 0
+				// A sequence half typed is given up.
+				self.sh.typing.reset()
+			}
+			3 => {
+				// A key's serial is an input's too (a menu's grab names it).
+				let serial := a.uint()
+				let _time := a.uint()
+				let key := a.uint() as i64
+				let pressed := a.uint() == 1
+				if pressed {
+					self.sh.serial = serial
+					self.sh.input_serial = serial
+				}
+				self.key(key + 8, pressed)
+			}
+			4 => {
+				let _serial := a.uint()
+				let depressed := a.uint()
+				let latched := a.uint()
+				let locked := a.uint()
+				self.sh.mods = depressed | latched | locked
+				self.sh.group = a.uint() as i64
+			}
+			5 => {
+				self.sh.repeat_rate = a.int()
+				self.sh.repeat_delay = a.int()
+			}
+			_ => {}
+		}
+	}
+
+	// The keymap in descriptor `fd` (`size` bytes; XKB's text when
+	// `format` is 1), read and closed.
+	fn read_keymap(mut self, fd: i64, size: i64, format: u32) {
+		let mut f := fs.from_fd(io.Fd{fd: fd})
+		let mut text: [..]u8
+		let mut buf: [65536]u8
+		while len(text) < size {
+			let n := f.read(buf) else { break }
+			if n <= 0 {
+				break
+			}
+			text.append_all(buf[..n])
+		}
+		let _ := f.close()
+		// The text ends with a zero.
+		while len(text) > 0 and text[len(text) - 1] == 0 {
+			text.truncate(len(text) - 1)
+		}
+		if format == 1 {
+			let source := str.from_utf8(text[..]) else ""
+			if let m := xkb.Keymap.read(source) {
+				self.sh.keymap.clear()
+				self.sh.keymap.append(m)
+			}
+		}
+	}
+
+	// A key (XKB's code) pressed or let go: its keysym in the keymap, the
+	// text it types (by the user's Compose sequences), its
+	// repeat started or stopped; the event the keyboard's window's.
+	fn key(mut self, code: i64, pressed: bool) {
+		if len(self.sh.keymap) == 0 {
+			return
+		}
+		let sym := self.sh.keymap[0].keysym(code, self.sh.mods, self.sh.group)
+		if not pressed and code == self.sh.repeat_code {
+			self.sh.repeat_code = 0
+		}
+		let modifier := keysym.is_modifier(sym)
+		let command := self.sh.mods & (xkb.CONTROL | xkb.MOD4) != 0
+		// The text: a Compose sequence's (a dead key, the Compose key and
+		// the keys after them type nothing until it ends).
+		let mut text := ""
+		if pressed and not modifier {
+			if command {
+				self.sh.typing.reset()
+			} else {
+				text = self.sh.typing.press(sym)
+			}
+		}
+		let k := keysym.key_code(sym) else { return }
+		let at := self.at_surface(self.sh.key_on)
+		if at < 0 {
+			return
+		}
+		let e := ev.Event.Key(term.KeyEvent{code: k, mods: mods(self.sh.mods), kind: if pressed { term.KeyKind.Press } else { term.KeyKind.Release }, keypad: keysym.is_keypad(sym), text: text})
+		ev.queue(self.wins[at].pending, e)
+		// A key held repeats (modifiers do not), after the delay.
+		if pressed and not modifier and self.sh.repeat_rate > 0 {
+			self.sh.repeat_code = code
+			self.sh.repeat_at = time.now() + self.sh.repeat_delay * 1000000
+			self.sh.repeat_event.clear()
+			self.sh.repeat_event.append(ev.Event.Key(term.KeyEvent{code: k, mods: mods(self.sh.mods), kind: term.KeyKind.Repeat, keypad: keysym.is_keypad(sym), text: text}))
+		}
+	}
+}
+
+// All of `f` until its writer closes it; `none` when reading fails.
+fn read_all(f: own fs.File) -> ?[..]u8 {
+	let mut r := f
+	let mut data: [..]u8
+	let mut buf: [65536]u8
+	while true {
+		let n := r.read(buf[..]) else { return none }
+		if n <= 0 {
+			break
+		}
+		data.append_all(buf[..n])
+	}
+	let _ := r.close()
+	data
+}
+
+// A file of `size` bytes in `XDG_RUNTIME_DIR` (else /tmp), removed from
+// its folder at once: only the descriptor names it.
+fn shm_file(size: i64) -> ?fs.File {
+	let dir := os.env("XDG_RUNTIME_DIR") else "/tmp"
+	let path := "{dir}/mete-window-{time.now()}"
+	let f := fs.open_with(path, fs.OpenOptions{read: true, write: true, create: true, truncate: true}) else { return none }
+	let _ := fs.remove_file(path)
+	let _ := f.truncate(size)
+	f
+}
+
+// A button of the bar as a number (1 minimize, 2 maximize, 3 close;
+// 0: no button), and back.
+fn button_of(h: decor.Hit) -> i64 {
+	match h {
+		Minimize => 1
+		Maximize => 2
+		Close => 3
+		_ => 0
+	}
+}
+
+fn hit_of(b: i64) -> decor.Hit {
+	match b {
+		1 => decor.Hit.Minimize
+		2 => decor.Hit.Maximize
+		3 => decor.Hit.Close
+		_ => decor.Hit.Title
+	}
+}
+
+// The modifiers held, from XKB's real ones.
+fn mods(m: u32) -> term.Mods {
+	let mut bits: u8 = 0
+	for (f, b) in [(xkb.SHIFT, term.Mods.SHIFT), (xkb.CONTROL, term.Mods.CTRL), (xkb.MOD1, term.Mods.ALT), (xkb.MOD4, term.Mods.SUPER), (xkb.LOCK, term.Mods.CAPS_LOCK), (xkb.MOD2, term.Mods.NUM_LOCK)] {
+		if m & f != 0 {
+			bits = bits | b
+		}
+	}
+	term.Mods{bits: bits}
+}
+
+// The registry's globals: read until the sync sent after them is done.
+fn roundtrip(c: mut Conn, registry: u32) -> [..]Global {
+	let done := c.id()
+	c.send(wl.msg(wl.DISPLAY, wl.DISPLAY_SYNC).uint(done).done()[..])
+	let mut globals: [..]Global
+	while not c.lost {
+		let obj, op, args := c.event(2000000000) else { break }
+		let mut a := args
+		if obj == registry and op == 0 {
+			let name := a.uint()
+			let iface := a.string()
+			globals.append(Global{name: name, iface: iface, version: a.uint()})
+		} else if obj == done {
+			break
+		}
+	}
+	globals
+}
+
+// The global of `iface` bound at `version` at most; 0 when there is none.
+fn bind(c: mut Conn, registry: u32, globals: [..]Global, iface: str, version: u32) -> u32 {
+	let id, _ := bind_at(c, registry, globals, iface, version)
+	id
+}
+
+// The global of `iface` bound at `version` at most, and the version it
+// is bound at; (0, 0) when there is none.
+fn bind_at(c: mut Conn, registry: u32, globals: [..]Global, iface: str, version: u32) -> (u32, u32) {
+	for g in globals {
+		if g.iface == iface {
+			let id := c.id()
+			let v := if g.version < version { g.version } else { version }
+			c.send(wl.bind(registry, g.name, iface, v, id)[..])
+			return (id, v)
+		}
+	}
+	(0, 0)
+}
+
+// An output bound (version 2: its scale is sent).
+fn bind_output(c: mut Conn, registry: u32, g: Global) -> Output {
+	let id := c.id()
+	c.send(wl.bind(registry, g.name, "wl_output", if g.version < 2 { g.version } else { 2 }, id)[..])
+	Output{name: g.name, id: id}
+}
+
+// xdg_toplevel's resize edges for `e`: top 1, bottom 2, left 4, right 8, added
+// for a corner.
+fn resize_edges(e: ev.Edge) -> u32 {
+	match e {
+		Top => 1
+		Bottom => 2
+		Left => 4
+		Right => 8
+		TopLeft => 5
+		BottomLeft => 6
+		TopRight => 9
+		BottomRight => 10
+	}
+}

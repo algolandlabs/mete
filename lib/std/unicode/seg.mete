@@ -1,0 +1,640 @@
+// Text segmentation (UAX #29, Unicode 17): where a text splits into what a
+// reader sees as one character (an extended grapheme cluster: `e` with an
+// accent, a flag, a family emoji) and into words.
+//
+// Input: a `str` and byte offsets into it. Output: boundaries as byte
+// offsets, or the pieces between them. Every offset given back is on a
+// character boundary, so `s[a..b]` of two of them never panics.
+//
+// Graphemes follow the rules GB1–GB999 of UAX #29 (GB9c's Indic
+// conjuncts and GB11's emoji sequences included). A boundary depends on
+// the two characters around it, except for three rules that look
+// further back: GB9c, GB11 and the regional-indicator pairs of
+// GB12/GB13. `is_grapheme_boundary` checks the pair first and walks back
+// only for those, so cursor moves (`next_grapheme`, `prev_grapheme`) cost
+// the length of the cluster, not of the text. `GraphemeBreaker` keeps the
+// same look-back as state, for a text that comes in chunks.
+//
+// Words follow WB1–WB999. Their rules look both ways past ignored
+// characters (WB4), so they are run over one line at a time: a line
+// break is always a word boundary on both sides (WB3a, WB3b), which makes
+// a line independent of the text around it.
+
+const class := @import("class.mete")
+const line := @import("line.mete")
+const search := @import("search.mete")
+const tables := @import("seg_tables.mete")
+const utf8 := @import("utf8.mete")
+
+// Grapheme_Cluster_Break values: the indexes of the generator's GRAPHEME.
+const G_OTHER := 0
+const G_CR := 1
+const G_LF := 2
+const G_CONTROL := 3
+const G_EXTEND := 4
+const G_ZWJ := 5
+const G_RI := 6
+const G_PREPEND := 7
+const G_SPACING_MARK := 8
+const G_L := 9
+const G_V := 10
+const G_T := 11
+const G_LV := 12
+const G_LVT := 13
+
+// Indic_Conjunct_Break values.
+const INCB_NONE := 0
+const INCB_LINKER := 1
+const INCB_CONSONANT := 2
+const INCB_EXTEND := 3
+
+// Word_Break values: the indexes of the generator's WORD.
+const W_OTHER := 0
+const W_CR := 1
+const W_LF := 2
+const W_NEWLINE := 3
+const W_EXTEND := 4
+const W_ZWJ := 5
+const W_RI := 6
+const W_FORMAT := 7
+const W_KATAKANA := 8
+const W_HEBREW := 9
+const W_ALETTER := 10
+const W_SINGLE_QUOTE := 11
+const W_DOUBLE_QUOTE := 12
+const W_MID_NUM_LET := 13
+const W_MID_LETTER := 14
+const W_MID_NUM := 15
+const W_NUMERIC := 16
+const W_EXTEND_NUM_LET := 17
+const W_WSEG_SPACE := 18
+
+fn grapheme_class(c: char) -> i64 {
+	// ASCII is the common case: only controls, CR and LF are not Other.
+	if c < '\u{80}' {
+		if c == '\r' {
+			return G_CR
+		}
+		if c == '\n' {
+			return G_LF
+		}
+		return if c < ' ' or c == '\u{7F}' { G_CONTROL } else { G_OTHER }
+	}
+	search.tag_of(tables.GRAPHEME_BREAK, c) else G_OTHER
+}
+
+fn incb(c: char) -> i64 {
+	if c < '\u{300}' {
+		return INCB_NONE
+	}
+	search.tag_of(tables.INCB, c) else INCB_NONE
+}
+
+fn is_ext_pict(c: char) -> bool {
+	c >= '\u{A9}' and search.in_table(tables.EXT_PICT, c)
+}
+
+fn is_hangul_lead_pair(a: i64, b: i64) -> bool {
+	// GB6–GB8: the jamo of one Hangul syllable stay together.
+	if a == G_L {
+		return b == G_L or b == G_V or b == G_LV or b == G_LVT
+	}
+	if a == G_LV or a == G_V {
+		return b == G_V or b == G_T
+	}
+	if a == G_LVT or a == G_T {
+		return b == G_T
+	}
+	false
+}
+
+// What the pair rules say about a boundary between `a` and `b` (classes):
+// 1 a boundary, 0 none, -1 not decided by the pair (a look-back rule may
+// join them, GB9c, GB11, GB12/GB13; with none of them it is a boundary).
+fn pair_rule(a: i64, b: i64) -> i64 {
+	if a == G_CR and b == G_LF {
+		return 0 // GB3
+	}
+	if a == G_CONTROL or a == G_CR or a == G_LF {
+		return 1 // GB4
+	}
+	if b == G_CONTROL or b == G_CR or b == G_LF {
+		return 1 // GB5
+	}
+	if is_hangul_lead_pair(a, b) {
+		return 0 // GB6–GB8
+	}
+	if b == G_EXTEND or b == G_ZWJ or b == G_SPACING_MARK {
+		return 0 // GB9, GB9a
+	}
+	if a == G_PREPEND {
+		return 0 // GB9b
+	}
+	-1
+}
+
+/// Feeds a text one character at a time and says before which ones a
+/// grapheme cluster starts. The text may come in pieces (the chunks of a
+/// rope): the breaker keeps what the look-back rules need.
+pub struct GraphemeBreaker {
+	// The class of the character fed last, -1 before the first.
+	prev: i64 = -1
+	// How many regional indicators end the text fed so far (GB12, GB13).
+	ri_run: i64 = 0
+	// GB11: 1 after an Extended_Pictographic and Extend characters,
+	// 2 when a ZWJ follows them, 0 otherwise.
+	emoji: i64 = 0
+	// GB9c: 1 after a consonant and Extend or Linker characters, 2 when
+	// a Linker is among them, 0 otherwise.
+	conjunct: i64 = 0
+
+	/// A breaker at the start of a text.
+	pub fn new() -> GraphemeBreaker {
+		GraphemeBreaker{}
+	}
+
+	/// Whether a cluster starts at `c` (true for the first character fed).
+	pub fn feed(mut self, c: char) -> bool {
+		let k := grapheme_class(c)
+		let ic := incb(c)
+		let pict := k == G_OTHER and is_ext_pict(c)
+		let mut cut := true
+		if self.prev >= 0 {
+			let rule := pair_rule(self.prev, k)
+			if rule >= 0 {
+				cut = rule == 1
+			} else if self.conjunct == 2 and ic == INCB_CONSONANT {
+				cut = false // GB9c
+			} else if self.emoji == 2 and pict {
+				cut = false // GB11
+			} else if k == G_RI and self.ri_run % 2 == 1 {
+				cut = false // GB12, GB13
+			}
+		}
+		self.prev = k
+		self.ri_run = if k == G_RI { self.ri_run + 1 } else { 0 }
+		self.emoji = if pict {
+			1
+		} else if self.emoji == 1 and k == G_EXTEND {
+			1
+		} else if self.emoji == 1 and k == G_ZWJ {
+			2
+		} else {
+			0
+		}
+		self.conjunct = if ic == INCB_CONSONANT {
+			1
+		} else if self.conjunct > 0 and ic == INCB_EXTEND {
+			self.conjunct
+		} else if self.conjunct > 0 and ic == INCB_LINKER {
+			2
+		} else {
+			0
+		}
+		cut
+	}
+}
+
+// The character that ends at byte `at` and where it starts.
+fn char_before(s: str, at: i64) -> utf8.Decoded {
+	utf8.decode_last(s.bytes()[..at])
+}
+
+fn char_at(s: str, at: i64) -> utf8.Decoded {
+	utf8.decode(s.bytes()[at..])
+}
+
+/// Whether a grapheme cluster boundary is at byte `at` of `s` (0 and
+/// `len(s)` are; an offset inside a character is not).
+pub fn is_grapheme_boundary(s: str, at: i64) -> bool {
+	let n := len(s)
+	if at <= 0 or at >= n {
+		return at == 0 or at == n
+	}
+	if utf8.is_continuation(s[at]) {
+		return false
+	}
+	let before := char_before(s, at)
+	let c := char_at(s, at).ch
+	let a := grapheme_class(before.ch)
+	let k := grapheme_class(c)
+	let rule := pair_rule(a, k)
+	if rule >= 0 {
+		return rule == 1
+	}
+	let start := at - before.width
+	if incb(c) == INCB_CONSONANT and joins_conjunct(s, at) {
+		return false
+	}
+	if a == G_ZWJ and k == G_OTHER and is_ext_pict(c) and follows_pictographic(s, start) {
+		return false
+	}
+	if a == G_RI and k == G_RI {
+		// GB12, GB13: the indicators pair up from the start of their run,
+		// so this one joins the one before when an odd count ends here.
+		return regional_run_before(s, at) % 2 == 0
+	}
+	true
+}
+
+// GB9c: does a Consonant at `at` join the text before it? It does when
+// before it come Extend or Linker characters, at least one a Linker,
+// and before them a Consonant.
+fn joins_conjunct(s: str, at: i64) -> bool {
+	let mut i := at
+	let mut linker := false
+	while i > 0 {
+		let d := char_before(s, i)
+		let ic := incb(d.ch)
+		if ic == INCB_CONSONANT {
+			return linker
+		}
+		if ic == INCB_LINKER {
+			linker = true
+		} else if ic != INCB_EXTEND {
+			return false
+		}
+		i -= d.width
+	}
+	false
+}
+
+// GB11: is the ZWJ starting at `zwj` preceded by an Extended_Pictographic
+// and nothing but Extend characters?
+fn follows_pictographic(s: str, zwj: i64) -> bool {
+	let mut i := zwj
+	while i > 0 {
+		let d := char_before(s, i)
+		if grapheme_class(d.ch) == G_EXTEND {
+			i -= d.width
+			continue
+		}
+		return is_ext_pict(d.ch)
+	}
+	false
+}
+
+// How many regional indicators end at byte `at`.
+fn regional_run_before(s: str, at: i64) -> i64 {
+	let mut i := at
+	let mut count := 0
+	while i > 0 {
+		let d := char_before(s, i)
+		if grapheme_class(d.ch) != G_RI {
+			break
+		}
+		count += 1
+		i -= d.width
+	}
+	count
+}
+
+/// The first grapheme cluster boundary after byte `at` (`len(s)` at the
+/// end): where a cursor at `at` moves right to.
+pub fn next_grapheme(s: str, at: i64) -> i64 {
+	let n := len(s)
+	if at >= n {
+		return n
+	}
+	let mut i := if at < 0 { 0 } else { at }
+	i += char_at(s, i).width
+	while i < n and not is_grapheme_boundary(s, i) {
+		i += char_at(s, i).width
+	}
+	i
+}
+
+/// The last grapheme cluster boundary before byte `at` (0 at the start):
+/// where a cursor at `at` moves left to.
+pub fn prev_grapheme(s: str, at: i64) -> i64 {
+	if at <= 0 {
+		return 0
+	}
+	let mut i := if at > len(s) { len(s) } else { at }
+	// An offset inside a character first goes back to its start.
+	while i > 0 and i < len(s) and utf8.is_continuation(s[i]) {
+		i -= 1
+	}
+	if i == at {
+		i -= char_before(s, i).width
+	}
+	while i > 0 and not is_grapheme_boundary(s, i) {
+		i -= char_before(s, i).width
+	}
+	i
+}
+
+/// Every grapheme cluster boundary of `s`, 0 and `len(s)` included (an
+/// empty `s` has only 0).
+pub fn grapheme_breaks(s: str) -> [..]i64 {
+	let mut out: [..]i64
+	let mut b := GraphemeBreaker{}
+	let mut at := 0
+	for c in s {
+		if b.feed(c) {
+			out.append(at)
+		}
+		at += utf8.width(c)
+	}
+	if at > 0 or len(out) == 0 {
+		out.append(at)
+	}
+	out
+}
+
+/// The grapheme clusters of `s`, in order: each a slice of `s`.
+pub fn graphemes(s: str) -> [..]str {
+	pieces(s, grapheme_breaks(s))
+}
+
+fn pieces(s: str, breaks: [..]i64) -> [..]str {
+	let mut out: [..]str
+	for i in 1..len(breaks) {
+		out.append(s[breaks[i - 1]..breaks[i]])
+	}
+	out
+}
+
+// --- Line breaking (UAX #14): line.mete ---
+
+/// A break opportunity: its offset and whether it is mandatory.
+pub const LineBreak := line.LineBreak
+/// Every line break opportunity of `s` (UAX #14).
+pub const line_breaks := line.line_breaks
+/// The first line break opportunity after byte `at`.
+pub const next_line_break := line.next_line_break
+
+// --- Words (UAX #29, WB1–WB999) ---
+
+fn word_class(c: char) -> i64 {
+	if c < '\u{80}' {
+		// ASCII by hand: the table's answer for the bytes a source file
+		// is mostly made of.
+		if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') {
+			return W_ALETTER
+		}
+		if c >= '0' and c <= '9' {
+			return W_NUMERIC
+		}
+	}
+	search.tag_of(tables.WORD_BREAK, c) else W_OTHER
+}
+
+fn is_ignored(k: i64) -> bool {
+	k == W_EXTEND or k == W_FORMAT or k == W_ZWJ
+}
+
+fn is_ah_letter(k: i64) -> bool {
+	k == W_ALETTER or k == W_HEBREW
+}
+
+fn is_mid_num_let_q(k: i64) -> bool {
+	k == W_MID_NUM_LET or k == W_SINGLE_QUOTE
+}
+
+fn is_newline(k: i64) -> bool {
+	k == W_NEWLINE or k == W_CR or k == W_LF
+}
+
+// A line's characters for the word rules: their classes, whether each
+// is Extended_Pictographic, and the byte offset each starts at (one
+// more entry: the end).
+struct WordText {
+	classes: [..]i64 = []
+	pict: [..]bool = []
+	offsets: [..]i64 = []
+
+	// The index of the last character before `i` that WB4 does not
+	// ignore, -1 when there is none or the ignored run starts the text or
+	// follows a line break (then WB4 does not apply: the run stands for
+	// itself).
+	fn prev_kept(self, i: i64) -> i64 {
+		let mut j := i - 1
+		while j >= 0 and is_ignored(self.classes[j]) {
+			j -= 1
+		}
+		if j < 0 or is_newline(self.classes[j]) {
+			return -1
+		}
+		j
+	}
+
+	// The index of the first character after `i` that WB4 does not
+	// ignore, -1 at the end.
+	fn next_kept(self, i: i64) -> i64 {
+		let mut j := i + 1
+		while j < len(self.classes) and is_ignored(self.classes[j]) {
+			j += 1
+		}
+		if j >= len(self.classes) {
+			return -1
+		}
+		j
+	}
+
+	fn class_at(self, i: i64) -> i64 {
+		if i < 0 { -1 } else { self.classes[i] }
+	}
+
+	// Whether there is a word boundary before character `i`
+	// (0 < i < count): the rules in their order.
+	fn breaks_before(self, i: i64) -> bool {
+		let a := self.classes[i - 1]
+		let b := self.classes[i]
+		if a == W_CR and b == W_LF {
+			return false // WB3
+		}
+		if is_newline(a) or is_newline(b) {
+			return true // WB3a, WB3b
+		}
+		if a == W_ZWJ and self.pict[i] {
+			return false // WB3c
+		}
+		if a == W_WSEG_SPACE and b == W_WSEG_SPACE {
+			return false // WB3d
+		}
+		if is_ignored(b) {
+			return false // WB4: an ignored character stays with what is before it
+		}
+		// From here on the rules see the text with the ignored characters
+		// taken out (WB4): `p` the character before, `pp` the one before
+		// it, `nn` the one after `b`.
+		let p_at := self.prev_kept(i)
+		if p_at < 0 {
+			return true // only ignored characters before: no rule joins them
+		}
+		let p := self.classes[p_at]
+		let pp := self.class_at(self.prev_kept(p_at))
+		let nn := self.class_at(self.next_kept(i))
+		self.word_rules(p, pp, b, nn, p_at)
+	}
+
+	fn word_rules(self, p: i64, pp: i64, b: i64, nn: i64, p_at: i64) -> bool {
+		if is_ah_letter(p) and is_ah_letter(b) {
+			return false // WB5
+		}
+		if is_ah_letter(p) and (b == W_MID_LETTER or is_mid_num_let_q(b)) and is_ah_letter(nn) {
+			return false // WB6
+		}
+		if is_ah_letter(pp) and (p == W_MID_LETTER or is_mid_num_let_q(p)) and is_ah_letter(b) {
+			return false // WB7
+		}
+		if p == W_HEBREW and b == W_SINGLE_QUOTE {
+			return false // WB7a
+		}
+		if p == W_HEBREW and b == W_DOUBLE_QUOTE and nn == W_HEBREW {
+			return false // WB7b
+		}
+		if pp == W_HEBREW and p == W_DOUBLE_QUOTE and b == W_HEBREW {
+			return false // WB7c
+		}
+		if p == W_NUMERIC and b == W_NUMERIC {
+			return false // WB8
+		}
+		if is_ah_letter(p) and b == W_NUMERIC {
+			return false // WB9
+		}
+		if p == W_NUMERIC and is_ah_letter(b) {
+			return false // WB10
+		}
+		if pp == W_NUMERIC and (p == W_MID_NUM or is_mid_num_let_q(p)) and b == W_NUMERIC {
+			return false // WB11
+		}
+		if p == W_NUMERIC and (b == W_MID_NUM or is_mid_num_let_q(b)) and nn == W_NUMERIC {
+			return false // WB12
+		}
+		if p == W_KATAKANA and b == W_KATAKANA {
+			return false // WB13
+		}
+		if (is_ah_letter(p) or p == W_NUMERIC or p == W_KATAKANA or p == W_EXTEND_NUM_LET) and b == W_EXTEND_NUM_LET {
+			return false // WB13a
+		}
+		if p == W_EXTEND_NUM_LET and (is_ah_letter(b) or b == W_NUMERIC or b == W_KATAKANA) {
+			return false // WB13b
+		}
+		if p == W_RI and b == W_RI {
+			// WB15, WB16: indicators pair up from the start of their run
+			// (ignored characters between them do not end it).
+			let mut run := 0
+			let mut j := p_at
+			while j >= 0 and self.classes[j] == W_RI {
+				run += 1
+				j = self.prev_kept(j)
+			}
+			return run % 2 == 0
+		}
+		true // WB999
+	}
+}
+
+fn word_text(s: str) -> WordText {
+	let mut t := WordText{}
+	let mut at := 0
+	for c in s {
+		t.classes.append(word_class(c))
+		t.pict.append(is_ext_pict(c))
+		t.offsets.append(at)
+		at += utf8.width(c)
+	}
+	t.offsets.append(at)
+	t
+}
+
+/// Every word boundary of `s`, 0 and `len(s)` included (an empty `s`
+/// has only 0). The pieces between them are words, spaces and
+/// punctuation; `is_word_like` tells the words.
+pub fn word_breaks(s: str) -> [..]i64 {
+	let t := word_text(s)
+	let n := len(t.classes)
+	let mut out: [..]i64
+	out.append(0)
+	for i in 1..n {
+		if t.breaks_before(i) {
+			out.append(t.offsets[i])
+		}
+	}
+	if n > 0 {
+		out.append(t.offsets[n])
+	}
+	out
+}
+
+/// The pieces of `s` between its word boundaries, in order.
+pub fn words(s: str) -> [..]str {
+	pieces(s, word_breaks(s))
+}
+
+/// Whether a piece from `words` is a word: it has a letter, a digit or
+/// a connector such as `_` in it (not only spaces or punctuation).
+pub fn is_word_like(piece: str) -> bool {
+	for c in piece {
+		if class.is_alphanumeric(c) or word_class(c) == W_EXTEND_NUM_LET {
+			return true
+		}
+	}
+	false
+}
+
+// The line of `s` around byte `at`: from just after the line break
+// before it to just after the one at or after it. A line break is a word
+// boundary on both sides (WB3a, WB3b), so the word rules run on this
+// slice alone; a CR LF pair is never split.
+fn line_around(s: str, at: i64) -> (i64, i64) {
+	let n := len(s)
+	// The LF of a CR LF pair belongs to the line its CR ends.
+	let mut lo := if at > 0 and at < n and s[at] == '\n' and s[at - 1] == '\r' { at - 1 } else { at }
+	while lo > 0 {
+		let d := char_before(s, lo)
+		if is_newline(word_class(d.ch)) {
+			break
+		}
+		lo -= d.width
+	}
+	let mut hi := at
+	while hi < n {
+		let d := char_at(s, hi)
+		hi += d.width
+		if is_newline(word_class(d.ch)) {
+			if d.ch == '\r' and hi < n and s[hi] == '\n' {
+				hi += 1
+			}
+			break
+		}
+	}
+	(lo, hi)
+}
+
+/// The first word boundary after byte `at` (`len(s)` at the end).
+pub fn next_word(s: str, at: i64) -> i64 {
+	let n := len(s)
+	if at >= n {
+		return n
+	}
+	let start := if at < 0 { 0 } else { at }
+	let lo, hi := line_around(s, start)
+	for b in word_breaks(s[lo..hi]) {
+		if lo + b > start {
+			return lo + b
+		}
+	}
+	hi
+}
+
+/// The last word boundary before byte `at` (0 at the start).
+pub fn prev_word(s: str, at: i64) -> i64 {
+	if at <= 0 {
+		return 0
+	}
+	let end := if at > len(s) { len(s) } else { at }
+	// The line that holds the character before `at`.
+	let lo, hi := line_around(s, end - char_before(s, end).width)
+	let breaks := word_breaks(s[lo..hi])
+	let mut i := len(breaks) - 1
+	while i >= 0 {
+		if lo + breaks[i] < end {
+			return lo + breaks[i]
+		}
+		i -= 1
+	}
+	lo
+}

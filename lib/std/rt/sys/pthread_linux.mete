@@ -1,0 +1,516 @@
+// The C library's threads, locks, condition variables and keys in Mete, for a
+// Linux program without the C library. The runtime calls them by their C names
+// (thread_linux.mete, mutex.mete, the scheduler, the heap) as it calls glibc's;
+// the compiler keeps these only without the C library, since a thread `clone`d
+// here has no glibc thread block for C code. WebAssembly's one-thread versions:
+// thread.mete.
+//
+// Each C name is a thin wrapper of a Mete function the tests call
+// directly, under the threads of whatever C library the tests have.
+//
+// A thread's block (`Block`): a page above its stack, `tpidr_el0` /
+// `fs` points at it (raw.set_thread_block, `clone`'s CLONE_SETTLS).
+// Its first word holds its own address (what `raw.thread_id` reads on
+// x86-64), then what is known of the thread and its keys' values.
+
+const counts := @import("../counts.mete")
+const mem := @import("mem.mete")
+const raw := @import("raw.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys.mete")
+
+// --- The thread block ----------------------------------------------------------
+
+/// The keys a program may make (POSIX asks at least 128; the runtime
+/// makes a few).
+pub const KEYS: usize = 32
+// POSIX's PTHREAD_DESTRUCTOR_ITERATIONS: rounds of destructors while a
+// destructor sets a value again.
+const DESTRUCTOR_ROUNDS: i64 = 4
+const PAGE: usize = 4096
+// Error numbers.
+const EAGAIN: i32 = 11
+const EBUSY: i32 = 16
+const ETIMEDOUT: i32 = 110
+const EINTR: i64 = 4
+
+/// A thread's block. `extern`: its first word is the block's address.
+pub extern struct Block {
+	itself: usize
+	// The stack, [lo, hi).
+	stack_lo: usize
+	stack_hi: usize
+	// The mapping of a created thread (stack, guard and block); 0 for the
+	// first thread, whose stack is the kernel's.
+	map_base: usize
+	map_size: usize
+	detached: usize
+	// What the thread runs: an `extern fn(*any) -> *any` and its argument.
+	entry: usize
+	arg: usize
+	keys: [32]usize
+}
+
+/// The calling thread's block.
+pub fn current() -> *Block {
+	@ptr(raw.thread_id())
+}
+
+// A new block at `at` (zeroed memory) for a stack [lo, hi).
+fn init_block(at: usize, lo: usize, hi: usize) -> *Block {
+	let b: *Block = @ptr(at)
+	b.*.itself = at
+	b.*.stack_lo = lo
+	b.*.stack_hi = hi
+	b
+}
+
+/// The first thread's block (start_linux.mete): a page of its own; its
+/// stack from the page above `stack_end` (where the kernel's stack
+/// starts, near its top) down by `RLIMIT_STACK`, 8 MiB when that has no
+/// limit. False when there is no memory.
+pub fn first_thread(stack_end: usize) -> bool {
+	let at := mem.pages_map(PAGE)
+	if at == 0 {
+		return false
+	}
+	let hi := (stack_end + PAGE - 1) / PAGE * PAGE
+	raw.set_thread_block(@intFromPtr(init_block(at, hi - stack_limit(), hi)))
+	true
+}
+
+// The soft `RLIMIT_STACK` (3), bounded to [64 KiB, 1 GiB]; 8 MiB when it
+// cannot be read or has no limit.
+fn stack_limit() -> usize {
+	let mut limits: [2]u64 = [0, 0]
+	if raw.syscall4(raw.SYS_PRLIMIT64, 0, 3, 0, @intFromPtr(&limits[0]) as u64) != 0 {
+		return 8 << 20
+	}
+	limit_or_default(limits[0])
+}
+
+fn limit_or_default(soft: u64) -> usize {
+	if soft < 65536 or soft > (1 << 30) { 8 << 20 } else { soft as usize }
+}
+
+// --- Futexes -------------------------------------------------------------------
+
+// FUTEX_WAIT 0, FUTEX_WAKE 1, FUTEX_WAIT_BITSET 9; FUTEX_PRIVATE_FLAG
+// 128 (one process); FUTEX_CLOCK_REALTIME 256 (the bitset wait's time is
+// a point of the wall clock).
+const FUTEX_WAIT_PRIVATE: u64 = 128
+const FUTEX_WAKE_PRIVATE: u64 = 129
+const FUTEX_WAIT_REALTIME: u64 = 9 | 128 | 256
+
+/// Sleeps while the word at `w` is `v` (or for no reason): 0, or -errno.
+fn futex_wait(w: *u32, v: u32) -> i64 {
+	raw.syscall6(raw.SYS_FUTEX, @intFromPtr(w) as u64, FUTEX_WAIT_PRIVATE, v as u64, 0, 0, 0)
+}
+
+/// The same until the wall clock's point `until` (seconds, nanoseconds):
+/// -ETIMEDOUT when it came.
+fn futex_wait_until(w: *u32, v: u32, until: *i64) -> i64 {
+	raw.syscall6(raw.SYS_FUTEX, @intFromPtr(w) as u64, FUTEX_WAIT_REALTIME, v as u64, @intFromPtr(until) as u64, 0, 0xFFFFFFFF)
+}
+
+/// Wakes at most `n` sleepers on `w`.
+fn futex_wake(w: *u32, n: u32) {
+	raw.syscall6(raw.SYS_FUTEX, @intFromPtr(w) as u64, FUTEX_WAKE_PRIVATE, n as u64, 0, 0, 0)
+}
+
+fn load(w: *u32) -> u32 {
+	@intrinsic("atomic_load_at", w, atomic.Order.Acquire)
+}
+
+fn store(w: *u32, v: u32) {
+	@intrinsic("atomic_store_at", w, v, atomic.Order.Release)
+}
+
+fn cas(w: *u32, old: u32, new: u32) -> bool {
+	@intrinsic("atomic_cas_at", w, old, new, atomic.Order.AcqRel)
+}
+
+// Adds `n` (wrapping); the value before.
+fn add(w: *u32, n: u32) -> u32 {
+	@intrinsic("atomic_add_at", w, n, atomic.Order.AcqRel)
+}
+
+// --- Locks ---------------------------------------------------------------------
+//
+// A lock's first 32 bits: 0 free, 1 held, 2 held and maybe waited for
+// ("Futexes Are Tricky", Drepper, mutex 2). Taking a free lock and
+// letting go of one nobody waits for are one atomic step each.
+
+const FREE: u32 = 0
+const HELD: u32 = 1
+const WAITED: u32 = 2
+
+/// Takes the lock at `w`, sleeping while another thread has it.
+pub fn lock(w: *u32) {
+	if cas(w, FREE, HELD) {
+		return
+	}
+	lock_waited(w)
+}
+
+// Takes it marked "waited": a thread that slept cannot know whether
+// others sleep too, so its unlock wakes one.
+fn lock_waited(w: *u32) {
+	while true {
+		let v := load(w)
+		if v == FREE {
+			if cas(w, FREE, WAITED) {
+				return
+			}
+			continue
+		}
+		if v == WAITED or cas(w, HELD, WAITED) {
+			futex_wait(w, WAITED)
+		}
+	}
+}
+
+/// Takes the lock when it is free: true, else false at once.
+pub fn try_lock(w: *u32) -> bool {
+	cas(w, FREE, HELD)
+}
+
+/// Lets go of the lock, waking one sleeper when there may be one.
+pub fn unlock(w: *u32) {
+	if add(w, 0xFFFFFFFF) != HELD {
+		store(w, FREE)
+		futex_wake(w, 1)
+	}
+}
+
+// --- Condition variables --------------------------------------------------------
+//
+// A condition's first 32 bits count its signals. A waiter reads the
+// count, lets go of the lock and sleeps while the count is unchanged: a
+// signal between the two changes it, so no signal is lost.
+
+/// Waits on `c` with the lock `m` held (held again on return), until a
+/// signal, `until` (a wall clock point; null: none) or no reason: true
+/// when the time came.
+pub fn cond_wait(c: *u32, m: *u32, until: *i64) -> bool {
+	let seen := load(c)
+	unlock(m)
+	let r := if @intFromPtr(until) == 0 { futex_wait(c, seen) } else { futex_wait_until(c, seen, until) }
+	lock_waited(m)
+	r == -(ETIMEDOUT as i64)
+}
+
+/// Wakes one waiter of `c`, if any.
+pub fn cond_signal(c: *u32) {
+	add(c, 1)
+	futex_wake(c, 1)
+}
+
+// --- Keys ----------------------------------------------------------------------
+
+// How many keys were given out, and each one's destructor (0: none).
+let key_count := atomic.Atomic[usize].new(0)
+let destructors := atomic.Atomic[usize].new(0)
+
+// The destructors' table (made with the first key).
+fn destructor_slot(key: usize) -> *usize {
+	@ptr(counts.load_usize(&destructors, atomic.Order.Acquire) + key * @sizeOf(usize) as usize)
+}
+
+/// A new key, its destructor `d` (0: none): the key, or none when all
+/// `KEYS` are given out or there is no memory.
+pub fn key_create(d: usize) -> ?usize {
+	if counts.load_usize(&destructors, atomic.Order.Acquire) == 0 {
+		let table := mem.pages_map(PAGE)
+		if table == 0 {
+			return none
+		}
+		// Two threads may make it at once: one table wins.
+		let cell := &destructors as *any as *usize
+		if not @intrinsic("atomic_cas_at", cell, 0 as usize, table, atomic.Order.AcqRel) {
+			mem.pages_unmap(table, PAGE)
+		}
+	}
+	while true {
+		let n := counts.load_usize(&key_count, atomic.Order.Acquire)
+		if n == KEYS {
+			return none
+		}
+		let cell := &key_count as *any as *usize
+		if @intrinsic("atomic_cas_at", cell, n, n + 1, atomic.Order.AcqRel) {
+			destructor_slot(n).* = d
+			return n
+		}
+	}
+	none
+}
+
+/// Runs the destructors of the calling thread's keys that hold a value
+/// (each value cleared first), again while one sets a value, at most
+/// `DESTRUCTOR_ROUNDS` times.
+pub fn run_destructors(b: *Block) {
+	let n := counts.load_usize(&key_count, atomic.Order.Acquire)
+	for _ in 0..DESTRUCTOR_ROUNDS {
+		let mut ran := false
+		for k in 0..n {
+			let v := b.*.keys[k]
+			let d := destructor_slot(k).*
+			if v == 0 or d == 0 {
+				continue
+			}
+			b.*.keys[k] = 0
+			let mut slot := d
+			let f := (&slot as *any as *extern fn(*any)).*
+			f(@ptr(v))
+			ran = true
+		}
+		if not ran {
+			return
+		}
+	}
+}
+
+// --- Threads -------------------------------------------------------------------
+
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+// CLONE_SYSVSEM | CLONE_SETTLS: a thread of this process, `tls` its block.
+const CLONE_THREAD_FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x80000
+// A thread's stack when its attributes give no size (glibc's default
+// is `RLIMIT_STACK`, mostly 8 MiB).
+const DEFAULT_STACK: usize = 8 << 20
+
+/// Starts a thread running `entry(arg)` on a stack of `stack` bytes (0:
+/// the default), `detached` or not: 0, or an error's number. Its
+/// mapping, from low to high: a guard page, the stack, the block.
+pub fn start(entry: usize, arg: usize, stack: usize, detached: bool) -> i32 {
+	let size := round_up(if stack == 0 { DEFAULT_STACK } else { stack }, PAGE)
+	let total := PAGE + size + PAGE
+	let base := mem.stack_map(total, PAGE)
+	if base == 0 {
+		return EAGAIN
+	}
+	let top := base + PAGE + size
+	let b := init_block(top, base + PAGE, top)
+	b.*.map_base = base
+	b.*.map_size = total
+	b.*.detached = detached as usize
+	b.*.entry = entry
+	b.*.arg = arg
+	// The child's first two words: the function it runs and its block.
+	let first: *usize = @ptr(top - 16)
+	first.* = thread_main_address()
+	first.offset(1).* = top
+	let r := raw.mete_clone(CLONE_THREAD_FLAGS, top - 16, top)
+	if r < 0 {
+		mem.pages_unmap(base, total)
+		return (-r) as i32
+	}
+	0
+}
+
+fn round_up(n: usize, to: usize) -> usize {
+	(n + to - 1) / to * to
+}
+
+// `thread_main` as a number.
+fn thread_main_address() -> usize {
+	let f: extern fn(*Block) -> never = mete_thread_main
+	let mut slot := f
+	(&slot as *any as *usize).*
+}
+
+/// Where a created thread begins (`raw.mete_clone`'s child): its entry,
+/// then its end.
+extern fn mete_thread_main(b: *Block) -> never {
+	let mut slot := b.*.entry
+	let f := (&slot as *any as *extern fn(*any) -> *any).*
+	f(@ptr(b.*.arg))
+	finish(b)
+}
+
+/// Ends the calling thread (`pthread_exit`, or its entry's return): its
+/// keys' destructors, then a detached created thread gives its mapping
+/// back and exits, with every signal blocked (a handler would need the
+/// stack). The first thread, or one that is not detached (none in the
+/// runtime: nothing joins), only exits; the process ends with its last
+/// thread.
+pub fn finish(b: *Block) -> never {
+	run_destructors(b)
+	if b.*.map_base != 0 and b.*.detached != 0 {
+		let mut all: u64 = 0xFFFFFFFFFFFFFFFF
+		// SIG_BLOCK (0).
+		raw.syscall4(raw.SYS_RT_SIGPROCMASK, 0, @intFromPtr(&all) as u64, 0, 8)
+		raw.mete_unmap_exit(b.*.map_base, b.*.map_size)
+	}
+	while true {
+		raw.syscall1(raw.SYS_EXIT, 0)
+	}
+}
+
+// --- The C names ----------------------------------------------------------------
+//
+// glibc's signatures as the runtime declares them; a lock or condition
+// is eight words, an attribute eight words: the stack's size (word 0),
+// detached (word 1), and for `pthread_getattr_np` the stack's address
+// and size (words 2 and 3).
+
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32 {
+	m.* = 0
+	0
+}
+
+extern fn pthread_mutex_destroy(m: *u64) -> i32 {
+	0
+}
+
+extern fn pthread_mutex_lock(m: *u64) -> i32 {
+	lock(m as *any as *u32)
+	0
+}
+
+extern fn pthread_mutex_trylock(m: *u64) -> i32 {
+	if try_lock(m as *any as *u32) { 0 } else { EBUSY }
+}
+
+extern fn pthread_mutex_unlock(m: *u64) -> i32 {
+	unlock(m as *any as *u32)
+	0
+}
+
+extern fn pthread_cond_init(c: *u64, attr: *any) -> i32 {
+	c.* = 0
+	0
+}
+
+extern fn pthread_cond_destroy(c: *u64) -> i32 {
+	0
+}
+
+extern fn pthread_cond_wait(c: *u64, m: *u64) -> i32 {
+	cond_wait(c as *any as *u32, m as *any as *u32, @ptr(0))
+	0
+}
+
+extern fn pthread_cond_timedwait(c: *u64, m: *u64, until: *i64) -> i32 {
+	if cond_wait(c as *any as *u32, m as *any as *u32, until) { ETIMEDOUT } else { 0 }
+}
+
+extern fn pthread_cond_signal(c: *u64) -> i32 {
+	cond_signal(c as *any as *u32)
+	0
+}
+
+extern fn pthread_key_create(key: *usize, destructor: *any) -> i32 {
+	let k := key_create(@intFromPtr(destructor)) else return EAGAIN
+	key.* = k
+	0
+}
+
+extern fn pthread_getspecific(key: usize) -> *any {
+	@ptr(current().*.keys[key])
+}
+
+extern fn pthread_setspecific(key: usize, value: *any) -> i32 {
+	current().*.keys[key] = @intFromPtr(value)
+	0
+}
+
+extern fn pthread_self() -> usize {
+	raw.thread_id()
+}
+
+extern fn pthread_exit(value: *any) -> never {
+	finish(current())
+}
+
+extern fn pthread_attr_init(attr: *u64) -> i32 {
+	for k in 0..8 {
+		attr.offset(k).* = 0
+	}
+	0
+}
+
+extern fn pthread_attr_destroy(attr: *u64) -> i32 {
+	0
+}
+
+extern fn pthread_attr_setstacksize(attr: *u64, size: usize) -> i32 {
+	attr.* = size as u64
+	0
+}
+
+extern fn pthread_attr_setdetachstate(attr: *u64, state: i32) -> i32 {
+	attr.offset(1).* = state as u64
+	0
+}
+
+extern fn pthread_create(thread: *usize, attr: *u64, entry: extern fn(*any) -> *any, arg: *any) -> i32 {
+	let mut slot := entry
+	let f := (&slot as *any as *usize).*
+	let stack := if @intFromPtr(attr) == 0 { 0 } else { attr.* as usize }
+	let detached := @intFromPtr(attr) != 0 and attr.offset(1).* != 0
+	thread.* = 0
+	start(f, @intFromPtr(arg), stack, detached)
+}
+
+/// The attributes of `thread`, which must be the calling one (all the
+/// runtime asks): its stack.
+extern fn pthread_getattr_np(thread: usize, attr: *u64) -> i32 {
+	let b: *Block = @ptr(thread)
+	pthread_attr_init(attr)
+	attr.offset(2).* = b.*.stack_lo as u64
+	attr.offset(3).* = (b.*.stack_hi - b.*.stack_lo) as u64
+	0
+}
+
+extern fn pthread_attr_getstack(attr: *u64, addr: *usize, size: *usize) -> i32 {
+	addr.* = attr.offset(2).* as usize
+	size.* = attr.offset(3).* as usize
+	0
+}
+
+/// The clock `clock` (0 the wall clock, 1 the one that only goes
+/// forward) into `ts`: the vDSO's, as `sys.sys_clock` reads it. 0.
+extern fn clock_gettime(clock: i32, ts: *i64) -> i32 {
+	sys.sys_clock(clock == 0, ts)
+	0
+}
+
+// What the contention test's threads share: a lock, a count, how many
+// threads are done.
+extern struct Crowd {
+	lock: u32
+	cond: u32
+	count: i64
+	done: i64
+}
+
+extern fn crowd_worker(arg: *any) -> *any {
+	let c := arg as *Crowd
+	for _ in 0..20000 {
+		lock(&c.*.lock)
+		c.*.count += 1
+		unlock(&c.*.lock)
+	}
+	lock(&c.*.lock)
+	c.*.done += 1
+	cond_signal(&c.*.cond)
+	unlock(&c.*.lock)
+	@ptr(0)
+}
+
+const thread := @import("thread.mete")
+
+// The destructor test's block, key and calls.
+let test_block := atomic.Atomic[usize].new(0)
+let test_key := atomic.Atomic[usize].new(0)
+let test_calls := atomic.Atomic[i64].new(0)
+
+// Counts its calls; the first sets the value again (a second round).
+extern fn set_again(v: *any) {
+	let n := counts.add_i64(&test_calls, 1, atomic.Order.Relaxed)
+	if n == 0 {
+		let b: *Block = @ptr(counts.load_usize(&test_block, atomic.Order.Relaxed))
+		b.*.keys[counts.load_usize(&test_key, atomic.Order.Relaxed)] = 7
+	}
+}

@@ -1,0 +1,641 @@
+// The MP3 encoder: from a sound to a file.
+//
+// A frame is two granules of 576 samples (one at MPEG-2's rates). For each:
+//
+//   1. The kind of its MDCT: short where an attack falls into its middle,
+//      with a long one's window bent to meet it on either side. Both
+//      channels take the same.
+//   2. Its lines (filterbank.mete) and what noise each band may take
+//      (psycho.mete); left and right, or their middle and difference,
+//      whichever needs fewer bits.
+//   3. One noise level λ for the whole frame, its granules and channels:
+//      every band takes λ times the noise it may. So the bits go where
+//      they are needed.
+//
+// λ at a constant bit rate: between the level that fills this frame
+// exactly and the mean of those before. An easy frame then leaves bits in
+// the reservoir (its room is used by the frames after it) and a hard one
+// takes them. At a variable rate λ stays and the frame's size changes.
+
+const snd := @import("../sound.mete")
+const coding := @import("coding.mete")
+const filterbank := @import("filterbank.mete")
+const psycho := @import("psycho.mete")
+const math := @import("std/math")
+const mem := @import("std/mem")
+const tables := @import("tables.mete")
+
+const LINES := filterbank.LINES
+/// What decoders take off besides the delay an encoder tells.
+const DECODER_DELAY := 529
+
+/// What is wrong with an encoder's settings.
+pub error Mp3Error {
+	Unsupported(what: str)
+}
+
+// λ in half decibels: the finest and the coarsest tried.
+const FINEST := -120
+const COARSEST := 160
+
+// A granule of the sound's slots, and where attacks lie in it.
+struct Slots {
+	// Of each channel.
+	at: [..][..]f64 = []
+	// An attack in its first two thirds, and in its last.
+	early: bool = false
+	late: bool = false
+}
+
+// A channel's lines of one granule and the noise its bands may take.
+struct Lines {
+	kind: i64
+	x: [..]f64
+	allowed: [..]f64
+}
+
+// The file as it grows. A frame's scalefactors and levels ("main data")
+// may begin in the room frames before it left: `gaps` are the stretches
+// of `bytes` still free, (start, length).
+struct Out {
+	bytes: [..]u8 = []
+	gaps: [..](i64, i64) = []
+
+	// The free bytes.
+	fn room(self) -> i64 {
+		let mut n := 0
+		for g in self.gaps {
+			n += g.1
+		}
+		n
+	}
+
+	// Writes `b` into the gaps, the first ones first.
+	fn fill(mut self, b: []u8) {
+		let mut done := 0
+		while done < len(b) {
+			let g := self.gaps[0]
+			let n := math.min(g.1, len(b) - done)
+			for i in 0..n {
+				self.bytes[g.0 + i] = b[done + i]
+			}
+			done += n
+			if n == g.1 {
+				self.gaps.remove(0)
+			} else {
+				self.gaps[0] = (g.0 + n, g.1 - n)
+			}
+		}
+	}
+}
+
+struct Encoder {
+	// The rate's place in `tables.RATES`.
+	r: i64
+	rate: i64
+	channels: i64
+	// The granules of a frame.
+	granules: i64
+	bank: filterbank.Bank
+	model: psycho.Model
+	coder: coding.Coder
+	// The lines from here up are left out, of a long granule.
+	cut: i64
+	// Each channel's energy above 2.5 kHz in the last three sixths of a
+	// granule's window.
+	recent: [..][3]f64 = []
+
+	// The bytes of an unpadded frame.
+	fn frame_bytes(self, kbps: i64) -> i64 {
+		self.granules * 72 * kbps * 1000 / self.rate
+	}
+
+	fn side_bytes(self) -> i64 {
+		if self.granules == 2 { (if self.channels == 1 { 17 } else { 32 }) } else if self.channels == 1 { 9 } else { 17 }
+	}
+
+	// The header and the side information.
+	fn head_bytes(self) -> i64 {
+		4 + self.side_bytes()
+	}
+
+	// The most room a frame of `size` may leave: what `main_data_begin` can
+	// say, and a decoder's buffer (7680 bits) holds.
+	fn most_room(self, size: i64) -> i64 {
+		math.clamp(960 - size, 0, if self.granules == 2 { 511 } else { 255 })
+	}
+
+	// The slots of granule `g`, with the attacks in them.
+	fn slots(mut self, s: snd.Sound, g: i64) -> Slots {
+		@fuse(false)
+		let mut out := Slots{}
+		let first := 2500 * 64 / self.rate
+		for c in 0..self.channels {
+			let x := self.bank.slots(samples(s, c, g * LINES - filterbank.BEFORE, filterbank.BEFORE + LINES))
+			for third in 0..3 {
+				let mut e := 0.0
+				for sb in first..filterbank.SB {
+					for t in 6 * third..6 * third + 6 {
+						e += x[sb * 18 + t] * x[sb * 18 + t]
+					}
+				}
+				// An attack: five times what there was, and to be heard.
+				let was := (self.recent[c][0] + self.recent[c][1] + self.recent[c][2]) / 3.0
+				if e > 5.0 * was and e > 1.0e-5 {
+					if third < 2 {
+						out.early = true
+					} else {
+						out.late = true
+					}
+				}
+				self.recent[c] = [self.recent[c][1], self.recent[c][2], e]
+			}
+			out.at.append(x)
+		}
+		out
+	}
+
+	// The lines of channel `c` in granule `g`.
+	fn lines(mut self, s: snd.Sound, g: i64, c: i64, kind: i64, before: []f64, now: []f64) -> Lines {
+		@fuse(false)
+		// The model follows every granule, whatever its kind. The MDCT's
+		// middle is the granule's start, the filterbank's delay earlier.
+		let ratios := psycho.ratios(self.model, c, samples(s, c, g * LINES - 240 - psycho.N / 2, psycho.N))
+		let at := self.coder.bands(kind)
+		let mut x: [..]f64
+		let mut allowed: [..]f64
+		if kind == filterbank.SHORT {
+			let three := self.bank.short(before, now)
+			for b in 0..13 {
+				let lo := tables.SHORT[self.r][b]
+				let hi := tables.SHORT[self.r][b + 1]
+				for w in 0..3 {
+					for l in lo..hi {
+						x.append(if 3 * l < self.cut { three[w * 192 + l] } else { 0.0 })
+					}
+				}
+			}
+			allowed = psycho.short_allowed(self.model, energies(x, at))
+		} else {
+			x = self.bank.long(before, now, kind)
+			for k in self.cut..LINES {
+				x[k] = 0.0
+			}
+			for b, e in energies(x, at) {
+				allowed.append(math.max(ratios[b] * e, self.model.quiet[b]))
+			}
+		}
+		Lines{kind: kind, x: x, allowed: allowed}
+	}
+
+	// A frame's header and side information (2.4.1.3, 2.4.1.7).
+	fn head(self, bytes: mut [..]u8, index: i64, pad: i64, ms: bool, back: i64, coded: []coding.Coded) {
+		let mpeg1 := self.granules == 2
+		let mut b := coding.Bits.new()
+		// Sync, version, layer III, no CRC.
+		b.put(16, if mpeg1 { 0xfffb } else { 0xfff3 })
+		b.put(4, index)
+		b.put(2, self.r % 3)
+		b.put(1, pad)
+		b.put(1, 0)
+		// Joint stereo, with middle and side told a frame; or one channel.
+		b.put(2, if self.channels == 1 { 3 } else { 1 })
+		b.put(2, if ms { 2 } else { 0 })
+		// No copyright, an original, no emphasis.
+		b.put(4, 4)
+		if len(coded) == 0 {
+			bytes.append_all(b.bytes)
+			return
+		}
+		// Where the main data begins, and private bits; no scalefactors
+		// shared between the granules (scfsi).
+		if mpeg1 {
+			b.put(9, back)
+			b.put(if self.channels == 1 { 5 } else { 3 }, 0)
+			b.put(4 * self.channels, 0)
+		} else {
+			b.put(8, back)
+			b.put(self.channels, 0)
+		}
+		for c in coded {
+			b.put(12, c.bits)
+			b.put(9, c.big)
+			b.put(8, c.gain)
+			b.put(if mpeg1 { 4 } else { 9 }, c.compress)
+			if c.kind == filterbank.LONG {
+				b.put(1, 0)
+				for t in c.select {
+					b.put(5, t)
+				}
+				b.put(4, c.region0)
+				b.put(3, c.region1)
+			} else {
+				b.put(1, 1)
+				b.put(2, c.kind)
+				b.put(1, 0)
+				b.put(5, c.select[0])
+				b.put(5, c.select[1])
+				for g in c.sub {
+					b.put(3, g)
+				}
+			}
+			if mpeg1 {
+				b.put(1, c.pre)
+			}
+			b.put(1, c.scale)
+			b.put(1, if c.table_b { 1 } else { 0 })
+		}
+		bytes.append_all(b.bytes)
+	}
+
+	// The first frame: Xing's (a variable rate) or Info (a constant one),
+	// with the frames, the bytes and where each hundredth begins; then the
+	// part LAME added, whose delay and padding let a player take off what
+	// the encoder put around the sound. Players read that part only after
+	// the name LAME, so it stands there with ours.
+	fn info(self, bytes: mut [..]u8, at: i64, kbps: i64, starts: []i64, vbr: bool, quality: i64, cut: i64, frames: i64) {
+		let rates := if self.granules == 2 { tables.KBPS_1 } else { tables.KBPS_2 }
+		let mut index := 0
+		while rates[index] != kbps {
+			index += 1
+		}
+		let mut h: [..]u8
+		self.head(h, index + 1, 0, false, 0, [])
+		h.resize(self.head_bytes(), 0)
+		h.append_all((if vbr { "Xing" } else { "Info" }).bytes())
+		let mut b := coding.Bits.new()
+		b.put(32, 15)
+		b.put(32, len(starts))
+		let total := len(bytes) - at
+		b.put(32, total)
+		for i in 0..100 {
+			let from := if len(starts) == 0 { 0 } else { starts[i * len(starts) / 100] - at }
+			b.put(8, math.min(from * 256 / total, 255))
+		}
+		b.put(32, 100 - 10 * quality)
+		for c in "LAME Mete".bytes() {
+			b.put(8, c as i64)
+		}
+		b.put(8, if vbr { 3 } else { 1 })
+		b.put(8, cut / 100)
+		// The peak and the gains: not told.
+		b.put(32, 0)
+		b.put(32, 0)
+		b.put(8, 0)
+		b.put(8, math.min(kbps, 255))
+		let delay := filterbank.DELAY - DECODER_DELAY
+		b.put(12, delay)
+		b.put(12, len(starts) * self.granules * LINES - delay - frames)
+		b.put(32, 0)
+		b.put(32, total)
+		b.put(16, crc16(bytes[at + self.frame_bytes(kbps)..]))
+		h.append_all(b.bytes)
+		// The CRC of the frame up to here.
+		let crc := crc16(h)
+		h.append((crc >> 8) as u8)
+		h.append((crc & 255) as u8)
+		for i, v in h {
+			bytes[at + i] = v
+		}
+	}
+}
+
+/// The MP3 file of a sound. `kbps` is the constant rate; 0 for a variable
+/// one of quality `quality`, 0 (best) to 9.
+pub fn encode(s: snd.Sound, kbps: i64, quality: i64, title: str) -> Mp3Error![..]u8 {
+	@fuse(false)
+	let mut r := -1
+	for i in 0..6 {
+		if tables.RATES[i] == s.rate {
+			r = i
+		}
+	}
+	if r < 0 {
+		return Mp3Error.Unsupported("MP3 at {s.rate} Hz (44100, 48000, 32000, 22050, 24000 and 16000 are written: `audio.resample`)")
+	}
+	if s.channels != 1 and s.channels != 2 {
+		return Mp3Error.Unsupported("{s.channels} channels (1 and 2 are written: `audio.channels`)")
+	}
+	let rates := if r < 3 { tables.KBPS_1 } else { tables.KBPS_2 }
+	let vbr := kbps == 0
+	if not vbr and not kbps in rates {
+		return Mp3Error.Unsupported("{kbps} kbit/s at {s.rate} Hz ({rates} are written)")
+	}
+	if quality < 0 or quality > 9 {
+		return Mp3Error.Unsupported("a quality of {quality} (0, the best, to 9)")
+	}
+	let cut_hz := if vbr { VBR_CUT[quality] } else { cut_off(kbps, s.channels) }
+	let mut e := Encoder{r: r, rate: s.rate, channels: s.channels, granules: if r < 3 { 2 } else { 1 }, bank: filterbank.Bank.new(), model: psycho.new(r, s.channels), coder: coding.Coder.new(r), cut: math.min(LINES, cut_hz * 2 * LINES / s.rate)}
+	for _ in 0..s.channels {
+		e.recent.append([0.0; 3])
+	}
+
+	let mut out := Out{}
+	id3(out.bytes, title)
+	let tag := len(out.bytes)
+	// The first frame holds no sound: it tells decoders what the file is.
+	let mut tag_kbps := if vbr { rates[0] } else { kbps }
+	for k in rates {
+		if e.frame_bytes(tag_kbps) < 4 + e.side_bytes() + INFO and k > tag_kbps {
+			tag_kbps = k
+		}
+	}
+	let tag_bytes := e.frame_bytes(tag_kbps)
+	out.bytes.resize(tag + tag_bytes, 0)
+
+	// The last samples come out of a decoder `DELAY` later.
+	let per := e.granules * LINES
+	let frames := (s.frames() + filterbank.DELAY + per - 1) / per
+	let mut starts: [..]i64
+	let mut before := Slots{}
+	for _ in 0..s.channels {
+		before.at.append(filterbank.filled(576, 0.0))
+	}
+	let mut now := e.slots(s, 0)
+	let mut last := filterbank.LONG
+	// The mean of λ, in half decibels, and what is left of a padding byte.
+	let mut mean := 0.0
+	let mut started := false
+	let mut owed := 0
+	for f in 0..frames {
+		// The frame's granules, looked at one granule ahead.
+		let mut lines: [..]Lines
+		for i in 0..e.granules {
+			let g := f * e.granules + i
+			let next := e.slots(s, g + 1)
+			let kind := kind_of(last, before.late, now, next)
+			last = kind
+			for c in 0..s.channels {
+				lines.append(e.lines(s, g, c, kind, before.at[c], now.at[c]))
+			}
+			before = now
+			now = next
+		}
+		let ms := s.channels == 2 and middle_side(e.coder, lines)
+		let mut grains: [..]coding.Grain
+		for l in mem.take(lines) {
+			grains.append(e.coder.grain(l.kind, l.x.clone(), l.allowed.clone()))
+		}
+
+		let room := out.room()
+		let mut size := 0
+		let mut index := 0
+		let mut coded: [..]coding.Coded
+		if vbr {
+			coded = code_all(e.coder, grains, VBR_LEVEL[quality])
+			// The smallest frame that holds it.
+			while true {
+				size = e.frame_bytes(rates[index])
+				if bytes_of(coded) <= room + size - e.head_bytes() {
+					break
+				}
+				if index == 13 {
+					coded = fit(e.coder, grains, (room + size - e.head_bytes()) * 8).0
+					break
+				}
+				index += 1
+			}
+		} else {
+			while rates[index] != kbps {
+				index += 1
+			}
+			// At 44.1 kHz a frame is no whole number of bytes: some are one
+			// longer.
+			let exact := e.granules * 72 * kbps * 1000
+			size = exact / s.rate
+			owed += exact % s.rate
+			if owed >= s.rate {
+				owed -= s.rate
+				size += 1
+			}
+			let slot := size - e.head_bytes()
+			let most := e.most_room(size)
+			let fair := fit(e.coder, grains, slot * 8)
+			if fair.1 > FINEST {
+				mean = if started { mean + 0.05 * (fair.1 as f64 - mean) } else { fair.1 as f64 }
+				started = true
+			}
+			// A fuller reservoir allows a finer level: up to 1.5 dB.
+			let full := if most > 0 { math.min(room as f64 / most as f64, 1.0) } else { 0.5 }
+			let level := (0.5 * (fair.1 as f64 + mean) + 6.0 * (0.5 - full)) as i64
+			coded = code_all(e.coder, grains, math.clamp(level, FINEST, COARSEST))
+			let bits := bytes_of(coded) * 8
+			let high := (slot + room * 9 / 10) * 8
+			let low := (slot + room - most) * 8
+			if bits > high {
+				coded = fit(e.coder, grains, high).0
+			} else if bits < low {
+				// Bits that no later frame could use.
+				coded = fit(e.coder, grains, math.min(math.max(low, slot * 8), high)).0
+			}
+		}
+
+		let start := len(out.bytes)
+		starts.append(start)
+		let pad := if size > e.frame_bytes(rates[index]) { 1 } else { 0 }
+		e.head(out.bytes, index + 1, pad, ms, room, coded)
+		out.gaps.append((len(out.bytes), size - e.head_bytes()))
+		out.bytes.resize(start + size, 0)
+		let mut b := coding.Bits.new()
+		for c in coded {
+			e.coder.write(b, c)
+		}
+		b.align()
+		// Room that the next frame could not reach is filled with zeros.
+		while out.room() - len(b.bytes) > e.most_room(size) {
+			b.bytes.append(0)
+		}
+		out.fill(b.bytes)
+	}
+	e.info(out.bytes, tag, tag_kbps, starts, vbr, quality, cut_hz, s.frames())
+	mem.take(out.bytes)
+}
+
+// The bytes of the first frame after its side information, both CRCs in.
+const INFO := 156
+
+// λ of each quality of a variable rate, in half decibels, and its cut-off.
+const VBR_LEVEL: [10]i64 = [-32, -26, -20, -15, -10, -5, 0, 5, 11, 18]
+const VBR_CUT: [10]i64 = [20000, 19500, 18600, 18000, 17500, 17000, 16000, 15000, 13000, 11000]
+
+// The highest frequency kept at a constant rate, in Hz: more would take
+// bits from what is heard better.
+fn cut_off(kbps: i64, channels: i64) -> i64 {
+	// (kbit/s of two channels, Hz); between them a straight line.
+	let points: [10](i64, i64) = [(16, 3500), (32, 6000), (48, 8500), (64, 11000), (96, 15000), (128, 16800), (160, 17700), (192, 18800), (256, 19700), (320, 20300)]
+	// One channel needs somewhat more than half.
+	let k := if channels == 1 { kbps * 17 / 10 } else { kbps }
+	if k <= points[0].0 {
+		return points[0].1
+	}
+	for i in 1..10 {
+		if k <= points[i].0 {
+			let a := points[i - 1]
+			let b := points[i]
+			return a.1 + (b.1 - a.1) * (k - a.0) / (b.0 - a.0)
+		}
+	}
+	points[9].1
+}
+
+// `n` samples of channel `c` from frame `from`, full scale 1; silence
+// before the sound and after it.
+fn samples(s: snd.Sound, c: i64, from: i64, n: i64) -> [..]f64 {
+	let mut out: [..]f64
+	out.reserve(n)
+	let frames := s.frames()
+	for i in from..from + n {
+		out.append(if i >= 0 and i < frames { s.data[i * s.channels + c] as f64 / 8388608.0 } else { 0.0 })
+	}
+	out
+}
+
+// The kind of granule `now`, after one of kind `last` with an attack in
+// its last third if `late`. Its short windows reach from the last third
+// of the granule before to its own second third: an attack there makes it
+// short, one later the next one, whose slope this one's window must meet.
+fn kind_of(last: i64, late: bool, now: Slots, next: Slots) -> i64 {
+	if now.early or late {
+		return filterbank.SHORT
+	}
+	let after_short := last == filterbank.SHORT
+	let before_short := now.late or next.early
+	if after_short and before_short { filterbank.SHORT } else if before_short { filterbank.START } else if after_short { filterbank.STOP } else { filterbank.LONG }
+}
+
+fn energies(x: []f64, at: []i64) -> [..]f64 {
+	@fuse(false)
+	let mut out: [..]f64
+	for b in 0..len(at) - 1 {
+		let mut e := 0.0
+		for k in at[b]..at[b + 1] {
+			e += x[k] * x[k]
+		}
+		out.append(e)
+	}
+	out
+}
+
+// Turns a frame's left and right into middle and side, M = (L + R) / √2
+// and S = (L − R) / √2, if that costs fewer bits; whether it did. The
+// cost is the perceptual entropy, Σ width · log2(1 + energy / noise).
+fn middle_side(coder: coding.Coder, lines: mut [..]Lines) -> bool {
+	@fuse(false)
+	let mut apart := 0.0
+	let mut joint := 0.0
+	let mut made: [..]Lines
+	let mut i := 0
+	while i < len(lines) {
+		let at := coder.bands(lines[i].kind)
+		let mut m := Lines{kind: lines[i].kind, x: [], allowed: []}
+		let mut s := Lines{kind: lines[i].kind, x: [], allowed: []}
+		for k in 0..LINES {
+			m.x.append((lines[i].x[k] + lines[i + 1].x[k]) * 0.7071067811865476)
+			s.x.append((lines[i].x[k] - lines[i + 1].x[k]) * 0.7071067811865476)
+		}
+		let el := energies(lines[i].x, at)
+		let er := energies(lines[i + 1].x, at)
+		let em := energies(m.x, at)
+		let es := energies(s.x, at)
+		for b in 0..len(el) {
+			let l := lines[i].allowed[b]
+			let r := lines[i + 1].allowed[b]
+			// Left and right each get half of both noises.
+			let t := math.min(l, r)
+			m.allowed.append(t)
+			s.allowed.append(t)
+			let width := (at[b + 1] - at[b]) as f64
+			apart += width * (math.log(1.0 + el[b] / l) + math.log(1.0 + er[b] / r))
+			joint += width * (math.log(1.0 + em[b] / t) + math.log(1.0 + es[b] / t))
+		}
+		made.append(m)
+		made.append(s)
+		i += 2
+	}
+	if joint < apart {
+		lines = made
+		return true
+	}
+	false
+}
+
+fn code_all(coder: coding.Coder, grains: mut [..]coding.Grain, half_db: i64) -> [..]coding.Coded {
+	@fuse(false)
+	let level := math.pow(10.0, half_db as f64 / 20.0)
+	let mut out: [..]coding.Coded
+	for i in 0..len(grains) {
+		out.append(coder.code(grains[i], level))
+	}
+	out
+}
+
+// The bytes of a frame's main data; too many when a granule has more bits
+// than its length can say.
+fn bytes_of(coded: []coding.Coded) -> i64 {
+	let mut n := 0
+	for c in coded {
+		if c.bits > 4095 {
+			return 1 << 20
+		}
+		n += c.bits
+	}
+	(n + 7) / 8
+}
+
+// The finest λ whose bits are at most `bits`, by halving.
+fn fit(coder: coding.Coder, grains: mut [..]coding.Grain, bits: i64) -> ([..]coding.Coded, i64) {
+	let mut lo := FINEST
+	let mut hi := COARSEST
+	let mut best := code_all(coder, grains, hi)
+	while bytes_of(best) * 8 > bits {
+		// Noise far above what the band holds: silence at last.
+		hi += 100
+		best = code_all(coder, grains, hi)
+	}
+	while lo < hi {
+		let mid := math.div_floor(lo + hi, 2)
+		let c := code_all(coder, grains, mid)
+		if bytes_of(c) * 8 <= bits {
+			best = c
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	(best, hi)
+}
+
+// An ID3v2.4 tag with the title; nothing without one.
+fn id3(bytes: mut [..]u8, title: str) {
+	if len(title) == 0 {
+		return
+	}
+	// Sizes in 7 bits a byte, so that no byte looks like a frame's start.
+	let safe := fn(n: i64) -> [4]u8 { [((n >> 21) & 127) as u8, ((n >> 14) & 127) as u8, ((n >> 7) & 127) as u8, (n & 127) as u8] }
+	let text := len(title) + 1
+	bytes.append_all("ID3".bytes())
+	bytes.append_all([4 as u8, 0, 0])
+	bytes.append_all(safe(text + 10))
+	bytes.append_all("TIT2".bytes())
+	bytes.append_all(safe(text))
+	// No flags; the text is UTF-8 (3).
+	bytes.append_all([0 as u8, 0, 3])
+	bytes.append_all(title.bytes())
+}
+
+// CRC-16 with the polynomial 0x8005, the lowest bit first.
+fn crc16(b: []u8) -> i64 {
+	let mut table: [256]i64
+	for i in 0..256 {
+		let mut v := i
+		for _ in 0..8 {
+			v = if v & 1 == 1 { (v >> 1) ^ 0xa001 } else { v >> 1 }
+		}
+		table[i] = v
+	}
+	let mut c := 0
+	for v in b {
+		c = (c >> 8) ^ table[(c ^ v as i64) & 255]
+	}
+	c
+}

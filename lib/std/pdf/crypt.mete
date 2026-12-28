@@ -1,0 +1,555 @@
+// crypt.mete — the standard security handler (ISO 32000-2 §7.6): passwords,
+// permissions, and the encryption of strings and streams.
+//
+// Writing uses only AES-256 (V 5, R 6, PDF 2.0): a random 32-byte file
+// key encrypts every string and stream (AES-256-CBC, a random IV in front
+// of each); the key itself is stored twice, wrapped by a key made from the
+// user password (/UE) and from the owner password (/OE), and the
+// permissions are sealed with it (/Perms) so they cannot be changed
+// without the key.
+//
+// Reading also handles the older handlers found in real files: R 2–4
+// (RC4 of 40–128 bits, AES-128; a key per object made with MD5) and R 5.
+//
+// Input: passwords, permissions, the trailer's /Encrypt dictionary and
+// /ID. Output: the file key, the /Encrypt entries, and bytes encrypted or
+// decrypted with it.
+
+const crypto := @import("std/crypto")
+const aes := crypto.aes
+const md5 := crypto.md5
+const sha256 := crypto.sha256
+const sha512 := crypto.sha512
+const object := @import("object.mete")
+const lex := @import("read_lex.mete")
+
+/// What a reader may do without the owner password. A viewer is trusted
+/// to keep these; the encryption itself only guards opening the file.
+pub struct Security {
+	/// Needed to open the file; empty: anyone can open it (the
+	/// permissions still apply).
+	pub user: str = ""
+	/// Needed to change the permissions; empty: a random one nobody knows.
+	pub owner: str = ""
+	pub print: bool = true
+	/// Printing at full quality (off: a low-resolution print only).
+	pub print_high: bool = true
+	pub modify: bool = true
+	pub copy: bool = true
+	pub annotate: bool = true
+	pub fill_forms: bool = true
+	/// Text and pictures taken out for screen readers.
+	pub accessibility: bool = true
+	/// Pages inserted, turned, deleted; bookmarks made.
+	pub assemble: bool = true
+}
+
+/// The /P value of `s`: the permission bits (§7.6.4.2, Table 22), the
+/// reserved bits 7–8 and 13–32 set, as the signed 32-bit number PDF writes.
+pub fn permission_bits(s: Security) -> i64 {
+	let mut p: i64 = 0xFFFFF0C0
+	let flags := [s.print, s.modify, s.copy, s.annotate]
+	for i in 0..4 {
+		if flags[i] {
+			p |= 1 << (i + 2)
+		}
+	}
+	let more := [s.fill_forms, s.accessibility, s.assemble, s.print_high]
+	for i in 0..4 {
+		if more[i] {
+			p |= 1 << (i + 8)
+		}
+	}
+	// As a signed 32-bit number.
+	if p >= 0x80000000 { p - 0x100000000 } else { p }
+}
+
+/// What a file written with a security handler carries: the file key and
+/// the /Encrypt dictionary's text.
+pub struct Keys {
+	pub file_key: [..]u8
+	pub dict: str
+}
+
+/// The keys of an AES-256 (R 6) file for `s`. `random` is 32 + 4·8 + 4 +
+/// 16 bytes of randomness (the file key, four salts, the /Perms filler,
+/// an owner password when none is given): from std.crypto.random in use,
+/// fixed in tests.
+pub fn r6_keys(s: Security, random: []u8) -> Keys {
+	let key := random[0..32].clone()
+	let user := password(s.user)
+	let owner := if s.owner == "" { random[68..84].clone() } else { password(s.owner) }
+	let uvs := random[32..40]
+	let uks := random[40..48]
+	let ovs := random[48..56]
+	let oks := random[56..64]
+	let mut u := hash(user, uvs, [])
+	u.append_all(uvs)
+	u.append_all(uks)
+	let ue := cbc_raw(hash(user, uks, []), ZERO[0..16], key, true)
+	let mut o := hash(owner, ovs, u)
+	o.append_all(ovs)
+	o.append_all(oks)
+	let oe := cbc_raw(hash(owner, oks, u), ZERO[0..16], key, true)
+	// /Perms: P (little end first), four 0xFF, 'T' (metadata encrypted),
+	// "adb", four random bytes; encrypted with the file key (ECB).
+	let p := permission_bits(s)
+	let mut perms: [..]u8
+	for i in 0..4 {
+		perms.append(((p >> (8 * i)) & 0xFF) as u8)
+	}
+	for _ in 0..4 {
+		perms.append(0xFF)
+	}
+	perms.append_all("Tadb".bytes())
+	perms.append_all(random[64..68])
+	let sealed := cbc_raw(key, ZERO[0..16], perms, true)
+	let mut d: [..]u8
+	d.append_all("<< /Filter /Standard /V 5 /R 6 /Length 256 /CF << /StdCF << /Type /CryptFilter /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF /O ".bytes())
+	object.write_hex_string(d, o)
+	d.append_all(" /U ".bytes())
+	object.write_hex_string(d, u)
+	d.append_all(" /OE ".bytes())
+	object.write_hex_string(d, oe)
+	d.append_all(" /UE ".bytes())
+	object.write_hex_string(d, ue)
+	d.append_all(" /P {p} /Perms ".bytes())
+	object.write_hex_string(d, sealed)
+	d.append_all(" /EncryptMetadata true >>".bytes())
+	Keys{file_key: key, dict: str.from_utf8(d) else ""}
+}
+
+// A password as R 6 takes it: UTF-8, at most 127 bytes. (SASLprep's
+// normalisation is not applied: passwords are compared as typed.)
+fn password(p: str) -> [..]u8 {
+	let b := p.bytes()
+	if len(b) > 127 { b[0..127].clone() } else { b.clone() }
+}
+
+/// Algorithm 2.B (§7.6.4.3.4): the R 6 hash of a password with a salt
+/// and, for the owner, the /U string. At least 64 rounds of AES-128 over
+/// 64 copies of (password, K, udata) and a SHA-2 chosen by the result.
+pub fn hash(pw: []u8, salt: []u8, udata: []u8) -> [..]u8 {
+	let mut first: [..]u8
+	first.append_all(pw)
+	first.append_all(salt)
+	first.append_all(udata)
+	let mut k := sha256.sum(first)
+	let mut round := 0
+	while true {
+		let mut k1: [..]u8
+		for _ in 0..64 {
+			k1.append_all(pw)
+			k1.append_all(k)
+			k1.append_all(udata)
+		}
+		let e := cbc_raw(k[0..16], k[16..32], k1, true)
+		let mut sum := 0
+		for i in 0..16 {
+			sum += e[i] as i64
+		}
+		k = match sum % 3 {
+			0 => sha256.sum(e)
+			1 => sha512.sum384(e)
+			_ => sha512.sum(e)
+		}
+		round += 1
+		if round >= 64 and (e[len(e) - 1] as i64) <= round - 32 {
+			break
+		}
+	}
+	k[0..32].clone()
+}
+
+/// AES-CBC without padding (`data` a whole number of blocks), encrypting
+/// or decrypting. A key of the wrong length gives nothing.
+pub fn cbc_raw(key: []u8, iv: []u8, data: []u8, encrypt: bool) -> [..]u8 {
+	let a := aes.Aes.new(key) else {
+		return []
+	}
+	let mut prev: [..]u8 = iv.clone()
+	let mut out: [..]u8
+	let mut at := 0
+	while at + 16 <= len(data) {
+		let block := data[at..at + 16]
+		if encrypt {
+			let mut x: [16]u8 = ZERO
+			for i in 0..16 {
+				x[i] = block[i] ^ prev[i]
+			}
+			let c := a.encrypt_block(x[0..16])
+			out.append_all(c[0..16])
+			prev = c[0..16].clone()
+		} else {
+			let p := a.decrypt_block(block)
+			for i in 0..16 {
+				out.append(p[i] ^ prev[i])
+			}
+			prev = block.clone()
+		}
+		at += 16
+	}
+	out
+}
+
+/// `data` encrypted for a string or stream: a fresh IV (16 bytes of
+/// `iv`), then AES-CBC with PKCS#7 padding (§7.6.3, AESV2 and AESV3).
+pub fn encrypt(key: []u8, iv: []u8, data: []u8) -> [..]u8 {
+	let mut padded: [..]u8 = data.clone()
+	let pad := 16 - len(data) % 16
+	for _ in 0..pad {
+		padded.append(pad as u8)
+	}
+	let mut out: [..]u8 = iv[0..16].clone()
+	out.append_all(cbc_raw(key, iv[0..16], padded, true))
+	out
+}
+
+// The reverse of `encrypt`. Lenient: a short input gives nothing and bad
+// padding is left in place, as viewers do.
+fn decrypt_aes(key: []u8, data: []u8) -> [..]u8 {
+	if len(data) < 32 {
+		return []
+	}
+	let body := data[16..len(data) - (len(data) - 16) % 16]
+	let mut out := cbc_raw(key, data[0..16], body, false)
+	if len(out) > 0 {
+		let pad := out[len(out) - 1] as i64
+		if pad >= 1 and pad <= 16 and pad <= len(out) {
+			out.truncate(len(out) - pad)
+		}
+	}
+	out
+}
+
+/// RC4 (the older handlers), which is its own inverse.
+pub fn rc4(key: []u8, data: []u8) -> [..]u8 {
+	if len(key) == 0 {
+		return data.clone()
+	}
+	let mut s: [256]u8 = [0; 256]
+	for i in 0..256 {
+		s[i] = i as u8
+	}
+	let mut j := 0
+	for i in 0..256 {
+		j = (j + s[i] as i64 + key[i % len(key)] as i64) % 256
+		let t := s[i]
+		s[i] = s[j]
+		s[j] = t
+	}
+	let mut out: [..]u8
+	let mut i := 0
+	j = 0
+	for b in data {
+		i = (i + 1) % 256
+		j = (j + s[i] as i64) % 256
+		let t := s[i]
+		s[i] = s[j]
+		s[j] = t
+		out.append(b ^ s[(s[i] as i64 + s[j] as i64) % 256])
+	}
+	out
+}
+
+// Sixteen zero bytes: the IV of the key wrapping.
+const ZERO: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// The 32 bytes a short password is padded with (§7.6.4.3.2).
+const PAD: [32]u8 = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A]
+
+fn padded(pw: []u8) -> [..]u8 {
+	let mut out: [..]u8
+	for i in 0..32 {
+		out.append(if i < len(pw) { pw[i] } else { PAD[i - len(pw)] })
+	}
+	out
+}
+
+/// How an open file is decrypted: the file key, the method for streams
+/// and for strings (0 none, 1 RC4, 2 AES-128, 3 AES-256), and whether the
+/// metadata stream is encrypted.
+pub struct Decryptor {
+	pub key: [..]u8
+	pub streams: i64
+	pub strings: i64
+	pub metadata: bool
+	/// The /P permissions; with the owner password, all of them.
+	pub permissions: i64
+	/// Whether the owner password opened the file.
+	pub owner: bool
+
+	/// `data` (a string, or a stream when `stream`) of object `num`
+	/// generation `gen`, decrypted.
+	pub fn decrypt(self, num: i64, gen: i64, data: []u8, stream: bool) -> [..]u8 {
+		let m := if stream { self.streams } else { self.strings }
+		if m == 0 or len(self.key) == 0 {
+			return data.clone()
+		}
+		if m == 3 {
+			return decrypt_aes(self.key, data)
+		}
+		// R 2–4: a key per object, MD5 of the file key, the object
+		// number's low three bytes and the generation's low two ("sAlT"
+		// added for AES), at most 16 bytes.
+		let mut b: [..]u8 = self.key.clone()
+		b.append((num & 0xFF) as u8)
+		b.append(((num >> 8) & 0xFF) as u8)
+		b.append(((num >> 16) & 0xFF) as u8)
+		b.append((gen & 0xFF) as u8)
+		b.append(((gen >> 8) & 0xFF) as u8)
+		if m == 2 {
+			b.append_all("sAlT".bytes())
+		}
+		let h := md5.sum(b)
+		let n := if len(self.key) + 5 < 16 { len(self.key) + 5 } else { 16 }
+		if m == 2 {
+			return decrypt_aes(h[0..16], data)
+		}
+		rc4(h[0..n], data)
+	}
+
+	/// `v` with every string in it decrypted (object `num`, `gen`).
+	pub fn strings_in(self, num: i64, gen: i64, v: lex.Value) -> lex.Value {
+		match v {
+			Str(b) => lex.Value.Str(self.decrypt(num, gen, b, false))
+			Array(items) => {
+				let mut out: [..]lex.Value
+				for it in items {
+					out.append(self.strings_in(num, gen, it))
+				}
+				lex.Value.Array(out)
+			}
+			Dict(d) => lex.Value.Dict(self.dict_strings(num, gen, d))
+			Stream(d, start) => lex.Value.Stream(self.dict_strings(num, gen, d), start)
+			_ => v.clone()
+		}
+	}
+
+	fn dict_strings(self, num: i64, gen: i64, d: lex.Dict) -> lex.Dict {
+		let mut out := lex.Dict{}
+		for i in 0..len(d.keys) {
+			out.keys.append(d.keys[i])
+			out.vals.append(self.strings_in(num, gen, d.vals[i].clone()))
+		}
+		out
+	}
+}
+
+/// Why an encrypted file could not be opened.
+pub enum CryptProblem { Ok, WrongPassword, Unknown(what: str) }
+
+/// Opens the security handler of `enc` (the /Encrypt dictionary, its
+/// references resolved) with `pw`, tried as the user and then the owner
+/// password. `id0` is the first /ID string.
+pub fn open(enc: lex.Dict, id0: []u8, pw: str) -> (Decryptor, CryptProblem) {
+	let closed := Decryptor{key: [], streams: 0, strings: 0, metadata: true, permissions: 0, owner: false}
+	let filter := lex.name(enc.get("Filter") else lex.Value.Null)
+	if filter != "Standard" {
+		return (closed, CryptProblem.Unknown("security handler {filter}"))
+	}
+	let v := lex.int(enc.get("V") else lex.Value.Null) else 0
+	let r := lex.int(enc.get("R") else lex.Value.Null) else 0
+	let o := bytes_of(enc.get("O") else lex.Value.Null)
+	let u := bytes_of(enc.get("U") else lex.Value.Null)
+	let p := lex.int(enc.get("P") else lex.Value.Null) else 0
+	let metadata := match enc.get("EncryptMetadata") else lex.Value.Bool(true) {
+		Bool(b) => b
+		_ => true
+	}
+	let mut d := Decryptor{key: [], streams: 1, strings: 1, metadata: metadata, permissions: p, owner: false}
+	if v == 4 or v == 5 {
+		d.streams = method(enc, "StmF")
+		d.strings = method(enc, "StrF")
+	}
+	if r == 5 or r == 6 {
+		let oe := bytes_of(enc.get("OE") else lex.Value.Null)
+		let ue := bytes_of(enc.get("UE") else lex.Value.Null)
+		if len(o) < 48 or len(u) < 48 or len(oe) < 32 or len(ue) < 32 {
+			return (closed, CryptProblem.Unknown("a broken AES-256 dictionary"))
+		}
+		let pwb := password(pw)
+		let h := fn(pwd: []u8, salt: []u8, udata: []u8) -> [..]u8 {
+			if r == 6 { hash(pwd, salt, udata) } else { sha256.sum(cat3(pwd, salt, udata)) }
+		}
+		if h(pwb, u[32..40], []) == u[0..32] {
+			d.key = cbc_raw(h(pwb, u[40..48], []), ZERO[0..16], ue[0..32], false)
+			return (d, CryptProblem.Ok)
+		}
+		if h(pwb, o[32..40], u[0..48]) == o[0..32] {
+			d.key = cbc_raw(h(pwb, o[40..48], u[0..48]), ZERO[0..16], oe[0..32], false)
+			d.owner = true
+			d.permissions = -4
+			return (d, CryptProblem.Ok)
+		}
+		return (closed, CryptProblem.WrongPassword)
+	}
+	if r < 2 or r > 4 {
+		return (closed, CryptProblem.Unknown("security handler revision {r}"))
+	}
+	let n := if r == 2 { 5 } else { (lex.int(enc.get("Length") else lex.Value.Null) else 40) / 8 }
+	if n < 5 or n > 16 or len(o) < 32 or len(u) < 32 {
+		return (closed, CryptProblem.Unknown("a broken RC4 dictionary"))
+	}
+	let user := pw.bytes()
+	let key := legacy_key(user, o, p, id0, r, n, metadata)
+	if legacy_user_ok(key, u, id0, r) {
+		d.key = key
+		return (d, CryptProblem.Ok)
+	}
+	// The owner password unwraps the user password from /O (Algorithm 7).
+	let mut ok := md5.sum(padded(user))
+	if r >= 3 {
+		for _ in 0..50 {
+			ok = md5.sum(ok[0..n])
+		}
+	}
+	let wrap := ok[0..n].clone()
+	let mut up := o[0..32].clone()
+	if r == 2 {
+		up = rc4(wrap, up)
+	} else {
+		for i in 0..20 {
+			let mut k: [..]u8
+			for b in wrap {
+				k.append(b ^ (19 - i) as u8)
+			}
+			up = rc4(k, up)
+		}
+	}
+	let key2 := legacy_key(up, o, p, id0, r, n, metadata)
+	if legacy_user_ok(key2, u, id0, r) {
+		d.key = key2
+		d.owner = true
+		d.permissions = -4
+		return (d, CryptProblem.Ok)
+	}
+	(closed, CryptProblem.WrongPassword)
+}
+
+fn cat3(a: []u8, b: []u8, c: []u8) -> [..]u8 {
+	let mut out: [..]u8 = a.clone()
+	out.append_all(b)
+	out.append_all(c)
+	out
+}
+
+fn bytes_of(v: lex.Value) -> [..]u8 {
+	match v {
+		Str(b) => b
+		_ => []
+	}
+}
+
+// The method of crypt filter `which` (/StmF or /StrF) of a V 4–5 handler.
+fn method(enc: lex.Dict, which: str) -> i64 {
+	let name := lex.name(enc.get(which) else lex.Value.Name("Identity"))
+	if name == "Identity" {
+		return 0
+	}
+	let cf := match enc.get("CF") else lex.Value.Null {
+		Dict(d) => d
+		_ => return 1
+	}
+	let f := match cf.get(name) else lex.Value.Null {
+		Dict(d) => d
+		_ => return 1
+	}
+	match lex.name(f.get("CFM") else lex.Value.Null) {
+		"AESV2" => 2
+		"AESV3" => 3
+		"None" => 0
+		_ => 1
+	}
+}
+
+// Algorithm 2: the file key of an R 2–4 file from the user password.
+fn legacy_key(pw: []u8, o: []u8, p: i64, id0: []u8, r: i64, n: i64, metadata: bool) -> [..]u8 {
+	let mut b := padded(pw)
+	b.append_all(o[0..32])
+	for i in 0..4 {
+		b.append(((p >> (8 * i)) & 0xFF) as u8)
+	}
+	b.append_all(id0)
+	if r >= 4 and not metadata {
+		b.append_all([0xFF, 0xFF, 0xFF, 0xFF])
+	}
+	let mut k := md5.sum(b)
+	if r >= 3 {
+		for _ in 0..50 {
+			k = md5.sum(k[0..n])
+		}
+	}
+	k[0..n].clone()
+}
+
+// Algorithms 4 and 5: whether `key` gives the stored /U.
+fn legacy_user_ok(key: []u8, u: []u8, id0: []u8, r: i64) -> bool {
+	if r == 2 {
+		return rc4(key, PAD[0..32]) == u[0..32]
+	}
+	let mut b: [..]u8 = PAD[0..32].clone()
+	b.append_all(id0)
+	let mut x := rc4(key, md5.sum(b))
+	for i in 1..20 {
+		let mut k: [..]u8
+		for c in key {
+			k.append(c ^ i as u8)
+		}
+		x = rc4(k, x)
+	}
+	x == u[0..16]
+}
+
+/// An object's text (`body`) with every string in it encrypted with the
+/// AES-256 file key, a fresh IV for each from `ivs` (16 bytes per string,
+/// taken in turn from `next`).
+pub fn encrypt_strings(key: []u8, body: []u8, ivs: mut Ivs) -> [..]u8 {
+	let mut pos := 0
+	let v := lex.parse(body, pos)
+	let mut out: [..]u8
+	lex.write(out, seal(key, v, ivs), [])
+	out
+}
+
+fn seal(key: []u8, v: lex.Value, ivs: mut Ivs) -> lex.Value {
+	match v {
+		Str(b) => lex.Value.Str(encrypt(key, ivs.next(), b))
+		Array(items) => {
+			let mut out: [..]lex.Value
+			for it in items {
+				out.append(seal(key, it, ivs))
+			}
+			lex.Value.Array(out)
+		}
+		Dict(d) => {
+			let mut out := lex.Dict{}
+			for i in 0..len(d.keys) {
+				out.keys.append(d.keys[i])
+				out.vals.append(seal(key, d.vals[i].clone(), ivs))
+			}
+			lex.Value.Dict(out)
+		}
+		_ => v.clone()
+	}
+}
+
+/// Initialisation vectors: random ones in use, a counter in tests.
+pub struct Ivs {
+	pub random: bool = true
+	/// How many IVs were handed out (the counter tests use).
+	pub count: i64 = 0
+
+	/// The next 16 bytes.
+	pub fn next(mut self) -> [..]u8 {
+		self.count += 1
+		if self.random {
+			return crypto.random.bytes(16)
+		}
+		let mut out: [..]u8
+		for i in 0..16 {
+			out.append(((self.count >> (8 * (i % 8))) & 0xFF) as u8)
+		}
+		out
+	}
+}

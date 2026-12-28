@@ -1,0 +1,1036 @@
+// `std.gpu`'s Vulkan backend: the backend interface (the same in every
+// `backend_*.mete`) over `vulkan.mete`. The backend on Linux, and of a macOS
+// program built with `METE_GPU=vulkan` (through MoltenVK).
+//
+// Shaders come as SPIR-V written by `wgsl/spirv.mete` from the checked
+// WGSL (`Code.spirv`), with their resources' layout (`Code.resources`):
+// WGSL's group and binding are the descriptor set and binding.
+//
+// Ordering: every command of a command buffer, the first one too, comes
+// after a barrier that waits for everything before it (also in work
+// submitted before): WebGPU's commands are ordered, Vulkan's are not.
+// A command buffer keeps a count of every object it uses until the GPU
+// has finished it.
+
+const wgsl := @import("./wgsl")
+const shapes := @import("shapes.mete")
+const task := @import("std/task")
+const vk := @import("vulkan.mete")
+const surf := @import("vulkan_surface.mete")
+
+/// A device and its queue.
+pub struct Context {
+	core: task.Shared[vk.Core]
+	/// A name for messages and `Device.name`.
+	pub name: str
+	/// The largest buffer the device makes, in bytes.
+	pub max_buffer: u64
+	/// A GPU in software (Mesa's llvmpipe, SwiftShader): one that draws on
+	/// the CPU.
+	pub software: bool = false
+
+	// The work still running holds counts of objects, which hold the
+	// device: waiting for it lets them go, so the device goes with the
+	// last object (no cycle is left).
+	fn drop(mut self) {
+		vk.wait_idle(self.core.*)
+	}
+}
+
+/// One GPU object (counted: the last count destroys it).
+pub struct Handle {
+	o: task.Shared[vk.Obj]
+
+	/// Another count of the same object.
+	pub fn retain(self) -> Handle {
+		Handle{o: self.o.clone()}
+	}
+}
+
+/// What the backend refused, with its message.
+pub error BackendError {
+	Refused(message: str)
+}
+
+/// A shader for the backend: WGSL, its translations and its resources.
+pub struct Code {
+	pub wgsl: str
+	pub msl: str
+	pub constants: map[str]f64
+	/// The SPIR-V words (`wgsl.to_spirv`) and the resources' layout.
+	pub spirv: [..]u32 = []
+	pub resources: [..]shapes.Binding = []
+}
+
+/// The entry points of a shader (their reflection, which the checks need)
+/// and its translation for this backend: the SPIR-V words.
+pub fn translate(checked: wgsl.Checked, options: wgsl.MslOptions) -> (wgsl.Msl, [..]u32) {
+	let s := wgsl.to_spirv(checked, wgsl.SpirvOptions{constants: options.constants.clone(), point_size: options.point_size, sample_mask: options.sample_mask})
+	(wgsl.Msl{text: "", entry_points: s.entry_points.clone(), diagnostics: s.diagnostics.clone()}, s.words.clone())
+}
+
+/// Whether a new texture is zeros already (no: Vulkan's images start
+/// undefined; `device.mete` clears them).
+pub const ZEROES_TEXTURES: bool = false
+
+/// The first Vulkan device of the machine.
+pub fn open() -> ?Context {
+	let core := vk.open() else return none
+	let name := core.*.name
+	let max := core.*.max_buffer
+	let software := core.*.software
+	Context{core: core, name: name, max_buffer: max, software: software}
+}
+
+/// Whether there is a Vulkan device.
+pub fn probe() -> bool {
+	open() != none
+}
+
+/// `f` is called for each error outside a call (kind, message).
+pub fn set_error_handler(c: Context, f: own fn(str, str)) {
+	vk.set_error_handler(c.core.*, f)
+}
+
+/// `f` is called when the device is lost (message).
+pub fn set_lost_handler(c: Context, f: own fn(str)) {
+	vk.set_lost_handler(c.core.*, f)
+}
+
+/// A number that tells GPU objects apart (one buffer bound twice).
+pub fn key(h: Handle) -> usize {
+	if h.o.*.vk != 0 { h.o.*.vk as usize } else { 1 }
+}
+
+// --- Buffers -----------------------------------------------------------------------------------
+
+/// A buffer of `size` bytes, zero-filled (every usage: WebGPU's usage is
+/// checked by the device).
+pub fn new_buffer(c: Context, size: u64, _usage: u32) -> ?Handle {
+	let o := vk.new_buffer(c.core, size, false, vk.DEVICE) else return none
+	Handle{o: o}
+}
+
+/// A zero-filled buffer the CPU reaches with no copy (`write_now`,
+/// `peek_buffer`).
+pub fn new_buffer_shared(c: Context, size: u64, _usage: u32) -> ?Handle {
+	let o := vk.new_buffer(c.core, size, false, vk.SHARED) else return none
+	Handle{o: o}
+}
+
+/// A buffer of `size` bytes with unset contents (for a kernel to fill).
+pub fn new_buffer_uninit(c: Context, size: u64, _usage: u32) -> ?Handle {
+	let o := vk.new_buffer(c.core, size, true, vk.DEVICE) else return none
+	Handle{o: o}
+}
+
+/// Gives such a buffer back when nothing holds it any more: its memory
+/// goes back to the free list when the last count goes (work still using
+/// it holds one).
+pub fn recycle_buffer(_c: Context, _b: own Handle, _size: u64) {}
+
+/// A buffer of `size` bytes that starts with the `n` bytes at `from`.
+pub fn new_buffer_with(c: Context, size: u64, _usage: u32, from: *any, n: u64) -> ?Handle {
+	let o := vk.new_buffer(c.core, size, n >= size, vk.DEVICE) else return none
+	let h := Handle{o: o}
+	if h.o.*.mapped != none {
+		vk.write(h.o.*, 0, from, n)
+	} else {
+		write_buffer(c, h, 0, from, n)
+	}
+	h
+}
+
+/// `n` bytes into the buffer at `offset`, after the work submitted so
+/// far: into a staging buffer now, with a copy from it submitted.
+pub fn write_buffer(c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	let staging := vk.new_buffer(c.core, n, true, vk.STAGING) else {
+		if b.o.*.mapped == none {
+			panic("gpu: no memory to write {n} bytes to a buffer through")
+		}
+		vk.wait_idle(c.core.*)
+		vk.write(b.o.*, offset, from, n)
+		return
+	}
+	vk.write(staging.*, 0, from, n)
+	let enc := vk.new_encoder(c.core)
+	record_copy(c, enc.*, staging, 0, b.o.clone(), offset, n)
+	vk.submit(c.core.*, enc.*)
+}
+
+/// Waits until everything submitted so far is done.
+pub fn wait(c: Context) {
+	vk.wait_idle(c.core.*)
+}
+
+/// `n` bytes into the buffer at `offset` right now: for a part of a
+/// buffer no work on the GPU reads or writes yet (a new arena slot). The
+/// buffer is a `new_buffer_shared`.
+pub fn write_now(_c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	vk.write(b.o.*, offset, from, n)
+}
+
+/// `n` bytes of the buffer at `offset` as they are now, without waiting
+/// (of a `new_buffer_shared`).
+pub fn peek_buffer(_c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	vk.read(b.o.*, offset, into, n)
+}
+
+/// `n` bytes of the buffer at `offset`, once the work submitted so far is
+/// done.
+pub fn read_buffer(c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	if b.o.*.mapped != none {
+		vk.wait_idle(c.core.*)
+		vk.read(b.o.*, offset, into, n)
+		return
+	}
+	// Memory the CPU does not see: a copy after the work so far.
+	let staging := vk.new_buffer(c.core, n, true, vk.STAGING) else {
+		panic("gpu: no memory to read {n} bytes of a buffer through")
+	}
+	let enc := vk.new_encoder(c.core)
+	record_copy(c, enc.*, b.o.clone(), offset, staging.clone(), 0, n)
+	{
+		let shared := enc.*.rec.clone() else return
+		let rec := shared.lock()
+		vk.host_barrier(c.core.*, rec.cmd)
+	}
+	vk.submit(c.core.*, enc.*)
+	vk.wait_idle(c.core.*)
+	vk.read(staging.*, 0, into, n)
+}
+
+// A copy recorded on `enc` after a barrier; both buffers counted by it.
+fn record_copy(c: Context, enc: vk.Obj, src: own task.Shared[vk.Obj], so: u64, dst: own task.Shared[vk.Obj], d_off: u64, n: u64) {
+	let shared := enc.rec.clone() else return
+	let mut rec := shared.lock()
+	vk.full_barrier(c.core.*, rec.cmd)
+	let mut region := vk.BufferCopy{src: so, dst: d_off, size: n}
+	let f := c.core.*.fns.vkCmdCopyBuffer as extern fn(*any, u64, u64, u32, *vk.BufferCopy)
+	f(rec.cmd, src.*.vk, dst.*.vk, 1, &region)
+	rec.used.append(src)
+	rec.used.append(dst)
+}
+
+/// Records a copy of `n` bytes from `src` at `src_offset` to `dst` at
+/// `dst_offset`.
+pub fn copy_buffer(c: Context, enc: Handle, src: Handle, src_offset: u64, dst: Handle, dst_offset: u64, n: u64) {
+	record_copy(c, enc.o.*, src.o.clone(), src_offset, dst.o.clone(), dst_offset, n)
+}
+
+/// Whether the device has what a feature of WebGPU's names
+/// (`VkPhysicalDeviceFeatures`: textureCompressionETC2 at 80, ASTC_LDR
+/// at 84, BC at 88).
+pub fn has_feature(c: Context, name: str) -> bool {
+	match name {
+		"texture-compression-bc" => vk.has_core_feature(c.core.*, 88)
+		"texture-compression-etc2" => vk.has_core_feature(c.core.*, 80)
+		"texture-compression-astc" => vk.has_core_feature(c.core.*, 84)
+		_ => false
+	}
+}
+
+// --- Pipelines ----------------------------------------------------------------------------------
+
+// The descriptor type and stage bits of each resource.
+fn layout_of(code: Code) -> [..](i64, i64, u32, u32) {
+	let mut out: [..](i64, i64, u32, u32)
+	for r in code.resources {
+		let kind := match r.kind {
+			"uniform" => vk.DT_UNIFORM_BUFFER
+			"storage" => vk.DT_STORAGE_BUFFER
+			"storage-texture" => vk.DT_STORAGE_IMAGE
+			"texture" => vk.DT_SAMPLED_IMAGE
+			_ => vk.DT_SAMPLER
+		}
+		let mut stages: u32 = 0
+		if r.stages & 1 != 0 {
+			stages |= vk.STAGE_VERTEX
+		}
+		if r.stages & 2 != 0 {
+			stages |= vk.STAGE_FRAGMENT
+		}
+		if r.stages & 4 != 0 {
+			stages |= vk.STAGE_COMPUTE
+		}
+		out.append((r.group, r.binding, kind, stages))
+	}
+	out
+}
+
+/// A compute pipeline of entry point `entry` of the SPIR-V; `Refused`
+/// with a message when Vulkan does not take it.
+pub fn new_compute_pipeline(c: Context, code: Code, entry: str, _msl_entry: str) -> BackendError!Handle {
+	// MSL text alone (`Device.pipeline_from_msl`) is Metal's.
+	if len(code.spirv) == 0 and code.msl != "" {
+		return BackendError.Refused("a pipeline from MSL text needs the Metal backend")
+	}
+	let p := vk.compute_pipeline(c.core, code.spirv[..], entry, layout_of(code)[..]) else |e| {
+		return match e {
+			Refused(m) => BackendError.Refused(m)
+		}
+	}
+	Handle{o: p}
+}
+
+// --- Encoders and passes ----------------------------------------------------------------------
+
+/// A command encoder (a command buffer being recorded).
+pub fn new_encoder(c: Context) -> Handle {
+	Handle{o: vk.new_encoder(c.core)}
+}
+
+// The recording of an encoder or a pass.
+fn recording(h: Handle) -> task.Shared[task.Mutex[vk.Recording]] {
+	h.o.*.rec.clone() else panic("std.gpu: not an encoder or a pass")
+}
+
+/// A compute pass on encoder `enc`: the same recording.
+pub fn begin_compute(c: Context, enc: Handle) -> Handle {
+	let shared := recording(enc)
+	{
+		let mut rec := shared.lock()
+		rec.in_pass = true
+		rec.pipeline = none
+		rec.binds = {}
+		rec.dirty = true
+	}
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_PASS, rec: shared})}
+}
+
+/// The compute pipeline of the dispatches that follow in the pass.
+pub fn set_compute_pipeline(c: Context, pass: Handle, p: Handle) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	let f := c.core.*.fns.vkCmdBindPipeline as extern fn(*any, u32, u64)
+	f(rec.cmd, vk.BIND_COMPUTE, p.o.*.vk)
+	rec.pipeline = p.o.clone()
+	rec.used.append(p.o.clone())
+	rec.dirty = true
+}
+
+/// The resource `h` at `@group(group) @binding(binding)`; of a buffer the
+/// bytes from `offset` (`size` of them, 0: to the end).
+pub fn bind(_c: Context, pass: Handle, _stage: str, group: i64, binding: i64, _slot: i64, kind: str, h: Handle, offset: u64, size: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	// The descriptor type the pipeline declared for it.
+	let mut dtype := if kind == "sampler" { vk.DT_SAMPLER } else if kind == "texture" { vk.DT_SAMPLED_IMAGE } else { vk.DT_STORAGE_BUFFER }
+	if let p := rec.pipeline.clone() {
+		for b in p.*.bindings {
+			if b.0 == group and b.1 == binding {
+				dtype = b.2
+			}
+		}
+	}
+	rec.binds[group * 1000 + binding] = (dtype, h.o.clone(), offset, size)
+	rec.used.append(h.o.clone())
+	rec.dirty = true
+}
+
+/// Vulkan's shaders know their arrays' lengths (`OpArrayLength`).
+pub fn set_sizes(_c: Context, _pass: Handle, _stage: str, _slot: i64, _sizes: []u32) {}
+
+/// Runs `x` by `y` by `z` workgroups (their size is in the shader).
+pub fn dispatch(c: Context, pass: Handle, x: u32, y: u32, z: u32, _workgroup: [3]i64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	vk.flush_bindings(c.core.*, rec.*)
+	vk.full_barrier(c.core.*, rec.cmd)
+	let f := c.core.*.fns.vkCmdDispatch as extern fn(*any, u32, u32, u32)
+	f(rec.cmd, x, y, z)
+}
+
+/// A dispatch whose workgroup counts the GPU reads from `args`.
+pub fn dispatch_indirect(c: Context, pass: Handle, args: Handle, offset: u64, _workgroup: [3]i64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	vk.flush_bindings(c.core.*, rec.*)
+	vk.full_barrier(c.core.*, rec.cmd)
+	let f := c.core.*.fns.vkCmdDispatchIndirect as extern fn(*any, u64, u64)
+	f(rec.cmd, args.o.*.vk, offset)
+	rec.used.append(args.o.clone())
+}
+
+/// Ends the pass.
+pub fn end_pass(c: Context, pass: Handle) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	if rec.width > 0 {
+		let f := c.core.*.fns.vkCmdEndRendering as extern fn(*any)
+		f(rec.cmd)
+		rec.width = 0
+		rec.height = 0
+	}
+	if rec.query_pool != 0 {
+		// A query the pass did not begin counts nothing.
+		count_nothing(c.core.*.fns, rec.cmd, rec.query_pool, rec.begun)
+		rec.query_pool = 0
+		rec.begun = []
+	}
+	rec.in_pass = false
+	rec.pipeline = none
+	rec.binds = {}
+}
+
+/// The recorded commands (the encoder itself).
+pub fn finish(_c: Context, enc: Handle) -> Handle {
+	enc.retain()
+}
+
+/// Submits the command buffer.
+pub fn submit(c: Context, cb: Handle) {
+	vk.submit(c.core.*, cb.o.*)
+}
+
+// --- Textures and samplers -------------------------------------------------------------------
+
+/// A texture: 1D, 2D with its layers, or 3D.
+pub fn new_texture(c: Context, t: shapes.TextureShape) -> ?Handle {
+	let o := vk.new_image(c.core, t) else return none
+	Handle{o: o}
+}
+
+/// A view of some levels and layers of `t`, of a dimension.
+pub fn new_view(c: Context, t: Handle, v: shapes.ViewShape) -> ?Handle {
+	let info := vk.image_of(t.o.*)
+	let image := vk.image_handle(t.o.*)
+	let kind: u32 = match v.dim {
+		"1d" => 0
+		"2d-array" => 5
+		"cube" => 3
+		"cube-array" => 6
+		"3d" => 2
+		_ => 1
+	}
+	let format := vk.format_of(v.format)
+	let aspect := vk.aspect_of(v.format)
+	// A 3D texture's view has its one layer.
+	let base_layer: u32 = if v.dim == "3d" { 0 } else { v.base_layer as u32 }
+	let layers: u32 = if v.dim == "3d" { 1 } else { v.layers as u32 }
+	let view := vk.make_view(c.core.*, image, kind, format, aspect, v.base_mip as u32, v.mips as u32, base_layer, layers)
+	let sample_view := if aspect == 6 { vk.make_view(c.core.*, image, kind, format, 2, v.base_mip as u32, v.mips as u32, base_layer, layers) } else { 0 }
+	let _ := info
+	let keep: [..]task.Shared[vk.Obj] = [image_obj(t)]
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_VIEW, vk: view, sample_view: sample_view, base_mip: v.base_mip as u32, base_layer: base_layer, layer_count: layers, keep: keep})}
+}
+
+// The image object of an image or a view.
+fn image_obj(t: Handle) -> task.Shared[vk.Obj] {
+	if t.o.*.kind == vk.K_IMAGE {
+		return t.o.clone()
+	}
+	t.o.*.keep[0].clone()
+}
+
+// The rows of a copy's or a write's data: the texels' rows, or, of a
+// compressed format, the rows of blocks.
+fn block_rows(h: u64, block_h: u64) -> u64 {
+	(h + block_h - 1) / block_h
+}
+
+// The aspect a copy of a format is of: color, the depth, or the stencil.
+fn copy_aspect(format: str) -> u32 {
+	let a := vk.aspect_of(format)
+	if a == 6 { 2 } else { a }
+}
+
+// The buffer side of a copy of `rows` rows of `bytes_per_row` bytes.
+fn buffer_region(offset: u64, bytes_per_row: u64, rows: u64, info: vk.ImageInfo, block_w: u64, block_h: u64) -> (u64, u32, u32) {
+	let texels := bytes_per_row / vk.block_bytes(info.web_format) * block_w
+	(offset, texels as u32, (rows * block_h) as u32)
+}
+
+/// The texels of `s` (one level of one layer or depth slice), written:
+/// through a staging buffer and a copy, after the work before.
+pub fn write_texture(c: Context, t: Handle, s: shapes.Slice, data: *any, bytes_per_row: u64) {
+	let info := vk.image_of(t.o.*)
+	let rows := block_rows(s.h, s.block_h)
+	let size := bytes_per_row * rows
+	let staging := vk.new_buffer(c.core, size, true, vk.STAGING) else return
+	vk.write(staging.*, 0, data, size)
+	let enc := vk.new_encoder(c.core)
+	let region := texel_region(info, s, bytes_per_row, rows)
+	{
+		let shared := enc.*.rec.clone() else return
+		let mut rec := shared.lock()
+		vk.full_barrier(c.core.*, rec.cmd)
+		let mut r := region
+		let f := c.core.*.fns.vkCmdCopyBufferToImage as extern fn(*any, u64, u64, u32, u32, *vk.BufferImageCopy)
+		f(rec.cmd, staging.*.vk, vk.image_handle(t.o.*), 1, 1, &r)
+		rec.used.append(staging)
+		rec.used.append(t.o.clone())
+	}
+	vk.submit(c.core.*, enc.*)
+}
+
+// The copy region of a whole slice.
+fn texel_region(info: vk.ImageInfo, s: shapes.Slice, bytes_per_row: u64, rows: u64) -> vk.BufferImageCopy {
+	let _, texels, height := buffer_region(0, bytes_per_row, rows, info, s.block_w, s.block_h)
+	vk.BufferImageCopy{
+		offset: 0,
+		row_length: texels,
+		image_height: height,
+		sub: vk.SubresourceLayers{aspect: copy_aspect(info.web_format), mip: s.mip as u32, base_layer: if s.volume { 0 } else { s.layer as u32 }, layers: 1},
+		at: vk.Offset3{x: 0, y: 0, z: if s.volume { s.layer as i32 } else { 0 }},
+		extent: vk.Extent3{w: s.w as u32, h: s.h as u32, d: 1},
+	}
+}
+
+/// The texels of `s`, read (the task waits for the GPU).
+pub fn read_texture(c: Context, t: Handle, s: shapes.Slice, into: *any, bytes_per_row: u64) {
+	let info := vk.image_of(t.o.*)
+	let rows := block_rows(s.h, s.block_h)
+	let size := bytes_per_row * rows
+	let staging := vk.new_buffer(c.core, size, true, vk.STAGING) else return
+	let enc := vk.new_encoder(c.core)
+	let region := texel_region(info, s, bytes_per_row, rows)
+	{
+		let shared := enc.*.rec.clone() else return
+		let mut rec := shared.lock()
+		vk.full_barrier(c.core.*, rec.cmd)
+		let mut r := region
+		let f := c.core.*.fns.vkCmdCopyImageToBuffer as extern fn(*any, u64, u32, u64, u32, *vk.BufferImageCopy)
+		f(rec.cmd, vk.image_handle(t.o.*), 1, staging.*.vk, 1, &r)
+		rec.used.append(staging.clone())
+		rec.used.append(t.o.clone())
+	}
+	vk.submit(c.core.*, enc.*)
+	vk.wait_idle(c.core.*)
+	vk.read(staging.*, 0, into, size)
+}
+
+/// The texture's width and height in texels (of a view's first level).
+pub fn texture_size(_c: Context, t: Handle) -> (u64, u64) {
+	let info := vk.image_of(t.o.*)
+	let mip := t.o.*.base_mip
+	(max1(info.w >> mip) as u64, max1(info.h >> mip) as u64)
+}
+
+fn max1(x: u32) -> u32 {
+	if x == 0 { 1 } else { x }
+}
+
+// One side of an image copy.
+fn sub_layers(info: vk.ImageInfo, r: shapes.Region) -> vk.SubresourceLayers {
+	vk.SubresourceLayers{aspect: copy_aspect(info.web_format), mip: r.mip as u32, base_layer: if r.volume { 0 } else { r.layer as u32 }, layers: if r.volume { 1 } else { r.d as u32 }}
+}
+
+fn corner(r: shapes.Region) -> vk.Offset3 {
+	vk.Offset3{x: r.x as i32, y: r.y as i32, z: if r.volume { r.z as i32 } else { 0 }}
+}
+
+fn extent(r: shapes.Region) -> vk.Extent3 {
+	vk.Extent3{w: r.w as u32, h: r.h as u32, d: if r.volume { r.d as u32 } else { 1 }}
+}
+
+/// Copies `from` of `src` to the corner `to` of `dst`.
+pub fn copy_texture(c: Context, enc: Handle, src: Handle, from: shapes.Region, dst: Handle, to: shapes.Region) {
+	let shared := recording(enc)
+	let mut rec := shared.lock()
+	vk.full_barrier(c.core.*, rec.cmd)
+	let si := vk.image_of(src.o.*)
+	let di := vk.image_of(dst.o.*)
+	let mut copy := vk.ImageCopy{src_sub: sub_layers(si, from), src_at: corner(from), dst_sub: sub_layers(di, to), dst_at: corner(to), extent: extent(from)}
+	let f := c.core.*.fns.vkCmdCopyImage as extern fn(*any, u64, u32, u64, u32, u32, *vk.ImageCopy)
+	f(rec.cmd, vk.image_handle(src.o.*), 1, vk.image_handle(dst.o.*), 1, 1, &copy)
+	rec.used.append(src.o.clone())
+	rec.used.append(dst.o.clone())
+}
+
+// The copy between a buffer and a box of a texture.
+fn box_region(info: vk.ImageInfo, offset: u64, bytes_per_row: u64, r: shapes.Region) -> vk.BufferImageCopy {
+	let rows := block_rows(r.h, r.block_h)
+	let at, texels, height := buffer_region(offset, bytes_per_row, rows, info, r.block_w, r.block_h)
+	vk.BufferImageCopy{offset: at, row_length: texels, image_height: height, sub: sub_layers(info, r), at: corner(r), extent: extent(r)}
+}
+
+/// Copies rows of `bytes_per_row` bytes from `offset` of `buffer` into
+/// `to` of `texture`.
+pub fn copy_buffer_to_texture(c: Context, enc: Handle, buffer: Handle, offset: u64, bytes_per_row: u64, texture: Handle, to: shapes.Region) {
+	let shared := recording(enc)
+	let mut rec := shared.lock()
+	vk.full_barrier(c.core.*, rec.cmd)
+	let mut region := box_region(vk.image_of(texture.o.*), offset, bytes_per_row, to)
+	let f := c.core.*.fns.vkCmdCopyBufferToImage as extern fn(*any, u64, u64, u32, u32, *vk.BufferImageCopy)
+	f(rec.cmd, buffer.o.*.vk, vk.image_handle(texture.o.*), 1, 1, &region)
+	rec.used.append(buffer.o.clone())
+	rec.used.append(texture.o.clone())
+}
+
+/// Copies `from` of `texture` into `buffer` from `offset`, in rows of
+/// `bytes_per_row` bytes.
+pub fn copy_texture_to_buffer(c: Context, enc: Handle, texture: Handle, from: shapes.Region, buffer: Handle, offset: u64, bytes_per_row: u64) {
+	let shared := recording(enc)
+	let mut rec := shared.lock()
+	vk.full_barrier(c.core.*, rec.cmd)
+	let mut region := box_region(vk.image_of(texture.o.*), offset, bytes_per_row, from)
+	let f := c.core.*.fns.vkCmdCopyImageToBuffer as extern fn(*any, u64, u32, u64, u32, *vk.BufferImageCopy)
+	f(rec.cmd, vk.image_handle(texture.o.*), 1, buffer.o.*.vk, 1, &region)
+	rec.used.append(buffer.o.clone())
+	rec.used.append(texture.o.clone())
+}
+
+fn address(a: str) -> u32 {
+	match a {
+		"repeat" => 0
+		"mirror-repeat" => 1
+		_ => 2
+	}
+}
+
+/// A sampler of the filters, address modes and compare function of `s`.
+pub fn new_sampler(c: Context, s: shapes.SamplerShape) -> ?Handle {
+	// `samplerAnisotropy` is at 76 of `VkPhysicalDeviceFeatures`.
+	let anisotropic := s.anisotropy > 1 and vk.has_core_feature(c.core.*, 76)
+	let mut info := vk.SamplerInfo{
+		s_type: 31,
+		p_next: none,
+		flags: 0,
+		mag: if s.mag == "linear" { 1 } else { 0 },
+		min: if s.min == "linear" { 1 } else { 0 },
+		mipmap: if s.mipmap == "linear" { 1 } else { 0 },
+		address_u: address(s.address_u),
+		address_v: address(s.address_v),
+		address_w: address(s.address_w),
+		lod_bias: 0.0,
+		anisotropy_enable: if anisotropic { 1 } else { 0 },
+		max_anisotropy: if anisotropic { s.anisotropy as f32 } else { 1.0 },
+		compare_enable: if s.compare != "" { 1 } else { 0 },
+		compare: if s.compare != "" { vk.compare_op(s.compare) } else { 7 },
+		min_lod: s.lod_min as f32,
+		max_lod: s.lod_max as f32,
+		border: 0,
+		unnormalized: 0,
+	}
+	let f := c.core.*.fns.vkCreateSampler as extern fn(*any, *vk.SamplerInfo, ?*any, *u64) -> i32
+	let mut out: [1]u64 = [0]
+	if f(c.core.*.device, &info, none, &out[0]) != 0 {
+		return none
+	}
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_SAMPLER, vk: out[0]})}
+}
+
+/// The depth and stencil tests of a pipeline as an object of their own
+/// (set with the pipeline, as dynamic state).
+pub fn new_depth_state(c: Context, d: shapes.DepthShape) -> ?Handle {
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_OTHER, depth: d})}
+}
+
+/// The tests and the depth bias of the draws that follow.
+pub fn set_depth_state(c: Context, pass: Handle, state: Handle, bias: i64, slope: f64, clamp: f64) {
+	let d := state.o.*.depth.clone() else return
+	let shared := recording(pass)
+	let rec := shared.lock()
+	let f := c.core.*.fns
+	let test := f.vkCmdSetDepthTestEnable as extern fn(*any, u32)
+	let write := f.vkCmdSetDepthWriteEnable as extern fn(*any, u32)
+	let compare := f.vkCmdSetDepthCompareOp as extern fn(*any, u32)
+	test(rec.cmd, 1)
+	write(rec.cmd, if d.write { 1 } else { 0 })
+	compare(rec.cmd, vk.compare_op(d.compare))
+	let stencil_test := f.vkCmdSetStencilTestEnable as extern fn(*any, u32)
+	if let st := d.stencil {
+		stencil_test(rec.cmd, 1)
+		let op := f.vkCmdSetStencilOp as extern fn(*any, u32, u32, u32, u32, u32)
+		op(rec.cmd, 1, vk.stencil_op(st.front.fail), vk.stencil_op(st.front.pass), vk.stencil_op(st.front.depth_fail), vk.compare_op(st.front.compare))
+		op(rec.cmd, 2, vk.stencil_op(st.back.fail), vk.stencil_op(st.back.pass), vk.stencil_op(st.back.depth_fail), vk.compare_op(st.back.compare))
+		let cm := f.vkCmdSetStencilCompareMask as extern fn(*any, u32, u32)
+		let wm := f.vkCmdSetStencilWriteMask as extern fn(*any, u32, u32)
+		cm(rec.cmd, 3, st.read_mask)
+		wm(rec.cmd, 3, st.write_mask)
+	} else {
+		stencil_test(rec.cmd, 0)
+	}
+	let db := f.vkCmdSetDepthBias as extern fn(*any, f32, f32, f32)
+	db(rec.cmd, bias as f32, clamp as f32, slope as f32)
+}
+
+/// The stencil reference value of the draws that follow.
+pub fn set_stencil_reference(c: Context, pass: Handle, value: u32) {
+	let shared := recording(pass)
+	let rec := shared.lock()
+	let f := c.core.*.fns.vkCmdSetStencilReference as extern fn(*any, u32, u32)
+	f(rec.cmd, 3, value)
+}
+
+/// A pipeline's front face (`"ccw"`, `"cw"`) and culled side. With the
+/// viewport's y turned around (WebGPU's y is up), a WebGPU `ccw`
+/// triangle is counter-clockwise to Vulkan too.
+pub fn set_raster(c: Context, pass: Handle, front: str, cull: str) {
+	let shared := recording(pass)
+	let rec := shared.lock()
+	let ff := c.core.*.fns.vkCmdSetFrontFace as extern fn(*any, u32)
+	ff(rec.cmd, if front == "cw" { 1 } else { 0 })
+	let cm := c.core.*.fns.vkCmdSetCullMode as extern fn(*any, u32)
+	cm(rec.cmd, match cull {
+		"front" => 1
+		"back" => 2
+		_ => 0
+	})
+}
+
+/// A render pipeline.
+pub fn new_render_pipeline(c: Context, code: Code, shape: shapes.RenderShape) -> BackendError!Handle {
+	let p := vk.render_pipeline(c.core, code.spirv[..], shape, layout_of(code)[..]) else |e| {
+		return match e {
+			Refused(m) => BackendError.Refused(m)
+		}
+	}
+	Handle{o: p}
+}
+
+// One attachment of a pass.
+fn attachment(view: u64, load: u32, clear: vk.ClearValue, resolve: u64, resolve_mode: u32) -> vk.RenderingAttachment {
+	vk.RenderingAttachment{s_type: 1000044001, p_next: none, view: view, layout: 1, resolve_mode: resolve_mode, resolve_view: resolve, resolve_layout: 1, load: load, store: 0, clear: clear}
+}
+
+// A clear color as the attachment's format reads it: floats, or integers
+// for an integer format.
+fn clear_color(format: str, c: [4]f64) -> vk.ClearValue {
+	if format.ends_with("uint") or format.ends_with("sint") {
+		return vk.ClearValue{v0: @bitCast[u32](c[0] as i32), v1: @bitCast[u32](c[1] as i32), v2: @bitCast[u32](c[2] as i32), v3: @bitCast[u32](c[3] as i32)}
+	}
+	vk.ClearValue{v0: @bitCast[u32](c[0] as f32), v1: @bitCast[u32](c[1] as f32), v2: @bitCast[u32](c[2] as f32), v3: @bitCast[u32](c[3] as f32)}
+}
+
+/// A render pass into `targets` (each started as `loads` says, and
+/// resolved into `resolves[loads[i].resolve]` when it names one) and the
+/// depth attachment `depth`; `queries`: the query set its occlusion
+/// queries write. Dynamic rendering: no render pass objects.
+pub fn begin_render(c: Context, enc: Handle, targets: []Handle, loads: []shapes.ColorLoad, resolves: []Handle, depth: own ?Handle, depth_load: shapes.DepthLoad, queries: own ?Handle) -> Handle {
+	let shared := recording(enc)
+	let f := c.core.*.fns
+	{
+		let mut rec := shared.lock()
+		vk.full_barrier(c.core.*, rec.cmd)
+		rec.query_pool = 0
+		rec.begun = []
+		if let q := queries {
+			rec.begun.resize(q.o.*.size as i64, false)
+			// The queries are reset before the pass (never inside one).
+			let reset := f.vkCmdResetQueryPool as extern fn(*any, u64, u32, u32)
+			reset(rec.cmd, q.o.*.vk, 0, q.o.*.size as u32)
+			rec.query_pool = q.o.*.vk
+			rec.used.append(q.o.clone())
+		}
+		let mut colors: [..]vk.RenderingAttachment
+		let mut w: u32 = 0
+		let mut h: u32 = 0
+		for i, t in targets {
+			let l := loads[i]
+			let info := vk.image_of(t.o.*)
+			let mip := t.o.*.base_mip
+			if w == 0 {
+				w = max1(info.w >> mip)
+				h = max1(info.h >> mip)
+			}
+			let mut resolve: u64 = 0
+			let mut mode: u32 = 0
+			if l.resolve >= 0 {
+				resolve = vk.attachment_view(resolves[l.resolve].o.*)
+				mode = if info.web_format.ends_with("int") { 1 } else { 2 }
+				rec.used.append(resolves[l.resolve].o.clone())
+			}
+			colors.append(attachment(vk.attachment_view(t.o.*), if l.clear { 1 } else { 0 }, clear_color(info.web_format, l.color), resolve, mode))
+			rec.used.append(t.o.clone())
+		}
+		let mut depth_att := attachment(0, 0, vk.ClearValue{v0: 0, v1: 0, v2: 0, v3: 0}, 0, 0)
+		let mut stencil_att := depth_att
+		let mut has_depth := false
+		let mut has_stencil := false
+		if let d := depth {
+			let info := vk.image_of(d.o.*)
+			let mip := d.o.*.base_mip
+			if w == 0 {
+				w = max1(info.w >> mip)
+				h = max1(info.h >> mip)
+			}
+			let view := vk.attachment_view(d.o.*)
+			let dc := depth_load.clear else 1.0
+			let sc := depth_load.stencil_clear else 0
+			let clear := vk.ClearValue{v0: @bitCast[u32](dc as f32), v1: sc, v2: 0, v3: 0}
+			depth_att = attachment(view, if depth_load.clear != none { 1 } else { 0 }, clear, 0, 0)
+			stencil_att = attachment(view, if depth_load.stencil_clear != none { 1 } else { 0 }, clear, 0, 0)
+			has_depth = depth_load.has_depth
+			has_stencil = depth_load.has_stencil
+			rec.used.append(d.o.clone())
+		}
+		let mut info := vk.RenderingInfo{
+			s_type: 1000044000,
+			p_next: none,
+			flags: 0,
+			x: 0,
+			y: 0,
+			w: w,
+			h: h,
+			layers: 1,
+			view_mask: 0,
+			color_count: len(colors) as u32,
+			colors: if len(colors) > 0 { &colors[0] } else { none },
+			depth: if has_depth { &depth_att } else { none },
+			stencil: if has_stencil { &stencil_att } else { none },
+		}
+		let begin := f.vkCmdBeginRendering as extern fn(*any, *vk.RenderingInfo)
+		begin(rec.cmd, &info)
+		// WebGPU's y is up: the viewport turned around (core since 1.1).
+		let mut vp := vk.Viewport{x: 0.0, y: h as f32, w: w as f32, h: -(h as f32), min_depth: 0.0, max_depth: 1.0}
+		let sv := f.vkCmdSetViewport as extern fn(*any, u32, u32, *vk.Viewport)
+		sv(rec.cmd, 0, 1, &vp)
+		let mut sc := vk.Rect{x: 0, y: 0, w: w, h: h}
+		let ss := f.vkCmdSetScissor as extern fn(*any, u32, u32, *vk.Rect)
+		ss(rec.cmd, 0, 1, &sc)
+		let mut zero: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+		let bc := f.vkCmdSetBlendConstants as extern fn(*any, *f32)
+		bc(rec.cmd, &zero[0])
+		let sr := f.vkCmdSetStencilReference as extern fn(*any, u32, u32)
+		sr(rec.cmd, 3, 0)
+		rec.width = w
+		rec.height = h
+		rec.in_pass = true
+		rec.pipeline = none
+		rec.binds = {}
+		rec.dirty = true
+	}
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_PASS, rec: shared})}
+}
+
+/// The render pipeline of the draws that follow, with the tests off until
+/// `set_depth_state` says otherwise (every dynamic state is set before a
+/// draw).
+pub fn set_render_pipeline(c: Context, pass: Handle, p: Handle) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	let f := c.core.*.fns
+	let bind_p := f.vkCmdBindPipeline as extern fn(*any, u32, u64)
+	bind_p(rec.cmd, vk.BIND_GRAPHICS, p.o.*.vk)
+	let test := f.vkCmdSetDepthTestEnable as extern fn(*any, u32)
+	let write := f.vkCmdSetDepthWriteEnable as extern fn(*any, u32)
+	let compare := f.vkCmdSetDepthCompareOp as extern fn(*any, u32)
+	let stencil := f.vkCmdSetStencilTestEnable as extern fn(*any, u32)
+	let op := f.vkCmdSetStencilOp as extern fn(*any, u32, u32, u32, u32, u32)
+	let cm := f.vkCmdSetStencilCompareMask as extern fn(*any, u32, u32)
+	let wm := f.vkCmdSetStencilWriteMask as extern fn(*any, u32, u32)
+	let db := f.vkCmdSetDepthBias as extern fn(*any, f32, f32, f32)
+	test(rec.cmd, 0)
+	write(rec.cmd, 0)
+	compare(rec.cmd, 7)
+	stencil(rec.cmd, 0)
+	op(rec.cmd, 3, 0, 0, 0, 7)
+	cm(rec.cmd, 3, 0xFF)
+	wm(rec.cmd, 3, 0xFF)
+	db(rec.cmd, 0.0, 0.0, 0.0)
+	rec.pipeline = p.o.clone()
+	rec.used.append(p.o.clone())
+	rec.dirty = true
+}
+
+/// Vertex buffer `index` of the pipeline.
+pub fn set_vertex_buffer(c: Context, pass: Handle, index: u64, b: Handle) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	let mut buffers: [1]u64 = [b.o.*.vk]
+	let mut offsets: [1]u64 = [0]
+	let f := c.core.*.fns.vkCmdBindVertexBuffers as extern fn(*any, u32, u32, *u64, *u64)
+	f(rec.cmd, index as u32, 1, &buffers[0], &offsets[0])
+	rec.used.append(b.o.clone())
+}
+
+/// Draws `count` vertices from `first`, `instances` times from
+/// `first_instance` (the topology is the pipeline's).
+pub fn draw(c: Context, pass: Handle, _topology: str, first: u64, count: u64, instances: u64, first_instance: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	vk.flush_bindings(c.core.*, rec.*)
+	let f := c.core.*.fns.vkCmdDraw as extern fn(*any, u32, u32, u32, u32)
+	f(rec.cmd, count as u32, instances as u32, first as u32, first_instance as u32)
+}
+
+fn bind_index(c: Context, rec: mut vk.Recording, ib: Handle, format: str, offset: u64) {
+	let f := c.core.*.fns.vkCmdBindIndexBuffer as extern fn(*any, u64, u64, u32)
+	f(rec.cmd, ib.o.*.vk, offset, if format == "uint16" { 0 } else { 1 })
+	rec.used.append(ib.o.clone())
+}
+
+/// `count` indices of `index_buffer` from byte `offset`, each plus
+/// `base_vertex` a vertex.
+pub fn draw_indexed(c: Context, pass: Handle, _topology: str, index_buffer: Handle, format: str, offset: u64, count: u64, instances: u64, base_vertex: i64, first_instance: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	bind_index(c, rec.*, index_buffer, format, offset)
+	vk.flush_bindings(c.core.*, rec.*)
+	let f := c.core.*.fns.vkCmdDrawIndexed as extern fn(*any, u32, u32, u32, i32, u32)
+	f(rec.cmd, count as u32, instances as u32, 0, base_vertex as i32, first_instance as u32)
+}
+
+/// The color of the `constant` blend factors, from the next draw on.
+pub fn set_blend_constant(c: Context, pass: Handle, color: [4]f64) {
+	let shared := recording(pass)
+	let rec := shared.lock()
+	let mut k: [4]f32 = [color[0] as f32, color[1] as f32, color[2] as f32, color[3] as f32]
+	let f := c.core.*.fns.vkCmdSetBlendConstants as extern fn(*any, *f32)
+	f(rec.cmd, &k[0])
+}
+
+/// A draw whose numbers the GPU reads from `args` at `offset`.
+pub fn draw_indirect(c: Context, pass: Handle, _topology: str, args: Handle, offset: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	vk.flush_bindings(c.core.*, rec.*)
+	let f := c.core.*.fns.vkCmdDrawIndirect as extern fn(*any, u64, u64, u32, u32)
+	f(rec.cmd, args.o.*.vk, offset, 1, 16)
+	rec.used.append(args.o.clone())
+}
+
+/// The same with the indices of `index_buffer` from byte `ib_offset`.
+pub fn draw_indexed_indirect(c: Context, pass: Handle, _topology: str, index_buffer: Handle, format: str, ib_offset: u64, args: Handle, offset: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	bind_index(c, rec.*, index_buffer, format, ib_offset)
+	vk.flush_bindings(c.core.*, rec.*)
+	let f := c.core.*.fns.vkCmdDrawIndexedIndirect as extern fn(*any, u64, u64, u32, u32)
+	f(rec.cmd, args.o.*.vk, offset, 1, 20)
+	rec.used.append(args.o.clone())
+}
+
+/// A set of `count` occlusion queries.
+pub fn new_query_set(c: Context, count: u64) -> ?Handle {
+	let mut info := vk.QueryPoolInfo{s_type: 11, p_next: none, flags: 0, kind: 0, count: count as u32, statistics: 0}
+	let f := c.core.*.fns.vkCreateQueryPool as extern fn(*any, *vk.QueryPoolInfo, ?*any, *u64) -> i32
+	let mut out: [1]u64 = [0]
+	if f(c.core.*.device, &info, none, &out[0]) != 0 {
+		return none
+	}
+	let set := Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_QUERIES, vk: out[0], size: count})}
+	// No pass has used it yet: every result is 0.
+	let enc := new_encoder(c)
+	{
+		let shared := recording(enc)
+		let mut rec := shared.lock()
+		let reset := c.core.*.fns.vkCmdResetQueryPool as extern fn(*any, u64, u32, u32)
+		reset(rec.cmd, out[0], 0, count as u32)
+		let mut begun: [..]bool
+		begun.resize(count as i64, false)
+		count_nothing(c.core.*.fns, rec.cmd, out[0], begun)
+		rec.used.append(set.o.clone())
+	}
+	submit(c, enc)
+	set
+}
+
+// Begins and ends each query of `pool` that `begun` says was not, outside a
+// pass: its result is 0, as WebGPU has it. Without this a query has no result,
+// and a copy of it waits for one or gives anything.
+fn count_nothing(f: vk.Fns, cmd: *any, pool: u64, begun: [..]bool) {
+	let begin := f.vkCmdBeginQuery as extern fn(*any, u64, u32, u32)
+	let end := f.vkCmdEndQuery as extern fn(*any, u64, u32)
+	for i in 0..len(begun) {
+		if not begun[i] {
+			begin(cmd, pool, i as u32, 0)
+			end(cmd, pool, i as u32)
+		}
+	}
+}
+
+/// What is drawn until `end_query` is counted for query `index`.
+pub fn begin_query(c: Context, pass: Handle, index: u64) {
+	let shared := recording(pass)
+	let mut rec := shared.lock()
+	rec.begun[index as i64] = true
+	// `occlusionQueryPrecise` (at 92): a count, not only "some".
+	let precise: u32 = if vk.has_core_feature(c.core.*, 92) { 1 } else { 0 }
+	let f := c.core.*.fns.vkCmdBeginQuery as extern fn(*any, u64, u32, u32)
+	f(rec.cmd, rec.query_pool, index as u32, precise)
+}
+
+/// Stops counting.
+pub fn end_query(c: Context, pass: Handle, index: u64) {
+	let shared := recording(pass)
+	let rec := shared.lock()
+	let f := c.core.*.fns.vkCmdEndQuery as extern fn(*any, u64, u32)
+	f(rec.cmd, rec.query_pool, index as u32)
+}
+
+/// `count` results from query `first`, eight bytes each, into `dst`.
+pub fn resolve_queries(c: Context, enc: Handle, set: Handle, first: u64, count: u64, dst: Handle, offset: u64) {
+	if count == 0 {
+		return
+	}
+	let shared := recording(enc)
+	let mut rec := shared.lock()
+	vk.full_barrier(c.core.*, rec.cmd)
+	// 64-bit results (1), waiting for them (2).
+	let f := c.core.*.fns.vkCmdCopyQueryPoolResults as extern fn(*any, u64, u32, u32, u64, u64, u64, u32)
+	f(rec.cmd, set.o.*.vk, first as u32, count as u32, dst.o.*.vk, offset, 8, 0x1 | 0x2)
+	rec.used.append(set.o.clone())
+	rec.used.append(dst.o.clone())
+}
+
+// --- Surfaces
+// -------------------------------------------------------------------------
+
+/// A surface: on the system's `view` (macOS: an NSView, by MoltenVK's metal
+/// surface; Windows: a window's HWND), or offscreen, whose frames are images of their own.
+pub fn new_surface(c: Context, view: ?*any) -> ?Handle {
+	let mut st := vk.SurfaceState{core: c.core.clone()}
+	if let v := view {
+		st.surface = surf.on_view(c.core.*, v) else return none
+	}
+	Handle{o: task.Shared.new(vk.Obj{core: c.core.clone(), kind: vk.K_OTHER, surf: task.Shared.new(task.Mutex[vk.SurfaceState].new(st))})}
+}
+
+fn surface_state(s: Handle) -> task.Shared[task.Mutex[vk.SurfaceState]] {
+	s.o.*.surf.clone() else panic("std.gpu: not a surface")
+}
+
+/// The surface's frames: `format`, `w` by `h` (a new swapchain).
+pub fn configure_surface(c: Context, s: Handle, format: str, w: u64, h: u64) {
+	let shared := surface_state(s)
+	let mut st := shared.lock()
+	st.format = format
+	st.w = w as u32
+	st.h = h as u32
+	st.configured = true
+	if st.surface != 0 {
+		vk.wait_idle(c.core.*)
+		// The old swapchain is done with, also when no new one is made (a
+		// window that was closed): then there are no frames.
+		let made := vk.swapchain(c.core, st.surface, format, w as u32, h as u32, st.swapchain)
+		st.images = []
+		vk.destroy_swapchain(c.core.*, st.swapchain)
+		st.swapchain = 0
+		let sc, images := made else return
+		st.swapchain = sc
+		st.images = images
+	}
+}
+
+/// The next frame: (what presents it, its texture).
+pub fn next_frame(c: Context, s: Handle) -> ?(Handle, Handle) {
+	let shared := surface_state(s)
+	let st := shared.lock()
+	if st.surface == 0 {
+		// Offscreen: a texture of its own each frame.
+		let t := vk.new_image(c.core, shapes.TextureShape{format: st.format, w: st.w as u64, h: st.h as u64, usage: 0x1 | 0x2 | 0x4 | 0x10}) else return none
+		let frame := vk.Obj{core: c.core.clone(), kind: vk.K_OTHER, surf: shared.clone()}
+		return (Handle{o: task.Shared.new(frame)}, Handle{o: t})
+	}
+	if st.swapchain == 0 {
+		return none
+	}
+	let images := st.images.clone()
+	let index := vk.acquire(c.core, c.core.*, st.swapchain, fn(i: u32) -> u64 { images[i as i64].*.vk }) else return none
+	let frame := vk.Obj{core: c.core.clone(), kind: vk.K_OTHER, surf: shared.clone(), frame: index}
+	(Handle{o: task.Shared.new(frame)}, Handle{o: st.images[index as i64].clone()})
+}
+
+/// Presents the frame (an offscreen one has nowhere to go).
+pub fn present(c: Context, frame: Handle) {
+	let shared := frame.o.*.surf.clone() else return
+	let st := shared.lock()
+	if st.surface == 0 {
+		return
+	}
+	let index := frame.o.*.frame
+	vk.present(c.core, c.core.*, st.swapchain, st.images[index as i64].*.vk, index)
+}

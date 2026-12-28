@@ -1,0 +1,506 @@
+// What the declarations mean on a target: the size, alignment and field offsets
+// of each type by the target's ABI (the Mete spelling is raw.mete's).
+//
+// Input: the parser's `ast.Unit` and a target. Output: layouts (and, in
+// `consts.mete`, the values of constants).
+//
+// Record layout follows the C rules (C17 6.7.2.1) with each ABI's choices:
+//
+// - every field at the next multiple of its alignment; the record's size a
+//   multiple of its alignment, the largest of its fields'; a union's
+//   fields all at 0;
+// - `__attribute__((packed))` makes every field's alignment 1;
+//   `#pragma pack(N)` caps it at N; `aligned(N)` on a field or the record
+//   raises it;
+// - bit-fields: the Itanium / GCC rule (SysV x86-64, AAPCS, Apple): a
+//   bit-field goes into the storage unit of its declared type unless it
+//   would cross that type's alignment boundary, then it starts at the next
+//   one; a zero-width bit-field moves to the next boundary of its type.
+//   The Microsoft rule (Windows, MSVC and MinGW): consecutive bit-fields
+//   share a unit only while their types have the same size and the bits
+//   fit; another size or a full unit starts a new one, aligned to its type.
+//   Whatever ends a unit (an ordinary field, a zero-width bit-field) comes
+//   after all of it, the bits nobody took too; a zero-width one
+//   that ends none is nothing.
+//
+// Checked against clang's own record layouts for every corpus record on every
+// target.
+
+const ast := @import("ast.mete")
+const target := @import("target.mete")
+const TK := ast.TK
+
+/// Which record layout rules a target follows.
+pub enum Abi {
+	/// Itanium / GCC rules; `unnamed_aligns` says whether a zero-width or
+	/// unnamed bit-field's type raises the record's alignment: yes under
+	/// AAPCS / AAPCS64 (ARM and AArch64 Linux), no on x86-64 and Apple's
+	/// arm64.
+	Itanium(unnamed_aligns: bool)
+	/// Microsoft bit-field rules; `msvc`: MSVC's own rules for `packed`,
+	/// `aligned` and `#pragma pack`, not GCC's (MinGW, `-mms-bitfields`).
+	Microsoft(msvc: bool)
+}
+
+/// The ABI rules of a target.
+pub fn abi_of(t: target.Target) -> Abi {
+	if t.name.contains("windows") {
+		return Abi.Microsoft(t.name.ends_with("msvc"))
+	}
+	Abi.Itanium(t.name.starts_with("thumb") or t.name == "aarch64-linux-gnu")
+}
+
+/// One field's place: `bit` is its offset in bits from the record's
+/// start; `width` its bit-field width, or -1 for an ordinary field.
+pub struct Place {
+	pub name: str
+	pub ty: i64
+	pub bit: i64
+	pub width: i64
+}
+
+/// A record's layout: size and alignment in bytes, and where each field
+/// is, in order.
+pub struct Layout {
+	pub size: i64
+	pub align: i64
+	pub fields: [..]Place
+}
+
+/// Sizes and layouts on one target.
+pub struct Sema {
+	pub u: ast.Unit
+	pub t: target.Target
+	pub abi: Abi
+	// Layouts computed so far, by record (none: not yet, or impossible).
+	layouts: map[i64]Layout
+	busy: map[i64]bool
+	/// The integer type of each enumeration without a fixed one, by its
+	/// place in `u.enums` (`consts.eval_enums`; 6.7.2.2p4: clang's choice).
+	pub enum_types: map[i64]str = {}
+	/// The array lengths and bit-field widths `body.check` worked out
+	/// (`sizeof x`, which needs the names in scope), by expression.
+	pub known: map[i64]i64 = {}
+
+	/// `t` with typedef names replaced by what they stand for.
+	pub fn resolve(self, t: i64) -> ?i64 {
+		let mut cur := t
+		let mut guard := 0
+		while guard < 100 {
+			let kind := self.u.types[cur].kind
+			if kind == TK.Typedef {
+				cur = self.u.typedef_types.get(self.u.types[cur].name) else return none
+			} else if kind == TK.Typeof and self.u.types[cur].of >= 0 {
+				cur = self.u.types[cur].of
+			} else {
+				break
+			}
+			guard += 1
+		}
+		cur
+	}
+
+	/// The alignment a typedef name in `t` gives (`typedef struct S T
+	/// __attribute__((aligned(16)))`), the outermost one's, an array's by
+	/// its items; 0 when none does.
+	pub fn typedef_align(self, t: i64) -> i64 {
+		let mut cur := t
+		for _ in 0..100 {
+			let n := self.u.types[cur].clone()
+			match n.kind {
+				Typedef => {
+					if let attrs := self.u.typedef_aligns.get(n.name) {
+						return self.aligned_attr(attrs[..])
+					}
+					cur = self.u.typedef_types.get(n.name) else return 0
+				}
+				Array => cur = n.of
+				Typeof => {
+					if n.of < 0 {
+						return 0
+					}
+					cur = n.of
+				}
+				_ => return 0
+			}
+		}
+		0
+	}
+
+	/// Size and alignment of type `t` in bytes, or none when it has none
+	/// (an incomplete record, `void`, a function) or std.c cannot tell.
+	pub fn size_align(mut self, t: i64) -> ?(i64, i64) {
+		let size, natural := self.own_size_align(t) else return none
+		let named := self.typedef_align(t)
+		(size, if named > 0 { named } else { natural })
+	}
+
+	// The same without what a typedef's `aligned` says.
+	fn own_size_align(mut self, t: i64) -> ?(i64, i64) {
+		let r := self.resolve(t) else return none
+		let n := self.u.types[r].kind
+		match n {
+			Builtin => {
+				let s := self.t.scalar(self.u.types[r].name) else return none
+				(s.size, s.align)
+			}
+			Pointer, Block => (self.t.pointer_size, self.t.pointer_size)
+			Enum => {
+				let fixed := self.u.enums[self.u.types[r].of].fixed
+				if fixed >= 0 {
+					return self.size_align(fixed)
+				}
+				// C17: one without a fixed type is as wide as its values
+				// need (`consts.eval_enums`), `int`'s size otherwise.
+				let s := self.t.scalar(self.enum_types.get(self.u.types[r].of) else "int") else return none
+				(s.size, s.align)
+			}
+			Array => {
+				let ea := self.size_align(self.u.types[r].of) else return none
+				let es, a := ea
+				if self.u.types[r].size < 0 {
+					return (0, a)
+				}
+				let count := self.length(self.u.types[r].size) else return none
+				// No object is larger than a pointer difference holds
+				// (6.5.6p9); its bits are counted in an `i64` too.
+				if es > 0 and count > (1 << 60) / es {
+					return none
+				}
+				(es * count, a)
+			}
+			// Its bytes rounded up to a power of two, aligned to that, but no
+			// more than 16 on Apple's systems and arm64 (clang's
+			// `getTypeInfo`).
+			Vector => {
+				let ea := self.size_align(self.u.types[r].of) else return none
+				let es, _ := ea
+				let n := self.lanes(r) else return none
+				let mut size := 1
+				while size < es * n {
+					size *= 2
+				}
+				let capped := self.t.triple.contains("apple") or self.t.triple.starts_with("aarch64")
+				(size, if capped and size > 16 { 16 } else { size })
+			}
+			Record => {
+				let l := self.layout(self.u.types[r].of) else return none
+				(l.size, l.align)
+			}
+			Atomic => self.size_align(self.u.types[r].of)
+			Typeof => if self.u.types[r].of >= 0 { self.size_align(self.u.types[r].of) } else { none }
+			_ => none
+		}
+	}
+
+	/// How many lanes vector type `r` has: none when its size is no
+	/// constant, or not a whole number of them.
+	pub fn lanes(mut self, r: i64) -> ?i64 {
+		let n := self.length(self.u.types[r].size) else return none
+		if self.u.types[r].name != "vector_size" {
+			return if n > 0 { n } else { none }
+		}
+		let ea := self.size_align(self.u.types[r].of) else return none
+		let es, _ := ea
+		if n <= 0 or es <= 0 or n % es != 0 { none } else { n / es }
+	}
+
+	/// The layout of record `r`, or none when it is incomplete or a field
+	/// has no size.
+	pub fn layout(mut self, r: i64) -> ?Layout {
+		if let l := self.layouts.get(r) {
+			return l
+		}
+		if not self.u.records[r].complete or r in self.busy {
+			return none
+		}
+		self.busy[r] = true
+		let l := self.compute(r)
+		self.busy.remove(r)
+		let done := l else return none
+		self.layouts[r] = done.clone()
+		done
+	}
+
+	/// The value of array length `e`, its `sizeof`s and `offsetof`s by
+	/// this target's layouts (a record with bit-fields too: SQLite's
+	/// `SZ_SRCLIST_1`).
+	pub fn length(mut self, e: i64) -> ?i64 {
+		if let k := self.known.get(e) {
+			return k
+		}
+		let mut known: map[i64]i64 = {}
+		self.measured(e, known)
+		ast.fold_with(self.u, e, known)
+	}
+
+	/// The `sizeof` and `offsetof` expressions in `e` this target's
+	/// layouts can tell, into `known`.
+	fn measured(mut self, e: i64, known: mut map[i64]i64) {
+		if e < 0 {
+			return
+		}
+		let x := self.u.exprs[e].clone()
+		if x.kind == ast.EK.SizeofType {
+			if let sa := self.size_align(x.ty) {
+				let s, _ := sa
+				known[e] = s
+			}
+		} else if x.kind == ast.EK.Offsetof {
+			if let at := self.offset(x) {
+				known[e] = at
+			}
+		} else if x.kind == ast.EK.Unary or x.kind == ast.EK.Binary or x.kind == ast.EK.Cond or x.kind == ast.EK.Cast {
+			self.measured(x.a, known)
+			self.measured(x.b, known)
+			self.measured(x.c, known)
+		}
+	}
+
+	/// `offsetof` expression `x` in bytes.
+	fn offset(mut self, x: ast.Expr) -> ?i64 {
+		let mut cur := x.ty
+		let mut total := 0
+		for name in x.text.split(".") {
+			let r := self.resolve(cur) else return none
+			if let k := ast.index_step(name) {
+				if self.u.types[r].kind != TK.Array {
+					return none
+				}
+				cur = self.u.types[r].of
+				let item := self.size_align(cur) else return none
+				let i := self.length(x.args[k]) else return none
+				total += i * item.0
+				continue
+			}
+			if self.u.types[r].kind != TK.Record {
+				return none
+			}
+			let l := self.layout(self.u.types[r].of) else return none
+			let mut found := false
+			for f in l.fields {
+				if f.name == name and f.width < 0 {
+					total += f.bit / 8
+					cur = f.ty
+					found = true
+					break
+				}
+			}
+			if not found {
+				return none
+			}
+		}
+		total
+	}
+
+	/// The alignment `aligned(...)` / `_Alignas(...)` among `attrs` asks
+	/// for (`aligned` alone: the target's largest), or 0.
+	pub fn aligned_attr(self, attrs: []ast.Attr) -> i64 {
+		let mut a := 0
+		for at in attrs {
+			if at.name != "aligned" {
+				continue
+			}
+			let v := if at.args == "" { 16 } else { self.attr_value(at.args) }
+			if v > a {
+				a = v
+			}
+		}
+		a
+	}
+
+	/// The value of an attribute argument (`8`, `sizeof(long)`, `__alignof__(long long)`).
+	fn attr_value(self, text: str) -> i64 {
+		if let v := text.trim().parse_int() {
+			return v
+		}
+		// `__alignof__ ( T )` / `sizeof ( T )` with a scalar T.
+		let words := text.replace("(", " ").replace(")", " ").split(" ")
+		let mut name: [..]str = []
+		let mut op := ""
+		for w in words {
+			if w == "" {
+				continue
+			}
+			if w == "__alignof__" or w == "_Alignof" or w == "alignof" or w == "__alignof" or w == "sizeof" {
+				op = w
+			} else {
+				name.append(w)
+			}
+		}
+		let s := self.t.scalar(name[..].join(" ")) else return 0
+		if op == "sizeof" { s.size } else { s.align }
+	}
+
+	fn has_attr(self, attrs: []ast.Attr, name: str) -> bool {
+		for a in attrs {
+			if a.name == name {
+				return true
+			}
+		}
+		false
+	}
+
+	fn compute(mut self, r: i64) -> ?Layout {
+		let is_union := self.u.records[r].is_union
+		let packed := self.has_attr(self.u.records[r].attrs[..], "packed")
+		let pack := self.u.records[r].pack
+		let ms, msvc := match self.abi {
+			Itanium(_) => (false, false)
+			Microsoft(p) => (true, p)
+		}
+		let unnamed_aligns := match self.abi {
+			Itanium(x) => x
+			Microsoft(_) => false
+		}
+		let mut places: [..]Place = []
+		// The next free bit, and the record's alignment so far.
+		let mut bit := 0
+		let mut align := 1
+		let mut size_bits := 0
+		// Microsoft: the open bit-field unit (start bit, size in bits), if any.
+		let mut unit_start := -1
+		let mut unit_bits := 0
+		let fields := self.u.records[r].fields.clone()
+		for f in fields {
+			let sa := self.size_align(f.ty) else return none
+			let fsize, natural := sa
+			// The field's alignment: natural, 1 when packed, raised by
+			// `aligned`, all capped by `#pragma pack`; MSVC's `aligned` goes
+			// over that too.
+			let mut fa := natural
+			if packed or self.has_attr(f.attrs[..], "packed") {
+				fa = 1
+			}
+			let raise := self.aligned_attr(f.attrs[..])
+			fa = if msvc {
+				max(if pack > 0 and fa > pack { pack } else { fa }, raise)
+			} else if pack > 0 {
+				min(max(fa, raise), pack)
+			} else {
+				max(fa, raise)
+			}
+			if f.bits < 0 {
+				// An ordinary field: an open Microsoft unit ends here.
+				if unit_start >= 0 {
+					bit = unit_start + unit_bits
+				}
+				unit_start = -1
+				let at := if is_union { 0 } else { round_up(bit, fa * 8) }
+				places.append(Place{name: f.name, ty: f.ty, bit: at, width: -1})
+				if f.name != "" or self.u.types[self.resolve(f.ty) else f.ty].kind == TK.Record {
+					align = max(align, fa)
+				}
+				bit = at + fsize * 8
+				size_bits = max(size_bits, bit)
+				continue
+			}
+			let width := ast.fold(self.u, f.bits) else return none
+			let unit := fsize * 8
+			// The alignment the bit-field asks for (clang's order of the
+			// rules): its type's; none when packed; `aligned` raises it;
+			// `#pragma pack` caps it, counting from its type's again when
+			// packed too. Of a zero-width one neither `packed` nor `#pragma
+			// pack` changes it, nor `packed` MinGW's units.
+			let field_packed := packed or self.has_attr(f.attrs[..], "packed")
+			let mut ta := max(natural, raise)
+			if msvc {
+				// (There all its rules are an ordinary field's.)
+				ta = fa
+			} else if width != 0 and pack > 0 {
+				ta = min(ta, pack)
+			} else if width != 0 and field_packed and not ms {
+				ta = max(1, raise)
+			}
+			if ms {
+				// Microsoft: share the open unit while the type size is the
+				// same and the bits fit; else a new unit, aligned to the type.
+				if width == 0 {
+					if unit_start >= 0 {
+						// (One of the unit's own type size goes on from the
+						// bits taken, which only `#pragma pack` tells apart.)
+						let from := if unit_bits == unit and not msvc { bit } else { unit_start + unit_bits }
+						bit = if is_union { 0 } else { round_up(from, ta * 8) }
+						if not is_union {
+							align = max(align, ta)
+						} else if msvc {
+							// A union gets the size of its type there.
+							size_bits = max(size_bits, unit)
+						}
+						unit_start = -1
+					} else if raise > 0 and not msvc and not is_union {
+						// Its own `aligned` counts still.
+						bit = round_up(bit, raise * 8)
+						align = max(align, raise)
+					}
+					places.append(Place{name: f.name, ty: f.ty, bit: if is_union { 0 } else { bit }, width: 0})
+					continue
+				}
+				let shares := unit_start >= 0 and unit_bits == unit and bit + width <= unit_start + unit
+				if shares {
+					places.append(Place{name: f.name, ty: f.ty, bit: if is_union { 0 } else { bit }, width: width})
+					bit += width
+				} else {
+					let start := if is_union { 0 } else { round_up(if unit_start >= 0 { unit_start + unit_bits } else { bit }, ta * 8) }
+					unit_start = start
+					unit_bits = unit
+					places.append(Place{name: f.name, ty: f.ty, bit: start, width: width})
+					bit = start + width
+				}
+				// On MinGW `packed` does not reach a bit-field unit: its type
+				// still aligns it and the record (on MSVC `ta` is 1 then).
+				// In a union it aligns nothing, nor on MSVC in another's unit.
+				if not is_union and not (msvc and shares) {
+					align = max(align, ta)
+				}
+				size_bits = max(size_bits, unit_start + unit_bits)
+				continue
+			}
+			// Itanium: a zero-width bit-field moves to the next boundary of
+			// its type; another one only when it would cross one (never
+			// under `#pragma pack`), or to its own `aligned`.
+			let mut at := if is_union { 0 } else { bit }
+			// A packed one starts at any bit, also where it crosses a byte's
+			// end, which no alignment in bytes says.
+			let span := if width != 0 and field_packed and raise == 0 and pack == 0 { 1 } else { ta * 8 }
+			if width == 0 or pack == 0 and at % span + width > unit {
+				at = round_up(at, span)
+			} else if raise > 0 and (pack == 0 or raise <= pack) {
+				at = round_up(at, raise * 8)
+			}
+			places.append(Place{name: f.name, ty: f.ty, bit: at, width: width})
+			if f.name != "" or unnamed_aligns {
+				align = max(align, ta)
+			}
+			bit = at + width
+			size_bits = max(size_bits, bit)
+		}
+		let raise := self.aligned_attr(self.u.records[r].attrs[..])
+		if raise > align {
+			align = raise
+		}
+		let size := round_up(round_up(size_bits, 8) / 8, align)
+		Layout{size: size, align: align, fields: places}
+	}
+}
+
+fn round_up(n: i64, to: i64) -> i64 {
+	if to <= 1 {
+		return n
+	}
+	(n + to - 1) / to * to
+}
+
+fn min(a: i64, b: i64) -> i64 {
+	if a < b { a } else { b }
+}
+
+fn max(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}
+
+/// Sizes and layouts for `u` on `t`.
+pub fn new(u: own ast.Unit, t: own target.Target) -> Sema {
+	let abi := abi_of(t)
+	Sema{u: u, t: t, abi: abi, layouts: {}, busy: {}}
+}

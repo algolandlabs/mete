@@ -1,0 +1,940 @@
+// JPEG decoder (ITU T.81), baseline and extended sequential Huffman (SOF0 /
+// SOF1) and progressive (SOF2), 8-bit samples, 1 (gray) or 3 (YCbCr) components
+// with any sampling factors (4:4:4, 4:2:2, 4:2:0, 4:4:0, ...), restart
+// intervals.
+//
+// Every scan only fills coefficient arrays (one 64-entry block per 8x8 block
+// of every component); after the last scan the blocks are dequantized and
+// inverse-transformed, chroma is upsampled the way libjpeg does it ("fancy",
+// triangle filter for 2x factors) and YCbCr becomes RGB. Keeping the
+// coefficients lets sequential and progressive files share all the code
+// after entropy decoding.
+//
+// Not supported: arithmetic coding, 12-bit samples, lossless, CMYK / YCCK
+// (Adobe 4-component), hierarchical. EXIF orientation is not applied.
+const im := @import("image.mete")
+const math := @import("std/math")
+const par := @import("std/par")
+const Image := im.Image
+const ImageError := im.ImageError
+
+/// Zigzag index -> natural (row-major) index in an 8x8 block.
+pub const ZZ: [64]i64 = [
+	0, 1, 8, 16, 9, 2, 3, 10,
+	17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// `COS[x * 8 + u]` = C(u) / 2 * cos((2x + 1) u pi / 16), C(0) = 1 / sqrt(2):
+/// the 1-D IDCT is `f(x) = sum_u COS[x * 8 + u] * F(u)` (and the forward DCT
+/// the transpose). Computed by the compiler.
+pub const COS: [64]f32 = make_cos()
+
+fn make_cos() -> [64]f32 {
+	let mut t: [64]f32
+	for x in 0..8 {
+		for u in 0..8 {
+			let cu := if u == 0 { 1.0 / math.sqrt(2.0) } else { 1.0 }
+			t[x * 8 + u] = (cu / 2.0 * math.cos((2 * x + 1) as f64 * u as f64 * math.PI / 16.0)) as f32
+		}
+	}
+	t
+}
+
+/// Whether `b` starts like a JPEG file (`FF D8 FF`).
+pub fn is_jpeg(b: []u8) -> bool {
+	len(b) >= 3 and b[0] == 0xFF and b[1] == 0xD8 and b[2] == 0xFF
+}
+
+// --- Huffman tables ----------------------------------------------------------------
+
+const FAST_BITS := 9
+
+/// A decoding table (T.81 F.2.2.3) plus a lookup of every code up to
+/// FAST_BITS long: `fast[next 9 bits]` = length << 8 | symbol, or 0.
+struct Huff {
+	fast: [..]i32
+	maxcode: [18]i64 // largest code of each length, -1 if none
+	valptr: [17]i64  // index in `vals` of the first code of each length
+	mincode: [17]i64
+	vals: [..]u8
+	defined: bool
+
+	fn empty() -> Huff {
+		let mut maxcode: [18]i64
+		for i in 0..18 {
+			maxcode[i] = -1
+		}
+		let mut valptr: [17]i64
+		let mut mincode: [17]i64
+		Huff{fast: [], maxcode: maxcode, valptr: valptr, mincode: mincode, vals: [], defined: false}
+	}
+
+	/// Builds the table from the 16 code counts and the symbols of a DHT.
+	fn build(counts: []u8, vals: []u8) -> Huff {
+		let mut h := Huff.empty()
+		h.vals.append_all(vals)
+		h.fast = im.zeros_i32(1 << FAST_BITS)
+		let mut code := 0
+		let mut k := 0
+		for l in 1..17 {
+			let n := counts[l - 1] as i64
+			h.valptr[l] = k
+			h.mincode[l] = code
+			if n == 0 {
+				h.maxcode[l] = -1
+			} else {
+				// Every code of this length; the short ones fill all their
+				// FAST_BITS-long extensions in the lookup.
+				for i in 0..n {
+					if l <= FAST_BITS {
+						let first := (code + i) << (FAST_BITS - l)
+						for j in 0..(1 << (FAST_BITS - l)) {
+							h.fast[first + j] = ((l << 8) | vals[k + i] as i64) as i32
+						}
+					}
+				}
+				h.maxcode[l] = code + n - 1
+			}
+			k += n
+			code = (code + n) << 1
+		}
+		h.maxcode[17] = 0x7FFF_FFFF
+		h.defined = true
+		h
+	}
+}
+
+// --- Bit reader -------------------------------------------------------------------
+
+/// Reads entropy-coded bits MSB first, removing the 0x00 stuffed after
+/// every 0xFF. At a marker it stops and feeds zeros (a corrupt or short
+/// segment then decodes to garbage, not a crash).
+struct Bits {
+	pos: i64
+	acc: u64
+	n: i64
+	at_marker: bool
+
+	fn fill(mut self, b: []u8) {
+		while self.n <= 56 {
+			let mut byte: u64 = 0
+			if not self.at_marker and self.pos < len(b) {
+				let c := b[self.pos]
+				if c == 0xFF {
+					let next := if self.pos + 1 < len(b) { b[self.pos + 1] } else { 0xD9 }
+					if next == 0 {
+						byte = 0xFF
+						self.pos += 2
+					} else {
+						self.at_marker = true
+					}
+				} else {
+					byte = c as u64
+					self.pos += 1
+				}
+			}
+			self.acc |= byte << (56 - self.n) as u64
+			self.n += 8
+		}
+	}
+
+	fn bits(mut self, b: []u8, count: i64) -> i64 {
+		if count == 0 {
+			return 0
+		}
+		if self.n < count {
+			self.fill(b)
+		}
+		let v := (self.acc >> (64 - count) as u64) as i64
+		self.acc <<= count as u64
+		self.n -= count
+		v
+	}
+
+	fn bit(mut self, b: []u8) -> bool {
+		self.bits(b, 1) == 1
+	}
+
+	/// `count` bits as a signed value (T.81 F.2.2.1 EXTEND).
+	fn receive(mut self, b: []u8, count: i64) -> i64 {
+		if count == 0 {
+			return 0
+		}
+		let v := self.bits(b, count)
+		if v < (1 << (count - 1)) { v - (1 << count) + 1 } else { v }
+	}
+
+	fn decode(mut self, b: []u8, h: Huff) -> ImageError!i64 {
+		if self.n < 16 {
+			self.fill(b)
+		}
+		let look := (self.acc >> (64 - FAST_BITS) as u64) as i64
+		let e := h.fast[look] as i64
+		if e != 0 {
+			let l := e >> 8
+			self.acc <<= l as u64
+			self.n -= l
+			return e & 0xFF
+		}
+		for l in FAST_BITS + 1..17 {
+			let code := (self.acc >> (64 - l) as u64) as i64
+			if code <= h.maxcode[l] {
+				self.acc <<= l as u64
+				self.n -= l
+				return h.vals[h.valptr[l] + code - h.mincode[l]] as i64
+			}
+		}
+		ImageError.Corrupt("bad Huffman code")
+	}
+
+	/// After a restart interval: drop the remaining bits and skip RSTn.
+	fn restart(mut self, b: []u8) {
+		self.acc = 0
+		self.n = 0
+		self.at_marker = false
+		while self.pos + 1 < len(b) {
+			if b[self.pos] == 0xFF and b[self.pos + 1] >= 0xD0 and b[self.pos + 1] <= 0xD7 {
+				self.pos += 2
+				return
+			}
+			if b[self.pos] == 0xFF and b[self.pos + 1] != 0 and b[self.pos + 1] != 0xFF {
+				return // some other marker: leave it to the caller
+			}
+			self.pos += 1
+		}
+	}
+}
+
+// --- Frame ------------------------------------------------------------------------
+
+struct Component {
+	id: i64
+	h: i64 // sampling factors
+	v: i64
+	tq: i64 // quantization table
+	td: i64 // DC / AC Huffman tables of the current scan
+	ta: i64
+	bw: i64 // blocks per row / column, padded to whole MCUs
+	bh: i64
+	cw: i64 // the component's own size in samples
+	chh: i64
+	pred: i64 // DC prediction
+}
+
+struct Decoder {
+	w: i64
+	h: i64
+	progressive: bool
+	comps: [..]Component
+	coefs: [..][..]i32 // per component: bw * bh blocks of 64, natural order
+	qt: [4][64]i64     // natural order
+	dc: [..]Huff
+	ac: [..]Huff
+	restart: i64
+	hmax: i64
+	vmax: i64
+	mcux: i64
+	mcuy: i64
+	eobrun: i64
+	adobe_transform: i64 // -1 when there is no Adobe segment
+	scans: i64
+
+	fn new() -> Decoder {
+		let mut dc: [..]Huff
+		let mut ac: [..]Huff
+		for _ in 0..4 {
+			dc.append(Huff.empty())
+			ac.append(Huff.empty())
+		}
+		let mut qt: [4][64]i64
+		Decoder{w: 0, h: 0, progressive: false, comps: [], coefs: [], qt: qt, dc: dc, ac: ac, restart: 0, hmax: 1, vmax: 1, mcux: 0, mcuy: 0, eobrun: 0, adobe_transform: -1, scans: 0}
+	}
+}
+
+/// Decodes a whole JPEG file.
+pub fn decode(b: []u8) -> ImageError!Image {
+	if not is_jpeg(b) {
+		return ImageError.Corrupt("not a JPEG (no SOI)")
+	}
+	let mut d := Decoder.new()
+	let mut pos := 2
+	let mut frame_seen := false
+	while pos + 4 <= len(b) {
+		if b[pos] != 0xFF {
+			pos += 1 // garbage between segments: skip
+			continue
+		}
+		let m := b[pos + 1] as i64
+		if m == 0xFF {
+			pos += 1 // fill byte
+			continue
+		}
+		if m == 0xD9 {
+			break // EOI
+		}
+		if m == 0xD8 or (m >= 0xD0 and m <= 0xD7) {
+			pos += 2
+			continue
+		}
+		let n := im.be16(b, pos + 2)
+		// The length counts its own two bytes.
+		if n < 2 {
+			return ImageError.Corrupt("segment of length {n}")
+		}
+		if pos + 2 + n > len(b) {
+			return ImageError.Corrupt("segment runs past the end of the file")
+		}
+		let seg := b[pos + 4..pos + 2 + n]
+		match m {
+			0xC0, 0xC1, 0xC2 => {
+				// One frame a file: a second one would add its
+				// components to the first's.
+				if frame_seen {
+					return ImageError.Corrupt("a second SOF")
+				}
+				d.progressive = m == 0xC2
+				try read_frame(d, seg)
+				frame_seen = true
+			}
+			0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF => {
+				return ImageError.Unsupported("JPEG process SOF{m - 0xC0} (lossless / arithmetic / hierarchical)")
+			}
+			0xC4 => try read_dht(d, seg)
+			0xDB => try read_dqt(d, seg)
+			0xDD => {
+				if len(seg) < 2 {
+					return ImageError.Corrupt("short DRI")
+				}
+				d.restart = im.be16(seg, 0)
+			}
+			0xEE => {
+				// Adobe APP14: the last byte says whether 3 components are
+				// YCbCr (1) or RGB (0).
+				if len(seg) >= 12 and seg[0..5] == "Adobe".bytes() {
+					d.adobe_transform = seg[11] as i64
+				}
+			}
+			0xDA => {
+				if not frame_seen {
+					return ImageError.Corrupt("SOS before SOF")
+				}
+				pos = try read_scan(d, b, pos + 2 + n, seg)
+				continue
+			}
+			_ => {}
+		}
+		pos += 2 + n
+	}
+	if not frame_seen or d.scans == 0 {
+		return ImageError.Corrupt("no frame or no scan")
+	}
+	let mut img := to_image(d)
+	img.meta = im.Meta{
+		format: "JPEG",
+		bit_depth: 8,
+		color: (if len(d.comps) == 1 { "gray" } else { "YCbCr" }),
+		detail: "{if d.progressive { "progressive" } else { "baseline" }}, {subsampling(d)}, {d.scans} scan(s){if d.restart > 0 { ", restart {d.restart}" } else { "" }}",
+	}
+	img
+}
+
+/// "4:2:0"-style name of the chroma sampling.
+fn subsampling(d: Decoder) -> str {
+	if len(d.comps) == 1 {
+		return "1 component"
+	}
+	let y := d.comps[0]
+	let c := d.comps[1]
+	if y.h == c.h and y.v == c.v {
+		return "4:4:4"
+	}
+	if y.h == 2 * c.h and y.v == 2 * c.v {
+		return "4:2:0"
+	}
+	if y.h == 2 * c.h and y.v == c.v {
+		return "4:2:2"
+	}
+	if y.h == c.h and y.v == 2 * c.v {
+		return "4:4:0"
+	}
+	"Y {y.h}x{y.v}, C {c.h}x{c.v}"
+}
+
+fn read_frame(d: mut Decoder, s: []u8) -> ImageError! {
+	if len(s) < 6 {
+		return ImageError.Corrupt("short SOF")
+	}
+	if s[0] != 8 {
+		return ImageError.Unsupported("{s[0]}-bit JPEG samples")
+	}
+	d.h = im.be16(s, 1)
+	d.w = im.be16(s, 3)
+	let nc := s[5] as i64
+	if d.w == 0 or d.h == 0 {
+		return ImageError.Unsupported("JPEG with height from DNL")
+	}
+	try im.check_size(d.w, d.h)
+	if nc != 1 and nc != 3 {
+		return ImageError.Unsupported("JPEG with {nc} components (CMYK?)")
+	}
+	if len(s) < 6 + nc * 3 {
+		return ImageError.Corrupt("short SOF")
+	}
+	for i in 0..nc {
+		let at := 6 + i * 3
+		let hv := s[at + 1] as i64
+		let c := Component{id: s[at] as i64, h: hv >> 4, v: hv & 15, tq: (s[at + 2] & 3) as i64, td: 0, ta: 0, bw: 0, bh: 0, cw: 0, chh: 0, pred: 0}
+		if c.h < 1 or c.h > 4 or c.v < 1 or c.v > 4 {
+			return ImageError.Corrupt("sampling factor {c.h}x{c.v}")
+		}
+		d.hmax = math.max(d.hmax, c.h)
+		d.vmax = math.max(d.vmax, c.v)
+		d.comps.append(c)
+	}
+	d.mcux = (d.w + 8 * d.hmax - 1) / (8 * d.hmax)
+	d.mcuy = (d.h + 8 * d.vmax - 1) / (8 * d.vmax)
+	for i in 0..nc {
+		let mut c := d.comps[i]
+		c.bw = d.mcux * c.h
+		c.bh = d.mcuy * c.v
+		c.cw = (d.w * c.h + d.hmax - 1) / d.hmax
+		c.chh = (d.h * c.v + d.vmax - 1) / d.vmax
+		d.coefs.append(im.zeros_i32(c.bw * c.bh * 64))
+		d.comps[i] = c
+	}
+}
+
+fn read_dht(d: mut Decoder, s: []u8) -> ImageError! {
+	let mut at := 0
+	while at + 17 <= len(s) {
+		let tc := s[at] >> 4
+		let th := (s[at] & 15) as i64
+		let counts := s[at + 1..at + 17]
+		let mut total := 0
+		for c in counts {
+			total += c as i64
+		}
+		if th > 3 or at + 17 + total > len(s) or total > 256 {
+			return ImageError.Corrupt("bad DHT")
+		}
+		// More codes of a length than that many bits can tell apart (a
+		// table that is no prefix code): `Huff.build` would index past
+		// its lookup.
+		let mut code := 0
+		for l in 1..17 {
+			code += counts[l - 1] as i64
+			if code > (1 << l) {
+				return ImageError.Corrupt("DHT has more codes of {l} bits than exist")
+			}
+			code <<= 1
+		}
+		let h := Huff.build(counts, s[at + 17..at + 17 + total])
+		if tc == 0 {
+			d.dc[th] = h
+		} else {
+			d.ac[th] = h
+		}
+		at += 17 + total
+	}
+}
+
+fn read_dqt(d: mut Decoder, s: []u8) -> ImageError! {
+	let mut at := 0
+	while at < len(s) {
+		let pq := s[at] >> 4
+		let tq := (s[at] & 15) as i64
+		let size := if pq == 0 { 64 } else { 128 }
+		if tq > 3 or at + 1 + size > len(s) {
+			return ImageError.Corrupt("bad DQT")
+		}
+		for k in 0..64 {
+			let v := if pq == 0 { s[at + 1 + k] as i64 } else { im.be16(s, at + 1 + 2 * k) }
+			d.qt[tq][ZZ[k]] = v
+		}
+		at += 1 + size
+	}
+}
+
+/// Reads an SOS header and its entropy-coded data; returns the position
+/// of the marker that ends the scan.
+fn read_scan(d: mut Decoder, b: []u8, data_at: i64, s: []u8) -> ImageError!i64 {
+	if len(s) < 1 {
+		return ImageError.Corrupt("bad SOS")
+	}
+	let ns := s[0] as i64
+	if ns < 1 or ns > 4 or len(s) < 1 + ns * 2 + 3 {
+		return ImageError.Corrupt("bad SOS")
+	}
+	let mut sel: [..]i64 // indexes into d.comps
+	for i in 0..ns {
+		let id := s[1 + i * 2] as i64
+		let t := s[2 + i * 2] as i64
+		let mut found := false
+		for k in 0..len(d.comps) {
+			if d.comps[k].id == id {
+				d.comps[k].td = t >> 4
+				d.comps[k].ta = t & 15
+				d.comps[k].pred = 0
+				sel.append(k)
+				found = true
+			}
+		}
+		if not found {
+			return ImageError.Corrupt("SOS names component {id}")
+		}
+	}
+	let at := 1 + ns * 2
+	let ss := s[at] as i64
+	let se := s[at + 1] as i64
+	let ah := (s[at + 2] >> 4) as i64
+	let al := (s[at + 2] & 15) as i64
+	if not d.progressive and (ss != 0 or se != 63 or ah != 0 or al != 0) {
+		// Sequential scans always cover the whole block; some encoders
+		// write junk here, treat it as the full range.
+	}
+	if d.progressive and (se < ss or se > 63 or (ss == 0 and se != 0) or (ss > 0 and ns != 1)) {
+		return ImageError.Corrupt("bad progressive scan Ss={ss} Se={se} with {ns} components")
+	}
+	let scan := Scan{ss: ss, se: if d.progressive { se } else { 63 }, ah: ah, al: al, kind: scan_kind(d.progressive, ss, ah)}
+	for k in sel {
+		let c := d.comps[k]
+		// Four bits each in the file, four tables of each kind in the
+		// format (T.81 B.2.3): a larger number names no table.
+		if c.td > 3 or c.ta > 3 {
+			return ImageError.Corrupt("scan names Huffman tables {c.td} and {c.ta}")
+		}
+		if (scan.kind == ScanKind.Sequential or scan.kind == ScanKind.DcFirst) and not d.dc[c.td].defined {
+			return ImageError.Corrupt("scan uses an undefined DC table {c.td}")
+		}
+		if (scan.kind == ScanKind.Sequential or scan.kind == ScanKind.AcFirst or scan.kind == ScanKind.AcRefine) and not d.ac[c.ta].defined {
+			return ImageError.Corrupt("scan uses an undefined AC table {c.ta}")
+		}
+	}
+	d.eobrun = 0
+	d.scans += 1
+	let mut br := Bits{pos: data_at, acc: 0, n: 0, at_marker: false}
+	let mut todo := d.restart // MCUs left in this restart interval
+	if ns == 1 {
+		// Non-interleaved: one MCU is one block, over the component's own
+		// size (not padded to whole MCUs).
+		let k := sel[0]
+		let c := d.comps[k]
+		let bx_n := (c.cw + 7) / 8
+		let by_n := (c.chh + 7) / 8
+		for by in 0..by_n {
+			for bx in 0..bx_n {
+				if d.restart > 0 and todo == 0 {
+					br.restart(b)
+					todo = d.restart
+					d.eobrun = 0
+					d.comps[k].pred = 0
+				}
+				try decode_block(d, br, b, k, (by * d.comps[k].bw + bx) * 64, scan)
+				todo -= 1
+			}
+		}
+	} else {
+		for my in 0..d.mcuy {
+			for mx in 0..d.mcux {
+				if d.restart > 0 and todo == 0 {
+					br.restart(b)
+					todo = d.restart
+					d.eobrun = 0
+					for k in sel {
+						d.comps[k].pred = 0
+					}
+				}
+				for k in sel {
+					let ch := d.comps[k].h
+					let cv := d.comps[k].v
+					let bw := d.comps[k].bw
+					for v in 0..cv {
+						for h in 0..ch {
+							let bx := mx * ch + h
+							let by := my * cv + v
+							try decode_block(d, br, b, k, (by * bw + bx) * 64, scan)
+						}
+					}
+				}
+				todo -= 1
+			}
+		}
+	}
+	// The scan ends at the next marker that is not RSTn.
+	let mut p := br.pos
+	while p + 1 < len(b) {
+		if b[p] == 0xFF and b[p + 1] != 0 and not (b[p + 1] >= 0xD0 and b[p + 1] <= 0xD7) and b[p + 1] != 0xFF {
+			return p
+		}
+		p += 1
+	}
+	len(b)
+}
+
+enum ScanKind {
+	Sequential
+	DcFirst
+	DcRefine
+	AcFirst
+	AcRefine
+}
+
+fn scan_kind(progressive: bool, ss: i64, ah: i64) -> ScanKind {
+	if not progressive {
+		ScanKind.Sequential
+	} else if ss == 0 {
+		if ah == 0 { ScanKind.DcFirst } else { ScanKind.DcRefine }
+	} else {
+		if ah == 0 { ScanKind.AcFirst } else { ScanKind.AcRefine }
+	}
+}
+
+struct Scan {
+	ss: i64
+	se: i64
+	ah: i64
+	al: i64
+	kind: ScanKind
+}
+
+/// Decodes one block of component `k` into `coef[at..at + 64]`.
+fn decode_block(d: mut Decoder, br: mut Bits, b: []u8, k: i64, at: i64, scan: Scan) -> ImageError! {
+	match scan.kind {
+		Sequential => {
+			let t := try br.decode(b, d.dc[d.comps[k].td])
+			if t > 16 {
+				return ImageError.Corrupt("DC difference of {t} bits")
+			}
+			let diff := br.receive(b, t)
+			d.comps[k].pred += diff
+			d.coefs[k][at] = d.comps[k].pred as i32
+			let mut i := 1
+			let ac := d.comps[k].ta
+			while i < 64 {
+				let rs := try br.decode(b, d.ac[ac])
+				let r := rs >> 4
+				let sz := rs & 15
+				if sz == 0 {
+					if r != 15 {
+						break // EOB
+					}
+					i += 16 // ZRL: 16 zeros
+					continue
+				}
+				i += r
+				if i > 63 {
+					return ImageError.Corrupt("AC coefficient past the block")
+				}
+				d.coefs[k][at + ZZ[i]] = br.receive(b, sz) as i32
+				i += 1
+			}
+		}
+		DcFirst => {
+			let t := try br.decode(b, d.dc[d.comps[k].td])
+			if t > 16 {
+				return ImageError.Corrupt("DC difference of {t} bits")
+			}
+			let diff := br.receive(b, t)
+			d.comps[k].pred += diff
+			d.coefs[k][at] = (d.comps[k].pred * (1 << scan.al)) as i32
+		}
+		DcRefine => {
+			if br.bit(b) {
+				d.coefs[k][at] |= (1 << scan.al) as i32
+			}
+		}
+		AcFirst => try ac_first(d, br, b, k, at, scan)
+		AcRefine => try ac_refine(d, br, b, k, at, scan)
+	}
+}
+
+/// First AC scan of a band (T.81 G.1.2.2), with end-of-band runs.
+fn ac_first(d: mut Decoder, br: mut Bits, b: []u8, k: i64, at: i64, scan: Scan) -> ImageError! {
+	if d.eobrun > 0 {
+		d.eobrun -= 1
+		return
+	}
+	let ac := d.comps[k].ta
+	let mut i := scan.ss
+	while i <= scan.se {
+		let rs := try br.decode(b, d.ac[ac])
+		let r := rs >> 4
+		let sz := rs & 15
+		if sz == 0 {
+			if r < 15 {
+				// EOBn: this block and the next 2^r - 1 + bits(r) end here.
+				d.eobrun = (1 << r) - 1
+				if r > 0 {
+					d.eobrun += br.bits(b, r)
+				}
+				break
+			}
+			i += 16
+			continue
+		}
+		i += r
+		if i > 63 {
+			return ImageError.Corrupt("AC coefficient past the block")
+		}
+		d.coefs[k][at + ZZ[i]] = (br.receive(b, sz) * (1 << scan.al)) as i32
+		i += 1
+	}
+}
+
+/// AC refinement scan (T.81 G.1.2.3), written after libjpeg's
+/// `decode_mcu_AC_refine`: one new bit for every coefficient already
+/// non-zero, and new coefficients of +-1 << Al placed after `r` zeros.
+fn ac_refine(d: mut Decoder, br: mut Bits, b: []u8, k: i64, at: i64, scan: Scan) -> ImageError! {
+	let p1 := 1 << scan.al
+	let m1 := -1 << scan.al
+	let ac := d.comps[k].ta
+	let mut i := scan.ss
+	if d.eobrun == 0 {
+		while i <= scan.se {
+			let rs := try br.decode(b, d.ac[ac])
+			let mut r := rs >> 4
+			let mut sv := rs & 15
+			if sv != 0 {
+				sv = if br.bit(b) { p1 } else { m1 }
+			} else if r != 15 {
+				d.eobrun = 1 << r
+				if r > 0 {
+					d.eobrun += br.bits(b, r)
+				}
+				break
+			}
+			// Skip `r` zero coefficients (refining the non-zero ones on the
+			// way); the new one, if any, goes on the zero after them.
+			while i <= scan.se {
+				let z := at + ZZ[i]
+				let c := d.coefs[k][z] as i64
+				if c != 0 {
+					if br.bit(b) and c & p1 == 0 {
+						d.coefs[k][z] = (if c >= 0 { c + p1 } else { c + m1 }) as i32
+					}
+				} else {
+					if r == 0 {
+						break
+					}
+					r -= 1
+				}
+				i += 1
+			}
+			if sv != 0 and i <= scan.se {
+				d.coefs[k][at + ZZ[i]] = sv as i32
+			}
+			i += 1
+		}
+	}
+	if d.eobrun > 0 {
+		// Inside an end-of-band run: only refine what is non-zero.
+		while i <= scan.se {
+			let z := at + ZZ[i]
+			let c := d.coefs[k][z] as i64
+			if c != 0 {
+				if br.bit(b) and c & p1 == 0 {
+					d.coefs[k][z] = (if c >= 0 { c + p1 } else { c + m1 }) as i32
+				}
+			}
+			i += 1
+		}
+		d.eobrun -= 1
+	}
+}
+
+// --- Reconstruction -------------------------------------------------------------------
+
+/// Dequantizes and inverse-transforms every block of a component into a
+/// plane of bw * 8 x bh * 8 samples. Block rows run in parallel.
+fn component_plane(c: Component, coef: []i32, q: [64]i64) -> [..]u8 {
+	let stride := c.bw * 8
+	let mut rows: [..]i64
+	for by in 0..c.bh {
+		rows.append(by)
+	}
+	let bw := c.bw
+	// One band of 8 sample rows per block row.
+	let bands := par.map(rows, fn(by: i64) -> [..]u8 {
+		let mut band := im.zeros(stride * 8)
+		let mut blk: [64]f32
+		let mut out: [64]u8
+		for bx in 0..bw {
+			let at := (by * bw + bx) * 64
+			for i in 0..64 {
+				blk[i] = (coef[at + i] as i64 * q[i]) as f32
+			}
+			idct8x8(blk, out)
+			for y in 0..8 {
+				for x in 0..8 {
+					band[y * stride + bx * 8 + x] = out[y * 8 + x]
+				}
+			}
+		}
+		band
+	}, grain: 4)
+	let mut plane: [..]u8
+	plane.reserve(stride * c.bh * 8)
+	for band in bands {
+		plane.append_all(band[..])
+	}
+	plane
+}
+
+/// Separable float IDCT: rows, then columns, then level shift and clamp.
+pub fn idct8x8(blk: [64]f32, out: mut [64]u8) {
+	@checks(false)
+	let mut tmp: [64]f32
+	// Rows: tmp[v][x] = sum_u COS[x][u] * blk[v][u]
+	for v in 0..8 {
+		// A row with only a DC coefficient (very common) is flat.
+		let mut ac_zero := true
+		for u in 1..8 {
+			if blk[v * 8 + u] != 0.0 {
+				ac_zero = false
+			}
+		}
+		if ac_zero {
+			let dc := blk[v * 8] * COS[0]
+			for x in 0..8 {
+				tmp[v * 8 + x] = dc
+			}
+			continue
+		}
+		for x in 0..8 {
+			let mut s: f32 = 0.0
+			for u in 0..8 {
+				s += COS[x * 8 + u] * blk[v * 8 + u]
+			}
+			tmp[v * 8 + x] = s
+		}
+	}
+	// Columns: out[y][x] = sum_v COS[y][v] * tmp[v][x]
+	for x in 0..8 {
+		for y in 0..8 {
+			let mut s: f32 = 0.0
+			for v in 0..8 {
+				s += COS[y * 8 + v] * tmp[v * 8 + x]
+			}
+			out[y * 8 + x] = im.to_u8(s + 128.0)
+		}
+	}
+}
+
+/// Upsamples a component plane to the image size. 2x horizontal and 2x2
+/// use libjpeg's triangle filters (`h2v1_fancy_upsample`,
+/// `h2v2_fancy_upsample`) so the result matches common decoders; other
+/// ratios repeat samples.
+fn upsample(d: Decoder, c: Component, plane: []u8) -> [..]u8 {
+	let stride := c.bw * 8
+	let fx := d.hmax / c.h
+	let fy := d.vmax / c.v
+	let w := d.w
+	let h := d.h
+	let mut out := im.zeros(w * h)
+	if fx == 1 and fy == 1 {
+		for y in 0..h {
+			for x in 0..w {
+				out[y * w + x] = plane[y * stride + x]
+			}
+		}
+		return out
+	}
+	// The component's real size; samples past it are padding.
+	let cw := c.cw
+	let ch := c.chh
+	if fx == 2 and (fy == 1 or fy == 2) {
+		// Upsample each output row from its input row (and, for 2x2, the
+		// nearer neighbour row: above for even rows, below for odd).
+		for y in 0..h {
+			let iy := y / fy
+			let mut colsum: [..]i64
+			colsum.reserve(cw)
+			for x in 0..cw {
+				let cur := plane[iy * stride + x] as i64
+				if fy == 1 {
+					colsum.append(cur * 4)
+				} else {
+					let ny := if y % 2 == 0 { math.max(iy - 1, 0) } else { math.min(iy + 1, ch - 1) }
+					colsum.append(cur * 3 + plane[ny * stride + x] as i64)
+				}
+			}
+			// Horizontal triangle filter on the column sums (scaled by 4).
+			for x in 0..w {
+				let ix := x / 2
+				let this := colsum[ix]
+				let v := if cw == 1 {
+					(this * 4 + 8) >> 4
+				} else if x % 2 == 0 {
+					if ix == 0 { (this * 4 + 8) >> 4 } else { (this * 3 + colsum[ix - 1] + 8) >> 4 }
+				} else {
+					if ix == cw - 1 { (this * 4 + 7) >> 4 } else { (this * 3 + colsum[ix + 1] + 7) >> 4 }
+				}
+				out[y * w + x] = v as u8
+			}
+		}
+		return out
+	}
+	if fx == 1 and fy == 2 {
+		// libjpeg-turbo's `h1v2_fancy_upsample`: 3/4 of the nearer input
+		// row and 1/4 of the other, rounding biases 1 (upper) and 2 (lower).
+		for y in 0..h {
+			let iy := y / 2
+			let ny := if y % 2 == 0 { math.max(iy - 1, 0) } else { math.min(iy + 1, ch - 1) }
+			let bias := if y % 2 == 0 { 1 } else { 2 }
+			for x in 0..w {
+				let v := plane[iy * stride + x] as i64 * 3 + plane[ny * stride + x] as i64
+				out[y * w + x] = ((v + bias) >> 2) as u8
+			}
+		}
+		return out
+	}
+	for y in 0..h {
+		for x in 0..w {
+			out[y * w + x] = plane[(y / fy) * stride + x / fx]
+		}
+	}
+	out
+}
+
+/// Planes -> interleaved 8-bit RGB (or gray).
+fn to_image(d: Decoder) -> Image {
+	let n := d.w * d.h
+	let mut planes: [..][..]u8
+	for k, c in d.comps {
+		let p := component_plane(c, d.coefs[k], d.qt[c.tq])
+		planes.append(upsample(d, c, p))
+	}
+	if len(d.comps) == 1 {
+		return Image{w: d.w, h: d.h, ch: 1, px: planes.pop()}
+	}
+	let mut img := Image.new(d.w, d.h, 3)
+	// Adobe transform 0 means the components are RGB already.
+	if d.adobe_transform == 0 {
+		for i in 0..n {
+			img.px[i * 3] = planes[0][i]
+			img.px[i * 3 + 1] = planes[1][i]
+			img.px[i * 3 + 2] = planes[2][i]
+		}
+		return img
+	}
+	// JFIF YCbCr -> RGB in 16.16 fixed point, as libjpeg's jdcolor.c.
+	let yp := planes[0][..]
+	let cbp := planes[1][..]
+	let crp := planes[2][..]
+	for i in 0..n {
+		@checks(false)
+		let y := (yp[i] as i64) << 16
+		let cb := cbp[i] as i64 - 128
+		let cr := crp[i] as i64 - 128
+		img.px[i * 3] = im.clamp_u8((y + 91881 * cr + 32768) >> 16)
+		img.px[i * 3 + 1] = im.clamp_u8((y - 22554 * cb - 46802 * cr + 32768) >> 16)
+		img.px[i * 3 + 2] = im.clamp_u8((y + 116130 * cb + 32768) >> 16)
+	}
+	img
+}

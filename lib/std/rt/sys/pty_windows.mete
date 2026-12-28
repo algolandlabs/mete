@@ -1,0 +1,351 @@
+// A console of a program's own on Windows: `Command.terminal`, by
+// `CreatePseudoConsole`.
+//
+// The system starts a console without a window that writes what it shows
+// into one pipe, as escapes, and takes keys from another. Elsewhere both are
+// one descriptor; here a descriptor is the reading handle, and the list
+// below says which handle its writes go to.
+//
+// The console does not end with the program: it is closed when the program
+// has ended, so that the reader sees the end after the last output, or when
+// the last of our ends is closed, which tells the program that its console
+// is gone (`Hup`).
+
+const counts := @import("../counts.mete")
+const e := @import("errno_windows.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn AcquireSRWLockExclusive(m: *u64)
+extern fn ReleaseSRWLockExclusive(m: *u64)
+extern fn CreatePipe(read: *usize, write: *usize, security: *any, size: u32) -> i32
+extern fn CloseHandle(h: usize) -> i32
+extern fn GetCurrentProcess() -> usize
+extern fn DuplicateHandle(from: usize, h: usize, to: usize, out: *usize, access: u32, inherit: i32, options: u32) -> i32
+extern fn GetModuleHandleW(name: *u16) -> usize
+extern fn GetProcAddress(module: usize, name: *u8) -> usize
+extern fn RegisterWaitForSingleObject(out: *usize, h: usize, call: extern fn(*any, u8), arg: *any, ms: u32, flags: u32) -> i32
+extern fn UnregisterWait(wait: usize) -> i32
+
+// One console.
+extern struct Shared {
+	// Its `HPCON`; 0 when it was closed.
+	console: usize
+	// Where keys are written.
+	write: usize
+	// Our open ends; and the watch of the program, which needs this too.
+	ends: i32
+	watched: i32
+	// The program, and the system's wait for its end.
+	process: usize
+	wait: usize
+}
+
+// One of our descriptors for a console.
+extern struct End {
+	next: usize
+	fd: i32
+	shared: *Shared
+}
+
+// The first of the list, and its lock (an SRWLOCK: zero is free).
+let ends_at := atomic.Atomic[usize].new(0)
+let ends_lock := atomic.Atomic[u64].new(0)
+
+fn lock() {
+	AcquireSRWLockExclusive(&ends_lock as *any as *u64)
+}
+
+fn unlock() {
+	ReleaseSRWLockExclusive(&ends_lock as *any as *u64)
+}
+
+// The system's function `name`; 0 before Windows 10 1809, which had no such
+// consoles: asked for here, so that programs start there all the same.
+fn console_fn(name: str) -> usize {
+	let mut w: [16]u16 = [0; 16]
+	let dll := "kernel32.dll".bytes()
+	for i in 0..len(dll) {
+		w[i] = dll[i] as u16
+	}
+	GetProcAddress(GetModuleHandleW(&w[0]), name.c_str())
+}
+
+// A size as the system takes it: two 16-bit numbers in one word.
+fn size_word(cols: i64, rows: i64) -> u32 {
+	let x := if cols < 1 { 1 } else if cols > 0x7FFF { 0x7FFF } else { cols }
+	let y := if rows < 1 { 1 } else if rows > 0x7FFF { 0x7FFF } else { rows }
+	x as u32 | (y as u32) << 16
+}
+
+fn close_console(console: usize) {
+	let mut at := console_fn("ClosePseudoConsole")
+	if console != 0 and at != 0 {
+		let call := (&at as *any as *extern fn(usize)).*
+		call(console)
+	}
+}
+
+// Under the lock: where the address of the end `fd` stands; that place holds
+// 0 when there is no such end.
+fn place_of(fd: i32) -> *usize {
+	let mut at := &ends_at as *any as *usize
+	while at.* != 0 {
+		let one: *End = @ptr(at.*)
+		if one.*.fd == fd {
+			break
+		}
+		at = &one.*.next
+	}
+	at
+}
+
+// Under the lock: the console of the end `fd`; null for another descriptor.
+fn shared_of(fd: i32) -> *Shared {
+	let at := place_of(fd)
+	if at.* == 0 {
+		return @ptr(0)
+	}
+	let one: *End = @ptr(at.*)
+	one.*.shared
+}
+
+// Under the lock: `h` is an end of `s`. False when memory ran out.
+fn add_end(h: usize, s: *Shared) -> bool {
+	let one := mete_heap_get(@sizeOf(End) as usize) as *End
+	if @intFromPtr(one) == 0 {
+		return false
+	}
+	let first := &ends_at as *any as *usize
+	one.* = End{next: first.*, fd: h as i32, shared: s}
+	first.* = @intFromPtr(one)
+	s.*.ends += 1
+	true
+}
+
+fn copy_of(h: usize) -> usize {
+	let mut out: usize = 0
+	let me := GetCurrentProcess()
+	// DUPLICATE_SAME_ACCESS; not passed on to programs we start.
+	if DuplicateHandle(me, h, me, &out, 0, 0, 2) == 0 { 0 } else { out }
+}
+
+/// A new console of `cols` by `rows`: into `ends` a descriptor to read and
+/// write it, and one only to start a program on it with (`console_of`).
+/// Both are closed with `close`. 0, or -error (ENOSYS: the system has none).
+pub fn open(ends: *i32, cols: i64, rows: i64) -> i64 {
+	let mut at := console_fn("CreatePseudoConsole")
+	if at == 0 {
+		return -e.ENOSYS
+	}
+	let create := (&at as *any as *extern fn(u32, usize, usize, u32, *usize) -> i32).*
+	let s := mete_heap_zero(@sizeOf(Shared) as usize) as *Shared
+	if @intFromPtr(s) == 0 {
+		return -e.ENOMEM
+	}
+	// The console's ends of the two pipes, and ours.
+	let mut keys: usize = 0
+	let mut screen: usize = 0
+	let mut read: usize = 0
+	let mut r: i64 = 0
+	if CreatePipe(&keys, &s.*.write, @ptr(0), 0) == 0 {
+		r = e.failed()
+	} else if CreatePipe(&read, &screen, @ptr(0), 0) == 0 {
+		r = e.failed()
+	} else {
+		let made := create(size_word(cols, rows), keys, screen, 0, &s.*.console)
+		if made < 0 {
+			// An HRESULT: the system's error is its low half.
+			r = -e.known(made as i64 & 0xFFFF)
+		}
+	}
+	// The console has copies of its own.
+	close_if(keys)
+	close_if(screen)
+	let second := if r == 0 { copy_of(read) } else { 0 }
+	if r == 0 and second == 0 {
+		r = e.failed()
+	}
+	if r == 0 {
+		lock()
+		if not add_end(read, s) {
+			r = -e.ENOMEM
+		} else if not add_end(second, s) {
+			// `read` is taken off again.
+			let first := &ends_at as *any as *usize
+			let one: *End = @ptr(first.*)
+			first.* = one.*.next
+			mete_heap_put(one as *any)
+			r = -e.ENOMEM
+		}
+		unlock()
+	}
+	if r != 0 {
+		close_if(read)
+		close_if(second)
+		close_if(s.*.write)
+		close_console(s.*.console)
+		mete_heap_put(s as *any)
+		return r
+	}
+	ends.* = read as i32
+	ends.offset(1).* = second as i32
+	0
+}
+
+fn close_if(h: usize) {
+	if h != 0 {
+		CloseHandle(h)
+	}
+}
+
+/// The `HPCON` of the end `fd`, for the program's start; 0 when it has none.
+pub fn console_of(fd: i32) -> usize {
+	lock()
+	let s := shared_of(fd)
+	let console := if @intFromPtr(s) == 0 { 0 } else { s.*.console }
+	unlock()
+	console
+}
+
+/// The descriptor the writes to `fd` go to: another one for a console's
+/// end, else `fd` itself.
+pub fn writer_of(fd: i32) -> i32 {
+	// (Most programs have no such ends: no lock for their pipes.)
+	if counts.load_usize(&ends_at, atomic.Order.Acquire) == 0 {
+		return fd
+	}
+	lock()
+	let s := shared_of(fd)
+	let to := if @intFromPtr(s) == 0 { fd } else { s.*.write as i32 }
+	unlock()
+	to
+}
+
+/// Gives the console of `fd` another size: 0, or -error (EBADF: no console).
+pub fn resize(fd: i32, cols: i64, rows: i64) -> i64 {
+	let mut at := console_fn("ResizePseudoConsole")
+	lock()
+	let s := shared_of(fd)
+	let mut r := -e.EBADF
+	if @intFromPtr(s) != 0 {
+		// Its program has ended: no size to change, and no error, as
+		// elsewhere.
+		r = 0
+		if s.*.console != 0 and at != 0 {
+			let call := (&at as *any as *extern fn(usize, u32) -> i32).*
+			let done := call(s.*.console, size_word(cols, rows))
+			// E_NOTIMPL is Wine's answer.
+			if done as u32 == 0x80004001 {
+				r = -e.ENOSYS
+			} else if done < 0 {
+				r = -e.known(done as i64 & 0xFFFF)
+			}
+		}
+	}
+	unlock()
+	r
+}
+
+/// Another descriptor of the same console; -EBADF when `fd` is no end of
+/// one.
+pub fn copy(fd: i32) -> i64 {
+	if counts.load_usize(&ends_at, atomic.Order.Acquire) == 0 {
+		return -e.EBADF
+	}
+	lock()
+	let s := shared_of(fd)
+	let mut r := -e.EBADF
+	if @intFromPtr(s) != 0 {
+		let h := copy_of(fd as u32 as usize)
+		if h == 0 {
+			r = e.failed()
+		} else if add_end(h, s) {
+			r = h as i64
+		} else {
+			CloseHandle(h)
+			r = -e.ENOMEM
+		}
+	}
+	unlock()
+	r
+}
+
+/// Closes the end `fd`; false when it is no console's end, and is still
+/// open.
+pub fn close(fd: i32) -> bool {
+	if counts.load_usize(&ends_at, atomic.Order.Acquire) == 0 {
+		return false
+	}
+	lock()
+	let at := place_of(fd)
+	if at.* == 0 {
+		unlock()
+		return false
+	}
+	let one: *End = @ptr(at.*)
+	at.* = one.*.next
+	let s := one.*.shared
+	mete_heap_put(one as *any)
+	CloseHandle(fd as u32 as usize)
+	s.*.ends -= 1
+	let mut console: usize = 0
+	let mut write: usize = 0
+	let mut over := false
+	if s.*.ends == 0 {
+		console = s.*.console
+		s.*.console = 0
+		write = s.*.write
+		over = s.*.watched == 0
+	}
+	unlock()
+	// Not under the lock: the system waits here for the console's end. Nobody
+	// reads its output any more, so it does not wait for a reader.
+	close_if(write)
+	close_console(console)
+	if over {
+		mete_heap_put(s as *any)
+	}
+	true
+}
+
+/// The program `process` runs on the console of `fd`: when it ends, the
+/// console is closed, so that reading comes to an end.
+pub fn watch(fd: i32, process: usize) {
+	lock()
+	let s := shared_of(fd)
+	if @intFromPtr(s) != 0 {
+		s.*.process = copy_of(process)
+		s.*.watched = 1
+		// WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION: closing may wait until
+		// the last output was read.
+		if s.*.process == 0 or RegisterWaitForSingleObject(&s.*.wait, s.*.process, program_ended, s as *any, 0xFFFFFFFF, 0x8 | 0x10) == 0 {
+			s.*.watched = 0
+			close_if(s.*.process)
+		}
+	}
+	unlock()
+}
+
+// The system's, on a thread of its pool.
+extern fn program_ended(arg: *any, timed_out: u8) {
+	let s := arg as *Shared
+	lock()
+	let console := s.*.console
+	s.*.console = 0
+	unlock()
+	close_console(console)
+	lock()
+	s.*.watched = 0
+	let over := s.*.ends == 0
+	let process := s.*.process
+	let wait := s.*.wait
+	unlock()
+	UnregisterWait(wait)
+	CloseHandle(process)
+	if over {
+		mete_heap_put(s as *any)
+	}
+}

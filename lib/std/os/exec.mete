@@ -1,0 +1,692 @@
+// Child processes: `Command` describes one, `spawn`
+// starts it and gives a `Child` with its pipes, `wait` gets its `ExitStatus`.
+//
+//     let out := try os.Command.new("ls").arg("-l").output()
+//     print(out.stdout_text())
+//
+//     let mut child := try os.Command.new("cat").stdin(os.Stdio.Piped).stdout(os.Stdio.Piped).spawn()
+//     if let input := mem.take(child.stdin) {
+//         let mut pipe := input
+//         try io.write_str(pipe, "hi")
+//         try pipe.close()            // the child sees the end of its input
+//     }
+//
+// The program runs directly, never through a shell (Go's `exec`, Rust's
+// `Command`): a name without `/` is looked up in `PATH` at spawn time; a shell
+// is `Command.new("sh").with_args(["-c", script])`. Waiting for a child goes
+// through `task.blocking`, so a green task's worker is free meanwhile; the
+// pipes are read through the scheduler's poller. What Windows does otherwise is
+// in `system_windows.mete` and the runtime's `sys/spawn_windows.mete`.
+
+const env_lib := @import("env.mete")
+const io := @import("std/io")
+const mem := @import("std/mem")
+const same_name := @import("listsep.mete").same_name
+const signal := @import("signal.mete")
+const sys := @import("sys.mete")
+const system := @import("system.mete")
+const Signal := signal.Signal
+
+/// Where one of the child's standard streams comes from or goes to.
+pub enum Stdio {
+	// The parent's own stream (the default).
+	Inherit
+	// A pipe to the parent: `Child.stdin` / `stdout` / `stderr`.
+	Piped
+	// `/dev/null` (Windows' `NUL`): nothing in, nothing kept.
+	Null
+	// The parent's descriptor `fd` (`file.raw_fd()`): a file as input or
+	// output. The parent still owns it.
+	Fd(fd: i64)
+}
+
+/// How a child ended. On Windows, which has no signals, a child that Ctrl+C
+/// ended is `Signaled` by `Int`, and one that `kill` ended by `Kill`.
+pub enum ExitStatus {
+	// It returned from `main` or called `exit`: its code (0 is success).
+	Exited(code: i64)
+	// A signal ended it: the system's number of the signal (`signal()`
+	// names it when it is one of `Signal`'s).
+	Signaled(number: i64)
+
+	/// Exited with 0.
+	pub fn success(self) -> bool {
+		match self {
+			Exited(code) => code == 0
+			Signaled(_) => false
+		}
+	}
+
+	/// The exit code, or `none` when a signal ended it.
+	pub fn code(self) -> ?i64 {
+		match self {
+			Exited(code) => code
+			Signaled(_) => none
+		}
+	}
+
+	/// The signal that ended it, when it is one `Signal` names.
+	pub fn signal(self) -> ?Signal {
+		match self {
+			Exited(_) => none
+			Signaled(number) => Signal.from(sys.mete_os_signal_index(number as i32) as i64)
+		}
+	}
+
+	/// `exit status: 1`, `signal: 9 (Kill)`.
+	pub fn format(self) -> str {
+		match self {
+			Exited(code) => "exit status: {code}"
+			Signaled(number) => if let sig := self.signal() { "signal: {number} ({sig.name()})" } else { "signal: {number}" }
+		}
+	}
+}
+
+/// What `Command.output` collected.
+pub struct Output {
+	pub status: ExitStatus
+	pub stdout: [..]u8
+	pub stderr: [..]u8
+
+	/// `stdout` as text (bytes that are not UTF-8 replaced).
+	pub fn stdout_text(self) -> str {
+		sys.text_of(self.stdout, len(self.stdout))
+	}
+
+	/// `stderr` as text (bytes that are not UTF-8 replaced).
+	pub fn stderr_text(self) -> str {
+		sys.text_of(self.stderr, len(self.stderr))
+	}
+}
+
+/// The parent's end of a pipe to a child: an `io.Reader` (`stdout`,
+/// `stderr`) or `io.Writer` (`stdin`). It closes itself when its owner
+/// ends; `close` closes it now and reports an error. Closing `stdin`
+/// is how the child sees the end of its input: `Child.wait` closes it for
+/// you, and `output` closes all three.
+pub struct Pipe {
+	fd: i64
+	open: bool = true
+	// Where the child was spawned (`@caller()`; "" in --release), for the
+	// --dev warning of a close that failed in `drop`.
+	made_at: str = ""
+	// The program's side of a terminal (`Command.terminal`).
+	terminal: bool = false
+
+	/// Up to `buf`'s length of the child's output; 0 when it closed its end.
+	pub fn read(mut self, buf: []mut u8) -> io.IoError!i64 {
+		if not self.open {
+			return io.codes.closed()
+		}
+		if len(buf) == 0 {
+			return 0
+		}
+		let r := sys.mete_os_pipe_read(self.fd as i32, &buf[0], len(buf) as u64)
+		// Linux says "input/output error" (5) when the last program on a
+		// terminal is gone: its end, like a closed pipe's.
+		if self.terminal and r == -5 {
+			return 0
+		}
+		sys.check(r)
+	}
+
+	/// Writes some of `data` to the child's input; how many bytes.
+	pub fn write(mut self, data: []u8) -> io.IoError!i64 {
+		if not self.open {
+			return io.codes.closed()
+		}
+		if len(data) == 0 {
+			return 0
+		}
+		sys.check(sys.mete_os_pipe_write(self.fd as i32, &data[0], len(data) as u64))
+	}
+
+	/// A pipe holds nothing back: nothing to do.
+	pub fn flush(mut self) -> io.IoError! {
+	}
+
+	/// Closes the end now and says whether the system could; the pipe is
+	/// gone either way. (Its `drop` closes it too, without a word.)
+	pub fn close(own self) -> io.IoError! {
+		let mut p := self
+		try p.shut()
+	}
+
+	// The end closes (once; `close` may have done it).
+	fn shut(mut self) -> io.IoError! {
+		if not self.open {
+			return
+		}
+		self.open = false
+		let r := sys.mete_os_pipe_close(self.fd as i32)
+		if r < 0 {
+			return io.from_errno(-(r as i64))
+		}
+	}
+
+	// The descriptor, which the pipe no longer closes: for a new `Pipe`
+	// that owns it (in a task, whose closure cannot take a `Pipe`).
+	fn release(own self) -> i64 {
+		let mut p := self
+		p.open = false
+		p.fd
+	}
+
+	// The owner ends: the end closes, if `close` did not.
+	fn drop(mut self) {
+		self.shut() else |e| io.lost_in_drop("os.Pipe", self.made_at, io.describe(e))
+	}
+
+	/// A second end of the same pipe or terminal, so that one task can
+	/// read while another writes. Each is closed by itself; the child sees
+	/// the end of its input when both are.
+	pub fn duplicate(self, made_at: str = @caller()) -> io.IoError!Pipe {
+		if not self.open {
+			return io.codes.closed()
+		}
+		let fd := try sys.check(sys.mete_os_pipe_copy(self.fd as i32))
+		Pipe{fd: fd, made_at: made_at, terminal: self.terminal}
+	}
+
+	/// Gives the terminal another size (only of `Child.terminal`); the
+	/// programs on it are told with a signal, as by a window that changes.
+	pub fn resize(self, cols: i64, rows: i64) -> io.IoError! {
+		try sys.check(sys.mete_os_pty_size(self.fd as i32, cols, rows))
+	}
+
+	/// The process group that has the terminal now (only of
+	/// `Child.terminal`): `Child.id` while a shell waits for a command,
+	/// another one while a program it started runs.
+	pub fn foreground(self) -> io.IoError!i64 {
+		try sys.check(sys.mete_os_pty_foreground(self.fd as i32))
+	}
+
+	/// The system's descriptor (for `poll` in C, or another `Stdio.Fd`).
+	pub fn raw_fd(self) -> i64 {
+		self.fd
+	}
+}
+
+/// A started child process.
+pub struct Child {
+	/// The process id.
+	pub id: i64
+	/// The pipes asked for with `Stdio.Piped`, else `none`.
+	pub stdin: ?Pipe
+	pub stdout: ?Pipe
+	pub stderr: ?Pipe
+	/// The terminal the child runs on (`Command.terminal`), else `none`:
+	/// what it prints is read here, what is typed is written here.
+	pub terminal: ?Pipe
+	// Set once `wait` or `try_wait` saw the end.
+	ended: ?ExitStatus
+
+	/// Waits for the child to end: its status. The parent's end of `stdin`
+	/// is closed first, so a child reading its input does not wait for ever
+	/// (Rust). Asking again after the end gives the same status.
+	pub fn wait(mut self) -> io.IoError!ExitStatus {
+		if let status := self.ended {
+			return status
+		}
+		if let pipe := mem.take(self.stdin) {
+			pipe.close() else {}
+		}
+		let pid := self.id
+		let r := system.blocking(fn() -> Waited { wait_for(pid, true) })
+		if r.r < 0 {
+			return io.from_errno(-(r.r as i64))
+		}
+		// A blocking wait ends only with an end.
+		let status := decode(r) else { return io.IoError.Other(0) }
+		self.ended = status
+		status
+	}
+
+	/// The status when the child has ended, `none` while it runs. Does not
+	/// wait and does not close `stdin`.
+	pub fn try_wait(mut self) -> io.IoError!?ExitStatus {
+		if let status := self.ended {
+			return status
+		}
+		let r := wait_for(self.id, false)
+		if r.r < 0 {
+			return io.from_errno(-(r.r as i64))
+		}
+		let status := decode(r)
+		if let ended := status {
+			self.ended = ended
+		}
+		status
+	}
+
+	/// Sends `sig` to the child. On Windows only `Kill` can be sent (as
+	/// `os.kill`).
+	pub fn signal(self, sig: Signal) -> io.IoError! {
+		let r := sys.mete_os_kill(self.id, sig as i32)
+		if r < 0 {
+			return io.from_errno(-(r as i64))
+		}
+	}
+
+	/// Ends the child now (`Kill`): it cannot catch it. Then `wait`.
+	pub fn kill(self) -> io.IoError! {
+		try self.signal(Signal.Kill)
+	}
+
+	/// Ends the child now and every program it started that is still in its
+	/// group; for a child of a command with `group`. Then `wait`. (Windows has
+	/// no such groups: there it is the child and those below it.)
+	pub fn kill_group(self) -> io.IoError! {
+		try kill_group(self.id)
+	}
+
+	/// Reads `stdout` and `stderr` to their ends (each on a task, so a
+	/// child that fills one does not stall the other), waits for the end,
+	/// closes the pipes: the `Output`.
+	pub fn wait_with_output(own self) -> io.IoError!Output {
+		let mut child := self
+		// The child's input ends first: a child that reads it all (`wc`)
+		// would otherwise wait for more while this waits for its output.
+		if let pipe := mem.take(child.stdin) {
+			pipe.close() else {}
+		}
+		let mut errors: ?system.Reading = none
+		if let pipe := mem.take(child.stderr) {
+			errors = system.Reading.start(pipe.release())
+		}
+		let mut out: [..]u8
+		if let pipe := mem.take(child.stdout) {
+			let got := collect(pipe)
+			if let e := got.failed {
+				return e
+			}
+			out = got.data
+		}
+		let mut errs: [..]u8
+		if let reading := errors {
+			let got := reading.finish()
+			if let e := got.failed {
+				return e
+			}
+			errs = got.data
+		}
+		let status := try child.wait()
+		Output{status: status, stdout: out, stderr: errs}
+	}
+}
+
+// Reads `pipe` to its end and closes it.
+fn collect(pipe: own Pipe) -> system.Collected {
+	let mut p := pipe
+	let result := io.read_all(p)
+	p.close() else {}
+	match result {
+		ok(data) => system.Collected{data: data, failed: none}
+		err(e) => system.Collected{data: [], failed: e}
+	}
+}
+
+// What `mete_os_wait` answered.
+struct Waited {
+	r: i32
+	kind: i32
+	value: i32
+}
+
+fn wait_for(pid: i64, block: bool) -> Waited {
+	let mut kind: [1]i32 = [0]
+	let mut value: [1]i32 = [0]
+	let r := sys.mete_os_wait(pid, if block { 1 } else { 0 }, &kind[0], &value[0])
+	Waited{r: r, kind: kind[0], value: value[0]}
+}
+
+// The status in a `Waited` that is not an error: `none` while running.
+fn decode(w: Waited) -> ?ExitStatus {
+	if w.kind == 1 {
+		ExitStatus.Exited(w.value as i64)
+	} else if w.kind == 2 {
+		ExitStatus.Signaled(w.value as i64)
+	} else {
+		none
+	}
+}
+
+/// Ends the process group that the process `id` began, as `Child.kill_group`:
+/// for a task that has only the id while another one waits for the child.
+pub fn kill_group(id: i64) -> io.IoError! {
+	if system.HAS_GROUPS {
+		let r := sys.mete_os_kill(-id, Signal.Kill as i32)
+		if r < 0 {
+			return io.from_errno(-(r as i64))
+		}
+		return
+	}
+	let _ := try Command.new("taskkill").with_args(["/T", "/F", "/PID", "{id}"]).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).status()
+}
+
+/// A program to run and how: the program's name or path, its arguments,
+/// environment, working folder and standard streams. Build it with the
+/// methods (each gives the changed command back) and start it with
+/// `spawn`, `output`, `status` or `run`.
+pub struct Command {
+	/// The program: a path when it has a `/`, else a name looked up in
+	/// `PATH` when the child starts.
+	pub program: str
+	/// The arguments after the program's name.
+	pub args: [..]str = []
+	// Name and value in turn: set in the child's environment.
+	env_set: [..]str = []
+	// Removed from it.
+	env_removed: [..]str = []
+	// Start from nothing instead of this process's environment.
+	env_cleared: bool = false
+	/// The child's working folder; empty: the parent's.
+	pub cwd: str = ""
+	input: Stdio = Stdio.Inherit
+	output_to: Stdio = Stdio.Inherit
+	errors_to: Stdio = Stdio.Inherit
+	// The size of the terminal to run on; 0: none of its own.
+	term_cols: i64 = 0
+	term_rows: i64 = 0
+	// It begins a process group.
+	in_group: bool = false
+
+	/// A command that runs `program` (looked up in `PATH` when it has no
+	/// `/`) with no arguments, the parent's environment, folder and streams.
+	pub fn new(program: str) -> Command {
+		Command{program: program}
+	}
+
+	/// One more argument.
+	pub fn arg(own self, a: str) -> Command {
+		let mut c := self
+		c.args.append(a)
+		c
+	}
+
+	/// More arguments.
+	pub fn with_args(own self, list: []str) -> Command {
+		let mut c := self
+		for a in list {
+			c.args.append(a)
+		}
+		c
+	}
+
+	/// `name` set to `value` in the child's environment.
+	pub fn env(own self, name: str, value: str) -> Command {
+		let mut c := self
+		c.env_set.append(name)
+		c.env_set.append(value)
+		c
+	}
+
+	/// `name` left out of the child's environment.
+	pub fn env_remove(own self, name: str) -> Command {
+		let mut c := self
+		c.env_removed.append(name)
+		c
+	}
+
+	/// The child's environment starts empty (then `env` adds to it).
+	pub fn env_clear(own self) -> Command {
+		let mut c := self
+		c.env_cleared = true
+		c
+	}
+
+	/// The child's working folder. A relative `program` path is looked up
+	/// from the parent's folder, not this one (as Rust; Go differs).
+	pub fn current_dir(own self, dir: str) -> Command {
+		let mut c := self
+		c.cwd = dir
+		c
+	}
+
+	/// Where the child's input comes from (default: the parent's).
+	pub fn stdin(own self, s: Stdio) -> Command {
+		let mut c := self
+		c.input = s
+		c
+	}
+
+	/// Where the child's output goes (default: the parent's).
+	pub fn stdout(own self, s: Stdio) -> Command {
+		let mut c := self
+		c.output_to = s
+		c
+	}
+
+	/// Where the child's errors go (default: the parent's).
+	pub fn stderr(own self, s: Stdio) -> Command {
+		let mut c := self
+		c.errors_to = s
+		c
+	}
+
+	/// The child begins a process group, which it and what it starts are in:
+	/// Ctrl+C on the terminal is not for them, and `Child.kill_group` ends
+	/// all of them.
+	pub fn group(own self) -> Command {
+		let mut c := self
+		c.in_group = true
+		c
+	}
+
+	/// The child runs on a terminal of its own, `cols` by `rows`, in a new
+	/// session: a shell, an editor or `top` work there as in a window. All
+	/// three streams are the terminal's; the other side is
+	/// `Child.terminal`, a pipe to read and write. Read it to its end
+	/// before `wait`: macOS keeps a program from ending while the terminal
+	/// holds output nobody has read.
+	pub fn terminal(own self, cols: i64, rows: i64) -> Command {
+		let mut c := self
+		c.term_cols = if cols < 1 { 1 } else { cols }
+		c.term_rows = if rows < 1 { 1 } else { rows }
+		c
+	}
+
+	// The child's environment as `NAME=VALUE` entries, or `none` to pass
+	// the parent's on untouched.
+	fn environment(self) -> ?[..]str {
+		if not self.env_cleared and len(self.env_set) == 0 and len(self.env_removed) == 0 {
+			return none
+		}
+		let mut names: [..]str
+		let mut values: [..]str
+		if not self.env_cleared {
+			for v in env_lib.vars() {
+				names.append(v.name)
+				values.append(v.value)
+			}
+		}
+		let mut i := 0
+		while i < len(self.env_set) {
+			let name := self.env_set[i]
+			let value := self.env_set[i + 1]
+			if let at := index_of(names, name) {
+				values[at] = value
+			} else {
+				names.append(name)
+				values.append(value)
+			}
+			i += 2
+		}
+		let mut entries: [..]str
+		for j in 0..len(names) {
+			if index_of(self.env_removed, names[j]) == none {
+				entries.append("{names[j]}={values[j]}")
+			}
+		}
+		entries
+	}
+
+	// The program and its arguments, each with a NUL after it.
+	fn arguments(self) -> io.IoError![..]u8 {
+		let mut argv: [..]u8
+		try push_c(argv, self.program)
+		for a in self.args {
+			try push_c(argv, a)
+		}
+		argv
+	}
+
+	// The child's environment into `envp`, each entry with a NUL after it:
+	// how many there are, or -1 for the parent's own.
+	fn pack_environment(self, envp: mut [..]u8) -> io.IoError!i64 {
+		let mut envc: i64 = -1
+		if let entries := self.environment() {
+			envc = len(entries)
+			for e in entries {
+				try push_c(envp, e)
+			}
+		}
+		// A buffer is never empty when its address is taken.
+		if len(envp) == 0 {
+			envp.append(0)
+		}
+		envc
+	}
+
+	/// This process becomes the program: it keeps its id, its terminal and
+	/// its streams (`stdin`, `stdout` and `stderr` of the command are not
+	/// looked at), so a signal sent to it reaches the program, and the
+	/// program's end is its own. What `print` still holds is written first;
+	/// `drop`s and `defer`s do not run. Comes back only with an error.
+	///
+	/// Windows has no such call: there the program runs to its end and this
+	/// one ends with its code.
+	pub fn replace(self) -> io.IoError!never {
+		// Looked for before anything of this process is changed.
+		if which(self.program) == none {
+			return io.codes.not_found()
+		}
+		if not system.CAN_BECOME {
+			// Ctrl+C is the program's: this one lives until that has ended.
+			signal.ignore(Signal.Int) else {}
+			let status := try self.status()
+			sys.mete_os_exit((status.code() else 1) as i32)
+		}
+		let argv := try self.arguments()
+		let mut envp: [..]u8
+		let envc := try self.pack_environment(envp)
+		let r := sys.mete_os_become(&argv[0], len(self.args) + 1, &envp[0], envc, self.cwd.c_str(), len(self.cwd) as u64)
+		io.from_errno(-(r as i64))
+	}
+
+	/// Starts the child: the `Child` with the pipes asked for. `NotFound`
+	/// when there is no such program, `PermissionDenied` when it cannot be
+	/// run, `InvalidInput` for a NUL byte in an argument, or on Windows for a
+	/// line break in an argument of a `.bat` or `.cmd`: `cmd.exe`, which reads
+	/// those, would take what follows for a command.
+	pub fn spawn(self, made_at: str = @caller()) -> io.IoError!Child {
+		self.spawn_with(self.output_to, self.errors_to, made_at)
+	}
+
+	// `spawn` with `stdout` and `stderr` as given (`output` pipes both);
+	// the pipes remember `made_at`.
+	fn spawn_with(self, out: Stdio, errs: Stdio, made_at: str) -> io.IoError!Child {
+		let argv := try self.arguments()
+		let mut envp: [..]u8
+		let envc := try self.pack_environment(envp)
+		let mut stdio: [4]i32 = [0, 0, 0, if self.in_group { 1 } else { 0 }]
+		let mut fds: [3]i64 = [-1, -1, -1]
+		set_stdio(stdio, fds, 0, self.input)
+		set_stdio(stdio, fds, 1, out)
+		set_stdio(stdio, fds, 2, errs)
+		let mut ends: [2]i32 = [-1, -1]
+		let on_terminal := self.term_cols > 0
+		if on_terminal {
+			try sys.check(sys.mete_os_pty(&ends[0], self.term_cols, self.term_rows))
+			stdio = [4, 0, 0, 0]
+			fds = [ends[1] as i64, -1, -1]
+		}
+		let mut pid: [1]i64 = [0]
+		let r := sys.mete_os_spawn(&argv[0], len(self.args) + 1, &envp[0], envc, self.cwd.c_str(), len(self.cwd) as u64, &stdio[0], &fds[0], &pid[0])
+		if on_terminal {
+			// The child has its own copy: ours goes, so that the end is
+			// seen when the child's programs are gone.
+			sys.mete_os_pipe_close(ends[1])
+			if r < 0 {
+				sys.mete_os_pipe_close(ends[0])
+			}
+		}
+		if r < 0 {
+			return io.from_errno(-(r as i64))
+		}
+		Child{
+			id: pid[0],
+			stdin: if fds[0] >= 0 { Pipe{fd: fds[0], made_at: made_at} } else { none },
+			stdout: if fds[1] >= 0 { Pipe{fd: fds[1], made_at: made_at} } else { none },
+			stderr: if fds[2] >= 0 { Pipe{fd: fds[2], made_at: made_at} } else { none },
+			terminal: if on_terminal { Pipe{fd: ends[0] as i64, made_at: made_at, terminal: true} } else { none },
+			ended: none,
+		}
+	}
+
+	/// Runs the child to its end with `stdout` and `stderr` collected
+	/// (`stdin` as set, `Inherit` by default) and gives all of it back.
+	pub fn output(self) -> io.IoError!Output {
+		let child := try self.spawn_with(Stdio.Piped, Stdio.Piped, "")
+		child.wait_with_output()
+	}
+
+	/// Runs the child to its end with the streams as set (the parent's by
+	/// default): how it ended.
+	pub fn status(self) -> io.IoError!ExitStatus {
+		let mut child := try self.spawn(made_at: "")
+		child.wait()
+	}
+
+	/// `status`, and an error when the child did not succeed: for scripts
+	/// (`try os.Command.new("make").run()`).
+	pub fn run(self) -> io.IoError! {
+		let status := try self.status()
+		if not status.success() {
+			return io.IoError.InvalidData("{self.program}: {status}")
+		}
+	}
+}
+
+// Where the variable `item` is in `list`.
+fn index_of(list: []str, item: str) -> ?i64 {
+	for i in 0..len(list) {
+		if same_name(list[i], item) {
+			return i
+		}
+	}
+	none
+}
+
+// `s` and a NUL after it onto `buf`; a NUL inside `s` cannot be passed to
+// the system (`InvalidInput`).
+fn push_c(buf: mut [..]u8, s: str) -> io.IoError! {
+	for c in s.bytes() {
+		if c == 0 {
+			return io.codes.invalid_input()
+		}
+		buf.append(c)
+	}
+	buf.append(0)
+}
+
+fn set_stdio(stdio: mut [4]i32, fds: mut [3]i64, i: i64, s: Stdio) {
+	match s {
+		Inherit => stdio[i] = 0
+		Piped => stdio[i] = 1
+		Null => stdio[i] = 2
+		Fd(fd) => {
+			stdio[i] = 3
+			fds[i] = fd
+		}
+	}
+}
+
+/// The path of `program` as the shell would find it: the program itself
+/// when it has a `/` and can be run, else the first folder of `PATH` with a
+/// runnable file of that name. `none` when there is none. On Windows a `\`
+/// or a `:` makes a path too, and `.com`, `.exe`, `.bat` and `.cmd` are tried
+/// after a name.
+pub fn which(program: str) -> ?str {
+	system.which(program)
+}

@@ -1,0 +1,653 @@
+// A granule's lines as bits (ISO/IEC 11172-3 2.4.1.7, 2.4.2.7 and annex
+// C.1.5.4).
+//
+// `Coder.code(grain, level)` quantizes a granule of one channel so that
+// the noise of every scalefactor band stays within what it may take, times
+// `level`. Coarser steps cost fewer bits: each band takes the coarsest
+// that keeps to its noise. The format then says a band's step as
+//
+//     global_gain − 2 (1 + scalefac_scale) (scalefactor + pretab) − 8 subblock_gain
+//
+// so the steps wanted are met by the pair of scale and `preflag` that
+// wastes least. The levels go out as three regions of pairs, each with
+// the Huffman table that is shortest for it, then quadruples of 0 and 1.
+//
+// The lines are in the order they are written: a short granule's go band
+// by band, each band's three windows one after another.
+
+const filterbank := @import("filterbank.mete")
+const math := @import("std/math")
+const tables := @import("tables.mete")
+
+/// The largest level: 15 and 13 more bits.
+const PEAK := 8206
+/// A step that no band asks for: nothing of the band is heard.
+const ANY := 1000
+
+/// The lines of a granule and what its bands may take.
+pub struct Grain {
+	pub kind: i64
+	/// The lines, those above the cut-off 0.
+	pub x: [..]f64
+	/// The noise each band may take.
+	pub allowed: [..]f64
+	// |x|^¾, each band's energy and finest step.
+	x34: [..]f64 = []
+	energy: [..]f64 = []
+	finest: [..]i64 = []
+	// The noise of a band at a step, once worked out: band * 256 + step.
+	noise: [..]f64 = []
+}
+
+/// A granule quantized: its levels and side information.
+pub struct Coded {
+	pub q: [..]i64
+	pub kind: i64
+	pub gain: i64 = 210
+	pub scale: i64 = 0
+	pub pre: i64 = 0
+	pub sub: [3]i64 = [0; 3]
+	pub sf: [..]i64 = []
+	pub compress: i64 = 0
+	pub slen: [4]i64 = [0; 4]
+	/// The pairs of the three regions, and where the quadruples end.
+	pub big: i64 = 0
+	pub ones_end: i64 = 0
+	pub select: [3]i64 = [0; 3]
+	/// The first lines of regions 1 and 2, and their sizes in bands less one.
+	pub at1: i64 = 0
+	pub at2: i64 = 0
+	pub region0: i64 = 0
+	pub region1: i64 = 0
+	pub table_b: bool = false
+	/// The bits of the scalefactors and the levels.
+	pub bits: i64 = 0
+}
+
+/// Quantizes the granules of one sample rate.
+pub struct Coder {
+	mpeg1: bool
+	long: [..]i64 = []
+	short: [..]i64 = []
+	pow43: [..]f64 = []
+	// 2^(−3/16 (step − 210)) and 2^((step − 210) / 4).
+	down: [..]f64 = []
+	up: [..]f64 = []
+	// The bits of a pair (x, y), signs counted, in every table at once:
+	// four sums of 16 bits a word, the words of a pair at (16x + y) * 4.
+	// The last sum counts the levels that need more bits (linbits).
+	cost: [..]u64 = []
+
+	/// The coder for the rate at `r` in `tables.RATES`.
+	pub fn new(r: i64) -> Coder {
+		@fuse(false)
+		let mut c := Coder{mpeg1: r < 3}
+		for b in 0..23 {
+			c.long.append(tables.LONG[r][b])
+		}
+		for b in 0..13 {
+			let wide := tables.SHORT[r][b + 1] - tables.SHORT[r][b]
+			for w in 0..3 {
+				c.short.append(3 * tables.SHORT[r][b] + w * wide)
+			}
+		}
+		c.short.append(576)
+		for q in 0..PEAK + 1 {
+			c.pow43.append(math.pow(q as f64, 4.0 / 3.0))
+		}
+		for g in 0..256 {
+			c.down.append(math.pow(2.0, -0.1875 * (g - 210) as f64))
+			c.up.append(math.pow(2.0, 0.25 * (g - 210) as f64))
+		}
+		for x in 0..16 {
+			for y in 0..16 {
+				let signs := (if x > 0 { 1 } else { 0 }) + (if y > 0 { 1 } else { 0 })
+				for word in 0..4 {
+					let mut v: u64 = 0
+					for lane in 0..4 {
+						let i := word * 4 + lane
+						let n := if i == 15 { (if x == 15 { 1 } else { 0 }) + (if y == 15 { 1 } else { 0 }) } else { pair_bits(LANES[i], x, y) + signs }
+						v |= (n as u64) << (16 * lane) as u64
+					}
+					c.cost.append(v)
+				}
+			}
+		}
+		c
+	}
+
+	/// Where the bands of a kind of granule start, and 576.
+	pub fn bands(self, kind: i64) -> []i64 {
+		if kind == filterbank.SHORT { self.short } else { self.long }
+	}
+
+	/// A granule ready to be quantized at several noise levels.
+	pub fn grain(self, kind: i64, x: own [..]f64, allowed: own [..]f64) -> Grain {
+		@fuse(false)
+		let mut g := Grain{kind: kind, x: x, allowed: allowed}
+		for v in g.x {
+			g.x34.append(math.sqrt(math.abs(v) * math.sqrt(math.abs(v))))
+		}
+		let at := self.bands(kind)
+		for b in 0..len(at) - 1 {
+			let mut e := 0.0
+			let mut peak := 0.0
+			for k in at[b]..at[b + 1] {
+				e += g.x[k] * g.x[k]
+				peak = math.max(peak, g.x34[k])
+			}
+			g.energy.append(e)
+			let mut lo := 0
+			let mut hi := 255
+			while lo < hi {
+				let mid := (lo + hi) / 2
+				if peak * self.down[mid] + 0.4054 < PEAK as f64 { hi = mid } else { lo = mid + 1 }
+			}
+			g.finest.append(lo)
+		}
+		g.noise.resize(256 * (len(at) - 1), -1.0)
+		g
+	}
+
+	// The noise of band `b` at `step`.
+	fn noise_at(self, g: mut Grain, b: i64, step: i64) -> f64 {
+		@fuse(false)
+		let known := g.noise[b * 256 + step]
+		if known >= 0.0 {
+			return known
+		}
+		let lo := if g.kind == filterbank.SHORT { self.short[b] } else { self.long[b] }
+		let hi := if g.kind == filterbank.SHORT { self.short[b + 1] } else { self.long[b + 1] }
+		let down := self.down[step]
+		let up := self.up[step]
+		let mut n := 0.0
+		for k in lo..hi {
+			let q := (g.x34[k] * down + 0.4054) as i64
+			let d := math.abs(g.x[k]) - self.pow43[q] * up
+			n += d * d
+		}
+		g.noise[b * 256 + step] = n
+		n
+	}
+
+	/// The granule with `level` times the noise its bands may take.
+	pub fn code(self, g: mut Grain, level: f64) -> Coded {
+		@fuse(false)
+		let short := g.kind == filterbank.SHORT
+		// The bands with a scalefactor; those above have the global step.
+		let count := if short { 36 } else { 21 }
+		let mut want: [..]i64
+		let mut most := -1
+		for b in 0..len(g.energy) {
+			let may := g.allowed[b] * level
+			if g.energy[b] <= may {
+				want.append(ANY)
+				continue
+			}
+			let mut lo := g.finest[b]
+			let mut hi := 255
+			while lo < hi {
+				let mid := (lo + hi + 1) / 2
+				if self.noise_at(g, b, mid) <= may { lo = mid } else { hi = mid - 1 }
+			}
+			want.append(lo)
+			if b < count {
+				most = math.max(most, lo)
+			}
+		}
+		if most < 0 {
+			// Only what lies above the scalefactors is left, or nothing.
+			for b in count..len(want) {
+				if want[b] != ANY {
+					most = math.max(most, want[b])
+				}
+			}
+		}
+		let mut c := Coded{q: [], kind: g.kind}
+		c.q.resize(576, 0)
+		c.sf.resize(count, 0)
+		if most < 0 {
+			return c
+		}
+		self.steps(c, want, most, g.finest)
+		// The levels.
+		let at := self.bands(g.kind)
+		for b in 0..len(want) {
+			if want[b] == ANY {
+				continue
+			}
+			let step := math.max(self.step(c, b), 0)
+			let down := self.down[step]
+			for k in at[b]..at[b + 1] {
+				let v := math.min((g.x34[k] * down + 0.4054) as i64, PEAK)
+				c.q[k] = if g.x[k] < 0.0 { -v } else { v }
+			}
+		}
+		self.regions(c)
+		c
+	}
+
+	/// The step of band `b`.
+	pub fn step(self, c: Coded, b: i64) -> i64 {
+		let short := c.kind == filterbank.SHORT
+		let sf := if b < len(c.sf) { c.sf[b] } else { 0 }
+		let pre := if c.pre == 1 { tables.PRETAB[b] } else { 0 }
+		c.gain - 2 * (1 + c.scale) * (sf + pre) - (if short { 8 * c.sub[b % 3] } else { 0 })
+	}
+
+	// The gain, scale, preflag and scalefactors that give every band the
+	// step it wants or a finer one, wasting the fewest bits. No step is under
+	// its band's `finest`, where the levels would be cut off: a quiet band far
+	// below a loud one takes a coarser step than it wants instead.
+	fn steps(self, c: mut Coded, want: []i64, most: i64, finest: []i64) {
+		let short := c.kind == filterbank.SHORT
+		let at := self.bands(c.kind)
+		let count := len(c.sf)
+		let mut best_cost := -1
+		for choice in 0..(if short { 2 } else { 4 }) {
+			let mut t := Coded{q: [], kind: c.kind, scale: choice % 2, pre: choice / 2}
+			let unit := 2 * (1 + t.scale)
+			// The gain: the coarsest step, if every band can come down from it.
+			let mut gain := most
+			for b in 0..count {
+				if want[b] != ANY {
+					let reach := unit * (largest(b, short, t.pre, self.mpeg1) + (if t.pre == 1 { tables.PRETAB[b] } else { 0 }))
+					gain = math.min(gain, want[b] + reach + (if short { 56 } else { 0 }))
+				}
+			}
+			for b in 0..len(finest) {
+				gain = math.max(gain, finest[b] + (if t.pre == 1 { unit * tables.PRETAB[b] } else { 0 }))
+			}
+			t.gain = math.clamp(gain, 0, 255)
+			if short {
+				for w in 0..3 {
+					// What the whole window can leave to its own gain, and
+					// what its scalefactors cannot reach.
+					let mut top := -1
+					let mut need := 0
+					let mut floor := 0
+					for i in 0..13 {
+						floor = math.max(floor, finest[3 * i + w])
+					}
+					for i in 0..12 {
+						let v := want[3 * i + w]
+						if v != ANY {
+							top = math.max(top, v)
+							need = math.max(need, (t.gain - v - unit * largest(3 * i + w, true, 0, self.mpeg1) + 7) / 8)
+						}
+					}
+					t.sub[w] = if top < 0 { 0 } else { math.clamp(math.max((t.gain - top) / 8, need), 0, math.min((t.gain - floor) / 8, 7)) }
+				}
+			}
+			let mut waste := 0
+			for b in 0..count {
+				let mut sf := 0
+				if want[b] != ANY {
+					let from := t.gain - (if short { 8 * t.sub[b % 3] } else { 0 }) - unit * (if t.pre == 1 { tables.PRETAB[b] } else { 0 })
+					let down := math.max(from - want[b], 0)
+					sf = math.min((down + unit - 1) / unit, math.min(largest(b, short, t.pre, self.mpeg1), (from - finest[b]) / unit))
+					// A step finer by 1 costs about 3/16 of a bit a line.
+					waste += math.max(want[b] - (from - unit * sf), 0) * (at[b + 1] - at[b])
+				}
+				t.sf.append(sf)
+			}
+			self.scalefactor_bits(t)
+			let cost := t.bits * 16 + waste * 3
+			if best_cost < 0 or cost < best_cost {
+				best_cost = cost
+				c.gain = t.gain
+				c.scale = t.scale
+				c.pre = t.pre
+				c.sub = t.sub
+				c.sf = t.sf.clone()
+				c.slen = t.slen
+				c.compress = t.compress
+				c.bits = t.bits
+			}
+		}
+	}
+
+	// How the scalefactors are written: `slen`, `scalefac_compress`, `bits`.
+	fn scalefactor_bits(self, c: mut Coded) {
+		let short := c.kind == filterbank.SHORT
+		let ends := groups(short, self.mpeg1, c.pre)
+		let mut need: [4]i64
+		let mut b := 0
+		for i in 0..4 {
+			while b < ends[i] {
+				while (c.sf[b] >> need[i]) > 0 {
+					need[i] += 1
+				}
+				b += 1
+			}
+		}
+		if self.mpeg1 {
+			// 16 pairs of sizes: the cheapest that holds both groups.
+			let first := ends[0]
+			c.bits = -1
+			for i in 0..16 {
+				let bits := first * tables.SLEN1[i] + (ends[1] - first) * tables.SLEN2[i]
+				if tables.SLEN1[i] >= need[0] and tables.SLEN2[i] >= need[1] and (c.bits < 0 or bits < c.bits) {
+					c.bits = bits
+					c.compress = i
+					c.slen = [tables.SLEN1[i], tables.SLEN2[i], 0, 0]
+				}
+			}
+			return
+		}
+		// MPEG-2 (13818-3 2.4.3.2): four sizes in one number; `preflag` is
+		// told by a number from 500 up.
+		c.slen = need
+		c.compress = if c.pre == 1 { 500 + need[0] * 3 + need[1] } else { ((need[0] * 5 + need[1]) << 4) | (need[2] << 2) | need[3] }
+		c.bits = 0
+		let mut from := 0
+		for i in 0..4 {
+			c.bits += (ends[i] - from) * need[i]
+			from = ends[i]
+		}
+	}
+
+	// Splits the levels into regions, with a table for each; adds their bits.
+	fn regions(self, c: mut Coded) {
+		let mut end := 576
+		while end > 0 and c.q[end - 1] == 0 and c.q[end - 2] == 0 {
+			end -= 2
+		}
+		c.ones_end = end
+		// Quadruples of levels up to 1, from the end.
+		let mut a := 0
+		let mut b := 0
+		while end >= 4 {
+			let mut i := 0
+			let mut ones := 0
+			let mut fits := true
+			for k in end - 4..end {
+				let v := math.abs(c.q[k])
+				if v > 1 {
+					fits = false
+				}
+				i = 2 * i + v
+				ones += v
+			}
+			if not fits {
+				break
+			}
+			a += tables.BITS_A[i] + ones
+			b += 4 + ones
+			end -= 4
+		}
+		c.big = end / 2
+		c.table_b = b < a
+		c.bits += math.min(a, b)
+		if end == 0 {
+			return
+		}
+		// The tables' bits up to each band's start, and each band's peak.
+		// A granule with a window switched has two regions, at a fixed place.
+		let at := self.bands(c.kind)
+		let fixed := if c.kind == filterbank.LONG { 0 } else if c.kind == filterbank.SHORT { 36 } else { self.long[8] }
+		let mut sums: [40][4]u64
+		let mut peaks: [40]i64
+		let mut n := 0
+		while n < len(at) - 1 and at[n] < end {
+			let mut s := sums[n]
+			let mut peak := 0
+			let mut k := at[n]
+			while k < at[n + 1] and k < end {
+				let x := math.abs(c.q[k])
+				let y := math.abs(c.q[k + 1])
+				peak = math.max(peak, math.max(x, y))
+				let i := (math.min(x, 15) * 16 + math.min(y, 15)) * 4
+				for word in 0..4 {
+					s[word] += self.cost[i + word]
+				}
+				k += 2
+			}
+			peaks[n] = peak
+			n += 1
+			sums[n] = s
+		}
+		if fixed > 0 {
+			let mut split := 0
+			while split < n and at[split] < fixed {
+				split += 1
+			}
+			let r0 := best_table(sums, peaks, 0, split)
+			let r1 := best_table(sums, peaks, split, n)
+			c.select = [r0.0, r1.0, 0]
+			c.at1 = math.min(fixed, end)
+			c.at2 = end
+			c.bits += r0.1 + r1.1
+			return
+		}
+		// Region 0 is 1 to 16 bands, region 1 is 1 to 8: all are tried.
+		let mut rest: [40](i64, i64)
+		for i in 0..n {
+			rest[i] = best_table(sums, peaks, i, n)
+		}
+		let mut best := -1
+		for i in 1..math.min(16, math.max(n, 1)) + 1 {
+			let r0 := best_table(sums, peaks, 0, math.min(i, n))
+			for j in i + 1..math.min(i + 8, 22) + 1 {
+				let r1 := best_table(sums, peaks, math.min(i, n), math.min(j, n))
+				let r2 := if j < n { rest[j] } else { (0, 0) }
+				if best < 0 or r0.1 + r1.1 + r2.1 < best {
+					best = r0.1 + r1.1 + r2.1
+					c.select = [r0.0, r1.0, r2.0]
+					c.region0 = i - 1
+					c.region1 = j - i - 1
+					c.at1 = math.min(self.long[i], end)
+					c.at2 = math.min(self.long[j], end)
+				}
+				if j >= n {
+					break
+				}
+			}
+		}
+		c.bits += best
+	}
+
+	/// Writes the scalefactors and the levels: `c.bits` bits.
+	pub fn write(self, b: mut Bits, c: Coded) {
+		let ends := groups(c.kind == filterbank.SHORT, self.mpeg1, c.pre)
+		let mut group := 0
+		for i in 0..len(c.sf) {
+			while i >= ends[group] {
+				group += 1
+			}
+			b.put(c.slen[group], c.sf[i])
+		}
+		let mut k := 0
+		while k < 2 * c.big {
+			let t := c.select[if k < c.at1 { 0 } else if k < c.at2 { 1 } else { 2 }]
+			let x := math.abs(c.q[k])
+			let y := math.abs(c.q[k + 1])
+			if t > 0 {
+				let lin := if t >= 16 { tables.LINBITS[t - 16] } else { 0 }
+				let i := math.min(x, 15)
+				let j := math.min(y, 15)
+				b.put(pair_bits(t, i, j), pair_code(t, i, j))
+				for (v, q) in [(x, c.q[k]), (y, c.q[k + 1])] {
+					if lin > 0 and v >= 15 {
+						b.put(lin, v - 15)
+					}
+					if v > 0 {
+						b.put(1, if q < 0 { 1 } else { 0 })
+					}
+				}
+			}
+			k += 2
+		}
+		while k < c.ones_end {
+			let mut i := 0
+			for j in 0..4 {
+				i = 2 * i + math.abs(c.q[k + j])
+			}
+			if c.table_b { b.put(4, 15 - i) } else { b.put(tables.BITS_A[i], tables.CODES_A[i]) }
+			for j in 0..4 {
+				if c.q[k + j] != 0 {
+					b.put(1, if c.q[k + j] < 0 { 1 } else { 0 })
+				}
+			}
+			k += 4
+		}
+	}
+}
+
+// The tables whose bits `Coder.cost` sums, in its order.
+const LANES: [16]i64 = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24, 0]
+// The largest level of each.
+const HOLDS: [13]i64 = [1, 2, 2, 3, 3, 5, 5, 5, 7, 7, 7, 15, 15]
+
+// The table for bands `a` to `b` with the fewest bits, and those.
+fn best_table(sums: [40][4]u64, peaks: [40]i64, a: i64, b: i64) -> (i64, i64) {
+	let mut peak := 0
+	for i in a..b {
+		peak = math.max(peak, peaks[i])
+	}
+	if peak == 0 {
+		return (0, 0)
+	}
+	let mut n: [16]i64
+	for word in 0..4 {
+		// No sum reaches 2^16, so none borrows from the next.
+		let v := sums[b][word] - sums[a][word]
+		for lane in 0..4 {
+			n[word * 4 + lane] = ((v >> (16 * lane) as u64) & 0xffff) as i64
+		}
+	}
+	let mut best := (0, 1 << 30)
+	if peak <= 15 {
+		for i in 0..13 {
+			// Not far above the peak: the smaller tables' codes are shorter.
+			if HOLDS[i] >= peak and n[i] < best.1 {
+				best = (LANES[i], n[i])
+			}
+		}
+	}
+	if peak >= 15 {
+		for i in 0..16 {
+			let lin := tables.LINBITS[i]
+			if peak - 15 < (1 << lin) {
+				let bits := n[if i < 8 { 13 } else { 14 }] + lin * n[15]
+				if bits < best.1 {
+					best = (16 + i, bits)
+				}
+			}
+		}
+	}
+	best
+}
+
+// The largest scalefactor of band `b`.
+fn largest(b: i64, short: bool, pre: i64, mpeg1: bool) -> i64 {
+	let low := if short { b < 18 } else { b < 11 }
+	if pre == 1 and not mpeg1 {
+		return if low { 7 } else { 3 }
+	}
+	if low { 15 } else { 7 }
+}
+
+// Where the groups of scalefactors of one size end.
+fn groups(short: bool, mpeg1: bool, pre: i64) -> [4]i64 {
+	if mpeg1 {
+		return if short { [18, 36, 36, 36] } else { [11, 21, 21, 21] }
+	}
+	if short {
+		return [9, 18, 27, 36]
+	}
+	if pre == 1 { [11, 21, 21, 21] } else { [6, 11, 16, 21] }
+}
+
+// The levels a table's row holds.
+fn side(t: i64) -> i64 {
+	match t {
+		1 => 2
+		2, 3 => 3
+		5, 6 => 4
+		7, 8, 9 => 6
+		10, 11, 12 => 8
+		_ => 16
+	}
+}
+
+// The bits of (x, y) in table `t` without signs; 0 where it holds no such
+// pair.
+fn pair_bits(t: i64, x: i64, y: i64) -> i64 {
+	let n := side(t)
+	if x >= n or y >= n {
+		return 0
+	}
+	let i := x * n + y
+	match t {
+		1 => tables.BITS1[i]
+		2 => tables.BITS2[i]
+		3 => tables.BITS3[i]
+		5 => tables.BITS5[i]
+		6 => tables.BITS6[i]
+		7 => tables.BITS7[i]
+		8 => tables.BITS8[i]
+		9 => tables.BITS9[i]
+		10 => tables.BITS10[i]
+		11 => tables.BITS11[i]
+		12 => tables.BITS12[i]
+		13 => tables.BITS13[i]
+		15 => tables.BITS15[i]
+		_ => if t < 24 { tables.BITS16[i] } else { tables.BITS24[i] }
+	}
+}
+
+fn pair_code(t: i64, x: i64, y: i64) -> i64 {
+	let i := x * side(t) + y
+	match t {
+		1 => tables.CODES1[i]
+		2 => tables.CODES2[i]
+		3 => tables.CODES3[i]
+		5 => tables.CODES5[i]
+		6 => tables.CODES6[i]
+		7 => tables.CODES7[i]
+		8 => tables.CODES8[i]
+		9 => tables.CODES9[i]
+		10 => tables.CODES10[i]
+		11 => tables.CODES11[i]
+		12 => tables.CODES12[i]
+		13 => tables.CODES13[i]
+		15 => tables.CODES15[i]
+		_ => if t < 24 { tables.CODES16[i] } else { tables.CODES24[i] }
+	}
+}
+
+/// A writer of bits, the highest first.
+pub struct Bits {
+	pub bytes: [..]u8 = []
+	word: i64 = 0
+	held: i64 = 0
+
+	/// An empty one.
+	pub fn new() -> Bits {
+		Bits{}
+	}
+
+	/// The `n` low bits of `v`.
+	pub fn put(mut self, n: i64, v: i64) {
+		self.word = (self.word << n) | v
+		self.held += n
+		while self.held >= 8 {
+			self.held -= 8
+			self.bytes.append((self.word >> self.held) as u8)
+			self.word &= (1 << self.held) - 1
+		}
+	}
+
+	/// How many bits there are.
+	pub fn count(self) -> i64 {
+		len(self.bytes) * 8 + self.held
+	}
+
+	/// Zeros up to a whole byte.
+	pub fn align(mut self) {
+		if self.held > 0 {
+			self.put(8 - self.held, 0)
+		}
+	}
+}

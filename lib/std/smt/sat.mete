@@ -1,0 +1,1708 @@
+// A CDCL SAT solver.
+//
+// MiniSat 2.2's structure (Eén, Sörensson): two watched literals with a
+// blocker, first-UIP conflict analysis with recursive minimization, VSIDS on a
+// binary heap, phase saving, solving under assumptions with the final conflict
+// (the core). Glucose's LBD (Audemard, Simon) rates learned clauses: restarts
+// when the recent LBDs rise above the average, and the database is reduced by
+// use and LBD, keeping "glue" clauses (LBD <= 2). From CaDiCaL and Kissat
+// (Biere et al.): the stable mode with target phases, vivification,
+// minimization that keeps what it found out, 32-bit clauses, and clauses of two
+// literals told by their watches alone; local search between the modes
+// (walk.mete, T05). Clauses live in one flat arena (CaDiCaL / Kissat): a
+// reference is an offset, and a reduction compacts the arena and rebuilds the
+// watches.
+//
+// Literals: variable `v` is `2v` when true, `2v + 1` when false, so
+// `l ^ 0x1` is the negation and `l >> 1` the variable.
+//
+// The database is reduced, and the arena compacted, only at decision
+// level 0 (right after a restart): then no learned clause is the reason
+// of an assignment that is not final, so none is "locked", and the
+// reasons of level-0 assignments are never read again (conflict analysis
+// skips level 0).
+//
+// With `check_proofs` each clause learned, each fact of level 0 and each
+// `Unsat` goes to a checker with the clauses it follows from (proof.mete).
+// Analysis knows them: they are the reasons it went through. Kept in the order
+// of the trail, each is unit when its turn comes.
+
+/// A variable of a [`SatSolver`]: `pos()` is it, `neg()` its negation.
+pub struct Var {
+	pub index: i64
+
+	/// The literal that is true when the variable is.
+	pub fn pos(self) -> Lit {
+		Lit{code: self.index * 2}
+	}
+
+	/// The literal that is true when the variable is false.
+	pub fn neg(self) -> Lit {
+		Lit{code: self.index * 2 + 1}
+	}
+}
+
+/// A variable or its negation.
+pub struct Lit {
+	code: i64
+
+	/// A number for the literal, unique in its solver (`2v` for `v`,
+	/// `2v + 1` for `not v`): a key for maps of literals.
+	pub fn key(self) -> i64 {
+		self.code
+	}
+
+	/// The literal's variable.
+	pub fn var(self) -> Var {
+		Var{index: self.code >> 1}
+	}
+
+	/// The other literal of the same variable.
+	pub fn negate(self) -> Lit {
+		Lit{code: self.code ^ 0x1}
+	}
+
+	/// Whether this is a variable's negation.
+	pub fn is_neg(self) -> bool {
+		self.code & 1 == 1
+	}
+
+	/// DIMACS style: variable 0 is `1`, its negation `-1`.
+	pub fn format(self) -> str {
+		let n := (self.code >> 1) + 1
+		if self.is_neg() { "-{n}" } else { "{n}" }
+	}
+}
+
+/// What [`SatSolver.solve`] found.
+pub enum Answer {
+	/// A model: read it with `value`.
+	Sat
+	/// No model (under the assumptions: read which with `core`).
+	Unsat
+	/// The conflict limit or the time limit was reached first.
+	Unknown
+}
+
+/// What the solver did, for measuring.
+pub struct Stats {
+	pub conflicts: i64
+	pub decisions: i64
+	pub propagations: i64
+	pub restarts: i64
+	pub reductions: i64
+	pub learned: i64
+	/// The learned clauses made shorter (vivification).
+	pub shortened: i64
+	/// The steps of local search.
+	pub flips: i64
+}
+
+const proof := @import("proof.mete")
+const time := @import("std/time")
+const walk := @import("walk.mete")
+
+// The words of a clause's header in the arena, before its literals.
+
+const HEADER := 4
+// Header word offsets: the literal count, the checker's number of the
+// clause (0 without one), the LBD (0 of a clause not learned), its use.
+const SIZE := 0
+const NUMBER := 1
+const LBD := 2
+const USED := 3
+// In `USED`, of a clause to be left out; else how many reductions it stays
+// for because a conflict used it.
+const DELETED := -1
+
+// The arena's references are 32 bits, with a sign.
+const MOST_WORDS: i64 = 2_000_000_000
+
+// No clause (a decision, or a level-0 fact).
+const NO_REASON := -1
+
+// The values of a variable in `assigns`.
+const UNDEF: i8 = 0
+const TRUE: i8 = 1
+const FALSE: i8 = -1
+
+// The conflicts of the first mode of a solve, those before the first
+// `rephase` (one more time as many before each next), and the unit of the
+// stable mode's restarts.
+const FIRST_MODE: i64 = 1000
+const REPHASE: i64 = 1000
+const STABLE_RESTART: i64 = 1024
+
+// The propagations a conflict limit allows: some whatever the limit is
+// (about 5 s; what proves conditions of large functions needs up to 4 s,
+// with few conflicts), and some for each conflict.
+const WORK: i64 = 50_000_000
+const WORK_A_CONFLICT: i64 = 500
+
+// Glucose's restarts: the last 50 LBDs against all of them, K = 0.8.
+const LBD_WINDOW := 50
+const RESTART_K := 0.8
+
+// Glucose's reductions: the first after 2000 conflicts, each next one
+// 300 conflicts later than the last gap.
+const FIRST_REDUCE := 2000
+const REDUCE_STEP := 300
+
+/// A clause in a watch list: its reference and a literal of it that,
+/// when true, makes looking into the clause needless (the blocker).
+struct Watch {
+	clause: i32
+	blocker: i32
+}
+
+/// One step of the search, between restarts.
+enum Step {
+	Sat
+	Unsat
+	Unknown
+	Restart
+}
+
+/// A CDCL SAT solver.
+pub struct SatSolver {
+	// Clauses: headers and literals, one after another.
+	arena: [..]i32
+	// The references of the original and the learned clauses.
+	originals: [..]i64
+	learnts: [..]i64
+	// Per literal `l`: the clauses watching `l ^ 0x1` (looked at when `l`
+	// becomes true, so its negation false).
+	watches: [..][..]Watch
+	// Per variable.
+	assigns: [..]i8
+	level: [..]i64
+	reason: [..]i64
+	phase: [..]bool
+	activity: [..]f64
+	seen: [..]bool
+	// The assignment order, and where each decision level starts in it.
+	trail: [..]i64
+	trail_lim: [..]i64
+	qhead: i64
+	// VSIDS: a max-heap of variables by activity, and each one's place in
+	// it (-1 when out).
+	heap: [..]i64
+	heap_index: [..]i64
+	var_inc: f64
+	// False once the clauses are unsatisfiable at level 0.
+	ok: bool
+	// Solving under assumptions: their literals, and after an Unsat the
+	// negations of those that caused it.
+	assumptions: [..]i64
+	conflict: [..]i64
+	model: [..]i8
+	// Glucose's restarts: the recent LBDs in a ring, their sum, and the
+	// sum and count of all.
+	lbd_ring: [..]i64
+	lbd_next: i64
+	lbd_ring_sum: i64
+	lbd_total: i64
+	lbd_count: i64
+	next_reduce: i64
+	reduce_gap: i64
+	// -1: none.
+	conflict_limit: i64
+	// Nanoseconds a `solve` may take, -1 none; and the end of the running
+	// one on `time.now()`'s clock.
+	time_limit: i64
+	deadline: i64
+	// While a run of solves shares the limits (`begin_run`): the conflict
+	// count at its start; -1 when each solve has its own.
+	run_start: i64
+	// What such a run spent beside its conflicts (`spend`).
+	run_spent: i64
+	// The propagations before the run or the solve.
+	work_start: i64
+	// The mode of the search (see `next_mode`), its changes in this
+	// solve, and where the next is: at so many conflicts for the first,
+	// then at so many propagations, `mode_work` for one of the first.
+	stable: bool
+	modes: i64
+	mode_end: i64
+	mode_start: i64
+	mode_work: i64
+	// Minimization (see `redundant`): the way down, the variables found
+	// not implied, and their list.
+	path: [..]i64
+	path_at: [..]i64
+	failed: [..]bool
+	failures: [..]i64
+	// Vivification: how many of `learnts`, from the first, had their turn,
+	// the clause now looked at, which says nothing itself (`NO_REASON`:
+	// none), and the propagations of the search at the last time.
+	vivified: i64
+	skip: i64
+	vivify_from: i64
+	// The longest assignment without a conflict since the last
+	// `rephase`, its length, and the longest of the solve.
+	target: [..]i8
+	target_len: i64
+	best: [..]bool
+	best_len: i64
+	// The conflicts at the next `rephase`, how many there were, and the
+	// conflicts of a restart in the stable mode.
+	next_rephase: i64
+	// The propagations at the last local search.
+	walk_from: i64
+	rephases: i64
+	stable_restarts: i64
+	// Scratch of conflict analysis: the literals whose `seen` to clear,
+	// and a stamp per level for counting an LBD.
+	to_clear: [..]i64
+	level_stamp: [..]i64
+	stamp: i64
+	counts: Stats
+	/// The checker of its proofs; without `check_proofs` it sees nothing.
+	pub checker: proof.Checker
+	proving: bool
+	// Checking proofs: per variable its place on the trail and, of one
+	// known at level 0, the checker's number of that fact.
+	place: [..]i64
+	fact: [..]i64
+	// The trail places of the literals whose reasons the last analysis went
+	// through, and per variable the last reason its fact was put in.
+	went: [..]i64
+	put: [..]i64
+	puts: i64
+
+	/// A solver with no variables and no clauses.
+	pub fn new() -> SatSolver {
+		SatSolver{
+			arena: [],
+			originals: [],
+			learnts: [],
+			watches: [],
+			assigns: [],
+			level: [],
+			reason: [],
+			phase: [],
+			activity: [],
+			seen: [],
+			trail: [],
+			trail_lim: [],
+			qhead: 0,
+			heap: [],
+			heap_index: [],
+			var_inc: 1.0,
+			ok: true,
+			assumptions: [],
+			conflict: [],
+			model: [],
+			lbd_ring: [],
+			lbd_next: 0,
+			lbd_ring_sum: 0,
+			lbd_total: 0,
+			lbd_count: 0,
+			next_reduce: FIRST_REDUCE,
+			reduce_gap: FIRST_REDUCE,
+			conflict_limit: -1,
+			time_limit: -1,
+			deadline: -1,
+			run_start: -1,
+			run_spent: 0,
+			work_start: 0,
+			stable: false,
+			modes: 0,
+			mode_end: 0,
+			mode_start: 0,
+			mode_work: 0,
+			vivified: 0,
+			skip: NO_REASON,
+			vivify_from: 0,
+			path: [],
+			path_at: [],
+			failed: [],
+			failures: [],
+			target: [],
+			target_len: 0,
+			best: [],
+			best_len: 0,
+			next_rephase: 0,
+			walk_from: 0,
+			rephases: 0,
+			stable_restarts: 0,
+			to_clear: [],
+			level_stamp: [0],
+			stamp: 0,
+			counts: Stats{conflicts: 0, decisions: 0, propagations: 0, restarts: 0, reductions: 0, learned: 0, shortened: 0, flips: 0},
+			proving: false,
+			checker: proof.Checker.new(),
+			place: [],
+			fact: [],
+			went: [],
+			put: [],
+			puts: 0,
+		}
+	}
+
+	/// Has every `Unsat` from here on checked by something that is not the
+	/// solver (proof.mete): `proof_error` says of a wrong one. Only before the first clause.
+	pub fn check_proofs(mut self) {
+		if len(self.arena) > 0 or len(self.trail) > 0 or not self.ok {
+			panic("smt: `check_proofs` comes before the first clause")
+		}
+		self.proving = true
+	}
+
+	/// With `check_proofs`: why the steps to an `Unsat` were refused, ""
+	/// when none was. After it no `Unsat` of this solver is to be believed.
+	pub fn proof_error(self) -> str {
+		self.checker.wrong()
+	}
+
+	/// A new variable.
+	pub fn var(mut self) -> Var {
+		let v := len(self.assigns)
+		self.assigns.append(UNDEF)
+		self.level.append(0)
+		self.reason.append(NO_REASON)
+		self.phase.append(false)
+		self.failed.append(false)
+		self.target.append(UNDEF)
+		self.best.append(false)
+		self.activity.append(0.0)
+		self.seen.append(false)
+		self.heap_index.append(-1)
+		self.level_stamp.append(0)
+		self.place.append(0)
+		self.fact.append(-1)
+		self.put.append(0)
+		let empty: [..]Watch = []
+		self.watches.append(empty)
+		let empty2: [..]Watch = []
+		self.watches.append(empty2)
+		self.heap_insert(v)
+		Var{index: v}
+	}
+
+	/// The number of variables.
+	pub fn vars(self) -> i64 {
+		len(self.assigns)
+	}
+
+	/// What the solver did so far.
+	pub fn stats(self) -> Stats {
+		self.counts
+	}
+
+	/// Stops a `solve` with `Unknown` after `n` more conflicts; `-1`: no
+	/// limit (the default). Or after the work so many conflicts are in a
+	/// circuit of usual size: in one of half a million gates a conflict
+	/// takes a millisecond, and `n` of them alone bounded nothing.
+	pub fn set_conflict_limit(mut self, n: i64) {
+		self.conflict_limit = n
+	}
+
+	/// Stops a `solve` with `Unknown` once it took `ms` milliseconds; -1:
+	/// no limit (the default). Looked at after each conflict.
+	pub fn set_time_limit(mut self, ms: i64) {
+		self.time_limit = if ms < 0 { -1 } else { ms * 1000000 }
+	}
+
+	/// From here to `end_run`, the solves share one conflict limit and
+	/// one time limit: a caller that solves again and again for one
+	/// answer (an SMT check refining its model) spends the budget of one.
+	pub fn begin_run(mut self) {
+		self.run_start = self.counts.conflicts
+		self.work_start = self.counts.propagations
+		self.run_spent = 0
+		self.deadline = if self.time_limit < 0 { -1 } else { time.now() + self.time_limit }
+	}
+
+	/// Takes the work of `n` conflicts from the run `begin_run` started: a
+	/// solve may meet none and still go through all the clauses, and a run
+	/// of thousands of such solves would never end. False when the
+	/// conflicts or the time of the run are used up.
+	pub fn spend(mut self, n: i64) -> bool {
+		self.run_spent += n
+		if self.used_up(self.run_start - self.run_spent) {
+			return false
+		}
+		self.deadline < 0 or time.now() < self.deadline
+	}
+
+	/// Ends the run `begin_run` started: each solve has its own limits.
+	pub fn end_run(mut self) {
+		self.run_start = -1
+	}
+
+	/// Adds the clause "one of `lits` is true". Returns false when the
+	/// clauses are now known to be unsatisfiable (every later `solve` is
+	/// `Unsat`). A literal of a variable not made by `var` panics.
+	pub fn add_clause(mut self, lits: []Lit) -> bool {
+		if not self.ok {
+			return false
+		}
+		// Sorted, so duplicates and a literal beside its negation are
+		// neighbours (`l` and `l ^ 0x1` differ in the last bit only).
+		let mut ls: [..]i64
+		for l in lits {
+			if l.code < 0 or (l.code >> 1) >= len(self.assigns) {
+				panic("smt: the literal {l} is not of this solver")
+			}
+			ls.append(l.code)
+		}
+		ls.sort()
+		// Facts of level 0 decide literals for good: a true one makes the
+		// clause needless, a false one is left out.
+		let mut kept: [..]i64
+		let mut last := -1
+		for l in ls {
+			let v := self.lit_value(l)
+			if v == TRUE or l == last ^ 0x1 {
+				return true
+			}
+			if v != FALSE and l != last {
+				kept.append(l)
+			}
+			last = l
+		}
+		let number := if self.proving { self.number_given(ls, kept) } else { 0 }
+		if len(kept) == 0 {
+			self.ok = false
+			return false
+		}
+		if len(kept) == 1 {
+			self.fact[kept[0] >> 1] = number
+			self.enqueue(kept[0], NO_REASON)
+			let confl := self.propagate()
+			if confl != NO_REASON {
+				self.no_model(confl)
+			}
+			return self.ok
+		}
+		let c := self.alloc(kept, number, 0)
+		self.originals.append(c)
+		self.attach(c)
+		true
+	}
+
+	/// Looks for a model of the clauses.
+	pub fn solve(mut self) -> Answer {
+		let nothing: [..]Lit = []
+		self.solve_assuming(nothing)
+	}
+
+	/// Looks for a model in which every literal of `assumptions` is true.
+	/// After `Unsat`, `core` names the assumptions that cause it.
+	pub fn solve_assuming(mut self, assumptions: []Lit) -> Answer {
+		self.model.clear()
+		self.conflict.clear()
+		self.assumptions.clear()
+		for a in assumptions {
+			if a.code < 0 or (a.code >> 1) >= len(self.assigns) {
+				panic("smt: the literal {a} is not of this solver")
+			}
+			self.assumptions.append(a.code)
+		}
+		if not self.ok {
+			self.check_unsat()
+			return Answer.Unsat
+		}
+		let mut start := self.counts.conflicts
+		if self.run_start >= 0 {
+			start = self.run_start - self.run_spent
+		} else {
+			self.work_start = self.counts.propagations
+			self.deadline = if self.time_limit < 0 { -1 } else { time.now() + self.time_limit }
+		}
+		self.first_mode()
+		while true {
+			let step := self.search(start)
+			match step {
+				Sat => {
+					for v in 0..len(self.assigns) {
+						self.model.append(self.assigns[v])
+					}
+					self.cancel_until(0)
+					return Answer.Sat
+				}
+				Unsat => {
+					self.check_unsat()
+					self.cancel_until(0)
+					return Answer.Unsat
+				}
+				Unknown => {
+					self.cancel_until(0)
+					return Answer.Unknown
+				}
+				Restart => {
+					self.counts.restarts += 1
+					if self.mode_is_over() {
+						self.next_mode()
+					}
+					if self.modes > 0 and self.counts.conflicts >= self.next_rephase {
+						self.rephase()
+					}
+					if self.counts.conflicts >= self.next_reduce {
+						if not self.vivify() {
+							self.check_unsat()
+							return Answer.Unsat
+						}
+						self.reduce()
+						self.reduce_gap += REDUCE_STEP
+						self.next_reduce = self.counts.conflicts + self.reduce_gap
+					}
+				}
+			}
+		}
+		Answer.Unknown
+	}
+
+	/// `solve_assuming` in a run (`begin_run`), given up after `most`
+	/// conflicts of it when the limit is further.
+	pub fn solve_first(mut self, assumptions: []Lit, most: i64) -> Answer {
+		let limit := self.conflict_limit
+		if limit < 0 or limit > most {
+			self.conflict_limit = most
+		}
+		let answer := self.solve_assuming(assumptions)
+		self.conflict_limit = limit
+		answer
+	}
+
+	/// The value to try first for variable `v`.
+	pub fn suggest(mut self, v: i64, value: bool) {
+		self.phase[v] = value
+	}
+
+	/// Whether the model of the last `Sat` has a value for `l` (a variable
+	/// made after it has none).
+	pub fn in_model(self, l: Lit) -> bool {
+		(l.code >> 1) < len(self.model)
+	}
+
+	/// The value of `l` in the model of the last `Sat`.
+	pub fn value(self, l: Lit) -> bool {
+		let v := self.model[l.code >> 1]
+		if l.is_neg() { v == FALSE } else { v == TRUE }
+	}
+
+	/// After an `Unsat` under assumptions: the assumptions that together
+	/// cannot be true (empty when the clauses alone are unsatisfiable).
+	pub fn core(self) -> [..]Lit {
+		let mut out: [..]Lit
+		for l in self.conflict {
+			out.append(Lit{code: l ^ 0x1})
+		}
+		out
+	}
+
+	// ---- the search ----
+
+	/// Whether the conflicts since `start` or the work reached the limit.
+	fn used_up(self, start: i64) -> bool {
+		let most := self.conflict_limit
+		most >= 0 and (self.counts.conflicts - start >= most or self.counts.propagations - self.work_start >= WORK + most * WORK_A_CONFLICT)
+	}
+
+	/// Propagates, learns from conflicts and decides until a model, a
+	/// proof of unsatisfiability, a restart or the conflict limit.
+	fn search(mut self, start: i64) -> Step {
+		let mut since_restart := 0
+		while true {
+			let confl := self.propagate()
+			if confl != NO_REASON {
+				self.counts.conflicts += 1
+				since_restart += 1
+				if len(self.trail_lim) == 0 {
+					self.no_model(confl)
+					return Step.Unsat
+				}
+				if self.stable {
+					self.note_reached()
+				}
+				let back := self.analyze(confl)
+				let lits := self.to_clear.clone()
+				let lbd := self.lbd_of(lits)
+				let number := if self.proving {
+					let reason := self.reason_of_went(confl)
+					self.checker.derived(lits, reason)
+				} else {
+					0
+				}
+				self.cancel_until(back)
+				let first := lits[0]
+				if len(lits) == 1 {
+					self.fact[first >> 1] = number
+					self.enqueue(first, NO_REASON)
+				} else {
+					let c := self.alloc(lits, number, lbd)
+					self.learnts.append(c)
+					self.counts.learned += 1
+					self.attach(c)
+					self.enqueue(first, c)
+					self.note_lbd(lbd)
+				}
+				self.var_inc = self.var_inc / 0.95
+				continue
+			}
+			// Glucose: restart when the recent conflicts' LBDs are well
+			// above the average of all (the search is in a bad region).
+			if self.stable {
+				if since_restart >= STABLE_RESTART * luby(self.stable_restarts) {
+					self.stable_restarts += 1
+					self.cancel_until(0)
+					return Step.Restart
+				}
+			} else if since_restart >= LBD_WINDOW and len(self.lbd_ring) == LBD_WINDOW {
+				let recent := self.lbd_ring_sum as f64 / LBD_WINDOW as f64
+				let all := self.lbd_total as f64 / self.lbd_count as f64
+				if recent * RESTART_K > all {
+					self.lbd_ring.clear()
+					self.lbd_ring_sum = 0
+					self.lbd_next = 0
+					self.cancel_until(0)
+					return Step.Restart
+				}
+			}
+			if self.used_up(start) {
+				return Step.Unknown
+			}
+			if self.deadline >= 0 and time.now() >= self.deadline {
+				return Step.Unknown
+			}
+			// A reduction or another mode is due: restart to reach level 0,
+			// where it runs.
+			if (self.counts.conflicts >= self.next_reduce or self.mode_is_over()) and len(self.trail_lim) > 0 {
+				self.cancel_until(0)
+				return Step.Restart
+			}
+			// The assumptions are the first decisions, one level each.
+			let mut next := -1
+			while len(self.trail_lim) < len(self.assumptions) {
+				let p := self.assumptions[len(self.trail_lim)]
+				let v := self.lit_value(p)
+				if v == TRUE {
+					// Already true: an empty level keeps levels and
+					// assumptions in step.
+					self.trail_lim.append(len(self.trail))
+				} else if v == FALSE {
+					self.analyze_final(p ^ 0x1)
+					return Step.Unsat
+				} else {
+					next = p
+					break
+				}
+			}
+			if next == -1 {
+				next = self.pick_branch()
+				if next == -1 {
+					return Step.Sat
+				}
+				self.counts.decisions += 1
+			}
+			self.trail_lim.append(len(self.trail))
+			self.enqueue(next, NO_REASON)
+		}
+		Step.Unknown
+	}
+
+	/// Unit propagation over the watches. Returns the reference of a
+	/// clause whose literals are all false, or `NO_REASON`.
+	fn propagate(mut self) -> i64 {
+		let mut confl := NO_REASON
+		while self.qhead < len(self.trail) {
+			let p := self.trail[self.qhead]
+			self.qhead += 1
+			self.counts.propagations += 1
+			let false_lit := p ^ 0x1
+			// The list is taken out while it is walked: a clause that
+			// finds another watch is appended to another literal's list.
+			let mut ws := mem.take(self.watches[p])
+			let mut i := 0
+			let mut j := 0
+			while i < len(ws) {
+				let w := ws[i]
+				i += 1
+				if self.lit_value(w.blocker as i64) == TRUE {
+					ws[j] = w
+					j += 1
+					continue
+				}
+				if w.clause < 0 {
+					// Two literals: the blocker is the other one, and the
+					// clause is not looked at unless it says something.
+					ws[j] = w
+					j += 1
+					let other := w.blocker as i64
+					let c := two_of(w.clause as i64)
+					if self.lit_value(other) == FALSE {
+						confl = c
+						self.qhead = len(self.trail)
+						while i < len(ws) {
+							ws[j] = ws[i]
+							j += 1
+							i += 1
+						}
+					} else {
+						// A reason has what follows from it first.
+						self.arena[c + HEADER] = other as i32
+						self.arena[c + HEADER + 1] = false_lit as i32
+						self.enqueue(other, c)
+					}
+					continue
+				}
+				let c := w.clause as i64
+				let lits := c + HEADER
+				// The false literal goes to the second place.
+				if self.word(lits) == false_lit {
+					self.arena[lits] = self.arena[lits + 1]
+					self.arena[lits + 1] = false_lit as i32
+				}
+				let first := self.word(lits)
+				let kept := Watch{clause: c as i32, blocker: first as i32}
+				if first != w.blocker as i64 and self.lit_value(first) == TRUE {
+					ws[j] = kept
+					j += 1
+					continue
+				}
+				// Another literal that is not false takes the watch.
+				let size := self.word(c + SIZE)
+				let mut moved := false
+				for k in 2..size {
+					let l := self.word(lits + k)
+					if self.lit_value(l) != FALSE {
+						self.arena[lits + 1] = l as i32
+						self.arena[lits + k] = false_lit as i32
+						self.watches[l ^ 0x1].append(kept)
+						moved = true
+						break
+					}
+				}
+				if moved {
+					continue
+				}
+				// None: the clause is unit (its first literal follows) or,
+				// with the first false too, a conflict.
+				ws[j] = kept
+				j += 1
+				if c == self.skip {
+					continue
+				}
+				if self.lit_value(first) == FALSE {
+					confl = c
+					self.qhead = len(self.trail)
+					while i < len(ws) {
+						ws[j] = ws[i]
+						j += 1
+						i += 1
+					}
+				} else {
+					self.enqueue(first, c)
+				}
+			}
+			ws.truncate(j)
+			self.watches[p] = ws
+		}
+		confl
+	}
+
+	/// First-UIP analysis of the conflict `confl`: leaves the learned
+	/// clause in `to_clear` (its asserting literal first, a literal of the
+	/// level to go back to second) and returns that level.
+	fn analyze(mut self, confl: i64) -> i64 {
+		self.went.clear()
+		let mut out: [..]i64
+		out.append(-1)
+		let mut path := 0
+		let mut p := -1
+		let mut c := confl
+		let mut index := len(self.trail) - 1
+		let top := len(self.trail_lim)
+		while true {
+			let lits := c + HEADER
+			let size := self.word(c + SIZE)
+			// A learned clause that is of use, longer when its LBD is low.
+			let lbd := self.word(c + LBD)
+			if lbd > 2 {
+				self.arena[c + USED] = (if lbd <= 6 { 2 } else { 1 }) as i32
+			}
+			// The reason's first literal is `p` itself, except for the
+			// conflict clause.
+			let from := if p == -1 { 0 } else { 1 }
+			for k in from..size {
+				let q := self.word(lits + k)
+				let v := q >> 1
+				if not self.seen[v] and self.level[v] > 0 {
+					self.bump(v)
+					self.seen[v] = true
+					if self.level[v] >= top {
+						path += 1
+					} else {
+						out.append(q)
+					}
+				}
+			}
+			// The next literal of this level on the trail to look at.
+			while not self.seen[self.trail[index] >> 1] {
+				index -= 1
+			}
+			p = self.trail[index]
+			index -= 1
+			c = self.reason[p >> 1]
+			self.seen[p >> 1] = false
+			path -= 1
+			if path == 0 {
+				break
+			}
+			if self.proving {
+				self.went.append(index + 1)
+			}
+		}
+		out[0] = p ^ 0x1
+		self.minimize(out)
+		// The literal of the highest level below goes second (it is the
+		// clause's other watch after going back).
+		let back := if len(self.to_clear) == 1 {
+			0
+		} else {
+			let mut best := 1
+			for k in 2..len(self.to_clear) {
+				if self.level[self.to_clear[k] >> 1] > self.level[self.to_clear[best] >> 1] {
+					best = k
+				}
+			}
+			let l := self.to_clear[best]
+			self.to_clear[best] = self.to_clear[1]
+			self.to_clear[1] = l
+			self.level[l >> 1]
+		}
+		back
+	}
+
+	/// MiniSat's recursive minimization: a literal whose reason's other
+	/// literals are all in the clause (or implied by it) is left out.
+	/// Takes the clause with every literal but the first `seen`; leaves
+	/// the result in `to_clear` and clears every `seen`.
+	fn minimize(mut self, out: [..]i64) {
+		let mut levels := 0
+		for k in 1..len(out) {
+			levels = levels | self.abstract_level(out[k] >> 1)
+		}
+		let mut marked: [..]i64
+		for k in 1..len(out) {
+			marked.append(out[k])
+		}
+		let mut kept: [..]i64
+		kept.append(out[0])
+		for k in 1..len(out) {
+			let l := out[k]
+			if self.reason[l >> 1] == NO_REASON or not self.redundant(l, levels, marked) {
+				kept.append(l)
+			} else if self.proving {
+				self.went.append(self.place[l >> 1])
+			}
+		}
+		if self.proving {
+			// The literals found implied on the way.
+			for k in len(out) - 1..len(marked) {
+				self.went.append(self.place[marked[k] >> 1])
+			}
+		}
+		for l in marked {
+			self.seen[l >> 1] = false
+		}
+		for v in self.failures {
+			self.failed[v] = false
+		}
+		self.failures.clear()
+		self.to_clear = kept
+	}
+
+	/// Whether `p` follows from the other literals marked `seen` by
+	/// reasons alone. What it finds on the way is kept for the other
+	/// literals of the clause, as in CaDiCaL: the implied ones are `seen`
+	/// (and in `marked`), those that are not are `failed`. Without that
+	/// the same reasons are gone through again and again, and a circuit's
+	/// are deep.
+	fn redundant(mut self, p: i64, levels: i64, marked: mut [..]i64) -> bool {
+		// The literals from `p` down to the one looked at, each with the
+		// place in its reason where to go on.
+		self.path.clear()
+		self.path_at.clear()
+		self.path.append(p)
+		self.path_at.append(1)
+		while len(self.path) > 0 {
+			let top := len(self.path) - 1
+			let q := self.path[top]
+			let k := self.path_at[top]
+			let c := self.reason[q >> 1]
+			if k == self.word(c + SIZE) {
+				// All of its reason is implied, so it is.
+				if top > 0 {
+					self.seen[q >> 1] = true
+					marked.append(q)
+				}
+				self.path.truncate(top)
+				self.path_at.truncate(top)
+				continue
+			}
+			self.path_at[top] = k + 1
+			let l := self.word(c + HEADER + k)
+			let v := l >> 1
+			if self.seen[v] or self.level[v] == 0 {
+				continue
+			}
+			if self.failed[v] or self.reason[v] == NO_REASON or (self.abstract_level(v) & levels) == 0 {
+				for m in 1..len(self.path) {
+					let f := self.path[m] >> 1
+					self.failed[f] = true
+					self.failures.append(f)
+				}
+				return false
+			}
+			self.path.append(l)
+			self.path_at.append(1)
+		}
+		true
+	}
+
+	/// A bit for the level of `v`, to rule levels out quickly.
+	fn abstract_level(self, v: i64) -> i64 {
+		1 << (self.level[v] % 63)
+	}
+
+	/// The assumptions behind the failed assumption `p` (its negation is
+	/// on the trail): their negations into `conflict`.
+	fn analyze_final(mut self, p: i64) {
+		self.went.clear()
+		self.conflict.clear()
+		self.conflict.append(p)
+		if len(self.trail_lim) == 0 {
+			return
+		}
+		self.seen[p >> 1] = true
+		let mut i := len(self.trail) - 1
+		while i >= self.trail_lim[0] {
+			let x := self.trail[i] >> 1
+			if self.seen[x] {
+				let c := self.reason[x]
+				if c == NO_REASON {
+					// A decision under the assumptions is an assumption.
+					self.conflict.append(self.trail[i] ^ 0x1)
+				} else {
+					if self.proving {
+						self.went.append(i)
+					}
+					for k in 1..self.word(c + SIZE) {
+						let v := self.word(c + HEADER + k) >> 1
+						if self.level[v] > 0 {
+							self.seen[v] = true
+						}
+					}
+				}
+				self.seen[x] = false
+			}
+			i -= 1
+		}
+		self.seen[p >> 1] = false
+	}
+
+	/// The literal block distance: how many decision levels the literals
+	/// are of (Glucose).
+	fn lbd_of(mut self, lits: [..]i64) -> i64 {
+		self.stamp += 1
+		let mut n := 0
+		for l in lits {
+			let lv := self.level[l >> 1]
+			if self.level_stamp[lv] != self.stamp {
+				self.level_stamp[lv] = self.stamp
+				n += 1
+			}
+		}
+		n
+	}
+
+	/// Counts a learned clause's LBD for the restarts.
+	fn note_lbd(mut self, lbd: i64) {
+		self.lbd_total += lbd
+		self.lbd_count += 1
+		if len(self.lbd_ring) < LBD_WINDOW {
+			self.lbd_ring.append(lbd)
+		} else {
+			self.lbd_ring_sum -= self.lbd_ring[self.lbd_next]
+			self.lbd_ring[self.lbd_next] = lbd
+			self.lbd_next = (self.lbd_next + 1) % LBD_WINDOW
+		}
+		self.lbd_ring_sum += lbd
+	}
+
+	/// The unassigned variable of highest activity, as the literal its
+	/// saved phase says; -1 when every variable has a value.
+	fn pick_branch(mut self) -> i64 {
+		while len(self.heap) > 0 {
+			let v := self.heap_pop()
+			if self.assigns[v] == UNDEF {
+				let up := if self.stable and self.target[v] != UNDEF { self.target[v] == TRUE } else { self.phase[v] }
+				return if up { v * 2 } else { v * 2 + 1 }
+			}
+		}
+		-1
+	}
+
+	// ---- modes and phases ----
+
+	/// A solve starts in the mode with many restarts, which is best for
+	/// a proof and for all that is short.
+	fn first_mode(mut self) {
+		self.stable = false
+		self.modes = 0
+		self.mode_start = self.counts.propagations
+		self.mode_end = self.counts.conflicts + FIRST_MODE
+		self.best_len = 0
+	}
+
+	fn mode_is_over(self) -> bool {
+		if self.modes == 0 {
+			return self.counts.conflicts >= self.mode_end
+		}
+		self.counts.propagations >= self.mode_end
+	}
+
+	/// The two modes in turn, as in CaDiCaL and Kissat: with few restarts
+	/// the search goes back to the longest assignment it had and finds
+	/// models; with many it finds proofs. Each gets as much work as the
+	/// other, and more each time.
+	fn next_mode(mut self) {
+		if self.modes == 0 {
+			self.mode_work = self.counts.propagations - self.mode_start
+			self.next_rephase = self.counts.conflicts + REPHASE
+			self.rephases = 0
+		}
+		self.modes += 1
+		let round := (self.modes + 1) / 2
+		self.mode_end = self.counts.propagations + self.mode_work * round * round
+		self.stable = not self.stable
+		self.stable_restarts = 0
+		self.lbd_ring.clear()
+		self.lbd_ring_sum = 0
+		self.lbd_next = 0
+		self.forget_target()
+	}
+
+	fn forget_target(mut self) {
+		for v in 0..len(self.target) {
+			self.target[v] = UNDEF
+		}
+		self.target_len = 0
+	}
+
+	/// At a conflict: what was assigned before its level had none.
+	fn note_reached(mut self) {
+		let n := self.trail_lim[len(self.trail_lim) - 1]
+		if n > self.target_len {
+			for k in 0..n {
+				let l := self.trail[k]
+				self.target[l >> 1] = if l & 1 == 1 { FALSE } else { TRUE }
+			}
+			self.target_len = n
+		}
+		if n > self.best_len {
+			for k in 0..n {
+				let l := self.trail[k]
+				self.best[l >> 1] = l & 1 == 0
+			}
+			self.best_len = n
+		}
+	}
+
+	/// Another place to search from, now and then: what local search
+	/// finds, the best one there was, all the other way round, or the first.
+	fn rephase(mut self) {
+		let which := self.rephases % 6
+		if which % 3 == 0 {
+			self.walk()
+		} else {
+			for v in 0..len(self.phase) {
+				self.phase[v] = match which {
+					1, 4 => if self.best_len > 0 { self.best[v] } else { self.phase[v] }
+					2 => not self.phase[v]
+					_ => false
+				}
+			}
+		}
+		self.forget_target()
+		self.best_len = 0
+		self.rephases += 1
+		self.next_rephase = self.counts.conflicts + REPHASE * (self.rephases + 1)
+	}
+
+	/// Local search at level 0 (walk.mete): the phases become an
+	/// assignment that makes few of the clauses false. It may look at a
+	/// clause for every two propagations of the search since the last time:
+	/// that costs a proof nothing one can measure (four times as many: 13 %),
+	/// and it is left out where setting up takes more.
+	fn walk(mut self) {
+		let most := (self.counts.propagations - self.walk_from) / 2
+		self.walk_from = self.counts.propagations
+		if len(self.originals) * 2 > most {
+			return
+		}
+		let mut w := walk.Walk.new(self.phase, self.rephases + 1)
+		for c in self.originals {
+			if self.satisfied(c) {
+				continue
+			}
+			for k in 0..self.word(c + SIZE) {
+				let l := self.word(c + HEADER + k)
+				if self.lit_value(l) == UNDEF {
+					w.literal(l)
+				}
+			}
+			w.end_clause()
+		}
+		w.run(most)
+		self.counts.flips += w.flips
+		for v in 0..len(self.phase) {
+			self.phase[v] = w.up[v]
+		}
+	}
+
+	// ---- assignments ----
+
+	/// The value of literal `l`: `TRUE`, `FALSE` or `UNDEF`.
+	fn lit_value(self, l: i64) -> i8 {
+		let v := self.assigns[l >> 1]
+		if l & 1 == 1 { -v } else { v }
+	}
+
+	/// Makes `l` true, implied by clause `from` (or a decision).
+	fn enqueue(mut self, l: i64, from: i64) {
+		let v := l >> 1
+		self.assigns[v] = if l & 1 == 1 { FALSE } else { TRUE }
+		self.level[v] = len(self.trail_lim)
+		self.reason[v] = from
+		self.place[v] = len(self.trail)
+		self.trail.append(l)
+		if self.proving and from != NO_REASON and len(self.trail_lim) == 0 {
+			// A fact for good: a clause of its own, for the reasons to come.
+			self.puts += 1
+			let mut reason: [..]i64
+			self.put[v] = self.puts
+			self.put_facts(from, reason)
+			reason.append(self.word(from + NUMBER))
+			self.fact[v] = self.checker.derived([l], reason)
+		}
+	}
+
+	/// Undoes the assignments above decision level `lv`, saving each
+	/// variable's phase.
+	fn cancel_until(mut self, lv: i64) {
+		if len(self.trail_lim) <= lv {
+			return
+		}
+		let bottom := self.trail_lim[lv]
+		let mut i := len(self.trail) - 1
+		while i >= bottom {
+			let l := self.trail[i]
+			let v := l >> 1
+			self.assigns[v] = UNDEF
+			self.reason[v] = NO_REASON
+			if self.skip == NO_REASON {
+				self.phase[v] = l & 1 == 0
+			}
+			if self.heap_index[v] < 0 {
+				self.heap_insert(v)
+			}
+			i -= 1
+		}
+		self.trail.truncate(bottom)
+		self.qhead = bottom
+		self.trail_lim.truncate(lv)
+	}
+
+	// ---- proofs ----
+
+	/// The checker's number for a clause added: `given` (sorted) with what
+	/// level 0 decides left out is `kept`, a clause of its own when it is
+	/// shorter.
+	fn number_given(mut self, given: [..]i64, kept: [..]i64) -> i64 {
+		let whole := self.checker.given(given)
+		self.puts += 1
+		let mut reason: [..]i64
+		for l in given {
+			if self.lit_value(l) == FALSE {
+				self.put_fact(l >> 1, reason)
+			}
+		}
+		if len(reason) == 0 {
+			return whole
+		}
+		reason.append(whole)
+		let number := self.checker.derived(kept, reason)
+		self.checker.delete(whole)
+		number
+	}
+
+	/// The clauses are unsatisfiable: `confl` is false at level 0.
+	fn no_model(mut self, confl: i64) {
+		self.ok = false
+		if self.proving {
+			self.went.clear()
+			let reason := self.reason_of_went(confl)
+			let nothing: [..]i64 = []
+			let _ := self.checker.derived(nothing, reason)
+		}
+	}
+
+	/// The reason of what the last analysis derived: the facts of level 0
+	/// it used, the reasons it went through in the order of the trail, and
+	/// `last`, the clause then false (`NO_REASON`: none more).
+	fn reason_of_went(mut self, last: i64) -> [..]i64 {
+		self.puts += 1
+		self.went.sort()
+		let mut out: [..]i64
+		for k in 0..len(self.went) {
+			self.put_facts(self.reason[self.trail[self.went[k]] >> 1], out)
+		}
+		if last != NO_REASON {
+			self.put_facts(last, out)
+		}
+		for at in self.went {
+			out.append(self.word(self.reason[self.trail[at] >> 1] + NUMBER))
+		}
+		if last != NO_REASON {
+			out.append(self.word(last + NUMBER))
+		}
+		out
+	}
+
+	/// Puts the facts that make literals of clause `c` false into `to`.
+	fn put_facts(mut self, c: i64, to: mut [..]i64) {
+		for k in 0..self.word(c + SIZE) {
+			let v := self.word(c + HEADER + k) >> 1
+			if self.level[v] == 0 {
+				self.put_fact(v, to)
+			}
+		}
+	}
+
+	/// Puts the fact of variable `v` into `to`, once a reason (`puts`).
+	fn put_fact(mut self, v: i64, to: mut [..]i64) {
+		if self.put[v] != self.puts {
+			self.put[v] = self.puts
+			to.append(self.fact[v])
+		}
+	}
+
+	/// Has an `Unsat` checked: before its assignments are undone.
+	fn check_unsat(mut self) {
+		if not self.proving {
+			return
+		}
+		let mut reason: [..]i64
+		if self.ok {
+			reason = self.reason_of_went(NO_REASON)
+			// Failed by a fact alone.
+			let v := self.conflict[0] >> 1
+			if self.level[v] == 0 {
+				reason.append(self.fact[v])
+			}
+		}
+		let _ := self.checker.refuted(self.assumptions, self.conflict, reason)
+	}
+
+	// ---- clauses ----
+
+	/// The word `i` of the arena. They are 32 bits, as the watches are:
+	/// twice as many are in the cache, and `propagate` waits for memory
+	/// most of its time.
+	fn word(self, i: i64) -> i64 {
+		self.arena[i] as i64
+	}
+
+	/// Puts a clause into the arena, `number` the checker's; returns its
+	/// reference.
+	fn alloc(mut self, lits: [..]i64, number: i64, lbd: i64) -> i64 {
+		let c := len(self.arena)
+		if c > MOST_WORDS {
+			panic("std.smt: the clauses do not fit in 8 GB")
+		}
+		self.arena.append(len(lits) as i32)
+		self.arena.append(number as i32)
+		self.arena.append(lbd as i32)
+		self.arena.append(0)
+		for l in lits {
+			self.arena.append(l as i32)
+		}
+		c
+	}
+
+	/// Watches the clause's first two literals.
+	fn attach(mut self, c: i64) {
+		let a := self.word(c + HEADER)
+		let b := self.word(c + HEADER + 1)
+		let named := if self.word(c + SIZE) == 2 { two_of(c) } else { c }
+		self.watches[a ^ 0x1].append(Watch{clause: named as i32, blocker: b as i32})
+		self.watches[b ^ 0x1].append(Watch{clause: named as i32, blocker: a as i32})
+	}
+
+	/// Whether a literal of the clause is true at level 0.
+	fn satisfied(self, c: i64) -> bool {
+		for k in 0..self.word(c + SIZE) {
+			let l := self.word(c + HEADER + k)
+			if self.lit_value(l) == TRUE and self.level[l >> 1] == 0 {
+				return true
+			}
+		}
+		false
+	}
+
+	/// At level 0: drops the clauses true for good, and three quarters of
+	/// the learned ones no conflict used since the last time, those of the
+	/// highest LBD and, of one LBD, the longest (glue clauses, LBD <= 2,
+	/// stay; CaDiCaL's rule); then compacts the arena and watches the
+	/// clauses anew.
+	fn reduce(mut self) {
+		self.counts.reductions += 1
+		let mut idle: [..]i64
+		for c in self.learnts {
+			if self.word(c + LBD) > 2 and self.word(c + USED) == 0 {
+				idle.append(self.worth(c))
+			}
+		}
+		let stay := len(idle) / 4
+		if len(idle) > 0 {
+			idle.sort()
+			// Of those worth as much as the first to go, all go.
+			let limit := idle[stay]
+			for c in self.learnts {
+				if self.word(c + LBD) <= 2 {
+					continue
+				}
+				if self.word(c + USED) > 0 {
+					self.arena[c + USED] -= 1
+				} else if self.worth(c) >= limit {
+					self.arena[c + USED] = DELETED as i32
+				}
+			}
+		}
+		for c in self.originals {
+			if self.satisfied(c) {
+				self.arena[c + USED] = DELETED as i32
+			}
+		}
+		for c in self.learnts {
+			if self.word(c + USED) != DELETED and self.satisfied(c) {
+				self.arena[c + USED] = DELETED as i32
+			}
+		}
+		if self.proving {
+			for c in self.originals {
+				if self.word(c + USED) == DELETED {
+					self.checker.delete(self.word(c + NUMBER))
+				}
+			}
+			for c in self.learnts {
+				if self.word(c + USED) == DELETED {
+					self.checker.delete(self.word(c + NUMBER))
+				}
+			}
+		}
+		self.compact()
+	}
+
+	/// Less for a clause more worth keeping.
+	fn worth(self, c: i64) -> i64 {
+		self.word(c + LBD) << 32 | self.word(c + SIZE)
+	}
+
+	/// Copies the clauses not deleted into a new arena (in order, so each
+	/// keeps its watched literals first) and rebuilds the watches.
+	fn compact(mut self) {
+		let mut arena: [..]i32
+		let mut originals: [..]i64
+		let mut learnts: [..]i64
+		for c in self.originals {
+			if self.word(c + USED) != DELETED {
+				originals.append(self.copy_clause(c, arena))
+			}
+		}
+		let mut vivified := 0
+		for k in 0..len(self.learnts) {
+			let c := self.learnts[k]
+			if self.word(c + USED) != DELETED {
+				learnts.append(self.copy_clause(c, arena))
+				if k < self.vivified {
+					vivified += 1
+				}
+			}
+		}
+		self.vivified = vivified
+		self.arena = arena
+		self.originals = originals
+		self.learnts = learnts
+		// Level-0 assignments are final: their reasons are never read.
+		for l in self.trail {
+			self.reason[l >> 1] = NO_REASON
+		}
+		for w in 0..len(self.watches) {
+			self.watches[w].clear()
+		}
+		for k in 0..len(self.originals) {
+			self.attach(self.originals[k])
+		}
+		for k in 0..len(self.learnts) {
+			self.attach(self.learnts[k])
+		}
+	}
+
+	/// Appends clause `c` of the arena to `to`; returns its new reference.
+	fn copy_clause(self, c: i64, to: mut [..]i32) -> i64 {
+		let at := len(to)
+		for k in 0..HEADER + self.word(c + SIZE) {
+			to.append(self.arena[c + k])
+		}
+		at
+	}
+
+	// ---- vivification ----
+
+	/// At level 0, before a reduction: makes the learned clauses shorter
+	/// that are worth keeping (vivification: Piette, Hamadi, Saïs; Luo et
+	/// al.). The literals of a clause are made false one after the other;
+	/// what then follows from the other clauses often needs only some of
+	/// them. At most a tenth of the search's work goes into it. Whether
+	/// the clauses may still have a model.
+	fn vivify(mut self) -> bool {
+		let begun := self.counts.propagations
+		let most := begun + (begun - self.vivify_from) / 10
+		let mut k := self.vivified
+		let end := len(self.learnts)
+		while k < end and self.ok and self.counts.propagations < most {
+			let c := self.learnts[k]
+			k += 1
+			let lbd := self.word(c + LBD)
+			if self.word(c + SIZE) > 2 and lbd <= 6 and (lbd <= 2 or self.word(c + USED) > 0) and not self.satisfied(c) {
+				self.vivify_clause(c)
+			}
+		}
+		self.vivified = k
+		self.vivify_from = self.counts.propagations
+		self.ok
+	}
+
+	fn vivify_clause(mut self, c: i64) {
+		// Those in most conflicts first: they have the most to say.
+		let mut lits: [..]i64
+		for k in 0..self.word(c + SIZE) {
+			lits.append(self.word(c + HEADER + k))
+		}
+		lits.sort_by(fn(a: i64, b: i64) -> Order {
+			let x := self.activity[a >> 1]
+			let y := self.activity[b >> 1]
+			if x > y { Order.Less } else if x < y { Order.Greater } else { Order.Equal }
+		})
+		self.skip = c
+		// The clause then false (at first `c` itself), and the literal
+		// found true, if that is what ended it.
+		let mut last := c
+		let mut found := -1
+		for l in lits {
+			let v := self.lit_value(l)
+			if v == TRUE {
+				last = self.reason[l >> 1]
+				found = l
+				break
+			}
+			if v == FALSE {
+				continue
+			}
+			self.trail_lim.append(len(self.trail))
+			self.enqueue(l ^ 0x1, NO_REASON)
+			let confl := self.propagate()
+			if confl != NO_REASON {
+				last = confl
+				break
+			}
+		}
+		let short := self.decisions_behind(last, found)
+		if len(short) < len(lits) {
+			let number := if self.proving {
+				let reason := self.reason_of_went(last)
+				self.checker.derived(short, reason)
+			} else {
+				0
+			}
+			self.cancel_until(0)
+			self.skip = NO_REASON
+			self.counts.shortened += 1
+			self.replace_by(c, short, number)
+			return
+		}
+		self.cancel_until(0)
+		self.skip = NO_REASON
+	}
+
+	/// The decisions that make the clause `last` false, as a clause (their
+	/// negations); with `found`, the literal `last` makes true, first.
+	fn decisions_behind(mut self, last: i64, found: i64) -> [..]i64 {
+		self.went.clear()
+		let mut out: [..]i64
+		if found >= 0 {
+			out.append(found)
+		}
+		self.see_reason(last, found)
+		if len(self.trail_lim) == 0 {
+			return out
+		}
+		let mut i := len(self.trail) - 1
+		while i >= self.trail_lim[0] {
+			let l := self.trail[i]
+			if self.seen[l >> 1] {
+				self.seen[l >> 1] = false
+				let c := self.reason[l >> 1]
+				if c == NO_REASON {
+					out.append(l ^ 0x1)
+				} else {
+					self.went.append(i)
+					self.see_reason(c, l)
+				}
+			}
+			i -= 1
+		}
+		out
+	}
+
+	/// Marks the literals of clause `c` but `but` that are not of level 0.
+	fn see_reason(mut self, c: i64, but: i64) {
+		for k in 0..self.word(c + SIZE) {
+			let l := self.word(c + HEADER + k)
+			if l != but and self.level[l >> 1] > 0 {
+				self.seen[l >> 1] = true
+			}
+		}
+	}
+
+	/// Puts `lits`, which follows and is shorter, in the place of the
+	/// learned clause `c`. That one says the same until the reduction
+	/// that comes next leaves it out.
+	fn replace_by(mut self, c: i64, lits: [..]i64, number: i64) {
+		self.arena[c + USED] = DELETED as i32
+		if len(lits) > 1 {
+			let lbd := self.word(c + LBD)
+			let n := self.alloc(lits, number, if lbd < len(lits) { lbd } else { len(lits) - 1 })
+			self.arena[n + USED] = 2
+			self.learnts.append(n)
+			self.attach(n)
+			return
+		}
+		if len(lits) == 0 {
+			self.ok = false
+			return
+		}
+		self.fact[lits[0] >> 1] = number
+		self.enqueue(lits[0], NO_REASON)
+		let confl := self.propagate()
+		if confl != NO_REASON {
+			self.no_model(confl)
+		}
+	}
+
+	// ---- VSIDS ----
+
+	/// Raises the activity of `v`; scales every activity down when it
+	/// grows too large for a float.
+	fn bump(mut self, v: i64) {
+		self.activity[v] += self.var_inc
+		if self.activity[v] > 1e100 {
+			for k in 0..len(self.activity) {
+				self.activity[k] *= 1e-100
+			}
+			self.var_inc *= 1e-100
+		}
+		if self.heap_index[v] >= 0 {
+			self.heap_up(self.heap_index[v])
+		}
+	}
+
+	fn heap_insert(mut self, v: i64) {
+		self.heap_index[v] = len(self.heap)
+		self.heap.append(v)
+		self.heap_up(len(self.heap) - 1)
+	}
+
+	/// Takes the variable of highest activity out of the heap.
+	fn heap_pop(mut self) -> i64 {
+		let top := self.heap[0]
+		let last := self.heap[len(self.heap) - 1]
+		self.heap.truncate(len(self.heap) - 1)
+		self.heap_index[top] = -1
+		if len(self.heap) > 0 {
+			self.heap[0] = last
+			self.heap_index[last] = 0
+			self.heap_down(0)
+		}
+		top
+	}
+
+	fn heap_up(mut self, at: i64) {
+		let v := self.heap[at]
+		let mut i := at
+		while i > 0 {
+			let parent := (i - 1) / 2
+			let u := self.heap[parent]
+			if self.activity[u] >= self.activity[v] {
+				break
+			}
+			self.heap[i] = u
+			self.heap_index[u] = i
+			i = parent
+		}
+		self.heap[i] = v
+		self.heap_index[v] = i
+	}
+
+	fn heap_down(mut self, at: i64) {
+		let v := self.heap[at]
+		let n := len(self.heap)
+		let mut i := at
+		while 2 * i + 1 < n {
+			let mut child := 2 * i + 1
+			if child + 1 < n and self.activity[self.heap[child + 1]] > self.activity[self.heap[child]] {
+				child += 1
+			}
+			let u := self.heap[child]
+			if self.activity[u] <= self.activity[v] {
+				break
+			}
+			self.heap[i] = u
+			self.heap_index[u] = i
+			i = child
+		}
+		self.heap[i] = v
+		self.heap_index[v] = i
+	}
+}
+
+const mem := @import("std/mem")
+
+/// The name of the clause `c` of two literals in a watch, below 0; and
+/// the clause of such a name.
+fn two_of(c: i64) -> i64 {
+	-1 - c
+}
+
+/// The restart sequence 1 1 2 1 1 2 4 ... (Luby, Sinclair, Zuckerman) at
+/// `at`, from 0.
+fn luby(at: i64) -> i64 {
+	let mut size := 1
+	let mut power := 1
+	while size < at + 1 {
+		size = 2 * size + 1
+		power *= 2
+	}
+	let mut x := at
+	while size - 1 != x {
+		size = (size - 1) / 2
+		power /= 2
+		x %= size
+	}
+	power
+}

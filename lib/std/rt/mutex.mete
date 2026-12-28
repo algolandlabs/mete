@@ -1,0 +1,196 @@
+// `task.Mutex[T]` and `task.RwLock[T]`, the runtime's in Mete.
+//
+// A lock and the value it guards, behind a handle. A guard
+// (`task.Guard[T]`) is the address of the value; `mete_mutex_unlock`
+// finds the mutex from it.
+//
+// A guard may be held across a wait (a task locks, then reads a socket): the
+// lock is a flag and a wait queue, so a green task waiting for it parks instead
+// of blocking its worker. The flag and the counts are guarded by a short system
+// lock (`inner`).
+//
+// A `task.RwLock[T]` is the same record with `rw` set: besides the one writer
+// (`locked`) it counts the readers that are in. Its guards are addresses of the
+// value too, so one `mete_mutex_unlock` serves both.
+
+const handle := @import("handle.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn mete_count_buffer(delta: i64)
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+
+// The system's lock (libc's on every target until K-T29b; WebAssembly's
+// own in sys/thread.mete). Eight words hold it everywhere: 64 bytes on
+// macOS, 40 or 48 with glibc.
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_destroy(m: *u64) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+// The scheduler's wait queue: waits on `q` until woken, or for no reason (the
+// caller checks its condition again), with `lock` held on entry and on return;
+// wakes every waiter, or the one that waited longest. The wakers hold `lock`.
+extern fn mete_waitq_wait(q: *[2]usize, lock: *u64)
+extern fn mete_waitq_wake_all(q: *[2]usize)
+extern fn mete_waitq_wake_one(q: *[2]usize)
+
+extern struct Mutex {
+	base: handle.Handle
+	// Guards the fields below (held briefly).
+	inner: [8]u64
+	// A guard is out (a writer's, for `rw`).
+	locked: i32
+	// A `task.RwLock`.
+	rw: i32
+	// `rw`: read guards that are out.
+	readers: i32
+	// `rw`: writers, and readers, in `waiters`.
+	writers_waiting: i32
+	readers_waiting: i32
+	// `rw`: readers let in before the next writer.
+	pass: i32
+	// Tasks waiting for a guard.
+	waiters: [2]usize
+	// Generated per item type; none: nothing to drop.
+	drop_item: ?extern fn(*any)
+	// The value follows, at ITEM (a multiple of 16: any value's alignment).
+}
+
+// Where the guarded value starts in the record.
+const ITEM: usize = 128
+
+fn item_of(m: *Mutex) -> *any {
+	@ptr(@intFromPtr(m) + ITEM)
+}
+
+fn mutex_of(item: *any) -> *Mutex {
+	@ptr(@intFromPtr(item) - ITEM)
+}
+
+extern fn mutex_free(h: *handle.Handle) {
+	let m := h as *any as *Mutex
+	if let drop := m.*.drop_item {
+		drop(item_of(m))
+	}
+	pthread_mutex_destroy(&m.*.inner[0])
+	mete_heap_put(m as *any)
+	mete_count_buffer(-1)
+}
+
+/// A mutex holding the `size` bytes at `item`, which move in.
+extern fn mete_mutex_new(item: *any, size: i64, drop_item: ?extern fn(*any)) -> *handle.Handle {
+	let room: usize = if size > 0 { size as usize } else { 1 }
+	let m := mete_heap_get(ITEM + room) as *Mutex
+	if @intFromPtr(m) == 0 {
+		let msg := "out of memory".bytes()
+		let at := "runtime".bytes()
+		mete_panic(&msg[0] as *u8, len(msg), &at[0] as *u8, len(at))
+	}
+	mete_count_buffer(1)
+	handle.init(&m.*.base, mutex_free)
+	let no_attr: *any = @ptr(0)
+	pthread_mutex_init(&m.*.inner[0], no_attr)
+	m.*.locked = 0
+	m.*.rw = 0
+	m.*.readers = 0
+	m.*.writers_waiting = 0
+	m.*.readers_waiting = 0
+	m.*.pass = 0
+	m.*.waiters = [0, 0]
+	m.*.drop_item = drop_item
+	if size > 0 {
+		memcpy(item_of(m), item, size as usize)
+	}
+	&m.*.base
+}
+
+/// Takes the lock; the guard is the value's address. For a `task.RwLock`
+/// this is the writer's lock: it also waits for the readers that are in
+/// to leave, and for the readers a leaving writer let in before it
+/// (`pass`).
+extern fn mete_mutex_lock(h: *handle.Handle) -> *any {
+	let m := h as *any as *Mutex
+	pthread_mutex_lock(&m.*.inner[0])
+	m.*.writers_waiting += 1
+	while m.*.locked != 0 or m.*.readers > 0 or m.*.pass > 0 {
+		mete_waitq_wait(&m.*.waiters, &m.*.inner[0])
+	}
+	m.*.writers_waiting -= 1
+	m.*.locked = 1
+	pthread_mutex_unlock(&m.*.inner[0])
+	item_of(m)
+}
+
+/// Makes the mutex `h` (new, no guard out yet) a `task.RwLock`.
+extern fn mete_rwlock_init(h: *handle.Handle) {
+	let m := h as *any as *Mutex
+	m.*.rw = 1
+}
+
+/// A reader's lock of a `task.RwLock`: in with the other readers once no
+/// writer holds the lock. Neither side starves the other (Go's rule): a
+/// reader that arrives while a writer waits queues behind it, and a
+/// writer that leaves lets in the readers that queued meanwhile (`pass`)
+/// before the next writer.
+extern fn mete_rwlock_read(h: *handle.Handle) -> *any {
+	let m := h as *any as *Mutex
+	pthread_mutex_lock(&m.*.inner[0])
+	m.*.readers_waiting += 1
+	while m.*.locked != 0 or (m.*.writers_waiting > 0 and m.*.pass == 0) {
+		mete_waitq_wait(&m.*.waiters, &m.*.inner[0])
+	}
+	m.*.readers_waiting -= 1
+	if m.*.pass > 0 {
+		m.*.pass -= 1
+		// The last reader let in: the writers may try again.
+		if m.*.pass == 0 {
+			mete_waitq_wake_all(&m.*.waiters)
+		}
+	}
+	m.*.readers += 1
+	pthread_mutex_unlock(&m.*.inner[0])
+	item_of(m)
+}
+
+/// Gives back the guard at `item` (a mutex's, a writer's or a reader's).
+extern fn mete_mutex_unlock(item: *any) {
+	let m := mutex_of(item)
+	pthread_mutex_lock(&m.*.inner[0])
+	if m.*.rw == 0 {
+		m.*.locked = 0
+		// One waiter can take the lock: wake one, not all.
+		mete_waitq_wake_one(&m.*.waiters)
+	} else if m.*.locked != 0 {
+		// The writer leaves: the readers that waited behind it go first.
+		m.*.locked = 0
+		m.*.pass = m.*.readers_waiting
+		mete_waitq_wake_all(&m.*.waiters)
+	} else {
+		// A reader leaves; the last one lets a writer in. Readers and
+		// writers share the queue, so all are woken and check again.
+		m.*.readers -= 1
+		if m.*.readers == 0 {
+			mete_waitq_wake_all(&m.*.waiters)
+		}
+	}
+	pthread_mutex_unlock(&m.*.inner[0])
+}
+
+/// Takes the lock again for the guard at `item`, released before with
+/// `mete_mutex_unlock` (`task.Condvar.wait`): the guard's address stays the
+/// same, so the code holding it goes on as if it never let go.
+extern fn mete_mutex_relock(item: *any) {
+	let m := mutex_of(item)
+	mete_mutex_lock(&m.*.base)
+}
+
+extern fn mete_handle_release(h: *handle.Handle)
+
+// The value is the address of a word: dropping it sets that word to 99.
+extern fn mark_dropped(item: *any) {
+	let at := item as *usize
+	let seen: *i64 = @ptr(at.*)
+	seen.* = 99
+}

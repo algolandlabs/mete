@@ -1,0 +1,867 @@
+// The values of a translation unit's constants: its enumerators, and every
+// object-like macro whose expansion is a constant expression.
+//
+// Input: the parsed unit, the target's layouts (`sema.Sema`, for
+// `sizeof`) and the preprocessor's macro expansions. Output: one `Const`
+// per constant, with its C type, as a C compiler for the target computes
+// them (C17 6.4.4 for constants' types, 6.3.1 for the conversions, 6.6
+// for constant expressions):
+//
+// - an integer constant's type comes from its value and suffix (`10` is
+//   `int`, `0xFFFFFFFF` `unsigned int`, `1UL` `unsigned long`);
+// - operators convert their operands first: integer promotion (`char`,
+//   `short` to `int`), then the usual arithmetic conversions (the larger
+//   rank wins; unsigned wins at equal rank; a signed type wins only when
+//   it holds every value of the unsigned one);
+// - values are computed at their type's width, wrapping for unsigned
+//   types (`0u - 1` is `UINT_MAX`);
+// - casts convert (`(unsigned char)300` is 44), a cast to a pointer type
+//   makes a pointer constant (`((void (*)(void *))-1)`, SQLite's
+//   `SQLITE_TRANSIENT`), `sizeof` / `_Alignof` come from the layouts;
+// - floating constants are computed in double precision; string literals
+//   next to each other are one.
+//
+// Checked against clang for every constant of the corpus on every target: each
+// value with `_Static_assert`, each type with `_Generic`.
+
+const ast := @import("ast.mete")
+const lex := @import("lex.mete")
+const parse := @import("parse.mete")
+const sema := @import("sema.mete")
+const math := @import("std/math")
+const mem := @import("std/mem")
+const wide := @import("wide.mete")
+const TK := ast.TK
+const EK := ast.EK
+
+/// What a constant is.
+pub enum CK {
+	Int
+	Float
+	Str
+	Ptr
+}
+
+/// An integer type: its C spelling, size in bytes, signedness and rank
+/// (6.3.1.1: `char` < `short` < `int` < `long` < `long long` < `__int128`).
+pub struct IntType {
+	pub name: str
+	pub size: i64
+	pub unsigned: bool
+	pub rank: i64
+}
+
+/// A constant's value. `bits` holds an integer (or a pointer's address)
+/// at its type's width; `float` a floating value; `text` a string
+/// literal as written, and `ty` the C spelling of the type (for a
+/// pointer, the pointer type).
+pub struct Const {
+	pub name: str
+	pub kind: CK
+	pub ty: str
+	pub int_type: IntType
+	pub bits: i64
+	pub float: f64
+	pub text: str
+	/// A string literal's size in bytes, its terminating zero included.
+	pub size: i64
+	/// A pointer constant's type as written in its cast (the type node,
+	/// so the raw module can write it in Mete), or -1.
+	pub type_id: i64
+}
+
+fn int_const(it: IntType, v: i64) -> Const {
+	Const{name: "", kind: CK.Int, ty: it.name, int_type: it, bits: v, float: 0.0, text: "", size: 0, type_id: -1}
+}
+
+fn float_const(ty: str, v: f64) -> Const {
+	Const{name: "", kind: CK.Float, ty: ty, int_type: IntType{name: "", size: 0, unsigned: false, rank: 0}, bits: 0, float: v, text: "", size: 0, type_id: -1}
+}
+
+/// The evaluator: the unit (expressions are added to it as macro
+/// expansions are parsed), the layouts, and the constants known so far.
+pub struct Consts {
+	pub sm: sema.Sema
+	/// Enumerator name -> value.
+	pub enums: map[str]Const
+	/// The integer type `size_t` and `wchar_t` are on the target.
+	size_t: IntType
+	wchar_t: IntType
+	/// The constants `body.check` worked out (`Sema.known`), by
+	/// expression.
+	known: map[i64]Const = {}
+
+	/// Expression `e` is `v` of type `t`.
+	pub fn know(mut self, e: i64, t: IntType, v: i64) {
+		self.known[e] = int_const(t, v)
+		self.sm.known[e] = v
+	}
+
+	/// `eval`, its value told to the layouts too (an array's length by an
+	/// enumeration's constant: `int d[LAST + 1]`).
+	pub fn settle(mut self, e: i64) -> ?Const {
+		let c := self.eval(e) else return none
+		if c.kind == CK.Int {
+			self.sm.known[e] = c.bits
+		}
+		c
+	}
+
+	/// The integer type spelled `name` (a canonical scalar name), or none.
+	pub fn int_type(self, name: str) -> ?IntType {
+		let base := if name.starts_with("unsigned ") { name[9..len(name)] } else if name == "signed char" { "char" } else { name }
+		let unsigned := name.starts_with("unsigned ") or name == "_Bool" or (name == "char" and self.char_unsigned())
+		let rank := match base {
+			"_Bool" => 0
+			"char" => 1
+			"short" => 2
+			"int" => 3
+			"long" => 4
+			"long long" => 5
+			"__int128" => 6
+			_ => -1
+		}
+		if rank < 0 {
+			return none
+		}
+		let s := self.sm.t.scalar(name) else return none
+		IntType{name: name, size: s.size, unsigned: unsigned, rank: rank}
+	}
+
+	fn char_unsigned(self) -> bool {
+		if let s := self.sm.t.scalar("char") {
+			return s.mete == "u8"
+		}
+		false
+	}
+
+	/// The first standard type as wide as `size_t`, at least `long`:
+	/// `long long` on Windows, `long` elsewhere.
+	pub fn word_name(self) -> str {
+		let long := self.int_type("long") else return "long"
+		if long.size < self.size_t.size { "long long" } else { "long" }
+	}
+
+	/// `size_t` on the target: the type of `sizeof` (6.5.3.4p5).
+	pub fn size_type(self) -> IntType {
+		self.size_t
+	}
+
+	/// `wchar_t` on the target: a wide character's (6.4.4.4p11).
+	pub fn wchar_type(self) -> IntType {
+		self.wchar_t
+	}
+
+	pub fn int(self) -> IntType {
+		self.int_type("int") else IntType{name: "int", size: 4, unsigned: false, rank: 3}
+	}
+
+	/// Integer promotion (6.3.1.1p2): a type of lower rank than `int` is
+	/// `int` (every value fits there on these targets).
+	pub fn promote(self, t: IntType) -> IntType {
+		if t.rank < 3 { self.int() } else { t }
+	}
+
+	/// The usual arithmetic conversions of two integer types (6.3.1.8).
+	pub fn usual(self, a: IntType, b: IntType) -> IntType {
+		let x := self.promote(a)
+		let y := self.promote(b)
+		if x.name == y.name {
+			return x
+		}
+		if x.unsigned == y.unsigned {
+			return if x.rank >= y.rank { x } else { y }
+		}
+		let u := if x.unsigned { x } else { y }
+		let s := if x.unsigned { y } else { x }
+		if u.rank >= s.rank {
+			return u
+		}
+		if s.size > u.size {
+			return s
+		}
+		self.int_type("unsigned {s.name}") else u
+	}
+
+	/// The type of an integer literal (6.4.4.1p5): the first of its list
+	/// that holds the value.
+	pub fn literal_type(self, text: str) -> ?Const {
+		let b := text.bytes()
+		let mut i := 0
+		let mut base := 10
+		if len(b) > 1 and b[0] == '0' and (b[1] == 'x' or b[1] == 'X') {
+			base = 16
+			i = 2
+		} else if len(b) > 1 and b[0] == '0' and (b[1] == 'b' or b[1] == 'B') {
+			base = 2
+			i = 2
+		} else if len(b) > 1 and b[0] == '0' {
+			base = 8
+		}
+		let mut v: u64 = 0
+		while i < len(b) {
+			let d := digit(b[i])
+			if d >= base {
+				break
+			}
+			if v > (0xFFFF_FFFF_FFFF_FFFF - d as u64) / base as u64 {
+				return none
+			}
+			v = v * base as u64 + d as u64
+			i += 1
+		}
+		let suffix := ascii_lower(text[i..len(text)])
+		let unsigned := suffix.contains("u")
+		let longs := if suffix.contains("ll") { 2 } else if suffix.contains("l") { 1 } else { 0 }
+		let mut names: [..]str = []
+		if not unsigned {
+			if longs == 0 {
+				names.append("int")
+				if base != 10 { names.append("unsigned int") }
+			}
+			if longs <= 1 {
+				names.append("long")
+				if base != 10 { names.append("unsigned long") }
+			}
+			names.append("long long")
+			if base != 10 { names.append("unsigned long long") }
+		} else {
+			if longs == 0 { names.append("unsigned int") }
+			if longs <= 1 { names.append("unsigned long") }
+			names.append("unsigned long long")
+		}
+		for n in names {
+			let it := self.int_type(n) else continue
+			if fits(v, it) {
+				return int_const(it, v as i64)
+			}
+		}
+		none
+	}
+
+	/// The value of expression `e`, or none when it is not a constant
+	/// expression std.c can compute.
+	pub fn eval(mut self, e: i64) -> ?Const {
+		if e < 0 {
+			return none
+		}
+		if let k := self.known.get(e) {
+			return k
+		}
+		let x := self.sm.u.exprs[e].clone()
+		match x.kind {
+			Int => self.literal_type(x.text)
+			Held => self.eval(x.a)
+			Float => {
+				let ty := float_suffix(x.text)
+				let v := float_literal(x.text) else return none
+				// A value `f64` cannot hold (a `long double` below 1e-308 or
+				// above 1e308) is not computed.
+				if v == 0.0 and has_nonzero_digit(x.text) or v - v != 0.0 {
+					return none
+				}
+				float_const(ty, round_to(ty, v))
+			}
+			Char => self.char_const(x.text)
+			String => {
+				let size := string_size(x.text, self.wchar_t.size) else return none
+				Const{name: "", kind: CK.Str, ty: "char[]", int_type: self.int(), bits: 0, float: 0.0, text: x.text, size: size, type_id: -1}
+			}
+			Ident => {
+				let c := self.enums.get(x.text) else return none
+				c
+			}
+			Unary => self.unary(x.op, x.a)
+			Binary => self.binary(x.op, x.a, x.b)
+			Cond => {
+				let c := self.eval(x.a) else return none
+				let a := self.eval(x.b) else return none
+				let b := self.eval(x.c) else return none
+				let take_a := if c.kind == CK.Float { c.float != 0.0 } else { c.bits != 0 }
+				if a.kind == CK.Int and b.kind == CK.Int {
+					let t := self.usual(a.int_type, b.int_type)
+					let v := if take_a { a.bits } else { b.bits }
+					return int_const(t, wrap(v, t))
+				}
+				if take_a { a } else { b }
+			}
+			Cast => self.cast(x.ty, x.a)
+			SizeofType => {
+				let sa := self.sm.size_align(x.ty) else return none
+				let s, _ := sa
+				int_const(self.size_t, s)
+			}
+			AlignofType => {
+				let sa := self.sm.size_align(x.ty) else return none
+				let _, a := sa
+				int_const(self.size_t, a)
+			}
+			_ => none
+		}
+	}
+
+	fn char_const(self, text: str) -> ?Const {
+		// 6.4.4.4p11: a wide one (`L`, `u`, `U`) is its character's code unit,
+		// of `wchar_t`, `char16_t`, `char32_t`.
+		let wide := text.starts_with("L") or text.starts_with("u") or text.starts_with("U")
+		if wide {
+			let body := text[2..len(text) - 1].replace("\"", "\\\"")
+			let prefix, units := lex.wide_units("{text[0..1]}\"{body}\"") else return none
+			if len(units) == 0 {
+				return none
+			}
+			let t := match prefix {
+				"L" => self.wchar_t
+				"u" => self.int_type("unsigned short") else self.int()
+				_ => self.int_type("unsigned int") else self.int()
+			}
+			return int_const(t, wrap(units[len(units) - 1], t))
+		}
+		let v := char_value(text, not self.char_unsigned()) else return none
+		int_const(self.int(), v)
+	}
+
+	fn unary(mut self, op: str, a: i64) -> ?Const {
+		let x := self.eval(a) else return none
+		if x.kind == CK.Float {
+			return match op {
+				"-" => float_const(x.ty, -x.float)
+				"+" => x
+				"!" => int_const(self.int(), if x.float == 0.0 { 1 } else { 0 })
+				_ => none
+			}
+		}
+		if x.kind != CK.Int {
+			return none
+		}
+		let t := self.promote(x.int_type)
+		match op {
+			"-" => int_const(t, wrap(math.wrapping_sub(0, x.bits), t))
+			"+" => int_const(t, x.bits)
+			"~" => int_const(t, wrap(~x.bits, t))
+			"!" => int_const(self.int(), if x.bits == 0 { 1 } else { 0 })
+			_ => none
+		}
+	}
+
+	fn binary(mut self, op: str, ea: i64, eb: i64) -> ?Const {
+		let a := self.eval(ea) else return none
+		// `&&` / `||`: the right side only when it decides.
+		if op == "&&" or op == "||" {
+			let at := truth(a)
+			if op == "&&" and not at {
+				return int_const(self.int(), 0)
+			}
+			if op == "||" and at {
+				return int_const(self.int(), 1)
+			}
+			let b := self.eval(eb) else return none
+			return int_const(self.int(), if truth(b) { 1 } else { 0 })
+		}
+		let b := self.eval(eb) else return none
+		if a.kind == CK.Float or b.kind == CK.Float {
+			if a.kind == CK.Str or b.kind == CK.Str or a.kind == CK.Ptr or b.kind == CK.Ptr {
+				return none
+			}
+			let x := as_float(a)
+			let y := as_float(b)
+			let ty := float_rank_max(a, b)
+			// `float` arithmetic happens at `float` precision.
+			return match op {
+				"+" => float_const(ty, round_to(ty, round_to(ty, x) + round_to(ty, y)))
+				"-" => float_const(ty, round_to(ty, round_to(ty, x) - round_to(ty, y)))
+				"*" => float_const(ty, round_to(ty, round_to(ty, x) * round_to(ty, y)))
+				"/" => float_const(ty, round_to(ty, round_to(ty, x) / round_to(ty, y)))
+				"<" => int_const(self.int(), if x < y { 1 } else { 0 })
+				">" => int_const(self.int(), if x > y { 1 } else { 0 })
+				"<=" => int_const(self.int(), if x <= y { 1 } else { 0 })
+				">=" => int_const(self.int(), if x >= y { 1 } else { 0 })
+				"==" => int_const(self.int(), if x == y { 1 } else { 0 })
+				"!=" => int_const(self.int(), if x != y { 1 } else { 0 })
+				_ => none
+			}
+		}
+		if a.kind != CK.Int or b.kind != CK.Int {
+			return none
+		}
+		// Shifts take the promoted left type; the rest the usual conversions.
+		let shift := op == "<<" or op == ">>"
+		let t := if shift { self.promote(a.int_type) } else { self.usual(a.int_type, b.int_type) }
+		// 128-bit arithmetic is body.check's (`fold_wide_ints`).
+		if t.size > 8 {
+			return none
+		}
+		let x := wrap(a.bits, t)
+		let y := if shift { b.bits } else { wrap(b.bits, t) }
+		let int := self.int()
+		match op {
+			"+" => int_const(t, wrap(math.wrapping_add(x, y), t))
+			"-" => int_const(t, wrap(math.wrapping_sub(x, y), t))
+			"*" => int_const(t, wrap(math.wrapping_mul(x, y), t))
+			"/", "%" => {
+				if y == 0 {
+					return none
+				}
+				let v := if t.unsigned {
+					let ux := x as u64
+					let uy := y as u64
+					(if op == "/" { ux / uy } else { ux % uy }) as i64
+				} else if y == -1 {
+					if op == "/" { math.wrapping_sub(0, x) } else { 0 }
+				} else if op == "/" {
+					x / y
+				} else {
+					x % y
+				}
+				int_const(t, wrap(v, t))
+			}
+			"<<" => {
+				if y < 0 or y >= t.size * 8 {
+					return none
+				}
+				int_const(t, wrap(((x as u64) << (y as u64)) as i64, t))
+			}
+			">>" => {
+				if y < 0 or y >= t.size * 8 {
+					return none
+				}
+				let v := if t.unsigned { ((x as u64) >> (y as u64)) as i64 } else { x >> y }
+				int_const(t, wrap(v, t))
+			}
+			"&" => int_const(t, x & y)
+			"|" => int_const(t, x | y)
+			"^" => int_const(t, wrap(x ^ y, t))
+			"<", ">", "<=", ">=" => {
+				let lt := if t.unsigned { (x as u64) < (y as u64) } else { x < y }
+				let gt := if t.unsigned { (x as u64) > (y as u64) } else { x > y }
+				let r := match op {
+					"<" => lt
+					">" => gt
+					"<=" => not gt
+					_ => not lt
+				}
+				int_const(int, if r { 1 } else { 0 })
+			}
+			"==" => int_const(int, if x == y { 1 } else { 0 })
+			"!=" => int_const(int, if x != y { 1 } else { 0 })
+			_ => none
+		}
+	}
+
+	/// `(ty) a`: to an integer type (truncated or extended), a floating
+	/// type, or a pointer type (a pointer constant).
+	fn cast(mut self, ty: i64, a: i64) -> ?Const {
+		let v := self.eval(a) else return none
+		let r := self.sm.resolve(ty) else return none
+		let k := self.sm.u.types[r].kind
+		if k == TK.Pointer or k == TK.Block {
+			if v.kind != CK.Int {
+				return none
+			}
+			let mut c := int_const(self.size_t, v.bits)
+			c.kind = CK.Ptr
+			c.ty = ast.spell(self.sm.u, ty)
+			c.type_id = ty
+			return c
+		}
+		let target_name := if k == TK.Builtin {
+			self.sm.u.types[r].name
+		} else if k == TK.Enum {
+			"int"
+		} else {
+			return none
+		}
+		if target_name in ["_Float16", "__fp16", "float", "double", "long double"] {
+			return float_const(target_name, round_to(target_name, as_float(v)))
+		}
+		let it := self.int_type(target_name) else return none
+		// `bits` is the value sign-extended: an `unsigned long` past
+		// `LONG_MAX` is no 128-bit one's.
+		if it.size > 8 and (v.kind != CK.Int or (v.int_type.unsigned and v.int_type.size == 8 and v.bits < 0)) {
+			return none
+		}
+		let mut out := match v.kind {
+			Int => int_const(it, wrap(v.bits, it))
+			Float => int_const(it, wrap(v.float as i64, it))
+			_ => return none
+		}
+		// A cast to a typedef keeps the typedef's name as the type
+		// (`(uint32_t)1` is a `uint32_t`, which `_Generic` sees as its
+		// underlying type).
+		out.ty = it.name
+		out
+	}
+
+	/// The values of every enumerator (in order: a later one may use an
+	/// earlier one), with clang's types: the fixed underlying type if
+	/// there is one, else `int`, or for a value that does not fit `int`
+	/// the type of its expression.
+	pub fn eval_enums(mut self) {
+		for i in 0..len(self.sm.u.enums) {
+			let fixed := self.sm.u.enums[i].fixed
+			let mut next := int_const(self.int(), 0)
+			// clang's type for the enumeration (6.7.2.2p4): unsigned when
+			// no value is negative, 64 bits when one needs them.
+			let mut negative := false
+			let mut wide := false
+			for m in 0..len(self.sm.u.enums[i].members) {
+				let member := self.sm.u.enums[i].members[m].clone()
+				let mut c := if member.value >= 0 {
+					self.eval(member.value) else {
+						// Not computable: later members are not either.
+						break
+					}
+				} else {
+					next
+				}
+				if c.kind != CK.Int {
+					break
+				}
+				if fixed >= 0 {
+					let r := self.sm.resolve(fixed) else break
+					let it := self.int_type(self.sm.u.types[r].name) else break
+					c = int_const(it, wrap(c.bits, it))
+				} else if fits(c.bits as u64, self.int()) or (not c.int_type.unsigned and c.bits >= -2147483648 and c.bits <= 2147483647) {
+					c = int_const(self.int(), c.bits)
+				}
+				let below := not c.int_type.unsigned and c.bits < 0
+				negative = negative or below
+				wide = wide or (if below { c.bits < -2147483648 } else { c.bits < 0 or c.bits > 4294967295 })
+				wide = wide or (negative and not below and c.bits > 2147483647)
+				c.name = member.name
+				let mut after := c.clone()
+				after.bits = wrap(math.wrapping_add(c.bits, 1), c.int_type)
+				next = after
+				self.enums[member.name] = c
+			}
+			if fixed < 0 {
+				let word := self.word_name()
+				self.sm.enum_types[i] = if wide { if negative { word } else { "unsigned {word}" } } else if negative { "int" } else { "unsigned int" }
+			}
+		}
+	}
+}
+
+/// Whether `v` (as an unsigned 64-bit pattern of a non-negative value)
+/// fits `t`.
+fn fits(v: u64, t: IntType) -> bool {
+	if t.size >= 8 {
+		return t.unsigned or v <= 0x7FFF_FFFF_FFFF_FFFF
+	}
+	let bits := t.size * 8 - (if t.unsigned { 0 } else { 1 })
+	v < (1 as u64) << (bits as u64)
+}
+
+/// `v` at `t`'s width: truncated, then sign-extended for a signed type.
+/// `v` as a value of integer type `t`: cut to its width, sign-extended
+/// when it is signed (6.3.1.3, modulo 2^N as clang).
+pub fn wrap(v: i64, t: IntType) -> i64 {
+	if t.size >= 8 {
+		return v
+	}
+	let bits := t.size * 8
+	let mask := ((1 as u64) << (bits as u64)) - 1
+	let u := (v as u64) & mask
+	if not t.unsigned and (u >> ((bits - 1) as u64)) & 1 == 1 {
+		return (u | ~mask) as i64
+	}
+	u as i64
+}
+
+fn truth(c: Const) -> bool {
+	match c.kind {
+		Int, Ptr => c.bits != 0
+		Float => c.float != 0.0
+		Str => true
+	}
+}
+
+fn as_float(c: Const) -> f64 {
+	match c.kind {
+		Float => c.float
+		Int => if c.int_type.unsigned { (c.bits as u64) as f64 } else { c.bits as f64 }
+		_ => 0.0
+	}
+}
+
+fn float_rank_max(a: Const, b: Const) -> str {
+	let rank := fn(c: Const) -> i64 {
+		if c.kind != CK.Float {
+			return 0
+		}
+		match c.ty {
+			"_Float16" => 1
+			// Arm's `__fp16` is only kept: computed in `float`.
+			"float", "__fp16" => 2
+			"long double" => 4
+			_ => 3
+		}
+	}
+	match math.max(rank(a), rank(b)) {
+		1 => "_Float16"
+		2 => "float"
+		4 => "long double"
+		_ => "double"
+	}
+}
+
+/// The type of floating constant `text` by its suffix (6.4.4.2p4; `f16`:
+/// C23's H.5.3).
+pub fn float_suffix(text: str) -> str {
+	let t := ascii_lower(text)
+	if t.ends_with("f16") and (not t.starts_with("0x") or t.contains("p")) {
+		"_Float16"
+	} else if t.ends_with("f") {
+		"float"
+	} else if t.ends_with("l") {
+		"long double"
+	} else {
+		"double"
+	}
+}
+
+/// `s` with ASCII letters lowered (`str.to_lower` is not in the prelude
+/// yet).
+fn ascii_lower(s: str) -> str {
+	let mut out := ""
+	for b in s.bytes() {
+		let c := if b >= 'A' and b <= 'Z' { b + 32 } else { b }
+		out = "{out}{(c as char)}"
+	}
+	out
+}
+
+/// `v` rounded to the precision of type `ty`.
+fn round_to(ty: str, v: f64) -> f64 {
+	match ty {
+		"float" => narrow(v, 4)
+		"_Float16", "__fp16" => narrow(v, 2)
+		_ => v
+	}
+}
+
+/// `v` rounded to the floating type of `size` bytes.
+pub fn narrow(v: f64, size: i64) -> f64 {
+	match size {
+		2 => (v as f16) as f64
+		4 => (v as f32) as f64
+		_ => v
+	}
+}
+
+/// Whether a floating literal has a non-zero digit in its mantissa.
+fn has_nonzero_digit(text: str) -> bool {
+	let b := text.bytes()
+	let hex := len(b) > 1 and b[0] == '0' and (b[1] == 'x' or b[1] == 'X')
+	let mut i := if hex { 2 } else { 0 }
+	while i < len(b) {
+		let c := b[i]
+		if (hex and (c == 'p' or c == 'P')) or (not hex and (c == 'e' or c == 'E')) {
+			return false
+		}
+		if digit(c) > 0 and digit(c) < (if hex { 16 } else { 10 }) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fn digit(b: u8) -> i64 {
+	if b >= '0' and b <= '9' {
+		return (b - '0') as i64
+	}
+	if b >= 'a' and b <= 'f' {
+		return (b - 'a') as i64 + 10
+	}
+	if b >= 'A' and b <= 'F' {
+		return (b - 'A') as i64 + 10
+	}
+	99
+}
+
+/// A floating literal's value: decimal (`1.5e-3f`) or hexadecimal
+/// (`0x1.8p3`), suffix dropped.
+fn float_literal(text: str) -> ?f64 {
+	let mut t := text
+	// Rounded once, from the digits.
+	if float_suffix(text) == "_Float16" {
+		return wide.to_f64(wide.parse(t, wide.half()) else return none, wide.half())
+	}
+	while t.ends_with("f") or t.ends_with("F") or t.ends_with("l") or t.ends_with("L") {
+		t = t[0..len(t) - 1]
+	}
+	if not (t.starts_with("0x") or t.starts_with("0X")) {
+		return t.parse_float()
+	}
+	// Hex: rounded once, at the end, subnormals included.
+	wide.to_f64(wide.parse(t, wide.double()) else return none, wide.double())
+}
+
+/// A character constant's value (6.4.4.4), `signed` saying whether a
+/// plain `char` is signed (`'\xff'` is then -1).
+fn char_value(text: str, signed: bool) -> ?i64 {
+	let b := text.bytes()
+	let mut i := 0
+	while i < len(b) and b[i] != '\'' {
+		i += 1
+	}
+	let prefixed := i > 0
+	i += 1
+	let mut v: i64 = 0
+	let mut count := 0
+	while i < len(b) and b[i] != '\'' {
+		let mut c: i64 = b[i] as i64
+		i += 1
+		if c == '\\' as i64 and i < len(b) {
+			let x := b[i]
+			i += 1
+			c = match x {
+				'n' => 10
+				't' => 9
+				'r' => 13
+				'a' => 7
+				'b' => 8
+				'f' => 12
+				'v' => 11
+				'e' => 27
+				'x' => {
+					let mut h: i64 = 0
+					while i < len(b) and digit(b[i]) < 16 {
+						h = h * 16 + digit(b[i])
+						i += 1
+					}
+					h
+				}
+				_ => {
+					if x >= '0' and x <= '7' {
+						let mut o: i64 = (x - '0') as i64
+						let mut k := 0
+						while k < 2 and i < len(b) and b[i] >= '0' and b[i] <= '7' {
+							o = o * 8 + (b[i] - '0') as i64
+							i += 1
+							k += 1
+						}
+						o
+					} else {
+						x as i64
+					}
+				}
+			}
+		}
+		v = (v << 8) | (c & 0xFF)
+		count += 1
+	}
+	if count == 0 {
+		return none
+	}
+	if count == 1 and not prefixed and signed and v >= 128 {
+		v -= 256
+	}
+	v
+}
+
+/// The size in bytes of a string literal (one or more, adjacent, as the
+/// parser joined them with spaces), its zero included; `wchar` the size of
+/// a wide character.
+fn string_size(text: str, wchar: i64) -> ?i64 {
+	if let w := lex.wide_units(text) {
+		let prefix, units := w
+		let unit := if prefix == "L" { wchar } else if prefix == "u" { 2 } else { 4 }
+		return (len(units) + 1) * unit
+	}
+	let bytes := lex.string_bytes(text) else return none
+	len(bytes) + 1
+}
+
+/// The constants of the unit: every enumerator, and every macro whose
+/// expansion (`expansions`, name -> tokens) is a constant expression.
+/// Sorted by name.
+pub fn compute(sm: own sema.Sema, expansions: map[str][..]lex.Token) -> [..]Const {
+	let got := compute_with_unit(sm, expansions)
+	let out, _ := got
+	out
+}
+
+/// `compute`, and the sema whose unit has the macros' expressions added:
+/// a pointer constant's `type_id` is a type of that unit.
+pub fn compute_with_unit(sm: own sema.Sema, expansions: map[str][..]lex.Token) -> ([..]Const, sema.Sema) {
+	let mut cs := new(sm)
+	cs.eval_enums()
+	let mut out: [..]Const = []
+	for _, c in cs.enums {
+		out.append(c.clone())
+	}
+	let mut names: [..]str = []
+	for name, _ in expansions {
+		names.append(name)
+	}
+	names.sort()
+	for name in names {
+		let toks := expansions.get(name) else continue
+		if len(toks) == 0 {
+			continue
+		}
+		// The unit goes there and comes back: a copy for every macro took
+		// minutes on `windows.h`.
+		let got := parse.expression_of(mem.take(cs.sm.u), toks.clone())
+		let u, e := got
+		cs.sm.u = u
+		if e < 0 {
+			continue
+		}
+		if let c := cs.eval(e) {
+			let mut named := c
+			named.name = name
+			out.append(named)
+		}
+	}
+	out.sort_by(fn(a: Const, b: Const) -> Order { a.name.cmp(b.name) })
+	(out, cs.sm)
+}
+
+/// An evaluator over `sm`.
+pub fn new(sm: own sema.Sema) -> Consts {
+	let size_t := scalar_macro_type(sm, "__SIZE_TYPE__")
+	let wchar_t := scalar_macro_type(sm, "__WCHAR_TYPE__")
+	let mut c := Consts{sm: sm, enums: {}, size_t: IntType{name: "", size: 0, unsigned: false, rank: 0}, wchar_t: IntType{name: "", size: 0, unsigned: false, rank: 0}}
+	c.size_t = c.int_type(size_t) else c.int()
+	c.wchar_t = c.int_type(wchar_t) else c.int()
+	c
+}
+
+/// The canonical spelling of the type a predefined macro names
+/// (`__SIZE_TYPE__` is `long unsigned int` on LP64: `unsigned long`).
+fn scalar_macro_type(sm: sema.Sema, name: str) -> str {
+	for line in sm.t.predefined.split("\n") {
+		let prefix := "#define {name} "
+		if line.starts_with(prefix) {
+			let mut words: [..]str = []
+			for w in line[len(prefix)..len(line)].split(" ") {
+				if w != "" {
+					words.append(w)
+				}
+			}
+			return parse.canonical_scalar(words)
+		}
+	}
+	"unsigned long"
+}
+
+/// One line per constant (`--emit consts`): `NAME int TYPE VALUE`,
+/// `NAME float TYPE VALUE`, `NAME str SIZE`, `NAME ptr TYPE VALUE`.
+pub fn text(cs: [..]Const) -> str {
+	let mut lines: [..]str = []
+	for c in cs {
+		lines.append(match c.kind {
+			Int => "{c.name} int {c.ty} {if c.int_type.unsigned { "{(c.bits as u64)}" } else { "{c.bits}" }}"
+			Float => "{c.name} float {c.ty} {c.float}"
+			Str => "{c.name} str {c.size}"
+			Ptr => "{c.name} ptr {c.ty} {c.bits}"
+		})
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	"{lines[..].join("\n")}\n"
+}

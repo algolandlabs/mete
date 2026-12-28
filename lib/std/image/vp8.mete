@@ -1,0 +1,1090 @@
+// VP8 key frames, as WebP's lossy pictures.
+//
+// Input: a `VP8 ` chunk's data. Output: the picture as RGB, or an
+// `ImageError` (an inter frame, which WebP never holds, is Unsupported).
+//
+// What RFC 6386 decodes, in its order, here as libwebp does it (its
+// results are the reference: dwebp's output within rounding):
+//   the frame header (19.2) from the first partition's boolean decoder:
+//     segments, the loop filter, the token partitions, quantisers and the
+//     coefficient probabilities;
+//   per macroblock: its segment, skip flag and intra modes (16x16 or
+//     sixteen 4x4, and chroma), then its coefficients from its row's
+//     token partition, dequantised;
+//   reconstruction: intra prediction from the unfiltered neighbours,
+//     the inverse WHT of the luma DCs and the inverse DCT;
+//   the loop filter over the whole frame, macroblock by macroblock;
+//   YUV 4:2:0 to RGB with libwebp's "fancy" upsampling of chroma.
+
+const im := @import("image.mete")
+const Image := im.Image
+const ImageError := im.ImageError
+const t := @import("vp8_tables.mete")
+
+// The boolean decoder (RFC 6386, 7.3): a range and a value two bytes
+// wide; past the end it reads zeros.
+struct Bool {
+	b: [..]u8
+	pos: i64 = 0
+	value: i64 = 0
+	range: i64 = 255
+	count: i64 = 0
+
+	fn byte(mut self) -> i64 {
+		if self.pos < len(self.b) {
+			self.pos += 1
+			return self.b[self.pos - 1] as i64
+		}
+		0
+	}
+
+	// A bit that is 0 with probability `prob` / 256.
+	fn bit(mut self, prob: i64) -> i64 {
+		let split := 1 + (((self.range - 1) * prob) >> 8)
+		let big := split << 8
+		let mut out := 0
+		if self.value >= big {
+			out = 1
+			self.range -= split
+			self.value -= big
+		} else {
+			self.range = split
+		}
+		while self.range < 128 {
+			self.value <<= 1
+			self.range <<= 1
+			self.count += 1
+			if self.count == 8 {
+				self.count = 0
+				let next := self.byte()
+				self.value |= next
+			}
+		}
+		out
+	}
+
+	// An unsigned number of `n` bits, highest first, each even odds.
+	fn value_of(mut self, n: i64) -> i64 {
+		let mut v := 0
+		for _ in 0..n {
+			v = (v << 1) | self.bit(128)
+		}
+		v
+	}
+
+	// A flag, then (when set) a magnitude of `n` bits and its sign.
+	fn signed_if(mut self, n: i64) -> i64 {
+		if self.bit(128) == 0 {
+			return 0
+		}
+		let v := self.value_of(n)
+		if self.bit(128) == 1 { -v } else { v }
+	}
+}
+
+fn bools(b: []u8) -> Bool {
+	let mut d := Bool{b: b.clone()}
+	d.value = (d.byte() << 8) | d.byte()
+	d
+}
+
+// The 4x4 modes, libwebp's numbering; 16x16 and chroma modes share the
+// first four (DC, TM, V, H).
+const DC := 0
+const TM := 1
+const VE := 2
+const HE := 3
+const RD := 4
+const VR := 5
+const LD := 6
+const VL := 7
+const HD := 8
+const HU := 9
+
+// The 4x4 mode tree: each node's two children (≤ 0: a leaf, minus its mode).
+const BMODE_TREE := [-DC, 1, -TM, 2, -VE, 3, 4, 6, -HE, 5, -RD, -VR, -LD, 7, -VL, 8, -HD, -HU]
+
+// A macroblock's modes and what decoding found.
+struct Block {
+	segment: i64 = 0
+	skip: bool = false
+	i4: bool = false
+	ymode: i64 = DC
+	modes: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	uvmode: i64 = DC
+	// Coefficients of its 16 luma, 4 + 4 chroma blocks (16 each).
+	coeffs: [..]i64 = []
+	// Whether it has a non-zero coefficient (inner edges are filtered).
+	coded: bool = false
+}
+
+// Dequantisation factors of a segment: DC and AC for Y, Y2 and UV.
+struct Quant {
+	y: [2]i64 = [0, 0]
+	y2: [2]i64 = [0, 0]
+	uv: [2]i64 = [0, 0]
+}
+
+// The frame's header and state while decoding.
+struct Frame {
+	w: i64 = 0
+	h: i64 = 0
+	mbw: i64 = 0
+	mbh: i64 = 0
+	segments: bool = false
+	update_map: bool = false
+	absolute: bool = false
+	seg_quant: [4]i64 = [0, 0, 0, 0]
+	seg_filter: [4]i64 = [0, 0, 0, 0]
+	seg_probs: [3]i64 = [255, 255, 255]
+	simple: bool = false
+	level: i64 = 0
+	sharpness: i64 = 0
+	lf_delta: bool = false
+	ref_delta: [4]i64 = [0, 0, 0, 0]
+	mode_delta: [4]i64 = [0, 0, 0, 0]
+	quant: [..]Quant = []
+	probs: [..]i64 = []
+	skip_prob: i64 = -1
+	// The planes, macroblock-aligned.
+	y: [..]u8 = []
+	u: [..]u8 = []
+	v: [..]u8 = []
+	ys: i64 = 0
+	uvs: i64 = 0
+}
+
+fn clip(v: i64, hi: i64) -> i64 {
+	if v < 0 { 0 } else if v > hi { hi } else { v }
+}
+
+/// The picture of a VP8 key frame, RGB.
+pub fn decode(b: []u8) -> ImageError!Image {
+	if len(b) < 10 {
+		return ImageError.Corrupt("VP8 frame is cut short")
+	}
+	let bits := b[0] as i64 | (b[1] as i64 << 8) | (b[2] as i64 << 16)
+	if bits & 1 != 0 {
+		return ImageError.Unsupported("VP8 inter frame")
+	}
+	let first_size := bits >> 5
+	if b[3] != 0x9d or b[4] != 0x01 or b[5] != 0x2a {
+		return ImageError.Corrupt("VP8 key frame without its start code")
+	}
+	let mut f := Frame{}
+	f.w = (b[6] as i64 | (b[7] as i64 << 8)) & 0x3fff
+	f.h = (b[8] as i64 | (b[9] as i64 << 8)) & 0x3fff
+	try im.check_size(f.w, f.h)
+	if f.w == 0 or f.h == 0 {
+		return ImageError.Corrupt("VP8 frame of {f.w}x{f.h}")
+	}
+	f.mbw = (f.w + 15) >> 4
+	f.mbh = (f.h + 15) >> 4
+	if 10 + first_size > len(b) {
+		return ImageError.Corrupt("VP8 first partition runs past the frame")
+	}
+	let mut hdr := bools(b[10..10 + first_size])
+	try header(f, hdr)
+	// The token partitions: their count, then all but the last's sizes.
+	let parts_n := 1 << hdr.value_of(2)
+	let sizes_at := 10 + first_size
+	let mut at := sizes_at + 3 * (parts_n - 1)
+	let mut parts: [..]Bool
+	for p in 0..parts_n {
+		let size := if p < parts_n - 1 {
+			let s := sizes_at + 3 * p
+			if s + 3 > len(b) {
+				return ImageError.Corrupt("VP8 partition sizes run past the frame")
+			}
+			b[s] as i64 | (b[s + 1] as i64 << 8) | (b[s + 2] as i64 << 16)
+		} else { len(b) - at }
+		if at > len(b) or size < 0 or at + size > len(b) {
+			return ImageError.Corrupt("VP8 token partition runs past the frame")
+		}
+		parts.append(bools(b[at..at + size]))
+		at += size
+	}
+	quantisers(f, hdr)
+	// A key frame's probabilities: the defaults, each maybe replaced.
+	let _refresh := hdr.bit(128)
+	for i in 0..1056 {
+		f.probs.append(if hdr.bit(t.COEFF_UPDATE_PROBS[i] as i64) == 1 { hdr.value_of(8) } else { t.COEFF_PROBS[i] as i64 })
+	}
+	if hdr.bit(128) == 1 {
+		f.skip_prob = hdr.value_of(8)
+	}
+	let info := decode_blocks(f, hdr, parts)
+	filter_frame(f, info)
+	to_rgb(f)
+}
+
+// Colour space and clamping (ignored), segments, the loop filter.
+fn header(f: mut Frame, d: mut Bool) -> ImageError! {
+	let _colour := d.bit(128)
+	let _clamp := d.bit(128)
+	f.segments = d.bit(128) == 1
+	if f.segments {
+		f.update_map = d.bit(128) == 1
+		if d.bit(128) == 1 {
+			f.absolute = d.bit(128) == 1
+			for s in 0..4 {
+				f.seg_quant[s] = d.signed_if(7)
+			}
+			for s in 0..4 {
+				f.seg_filter[s] = d.signed_if(6)
+			}
+		}
+		if f.update_map {
+			for i in 0..3 {
+				f.seg_probs[i] = if d.bit(128) == 1 { d.value_of(8) } else { 255 }
+			}
+		}
+	}
+	f.simple = d.bit(128) == 1
+	f.level = d.value_of(6)
+	f.sharpness = d.value_of(3)
+	f.lf_delta = d.bit(128) == 1
+	if f.lf_delta and d.bit(128) == 1 {
+		for i in 0..4 {
+			f.ref_delta[i] = d.signed_if(6)
+		}
+		for i in 0..4 {
+			f.mode_delta[i] = d.signed_if(6)
+		}
+	}
+}
+
+// The quantiser indices, and each segment's factors (RFC 6386, 14.1, as
+// libwebp: Y2's AC × 155/100 at least 8, UV's DC index at most 117).
+fn quantisers(f: mut Frame, d: mut Bool) {
+	let base := d.value_of(7)
+	let dy1_dc := d.signed_if(4)
+	let dy2_dc := d.signed_if(4)
+	let dy2_ac := d.signed_if(4)
+	let duv_dc := d.signed_if(4)
+	let duv_ac := d.signed_if(4)
+	for s in 0..4 {
+		let q := if f.segments { if f.absolute { f.seg_quant[s] } else { f.seg_quant[s] + base } } else { base }
+		let mut m := Quant{}
+		m.y[0] = t.DC_TABLE[clip(q + dy1_dc, 127)]
+		m.y[1] = t.AC_TABLE[clip(q, 127)]
+		m.y2[0] = t.DC_TABLE[clip(q + dy2_dc, 127)] * 2
+		m.y2[1] = (t.AC_TABLE[clip(q + dy2_ac, 127)] * 101581) >> 16
+		if m.y2[1] < 8 {
+			m.y2[1] = 8
+		}
+		m.uv[0] = t.DC_TABLE[clip(q + duv_dc, 117)]
+		m.uv[1] = t.AC_TABLE[clip(q + duv_ac, 127)]
+		f.quant.append(m)
+	}
+}
+
+// Every macroblock: modes from the first partition, coefficients from its
+// row's token partition, then its pixels; what the loop filter needs of
+// each (its segment, kind, whether it had coefficients), in raster order.
+fn decode_blocks(f: mut Frame, hdr: mut Bool, parts: mut [..]Bool) -> [..]Block {
+	f.ys = f.mbw * 16
+	f.uvs = f.mbw * 8
+	for _ in 0..f.ys * f.mbh * 16 {
+		f.y.append(0)
+	}
+	for _ in 0..f.uvs * f.mbh * 8 {
+		f.u.append(0)
+		f.v.append(0)
+	}
+	// Modes above each 4x4 column, and to the left in the row.
+	let mut top_modes: [..]i64
+	for _ in 0..f.mbw * 4 {
+		top_modes.append(DC)
+	}
+	// Non-zero flags above (per macroblock: 4 Y, 2 U, 2 V, the Y2) and
+	// to the left.
+	let mut top_nz: [..]i64
+	for _ in 0..f.mbw * 9 {
+		top_nz.append(0)
+	}
+	let mut filters: [..]Block
+	for mby in 0..f.mbh {
+		let mut left_modes: [4]i64 = [DC; 4]
+		let mut left_nz: [9]i64 = [0; 9]
+		let tokens := mby & (len(parts) - 1)
+		for mbx in 0..f.mbw {
+			let mut blk := modes(f, hdr, top_modes, mbx, left_modes)
+			residuals(f, parts[tokens], blk, top_nz, mbx, left_nz)
+			reconstruct(f, blk, mbx, mby)
+			filters.append(Block{segment: blk.segment, i4: blk.i4, coded: blk.coded})
+		}
+	}
+	filters
+}
+
+// A macroblock's segment, skip flag and intra modes (RFC 6386, 11 and 19.3).
+fn modes(f: Frame, d: mut Bool, top: mut [..]i64, mbx: i64, left: mut [4]i64) -> Block {
+	let mut blk := Block{}
+	if f.update_map {
+		blk.segment = if d.bit(f.seg_probs[0]) == 0 { d.bit(f.seg_probs[1]) } else { d.bit(f.seg_probs[2]) + 2 }
+	}
+	if f.skip_prob >= 0 {
+		blk.skip = d.bit(f.skip_prob) == 1
+	}
+	blk.i4 = d.bit(145) == 0
+	if not blk.i4 {
+		blk.ymode = if d.bit(156) == 1 { if d.bit(128) == 1 { TM } else { HE } } else { if d.bit(163) == 1 { VE } else { DC } }
+		for i in 0..4 {
+			top[mbx * 4 + i] = blk.ymode
+			left[i] = blk.ymode
+		}
+	} else {
+		for y in 0..4 {
+			for x in 0..4 {
+				let above := top[mbx * 4 + x]
+				let base := (above * 10 + left[y]) * 9
+				let mut i := BMODE_TREE[d.bit(t.BMODE_PROBS[base] as i64)]
+				while i > 0 {
+					i = BMODE_TREE[2 * i + d.bit(t.BMODE_PROBS[base + i] as i64)]
+				}
+				let mode := -i
+				blk.modes[y * 4 + x] = mode
+				top[mbx * 4 + x] = mode
+				left[y] = mode
+			}
+		}
+	}
+	blk.uvmode = if d.bit(142) == 0 { DC } else if d.bit(114) == 0 { VE } else if d.bit(183) == 1 { TM } else { HE }
+	blk
+}
+
+// A macroblock's coefficients, dequantised (RFC 6386, 13): the Y2 block
+// of its luma DCs (16x16 modes), 16 luma blocks, 4 + 4 chroma blocks;
+// each block's first probability context the number of its above and
+// left neighbours with coefficients.
+fn residuals(f: Frame, d: mut Bool, blk: mut Block, top: mut [..]i64, mbx: i64, left: mut [9]i64) {
+	for _ in 0..384 {
+		blk.coeffs.append(0)
+	}
+	let q := f.quant[blk.segment].clone()
+	let tn := mbx * 9
+	if blk.skip {
+		// Nothing coded: the contexts are cleared (Y2's only when this
+		// block has one).
+		for i in 0..8 {
+			top[tn + i] = 0
+			left[i] = 0
+		}
+		if not blk.i4 {
+			top[tn + 8] = 0
+			left[8] = 0
+		}
+		return
+	}
+	let mut first := 0
+	let mut ytype := 3
+	let mut any := false
+	if not blk.i4 {
+		let mut dc: [..]i64
+		for _ in 0..16 {
+			dc.append(0)
+		}
+		let n := coefficients(f, d, 1, top[tn + 8] + left[8], q.y2, 0, dc, 0)
+		top[tn + 8] = if n > 0 { 1 } else { 0 }
+		left[8] = top[tn + 8]
+		walsh(dc, blk.coeffs)
+		first = 1
+		ytype = 0
+	}
+	for y in 0..4 {
+		for x in 0..4 {
+			let at := (y * 4 + x) * 16
+			let n := coefficients(f, d, ytype, top[tn + x] + left[y], q.y, first, blk.coeffs, at)
+			let nz := if n > first { 1 } else { 0 }
+			top[tn + x] = nz
+			left[y] = nz
+			// Coded: a coefficient past the first, or a non-zero DC (from
+			// the Y2 block too; libwebp's NzCodeBits).
+			any = any or n > 1 or blk.coeffs[at] != 0
+		}
+	}
+	// U then V, each 2x2 blocks.
+	for c in 0..2 {
+		for y in 0..2 {
+			for x in 0..2 {
+				let at := 256 + c * 64 + (y * 2 + x) * 16
+				let n := coefficients(f, d, 2, top[tn + 4 + c * 2 + x] + left[4 + c * 2 + y], q.uv, 0, blk.coeffs, at)
+				let nz := if n > 0 { 1 } else { 0 }
+				top[tn + 4 + c * 2 + x] = nz
+				left[4 + c * 2 + y] = nz
+				any = any or n > 1 or blk.coeffs[at] != 0
+			}
+		}
+	}
+	blk.coded = any
+}
+
+// One block's tokens from coefficient `n` on (RFC 6386, 13.2), written
+// dequantised in zigzag order into `out` from `at`; how far it read (the
+// index after its last non-zero coefficient, as libwebp's GetCoeffs).
+fn coefficients(f: Frame, d: mut Bool, ty: i64, ctx0: i64, dq: [2]i64, n0: i64, out: mut [..]i64, at: i64) -> i64 {
+	let mut n := n0
+	let mut ctx := ctx0
+	while n < 16 {
+		let p := ((ty * 8 + t.BANDS[n]) * 3 + ctx) * 11
+		if d.bit(f.probs[p]) == 0 {
+			return n
+		}
+		// Zeros until a non-zero coefficient.
+		let mut q := p
+		while d.bit(f.probs[q + 1]) == 0 {
+			n += 1
+			if n == 16 {
+				return 16
+			}
+			q = ((ty * 8 + t.BANDS[n]) * 3 + 0) * 11
+		}
+		let mut v := 1
+		if d.bit(f.probs[q + 2]) == 0 {
+			ctx = 1
+		} else {
+			v = large(d, f.probs, q)
+			ctx = 2
+		}
+		if d.bit(128) == 1 {
+			v = -v
+		}
+		out[at + t.ZIGZAG[n]] = v * dq[if n > 0 { 1 } else { 0 }]
+		n += 1
+	}
+	16
+}
+
+// The DCT extra-bits categories' probabilities (RFC 6386, 13.2).
+const CAT3 := [173, 148, 140]
+const CAT4 := [176, 155, 140, 135]
+const CAT5 := [180, 157, 141, 134, 130]
+const CAT6 := [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+// A coefficient of 2 or more: the token tree's larger values.
+fn large(d: mut Bool, probs: [..]i64, p: i64) -> i64 {
+	if d.bit(probs[p + 3]) == 0 {
+		if d.bit(probs[p + 4]) == 0 {
+			return 2
+		}
+		return 3 + d.bit(probs[p + 5])
+	}
+	if d.bit(probs[p + 6]) == 0 {
+		if d.bit(probs[p + 7]) == 0 {
+			return 5 + d.bit(159)
+		}
+		let v := 7 + 2 * d.bit(165)
+		return v + d.bit(145)
+	}
+	let bit1 := d.bit(probs[p + 8])
+	let bit0 := d.bit(probs[p + 9 + bit1])
+	let cat := 2 * bit1 + bit0
+	let tab := match cat {
+		0 => CAT3[..]
+		1 => CAT4[..]
+		2 => CAT5[..]
+		_ => CAT6[..]
+	}
+	let mut v := 0
+	for pr in tab {
+		v = v + v + d.bit(pr)
+	}
+	v + 3 + (8 << cat)
+}
+
+// The inverse Walsh–Hadamard transform of the Y2 block: each luma
+// block's DC (libwebp's TransformWHT).
+fn walsh(input: [..]i64, out: mut [..]i64) {
+	let mut tmp: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	for i in 0..4 {
+		let a0 := input[i] + input[12 + i]
+		let a1 := input[4 + i] + input[8 + i]
+		let a2 := input[4 + i] - input[8 + i]
+		let a3 := input[i] - input[12 + i]
+		tmp[i] = a0 + a1
+		tmp[8 + i] = a0 - a1
+		tmp[4 + i] = a3 + a2
+		tmp[12 + i] = a3 - a2
+	}
+	for i in 0..4 {
+		let dc := tmp[i * 4] + 3
+		let a0 := dc + tmp[3 + i * 4]
+		let a1 := tmp[1 + i * 4] + tmp[2 + i * 4]
+		let a2 := tmp[1 + i * 4] - tmp[2 + i * 4]
+		let a3 := dc - tmp[3 + i * 4]
+		let base := i * 64
+		out[base] = (a0 + a1) >> 3
+		out[base + 16] = (a3 + a2) >> 3
+		out[base + 32] = (a0 - a1) >> 3
+		out[base + 48] = (a3 - a2) >> 3
+	}
+}
+
+// --- reconstruction ---
+
+// A macroblock's pixels: its prediction, plus its residue.
+fn reconstruct(f: mut Frame, blk: Block, mbx: i64, mby: i64) {
+	let x0 := mbx * 16
+	let y0 := mby * 16
+	if blk.i4 {
+		for b in 0..16 {
+			let bx := x0 + (b % 4) * 4
+			let by := y0 + (b / 4) * 4
+			predict4(f, blk.modes[b], bx, by, mbx, mby, b)
+			idct(blk.coeffs, b * 16, f.y, by * f.ys + bx, f.ys)
+		}
+	} else {
+		predict_block(f.y, f.ys, x0, y0, 16, blk.ymode, mbx, mby)
+		for b in 0..16 {
+			idct(blk.coeffs, b * 16, f.y, (y0 + (b / 4) * 4) * f.ys + x0 + (b % 4) * 4, f.ys)
+		}
+	}
+	let cx := mbx * 8
+	let cy := mby * 8
+	predict_block(f.u, f.uvs, cx, cy, 8, blk.uvmode, mbx, mby)
+	predict_block(f.v, f.uvs, cx, cy, 8, blk.uvmode, mbx, mby)
+	for b in 0..4 {
+		let at := (cy + (b / 2) * 4) * f.uvs + cx + (b % 2) * 4
+		idct(blk.coeffs, 256 + b * 16, f.u, at, f.uvs)
+		idct(blk.coeffs, 320 + b * 16, f.v, at, f.uvs)
+	}
+}
+
+// A pixel of a plane as a predictor sees it: above the frame 127, left of
+// it 129, the corner above-left of the frame's first column 129 below its
+// first row (127 on it).
+fn edge(p: [..]u8, stride: i64, x: i64, y: i64) -> i64 {
+	if y < 0 {
+		return 127
+	}
+	if x < 0 {
+		return 129
+	}
+	p[y * stride + x] as i64
+}
+
+// A 16x16 or 8x8 prediction: DC (from the edges there are), TM, V or H.
+fn predict_block(p: mut [..]u8, stride: i64, x0: i64, y0: i64, size: i64, mode: i64, mbx: i64, mby: i64) {
+	let shift := if size == 16 { 4 } else { 3 }
+	if mode == DC {
+		let mut sum := 0
+		let mut n := 0
+		if mby > 0 {
+			for i in 0..size {
+				sum += p[(y0 - 1) * stride + x0 + i] as i64
+			}
+			n += 1
+		}
+		if mbx > 0 {
+			for i in 0..size {
+				sum += p[(y0 + i) * stride + x0 - 1] as i64
+			}
+			n += 1
+		}
+		let dc := if n == 2 { (sum + size) >> (shift + 1) } else if n == 1 { (sum + (size >> 1)) >> shift } else { 128 }
+		for y in 0..size {
+			for x in 0..size {
+				p[(y0 + y) * stride + x0 + x] = dc as u8
+			}
+		}
+		return
+	}
+	let tl := if mby == 0 { 127 } else if mbx == 0 { 129 } else { p[(y0 - 1) * stride + x0 - 1] as i64 }
+	for y in 0..size {
+		let l := edge(p, stride, x0 - 1, y0 + y)
+		for x in 0..size {
+			let top := edge(p, stride, x0 + x, y0 - 1)
+			let v := match mode {
+				TM => clip(l + top - tl, 255)
+				VE => top
+				_ => l
+			}
+			p[(y0 + y) * stride + x0 + x] = v as u8
+		}
+	}
+}
+
+// A 4x4 prediction (RFC 6386, 12.3, as libwebp's), from the 4 pixels to
+// its left, the 8 above it (the 4 above-right: from the macroblock above
+// and to the right for the blocks of its right column), and the corner.
+fn predict4(f: mut Frame, mode: i64, bx: i64, by: i64, mbx: i64, mby: i64, b: i64) {
+	let s := f.ys
+	let mut top: [8]i64 = [0; 8]
+	for i in 0..4 {
+		top[i] = edge(f.y, s, bx + i, by - 1)
+	}
+	// Above-right: inside the macroblock, the block above-right (decoded);
+	// in its right column, for every row, the four pixels above-right of
+	// the macroblock (the next one's above, or its own top's 16th
+	// repeated at the row's end, 127 on the frame's first row), as libwebp.
+	let col := b % 4
+	let row := b / 4
+	for i in 4..8 {
+		top[i] = if col < 3 {
+			edge(f.y, s, bx + i, by - 1)
+		} else if mby == 0 {
+			127
+		} else if mbx == f.mbw - 1 {
+			f.y[(mby * 16 - 1) * s + mbx * 16 + 15] as i64
+		} else {
+			f.y[(mby * 16 - 1) * s + mbx * 16 + 12 + i] as i64
+		}
+	}
+	let _row := row
+	let mut left: [4]i64 = [0; 4]
+	for i in 0..4 {
+		left[i] = edge(f.y, s, bx - 1, by + i)
+	}
+	let tl := if by == 0 { 127 } else if bx == 0 { 129 } else { f.y[(by - 1) * s + bx - 1] as i64 }
+	let mut out: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	let a := top
+	let x := tl
+	let i0 := left[0]
+	let j := left[1]
+	let k := left[2]
+	let l := left[3]
+	match mode {
+		DC => {
+			let mut sum := 4
+			for n in 0..4 {
+				sum += a[n] + left[n]
+			}
+			for n in 0..16 {
+				out[n] = sum >> 3
+			}
+		}
+		TM => {
+			for yy in 0..4 {
+				for xx in 0..4 {
+					out[yy * 4 + xx] = clip(left[yy] + a[xx] - x, 255)
+				}
+			}
+		}
+		VE => {
+			let vals := [avg3(x, a[0], a[1]), avg3(a[0], a[1], a[2]), avg3(a[1], a[2], a[3]), avg3(a[2], a[3], a[4])]
+			for yy in 0..4 {
+				for xx in 0..4 {
+					out[yy * 4 + xx] = vals[xx]
+				}
+			}
+		}
+		HE => {
+			let rows := [avg3(x, i0, j), avg3(i0, j, k), avg3(j, k, l), avg3(k, l, l)]
+			for yy in 0..4 {
+				for xx in 0..4 {
+					out[yy * 4 + xx] = rows[yy]
+				}
+			}
+		}
+		RD => {
+			set4(out, [(0, 3)], avg3(j, k, l))
+			set4(out, [(1, 3), (0, 2)], avg3(i0, j, k))
+			set4(out, [(2, 3), (1, 2), (0, 1)], avg3(x, i0, j))
+			set4(out, [(3, 3), (2, 2), (1, 1), (0, 0)], avg3(a[0], x, i0))
+			set4(out, [(3, 2), (2, 1), (1, 0)], avg3(a[1], a[0], x))
+			set4(out, [(3, 1), (2, 0)], avg3(a[2], a[1], a[0]))
+			set4(out, [(3, 0)], avg3(a[3], a[2], a[1]))
+		}
+		LD => {
+			set4(out, [(0, 0)], avg3(a[0], a[1], a[2]))
+			set4(out, [(1, 0), (0, 1)], avg3(a[1], a[2], a[3]))
+			set4(out, [(2, 0), (1, 1), (0, 2)], avg3(a[2], a[3], a[4]))
+			set4(out, [(3, 0), (2, 1), (1, 2), (0, 3)], avg3(a[3], a[4], a[5]))
+			set4(out, [(3, 1), (2, 2), (1, 3)], avg3(a[4], a[5], a[6]))
+			set4(out, [(3, 2), (2, 3)], avg3(a[5], a[6], a[7]))
+			set4(out, [(3, 3)], avg3(a[6], a[7], a[7]))
+		}
+		VR => {
+			set4(out, [(0, 0), (1, 2)], avg2(x, a[0]))
+			set4(out, [(1, 0), (2, 2)], avg2(a[0], a[1]))
+			set4(out, [(2, 0), (3, 2)], avg2(a[1], a[2]))
+			set4(out, [(3, 0)], avg2(a[2], a[3]))
+			set4(out, [(0, 3)], avg3(k, j, i0))
+			set4(out, [(0, 2)], avg3(j, i0, x))
+			set4(out, [(0, 1), (1, 3)], avg3(i0, x, a[0]))
+			set4(out, [(1, 1), (2, 3)], avg3(x, a[0], a[1]))
+			set4(out, [(2, 1), (3, 3)], avg3(a[0], a[1], a[2]))
+			set4(out, [(3, 1)], avg3(a[1], a[2], a[3]))
+		}
+		VL => {
+			set4(out, [(0, 0)], avg2(a[0], a[1]))
+			set4(out, [(1, 0), (0, 2)], avg2(a[1], a[2]))
+			set4(out, [(2, 0), (1, 2)], avg2(a[2], a[3]))
+			set4(out, [(3, 0), (2, 2)], avg2(a[3], a[4]))
+			set4(out, [(0, 1)], avg3(a[0], a[1], a[2]))
+			set4(out, [(1, 1), (0, 3)], avg3(a[1], a[2], a[3]))
+			set4(out, [(2, 1), (1, 3)], avg3(a[2], a[3], a[4]))
+			set4(out, [(3, 1), (2, 3)], avg3(a[3], a[4], a[5]))
+			set4(out, [(3, 2)], avg3(a[4], a[5], a[6]))
+			set4(out, [(3, 3)], avg3(a[5], a[6], a[7]))
+		}
+		HD => {
+			set4(out, [(0, 0), (2, 1)], avg2(i0, x))
+			set4(out, [(0, 1), (2, 2)], avg2(j, i0))
+			set4(out, [(0, 2), (2, 3)], avg2(k, j))
+			set4(out, [(0, 3)], avg2(l, k))
+			set4(out, [(3, 0)], avg3(a[0], a[1], a[2]))
+			set4(out, [(2, 0)], avg3(x, a[0], a[1]))
+			set4(out, [(1, 0), (3, 1)], avg3(i0, x, a[0]))
+			set4(out, [(1, 1), (3, 2)], avg3(j, i0, x))
+			set4(out, [(1, 2), (3, 3)], avg3(k, j, i0))
+			set4(out, [(1, 3)], avg3(l, k, j))
+		}
+		_ => {
+			set4(out, [(0, 0)], avg2(i0, j))
+			set4(out, [(2, 0), (0, 1)], avg2(j, k))
+			set4(out, [(2, 1), (0, 2)], avg2(k, l))
+			set4(out, [(1, 0)], avg3(i0, j, k))
+			set4(out, [(3, 0), (1, 1)], avg3(j, k, l))
+			set4(out, [(3, 1), (1, 2)], avg3(k, l, l))
+			set4(out, [(3, 2), (2, 2), (0, 3), (1, 3), (2, 3), (3, 3)], l)
+		}
+	}
+	for yy in 0..4 {
+		for xx in 0..4 {
+			f.y[(by + yy) * s + bx + xx] = out[yy * 4 + xx] as u8
+		}
+	}
+}
+
+// Pixels (x, y) of a 4x4 prediction set to one value.
+fn set4(out: mut [16]i64, at: [](i64, i64), v: i64) {
+	for p in at {
+		out[p.1 * 4 + p.0] = v
+	}
+}
+
+fn avg3(a: i64, b: i64, c: i64) -> i64 {
+	(a + 2 * b + c + 2) >> 2
+}
+
+fn avg2(a: i64, b: i64) -> i64 {
+	(a + b + 1) >> 1
+}
+
+// The inverse DCT of a block's coefficients added to its prediction
+// (RFC 6386, 14.3, as libwebp's TransformOne).
+fn idct(c: [..]i64, at: i64, p: mut [..]u8, dst: i64, stride: i64) {
+	let mut tmp: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	for i in 0..4 {
+		let a := c[at + i] + c[at + 8 + i]
+		let b := c[at + i] - c[at + 8 + i]
+		let cc := mul2(c[at + 4 + i]) - mul1(c[at + 12 + i])
+		let d := mul1(c[at + 4 + i]) + mul2(c[at + 12 + i])
+		tmp[i * 4] = a + d
+		tmp[i * 4 + 1] = b + cc
+		tmp[i * 4 + 2] = b - cc
+		tmp[i * 4 + 3] = a - d
+	}
+	for i in 0..4 {
+		let dc := tmp[i] + 4
+		let a := dc + tmp[8 + i]
+		let b := dc - tmp[8 + i]
+		let cc := mul2(tmp[4 + i]) - mul1(tmp[12 + i])
+		let d := mul1(tmp[4 + i]) + mul2(tmp[12 + i])
+		let row := dst + i * stride
+		add_px(p, row, a + d)
+		add_px(p, row + 1, b + cc)
+		add_px(p, row + 2, b - cc)
+		add_px(p, row + 3, a - d)
+	}
+}
+
+fn add_px(p: mut [..]u8, at: i64, v: i64) {
+	p[at] = clip(p[at] as i64 + (v >> 3), 255) as u8
+}
+
+fn mul1(a: i64) -> i64 {
+	((a * 20091) >> 16) + a
+}
+
+fn mul2(a: i64) -> i64 {
+	(a * 35468) >> 16
+}
+
+// --- the loop filter (RFC 6386, 15, as libwebp's) ---
+
+// Each macroblock in turn: its left edge, its inner vertical edges, its
+// top edge, its inner horizontal edges; at its segment's and kind's
+// strength.
+fn filter_frame(f: mut Frame, blocks: [..]Block) {
+	if f.level == 0 and not f.segments {
+		return
+	}
+	for mby in 0..f.mbh {
+		for mbx in 0..f.mbw {
+			let info := blocks[mby * f.mbw + mbx].clone()
+			let st := strength(f, info.segment, info.i4)
+			if st.0 == 0 {
+				continue
+			}
+			let limit := st.0
+			let ilevel := st.1
+			let hev := st.2
+			let inner := info.i4 or info.coded
+			let y0 := mby * 16 * f.ys + mbx * 16
+			let c0 := mby * 8 * f.uvs + mbx * 8
+			if f.simple {
+				if mbx > 0 {
+					simple_edge(f.y, y0, 1, f.ys, limit + 4)
+				}
+				if inner {
+					for k in 1..4 {
+						simple_edge(f.y, y0 + 4 * k, 1, f.ys, limit)
+					}
+				}
+				if mby > 0 {
+					simple_edge(f.y, y0, f.ys, 1, limit + 4)
+				}
+				if inner {
+					for k in 1..4 {
+						simple_edge(f.y, y0 + 4 * k * f.ys, f.ys, 1, limit)
+					}
+				}
+				continue
+			}
+			if mbx > 0 {
+				edge_loop(f.y, y0, 1, f.ys, 16, limit + 4, ilevel, hev, true)
+				edge_loop(f.u, c0, 1, f.uvs, 8, limit + 4, ilevel, hev, true)
+				edge_loop(f.v, c0, 1, f.uvs, 8, limit + 4, ilevel, hev, true)
+			}
+			if inner {
+				for k in 1..4 {
+					edge_loop(f.y, y0 + 4 * k, 1, f.ys, 16, limit, ilevel, hev, false)
+				}
+				edge_loop(f.u, c0 + 4, 1, f.uvs, 8, limit, ilevel, hev, false)
+				edge_loop(f.v, c0 + 4, 1, f.uvs, 8, limit, ilevel, hev, false)
+			}
+			if mby > 0 {
+				edge_loop(f.y, y0, f.ys, 1, 16, limit + 4, ilevel, hev, true)
+				edge_loop(f.u, c0, f.uvs, 1, 8, limit + 4, ilevel, hev, true)
+				edge_loop(f.v, c0, f.uvs, 1, 8, limit + 4, ilevel, hev, true)
+			}
+			if inner {
+				for k in 1..4 {
+					edge_loop(f.y, y0 + 4 * k * f.ys, f.ys, 1, 16, limit, ilevel, hev, false)
+				}
+				edge_loop(f.u, c0 + 4 * f.uvs, f.uvs, 1, 8, limit, ilevel, hev, false)
+				edge_loop(f.v, c0 + 4 * f.uvs, f.uvs, 1, 8, limit, ilevel, hev, false)
+			}
+		}
+	}
+}
+
+// A segment's and kind's filter: its limit (0: none), interior limit and
+// high-edge-variance threshold (libwebp's PrecomputeFilterStrengths).
+fn strength(f: Frame, segment: i64, i4: bool) -> (i64, i64, i64) {
+	let mut level := if f.segments { if f.absolute { f.seg_filter[segment] } else { f.seg_filter[segment] + f.level } } else { f.level }
+	if f.lf_delta {
+		level += f.ref_delta[0]
+		if i4 {
+			level += f.mode_delta[0]
+		}
+	}
+	level = clip(level, 63)
+	if level == 0 {
+		return (0, 0, 0)
+	}
+	let mut ilevel := level
+	if f.sharpness > 0 {
+		ilevel = if f.sharpness > 4 { ilevel >> 2 } else { ilevel >> 1 }
+		if ilevel > 9 - f.sharpness {
+			ilevel = 9 - f.sharpness
+		}
+	}
+	if ilevel < 1 {
+		ilevel = 1
+	}
+	let hev := if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+	(2 * level + ilevel, ilevel, hev)
+}
+
+// The simple filter across one edge of 16 pixels: `at` the first pixel
+// past the edge, `step` across it, `along` to the next pixel of the edge.
+fn simple_edge(p: mut [..]u8, at: i64, step: i64, along: i64, limit: i64) {
+	let t2 := 2 * limit + 1
+	for i in 0..16 {
+		let q := at + i * along
+		if needs(p, q, step, t2) {
+			filter2(p, q, step)
+		}
+	}
+}
+
+// The normal filter across an edge of `size` pixels: a macroblock edge
+// changes three pixels each side, an inner edge two.
+fn edge_loop(p: mut [..]u8, at: i64, step: i64, along: i64, size: i64, limit: i64, ilevel: i64, hev: i64, outer: bool) {
+	let t2 := 2 * limit + 1
+	for i in 0..size {
+		let q := at + i * along
+		if needs2(p, q, step, t2, ilevel) {
+			if high_variance(p, q, step, hev) {
+				filter2(p, q, step)
+			} else if outer {
+				filter6(p, q, step)
+			} else {
+				filter4(p, q, step)
+			}
+		}
+	}
+}
+
+fn px(p: [..]u8, at: i64) -> i64 {
+	p[at] as i64
+}
+
+fn sclip1(v: i64) -> i64 {
+	if v < -128 { -128 } else if v > 127 { 127 } else { v }
+}
+
+fn sclip2(v: i64) -> i64 {
+	if v < -16 { -16 } else if v > 15 { 15 } else { v }
+}
+
+fn absv(v: i64) -> i64 {
+	if v < 0 { -v } else { v }
+}
+
+fn needs(p: [..]u8, q: i64, s: i64, t2: i64) -> bool {
+	4 * absv(px(p, q - s) - px(p, q)) + absv(px(p, q - 2 * s) - px(p, q + s)) <= t2
+}
+
+fn needs2(p: [..]u8, q: i64, s: i64, t2: i64, it: i64) -> bool {
+	let p3 := px(p, q - 4 * s)
+	let p2 := px(p, q - 3 * s)
+	let p1 := px(p, q - 2 * s)
+	let p0 := px(p, q - s)
+	let q0 := px(p, q)
+	let q1 := px(p, q + s)
+	let q2 := px(p, q + 2 * s)
+	let q3 := px(p, q + 3 * s)
+	if 4 * absv(p0 - q0) + absv(p1 - q1) > t2 {
+		return false
+	}
+	absv(p3 - p2) <= it and absv(p2 - p1) <= it and absv(p1 - p0) <= it and absv(q3 - q2) <= it and absv(q2 - q1) <= it and absv(q1 - q0) <= it
+}
+
+fn high_variance(p: [..]u8, q: i64, s: i64, thresh: i64) -> bool {
+	absv(px(p, q - 2 * s) - px(p, q - s)) > thresh or absv(px(p, q + s) - px(p, q)) > thresh
+}
+
+fn put(p: mut [..]u8, at: i64, v: i64) {
+	p[at] = clip(v, 255) as u8
+}
+
+fn filter2(p: mut [..]u8, q: i64, s: i64) {
+	let p1 := px(p, q - 2 * s)
+	let p0 := px(p, q - s)
+	let q0 := px(p, q)
+	let q1 := px(p, q + s)
+	let a := 3 * (q0 - p0) + sclip1(p1 - q1)
+	let a1 := sclip2((a + 4) >> 3)
+	let a2 := sclip2((a + 3) >> 3)
+	put(p, q - s, p0 + a2)
+	put(p, q, q0 - a1)
+}
+
+fn filter4(p: mut [..]u8, q: i64, s: i64) {
+	let p1 := px(p, q - 2 * s)
+	let p0 := px(p, q - s)
+	let q0 := px(p, q)
+	let q1 := px(p, q + s)
+	let a := 3 * (q0 - p0)
+	let a1 := sclip2((a + 4) >> 3)
+	let a2 := sclip2((a + 3) >> 3)
+	let a3 := (a1 + 1) >> 1
+	put(p, q - 2 * s, p1 + a3)
+	put(p, q - s, p0 + a2)
+	put(p, q, q0 - a1)
+	put(p, q + s, q1 - a3)
+}
+
+fn filter6(p: mut [..]u8, q: i64, s: i64) {
+	let p2 := px(p, q - 3 * s)
+	let p1 := px(p, q - 2 * s)
+	let p0 := px(p, q - s)
+	let q0 := px(p, q)
+	let q1 := px(p, q + s)
+	let q2 := px(p, q + 2 * s)
+	let a := sclip1(3 * (q0 - p0) + sclip1(p1 - q1))
+	let a1 := (27 * a + 63) >> 7
+	let a2 := (18 * a + 63) >> 7
+	let a3 := (9 * a + 63) >> 7
+	put(p, q - 3 * s, p2 + a3)
+	put(p, q - 2 * s, p1 + a2)
+	put(p, q - s, p0 + a1)
+	put(p, q, q0 - a1)
+	put(p, q + s, q1 - a2)
+	put(p, q + 2 * s, q2 - a3)
+}
+
+// --- YUV to RGB ---
+
+// The frame as RGB: chroma upsampled as libwebp's "fancy" upsampler (each
+// pixel's chroma from its four nearest samples, weighted 9, 3, 3, 1), then
+// converted with libwebp's fixed-point BT.601 coefficients.
+fn to_rgb(f: Frame) -> ImageError!Image {
+	let mut img := Image.new(f.w, f.h, 3)
+	let cw := (f.w + 1) >> 1
+	for y in 0..f.h {
+		// The chroma rows this row sits between: the nearer weighted 3,
+		// the farther 1 (row 0 and an even height's last row: one row).
+		let near := y >> 1
+		let far := if y == 0 { 0 } else if y & 1 == 1 { (y + 1) >> 1 } else { (y >> 1) - 1 }
+		let far_c := if far > ((f.h + 1) >> 1) - 1 { near } else { far }
+		for x in 0..f.w {
+			let nx := x >> 1
+			let fx0 := if x == 0 { 0 } else if x & 1 == 1 { (x + 1) >> 1 } else { (x >> 1) - 1 }
+			let fx := if fx0 > cw - 1 { nx } else { fx0 }
+			let u := upsample(f.u, f.uvs, near, far_c, nx, fx)
+			let v := upsample(f.v, f.uvs, near, far_c, nx, fx)
+			let yy := f.y[y * f.ys + x] as i64
+			let k := 3 * (y * f.w + x)
+			img.px[k] = yuv_r(yy, v) as u8
+			img.px[k + 1] = yuv_g(yy, u, v) as u8
+			img.px[k + 2] = yuv_b(yy, u) as u8
+		}
+	}
+	img
+}
+
+// A chroma sample between rows `near` and `far`, columns `nx` and `fx`:
+// (9 near-near + 3 near-far + 3 far-near + far-far + 8) / 16 — as
+// libwebp's two-step average of its diagonals (the same rounding).
+fn upsample(p: [..]u8, s: i64, near: i64, far: i64, nx: i64, fx: i64) -> i64 {
+	let a := p[near * s + nx] as i64
+	let b := p[near * s + fx] as i64
+	let c := p[far * s + nx] as i64
+	let d := p[far * s + fx] as i64
+	// A first column, or an even width's last: the two rows only (a row
+	// with itself gives the sample).
+	if nx == fx {
+		return (3 * a + c + 2) >> 2
+	}
+	// libwebp: diag = (a + b + c + d + 8 + 2·(b + c)) >> 3, then the
+	// sample (diag + a) >> 1; on the first row (and an even height's
+	// last) the row is its own neighbour, as libwebp passes it twice.
+	let diag := (a + b + c + d + 8 + 2 * (b + c)) >> 3
+	(diag + a) >> 1
+}
+
+fn mult_hi(v: i64, c: i64) -> i64 {
+	(v * c) >> 8
+}
+
+fn clip8(v: i64) -> i64 {
+	if v >= 0 and v < 16384 { v >> 6 } else if v < 0 { 0 } else { 255 }
+}
+
+fn yuv_r(y: i64, v: i64) -> i64 {
+	clip8(mult_hi(y, 19077) + mult_hi(v, 26149) - 14234)
+}
+
+fn yuv_g(y: i64, u: i64, v: i64) -> i64 {
+	clip8(mult_hi(y, 19077) - mult_hi(u, 6419) - mult_hi(v, 13320) + 8708)
+}
+
+fn yuv_b(y: i64, u: i64) -> i64 {
+	clip8(mult_hi(y, 19077) + mult_hi(u, 33050) - 17685)
+}

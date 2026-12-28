@@ -1,0 +1,1085 @@
+// read_file.mete — a PDF file as objects (ISO 32000-2 §7.5): the
+// cross-reference data (tables and streams, through every update), the objects
+// (at an offset or inside an object stream), stream filters, and the page tree.
+//
+// Input: the bytes of a PDF file. Output: a `Reader` that gives any object
+// by number, a stream's decoded data, and the pages with their inherited
+// attributes. A file whose cross-reference data is broken is read by
+// scanning it for objects instead (as viewers do). Limits on sizes and
+// nesting keep a hostile file from running away.
+
+const crypt := @import("crypt.mete")
+const lex := @import("read_lex.mete")
+const compress := @import("std/compress")
+
+/// Why a file could not be read.
+pub error ReadError {
+	/// The bytes are not a PDF file (no `%PDF-` near the start).
+	NotPdf
+	/// The file is damaged beyond what the scan can repair.
+	Broken(why: str)
+	/// A valid feature this reader does not handle.
+	Unsupported(what: str)
+	/// The file is encrypted and the password given opens it neither as
+	/// its user nor as its owner.
+	WrongPassword
+}
+
+/// A one-line message for `e`.
+pub fn describe(e: ReadError) -> str {
+	match e {
+		NotPdf => "not a PDF file"
+		Broken(why) => "broken PDF: {why}"
+		Unsupported(what) => "not supported: {what}"
+		WrongPassword => "the file is encrypted and the password is wrong"
+	}
+}
+
+// The largest a decoded stream may be, and how deep the page tree.
+const MAX_STREAM := 268435456
+const MAX_TREE := 64
+
+/// A page: its object number, its dictionary with the inherited entries
+/// (Resources, MediaBox, CropBox, Rotate) filled in, and its size.
+pub struct PageInfo {
+	pub num: i64
+	pub dict: lex.Dict
+	pub width: f64
+	pub height: f64
+}
+
+/// An open PDF file.
+pub struct Reader {
+	data: [..]u8
+	// Cross-reference entries by object number: kind 1 (offset in
+	// `where`), kind 2 (in object stream `where`, at `index`).
+	kinds: map[i64]i64
+	wheres: map[i64]i64
+	indexes: map[i64]i64
+	/// The trailer (the newest one's entries first).
+	pub trailer: lex.Dict
+	/// Whether the cross-reference data had to be rebuilt by a scan.
+	pub repaired: bool = false
+	// Decoded object streams by number.
+	objstm: map[i64][..]u8
+	// Encryption: how to decrypt, the /Encrypt dictionary's number (never
+	// decrypted), and for each stream read at an offset (by where its data
+	// starts) its object number and generation.
+	decryptor: ?crypt.Decryptor = none
+	encrypt_num: i64 = -1
+	stream_nums: map[i64]i64
+	stream_gens: map[i64]i64
+
+	/// Whether the file is encrypted.
+	pub fn encrypted(self) -> bool {
+		self.decryptor != none
+	}
+
+	/// The permissions as /P gives them (bit 3 print, 4 modify, 5 copy,
+	/// 6 annotate, 9 fill forms, 10 accessibility, 11 assemble, 12 print
+	/// at full quality); all of them for a file that is not encrypted or
+	/// was opened with its owner password.
+	pub fn permissions(self) -> i64 {
+		if let d := self.decryptor.clone() {
+			return d.permissions
+		}
+		-4
+	}
+
+	/// The bytes of the file.
+	pub fn bytes(self) -> []u8 {
+		self.data[0..len(self.data)]
+	}
+
+	/// Object `num` (any generation), `Null` when absent.
+	pub fn object(mut self, num: i64) -> lex.Value {
+		let kind := self.kinds.get(num, default: 0)
+		if kind == 1 {
+			let at := self.wheres.get(num, default: -1)
+			return self.object_at(at, num)
+		}
+		if kind == 2 {
+			return self.from_stream(self.wheres.get(num, default: -1), self.indexes.get(num, default: -1), num)
+		}
+		lex.Value.Null
+	}
+
+	/// `v` itself, or the object it refers to (followed through chains of
+	/// references, at most 32).
+	pub fn resolve(mut self, v: lex.Value) -> lex.Value {
+		let mut cur := v.clone()
+		for _ in 0..32 {
+			let next := match cur.clone() {
+				Ref(num, _) => self.object(num)
+				_ => return cur
+			}
+			cur = next
+		}
+		lex.Value.Null
+	}
+
+	/// The dictionary `v` is (or refers to), empty otherwise; a stream's
+	/// dictionary counts.
+	pub fn dict(mut self, v: lex.Value) -> lex.Dict {
+		match self.resolve(v) {
+			Dict(d) => d
+			Stream(d, _) => d
+			_ => lex.Dict{}
+		}
+	}
+
+	/// Entry `key` of `d`, resolved.
+	pub fn get(mut self, d: lex.Dict, key: str) -> lex.Value {
+		let v := d.get(key) else {
+			return lex.Value.Null
+		}
+		self.resolve(v)
+	}
+
+	/// The decoded data of a stream value (`Stream`, or a reference to
+	/// one), after its filters; image codecs (DCT, JPX, CCITT, JBIG2) are
+	/// left encoded.
+	pub fn stream(mut self, v: lex.Value) -> ReadError![..]u8 {
+		let d, start := match self.resolve(v) {
+			Stream(d, start) => (d, start)
+			_ => return ReadError.Broken("not a stream")
+		}
+		let raw := self.raw_stream(d.clone(), start)
+		decode(raw, d, self)
+	}
+
+	/// The stream's bytes as they are in the file (still encoded by its
+	/// filters), for copying it unchanged into another file.
+	pub fn raw(mut self, v: lex.Value) -> [..]u8 {
+		match self.resolve(v) {
+			Stream(d, start) => self.raw_stream(d, start)
+			_ => []
+		}
+	}
+
+	// The undecoded bytes of a stream: /Length bytes from `start`, or up to
+	// `endstream` when the length is missing or wrong.
+	fn raw_stream(mut self, d: lex.Dict, start: i64) -> [..]u8 {
+		let bytes := self.stored_stream(d.clone(), start)
+		let dec := self.decryptor.clone() else {
+			return bytes
+		}
+		if not (start in self.stream_nums) {
+			return bytes
+		}
+		// Not encrypted: cross-reference streams, the metadata when the
+		// handler says so, and streams with their own Identity crypt filter.
+		let kind := lex.name(self.get(d, "Type"))
+		if kind == "XRef" or (kind == "Metadata" and not dec.metadata) or has_crypt_filter(d) {
+			return bytes
+		}
+		dec.decrypt(self.stream_nums[start], self.stream_gens[start], bytes, true)
+	}
+
+	fn stored_stream(mut self, d: lex.Dict, start: i64) -> [..]u8 {
+		let n := lex.int(self.get(d, "Length")) else -1
+		let data := self.data[0..len(self.data)]
+		if n >= 0 and start + n <= len(data) {
+			// The length is right when `endstream` follows (after a line
+			// end); otherwise search for it.
+			let mut p := start + n
+			lex.skip(data, p)
+			if lex.starts(data, p, "endstream") {
+				return data[start..start + n].clone()
+			}
+		}
+		let mut p := start
+		while p < len(data) and not lex.starts(data, p, "endstream") {
+			p += 1
+		}
+		let mut end := p
+		// The end of line before `endstream` is not data.
+		if end > start and data[end - 1] == 10 {
+			end -= 1
+		}
+		if end > start and data[end - 1] == 13 {
+			end -= 1
+		}
+		data[start..end].clone()
+	}
+
+	fn object_at(mut self, at: i64, num: i64) -> lex.Value {
+		if at < 0 or at >= len(self.data) {
+			return lex.Value.Null
+		}
+		let data := self.data[0..len(self.data)]
+		let mut pos := at
+		// `num gen obj`, then the value.
+		let n := lex.parse(data, pos)
+		let gen := lex.int(lex.parse(data, pos)) else 0
+		let kw := lex.parse(data, pos)
+		let ok := match kw {
+			Keyword(k) => k == "obj"
+			_ => false
+		}
+		if not ok or lex.int(n) != num {
+			return lex.Value.Null
+		}
+		let v := lex.parse(data, pos)
+		let dec := self.decryptor.clone() else {
+			return v
+		}
+		if num == self.encrypt_num {
+			return v
+		}
+		// Objects at an offset are encrypted one by one (those in object
+		// streams were decrypted with their stream).
+		match v.clone() {
+			Stream(_, start) => {
+				self.stream_nums[start] = num
+				self.stream_gens[start] = gen
+			}
+			_ => {}
+		}
+		dec.strings_in(num, gen, v)
+	}
+
+	// Object number `num`, the `index`-th of object stream `stm`: the
+	// stream's header lists number–offset pairs, offsets from /First.
+	fn from_stream(mut self, stm: i64, index: i64, num: i64) -> lex.Value {
+		if stm < 0 or stm == num {
+			return lex.Value.Null
+		}
+		if not (stm in self.objstm) {
+			let decoded := self.stream(self.object(stm)) else {
+				return lex.Value.Null
+			}
+			self.objstm[stm] = decoded
+		}
+		let body := self.objstm[stm].clone()
+		let d := self.dict(self.object(stm))
+		let count := lex.int(self.get(d, "N")) else 0
+		let first := lex.int(self.get(d, "First")) else 0
+		let mut pos := 0
+		for i in 0..count {
+			let n := lex.int(lex.parse(body, pos)) else -1
+			let off := lex.int(lex.parse(body, pos)) else -1
+			if n == num or i == index {
+				if n == num {
+					let mut at := first + off
+					return lex.parse(body, at)
+				}
+			}
+		}
+		lex.Value.Null
+	}
+
+	/// The document catalog.
+	pub fn catalog(mut self) -> lex.Dict {
+		let root := self.trailer.get("Root") else lex.Value.Null
+		self.dict(root)
+	}
+
+	/// The pages in order, each with its inherited attributes.
+	pub fn pages(mut self) -> [..]PageInfo {
+		let mut out: [..]PageInfo
+		let cat := self.catalog()
+		let root := cat.get("Pages") else {
+			return out
+		}
+		let mut seen: map[i64]bool = {}
+		self.walk(root, lex.Dict{}, out, seen, 0)
+		out
+	}
+
+	// One node of the page tree: a page, or a node whose kids are walked
+	// in order, passing down what pages inherit.
+	fn walk(mut self, node: lex.Value, inherited: lex.Dict, out: mut [..]PageInfo, seen: mut map[i64]bool, depth: i64) {
+		if depth > MAX_TREE {
+			return
+		}
+		let num := match node.clone() {
+			Ref(n, _) => n
+			_ => -1
+		}
+		if num >= 0 {
+			if num in seen {
+				return
+			}
+			seen[num] = true
+		}
+		let d := self.dict(node)
+		// Inheritable entries (§7.7.3.4): the nearest one wins.
+		let mut inh := inherited.clone()
+		for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+			if let v := d.get(key) {
+				inh = set(inh, key, v)
+			}
+		}
+		let kind := lex.name(self.get(d, "Type"))
+		if kind == "Page" or (kind == "" and not d.has("Kids")) {
+			let mut full := d.clone()
+			for i in 0..len(inh.keys) {
+				if not full.has(inh.keys[i]) {
+					full.keys.append(inh.keys[i])
+					full.vals.append(inh.vals[i].clone())
+				}
+			}
+			let w, h := self.size(full)
+			out.append(PageInfo{num: num, dict: full, width: w, height: h})
+			return
+		}
+		match self.get(d, "Kids") {
+			Array(kids) => {
+				for k in kids {
+					self.walk(k, inh, out, seen, depth + 1)
+				}
+			}
+			_ => {}
+		}
+	}
+
+	// A page's size from its MediaBox (US Letter when it has none), turned
+	// by /Rotate.
+	fn size(mut self, d: lex.Dict) -> (f64, f64) {
+		let mut w := 612.0
+		let mut h := 792.0
+		match self.get(d, "MediaBox") {
+			Array(b) => {
+				if len(b) == 4 {
+					let x0 := lex.number(self.resolve(b[0].clone())) else 0.0
+					let y0 := lex.number(self.resolve(b[1].clone())) else 0.0
+					let x1 := lex.number(self.resolve(b[2].clone())) else 612.0
+					let y1 := lex.number(self.resolve(b[3].clone())) else 792.0
+					w = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+					h = if y1 > y0 { y1 - y0 } else { y0 - y1 }
+				}
+			}
+			_ => {}
+		}
+		let rot := lex.int(self.get(d, "Rotate")) else 0
+		if rot % 180 != 0 {
+			return (h, w)
+		}
+		(w, h)
+	}
+}
+
+/// An image a page draws: its resource name, size, colour space and bits,
+/// its last filter ("DCTDecode": the data is a JPEG file; "" or a decoded
+/// filter: the data is raw samples), and the data.
+pub struct ImageInfo {
+	pub name: str
+	pub width: i64
+	pub height: i64
+	pub space: str
+	pub bits: i64
+	pub filter: str
+	pub data: [..]u8
+}
+
+/// The images in `page`'s resources (not those inside form XObjects).
+pub fn images(r: mut Reader, page: PageInfo) -> [..]ImageInfo {
+	let mut out: [..]ImageInfo
+	let res := r.dict(page.dict.get("Resources") else lex.Value.Null)
+	let xobjs := r.dict(res.get("XObject") else lex.Value.Null)
+	for k in 0..len(xobjs.keys) {
+		let ref := xobjs.vals[k].clone()
+		let d := r.dict(ref.clone())
+		if lex.name(r.get(d, "Subtype")) != "Image" {
+			continue
+		}
+		let filter := match r.get(d, "Filter") {
+			Name(n) => n
+			Array(fs) => if len(fs) > 0 { lex.name(r.resolve(fs[len(fs) - 1].clone())) } else { "" }
+			_ => ""
+		}
+		let space := match r.get(d, "ColorSpace") {
+			Name(n) => n
+			Array(a) => if len(a) > 0 { lex.name(r.resolve(a[0].clone())) } else { "" }
+			_ => ""
+		}
+		out.append(ImageInfo{name: xobjs.keys[k], width: lex.int(r.get(d, "Width")) else 0, height: lex.int(r.get(d, "Height")) else 0, space: space, bits: lex.int(r.get(d, "BitsPerComponent")) else 8, filter: filter, data: r.stream(ref) else []})
+	}
+	out
+}
+
+fn set(d: lex.Dict, key: str, v: lex.Value) -> lex.Dict {
+	let mut out := lex.Dict{}
+	let mut done := false
+	for i in 0..len(d.keys) {
+		if d.keys[i] == key {
+			out.keys.append(key)
+			out.vals.append(v.clone())
+			done = true
+		} else {
+			out.keys.append(d.keys[i])
+			out.vals.append(d.vals[i].clone())
+		}
+	}
+	if not done {
+		out.keys.append(key)
+		out.vals.append(v.clone())
+	}
+	out
+}
+
+fn new_reader(bytes: []u8) -> Reader {
+	Reader{data: bytes.clone(), kinds: {}, wheres: {}, indexes: {}, trailer: lex.Dict{}, objstm: {}, stream_nums: {}, stream_gens: {}}
+}
+
+// Whether a stream's filters include /Crypt (its own crypt filter; only
+// Identity is met in practice, which leaves the data as it is).
+fn has_crypt_filter(d: lex.Dict) -> bool {
+	match d.get("Filter") else lex.Value.Null {
+		Name(n) => n == "Crypt"
+		Array(a) => {
+			for f in a {
+				if lex.name(f) == "Crypt" {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+// Sets up decryption from the trailer's /Encrypt with `password`.
+fn unlock(r: mut Reader, password: str) -> ReadError! {
+	let ev := r.trailer.get("Encrypt") else {
+		return
+	}
+	r.encrypt_num = match ev.clone() {
+		Ref(n, _) => n
+		_ => -1
+	}
+	let enc := r.dict(ev)
+	let ids := match r.trailer.get("ID") else lex.Value.Null {
+		Array(a) => a
+		_ => []
+	}
+	let id0 := if len(ids) > 0 {
+		match ids[0].clone() {
+			Str(b) => b
+			_ => []
+		}
+	} else { [] }
+	let d, problem := crypt.open(enc, id0, password)
+	match problem {
+		Ok => r.decryptor = d
+		WrongPassword => return ReadError.WrongPassword
+		Unknown(what) => return ReadError.Unsupported(what)
+	}
+}
+
+/// Opens `bytes` as a PDF file; an encrypted one only when it opens with
+/// an empty user password.
+pub fn open(bytes: []u8) -> ReadError!Reader {
+	open_with(bytes, "")
+}
+
+/// Opens `bytes` as a PDF file, an encrypted one with `password` (its
+/// user or its owner password).
+pub fn open_with(bytes: []u8, password: str) -> ReadError!Reader {
+	let mut r := new_reader(bytes)
+	// `%PDF-` within the first KB (some files have junk before it).
+	let mut header := -1
+	let mut i := 0
+	while i + 5 <= len(bytes) and i < 1024 {
+		if lex.starts(bytes, i, "%PDF-") {
+			header = i
+			break
+		}
+		i += 1
+	}
+	if header < 0 {
+		return ReadError.NotPdf
+	}
+	let ok := read_xref_chain(r)
+	if ok {
+		try unlock(r, password)
+	}
+	if not ok or not r.trailer.has("Root") or len(r.pages()) == 0 {
+		// The cross-reference data is broken: rebuild it by a scan.
+		rebuild(r)
+		if not r.trailer.has("Root") {
+			return ReadError.Broken("no document catalog found")
+		}
+		if r.decryptor == none {
+			try unlock(r, password)
+		}
+	}
+	r
+}
+
+// Reads the cross-reference sections from `startxref` back through every
+// /Prev (and a hybrid file's /XRefStm), the newest entry of each object
+// winning. False when the data is missing or inconsistent.
+fn read_xref_chain(r: mut Reader) -> bool {
+	let data := r.data.clone()
+	let sx := last_index(data, "startxref")
+	if sx < 0 {
+		return false
+	}
+	let mut pos := sx + 9
+	let mut at := lex.int(lex.parse(data, pos)) else -1
+	let mut seen: map[i64]bool = {}
+	let mut first := true
+	while at >= 0 and at < len(data) and not (at in seen) {
+		seen[at] = true
+		let trailer := if lex.starts(data, skip_to(data, at), "xref") { read_table(r, data, skip_to(data, at)) } else { read_xref_stream(r, data, at) }
+		let t := trailer else {
+			return false
+		}
+		if first {
+			r.trailer = t.clone()
+			first = false
+		} else {
+			// Older trailers fill what newer ones lack.
+			for k in 0..len(t.keys) {
+				if not r.trailer.has(t.keys[k]) {
+					r.trailer.keys.append(t.keys[k])
+					r.trailer.vals.append(t.vals[k].clone())
+				}
+			}
+		}
+		// A hybrid file: its cross-reference stream for the newer objects.
+		if let xs := t.get("XRefStm") {
+			let off := lex.int(xs) else -1
+			if off >= 0 and not (off in seen) {
+				seen[off] = true
+				let _ := read_xref_stream(r, data, off)
+			}
+		}
+		at = lex.int(t.get("Prev") else lex.Value.Null) else -1
+	}
+	not first
+}
+
+fn skip_to(d: []u8, at: i64) -> i64 {
+	let mut p := at
+	lex.skip(d, p)
+	p
+}
+
+// A classic table (§7.5.4): sections of `first count` then 20-byte lines;
+// the trailer dictionary after it.
+fn read_table(r: mut Reader, data: []u8, at: i64) -> ?lex.Dict {
+	let mut pos := at + 4
+	while true {
+		lex.skip(data, pos)
+		if lex.starts(data, pos, "trailer") {
+			pos += 7
+			return match lex.parse(data, pos) {
+				Dict(d) => d
+				_ => none
+			}
+		}
+		let first := lex.int(lex.parse(data, pos)) else {
+			return none
+		}
+		let count := lex.int(lex.parse(data, pos)) else {
+			return none
+		}
+		if count < 0 or count > 50000000 {
+			return none
+		}
+		for k in 0..count {
+			let off := lex.int(lex.parse(data, pos)) else {
+				return none
+			}
+			let _ := lex.parse(data, pos)
+			let kind := lex.parse(data, pos)
+			let num := first + k
+			let used := match kind {
+				Keyword(w) => w == "n"
+				_ => false
+			}
+			// Newer sections were read first: they win.
+			if not (num in r.kinds) {
+				r.kinds[num] = if used { 1 } else { 0 }
+				r.wheres[num] = off
+			}
+		}
+	}
+	none
+}
+
+// A cross-reference stream (§7.5.8): binary rows of /W field widths, over
+// the /Index ranges; its dictionary is the trailer.
+fn read_xref_stream(r: mut Reader, data: []u8, at: i64) -> ?lex.Dict {
+	let mut pos := at
+	let _ := lex.parse(data, pos)
+	let _ := lex.parse(data, pos)
+	let kw := lex.parse(data, pos)
+	let is_obj := match kw {
+		Keyword(k) => k == "obj"
+		_ => false
+	}
+	if not is_obj {
+		return none
+	}
+	let v := lex.parse(data, pos)
+	let d := match v.clone() {
+		Stream(d, _) => d
+		_ => return none
+	}
+	if lex.name((d.get("Type") else lex.Value.Null)) != "XRef" {
+		return none
+	}
+	let body := r.stream(v) else {
+		return none
+	}
+	let mut widths: [..]i64
+	match d.get("W") else lex.Value.Null {
+		Array(ws) => {
+			for w in ws {
+				widths.append(lex.int(w) else 0)
+			}
+		}
+		_ => return none
+	}
+	if len(widths) != 3 {
+		return none
+	}
+	let size := lex.int(d.get("Size") else lex.Value.Null) else 0
+	let mut ranges: [..]i64
+	match d.get("Index") else lex.Value.Null {
+		Array(ix) => {
+			for x in ix {
+				ranges.append(lex.int(x) else 0)
+			}
+		}
+		_ => {
+			ranges.append(0)
+			ranges.append(size)
+		}
+	}
+	let row := widths[0] + widths[1] + widths[2]
+	if row <= 0 {
+		return none
+	}
+	let mut p := 0
+	let mut k := 0
+	while k + 1 < len(ranges) {
+		for j in 0..ranges[k + 1] {
+			if p + row > len(body) {
+				break
+			}
+			// A missing type field means type 1.
+			let t := if widths[0] == 0 { 1 } else { field(body, p, widths[0]) }
+			let a := field(body, p + widths[0], widths[1])
+			let b := field(body, p + widths[0] + widths[1], widths[2])
+			let num := ranges[k] + j
+			if not (num in r.kinds) {
+				r.kinds[num] = t
+				r.wheres[num] = a
+				r.indexes[num] = b
+			}
+			p += row
+		}
+		k += 2
+	}
+	d
+}
+
+fn field(b: []u8, at: i64, width: i64) -> i64 {
+	let mut v := 0
+	for i in 0..width {
+		v = v * 256 + b[at + i] as i64
+	}
+	v
+}
+
+/// The last place `text` occurs in `d`, -1 if none.
+pub fn last_index(d: []u8, text: str) -> i64 {
+	let mut i := len(d) - len(text)
+	while i >= 0 {
+		if lex.starts(d, i, text) {
+			return i
+		}
+		i -= 1
+	}
+	-1
+}
+
+// Rebuilds the cross-reference data by scanning for `n g obj` at line
+// starts; the last definition of a number wins (as updates append). The
+// trailer is the last `trailer` dictionary, or one made from the catalog
+// found.
+fn rebuild(r: mut Reader) {
+	r.kinds = {}
+	r.wheres = {}
+	r.indexes = {}
+	r.repaired = true
+	let data := r.data.clone()
+	let mut catalog := -1
+	// Object streams found on the way: their objects are registered after
+	// the scan (a compact file keeps most of its objects in them).
+	let mut streams: [..]i64
+	let mut i := 0
+	while i < len(data) {
+		let line_start := i == 0 or data[i - 1] == 10 or data[i - 1] == 13
+		if line_start and data[i] >= '0' and data[i] <= '9' {
+			let mut pos := i
+			let n := lex.int(lex.parse(data, pos)) else -1
+			let g := lex.int(lex.parse(data, pos)) else -1
+			let kw := lex.parse(data, pos)
+			let is_obj := match kw {
+				Keyword(k) => k == "obj"
+				_ => false
+			}
+			if is_obj and n > 0 and g >= 0 {
+				r.kinds[n] = 1
+				r.wheres[n] = i
+				let v := lex.parse(data, pos)
+				match v {
+					Dict(d) => {
+						if lex.name((d.get("Type") else lex.Value.Null)) == "Catalog" {
+							catalog = n
+						}
+					}
+					Stream(d, _) => {
+						if lex.name((d.get("Type") else lex.Value.Null)) == "ObjStm" {
+							streams.append(n)
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		if lex.starts(data, i, "trailer") {
+			let mut pos := i + 7
+			match lex.parse(data, pos) {
+				Dict(d) => {
+					if d.has("Root") {
+						r.trailer = d
+					}
+				}
+				_ => {}
+			}
+		}
+		i += 1
+	}
+	for stm in streams {
+		let body := r.stream(lex.Value.Ref(stm, 0)) else {
+			continue
+		}
+		let d := r.dict(lex.Value.Ref(stm, 0))
+		let count := lex.int(r.get(d, "N")) else 0
+		let first := lex.int(r.get(d, "First")) else 0
+		let mut pos := 0
+		for k in 0..count {
+			let n := lex.int(lex.parse(body, pos)) else -1
+			let off := lex.int(lex.parse(body, pos)) else -1
+			if n <= 0 or off < 0 {
+				break
+			}
+			// An object written at an offset (a later update) wins.
+			if r.kinds.get(n, default: 0) != 1 {
+				r.kinds[n] = 2
+				r.wheres[n] = stm
+				r.indexes[n] = k
+			}
+			let mut at := first + off
+			match lex.parse(body, at) {
+				Dict(od) => {
+					if lex.name((od.get("Type") else lex.Value.Null)) == "Catalog" and catalog < 0 {
+						catalog = n
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	if not r.trailer.has("Root") and catalog > 0 {
+		r.trailer = lex.Dict{keys: ["Root"], vals: [lex.Value.Ref(catalog, 0)]}
+	}
+}
+
+// --- Filters (§7.4) ---------------------------------------------------------------
+
+// The stream's data through each of its filters in order.
+fn decode(raw: [..]u8, d: lex.Dict, r: mut Reader) -> ReadError![..]u8 {
+	let mut filters: [..]str
+	let mut params: [..]lex.Dict
+	match r.get(d, "Filter") {
+		Name(n) => {
+			filters.append(n)
+			params.append(r.dict(d.get("DecodeParms") else lex.Value.Null))
+		}
+		Array(fs) => {
+			let ps := match r.get(d, "DecodeParms") {
+				Array(a) => a
+				_ => []
+			}
+			for k in 0..len(fs) {
+				filters.append(lex.name(r.resolve(fs[k].clone())))
+				params.append(if k < len(ps) { r.dict(ps[k].clone()) } else { lex.Dict{} })
+			}
+		}
+		_ => {}
+	}
+	let mut data := raw.clone()
+	for k in 0..len(filters) {
+		data = match filters[k] {
+			"FlateDecode", "Fl" => try predict(try flate(data), params[k], r)
+			"LZWDecode", "LZW" => try predict(try lzw(data, params[k], r), params[k], r)
+			"ASCIIHexDecode", "AHx" => ascii_hex(data)
+			"ASCII85Decode", "A85" => try ascii85(data)
+			"RunLengthDecode", "RL" => run_length(data)
+			// Image codecs: the data stays encoded for the image's reader.
+			"DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode" => return data.clone()
+			"Crypt" => return ReadError.Unsupported("the Crypt filter")
+			_ => return ReadError.Unsupported("the filter {filters[k]}")
+		}
+	}
+	data
+}
+
+// zlib data, or raw DEFLATE when a writer left out the header.
+fn flate(data: []u8) -> ReadError![..]u8 {
+	if let out := compress.zlib_decompress(data, MAX_STREAM) {
+		return out
+	}
+	compress.inflate(data, MAX_STREAM) else {
+		return ReadError.Broken("a Flate stream does not decompress")
+	}
+}
+
+// Predictors (§7.4.4.4): 2 (TIFF) and 10 … 15 (PNG, a filter byte per
+// row) undone row by row.
+fn predict(data: own [..]u8, p: lex.Dict, r: mut Reader) -> ReadError![..]u8 {
+	let pred := lex.int(r.get(p, "Predictor")) else 1
+	if pred < 2 {
+		return data
+	}
+	let colors := lex.int(r.get(p, "Colors")) else 1
+	let bits := lex.int(r.get(p, "BitsPerComponent")) else 8
+	let columns := lex.int(r.get(p, "Columns")) else 1
+	let bpp := (colors * bits + 7) / 8
+	let row := (colors * bits * columns + 7) / 8
+	if bpp < 1 or row < 1 {
+		return ReadError.Broken("bad predictor parameters")
+	}
+	let mut out: [..]u8
+	if pred == 2 {
+		// TIFF: each byte (at 8 bits) adds the one bpp before it in its row.
+		let mut i := 0
+		while i < len(data) {
+			for j in 0..row {
+				if i + j >= len(data) {
+					break
+				}
+				let left := if j >= bpp { out[len(out) - bpp] } else { 0 }
+				out.append(((data[i + j] as i64 + left as i64) & 0xFF) as u8)
+			}
+			i += row
+		}
+		return out
+	}
+	let mut prev: [..]u8
+	for _ in 0..row {
+		prev.append(0)
+	}
+	let mut i := 0
+	while i + 1 <= len(data) {
+		let kind := data[i]
+		i += 1
+		let mut cur: [..]u8
+		for j in 0..row {
+			let x := if i + j < len(data) { data[i + j] as i64 } else { 0 }
+			let a := if j >= bpp { cur[j - bpp] as i64 } else { 0 }
+			let b := prev[j] as i64
+			let c := if j >= bpp { prev[j - bpp] as i64 } else { 0 }
+			let v := match kind {
+				0 => x
+				1 => x + a
+				2 => x + b
+				3 => x + (a + b) / 2
+				4 => x + paeth(a, b, c)
+				_ => x
+			}
+			cur.append((v & 0xFF) as u8)
+		}
+		out.append_all(cur)
+		prev = cur
+		i += row
+	}
+	out
+}
+
+fn paeth(a: i64, b: i64, c: i64) -> i64 {
+	let p := a + b - c
+	let pa := if p > a { p - a } else { a - p }
+	let pb := if p > b { p - b } else { b - p }
+	let pc := if p > c { p - c } else { c - p }
+	if pa <= pb and pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn ascii_hex(data: []u8) -> [..]u8 {
+	let mut out: [..]u8
+	let mut high := -1
+	for c in data {
+		if c == '>' {
+			break
+		}
+		let v := if c >= '0' and c <= '9' { (c - '0') as i64 } else if c >= 'a' and c <= 'f' { (c - 'a') as i64 + 10 } else if c >= 'A' and c <= 'F' { (c - 'A') as i64 + 10 } else { -1 }
+		if v < 0 {
+			continue
+		}
+		if high < 0 {
+			high = v
+		} else {
+			out.append((high * 16 + v) as u8)
+			high = -1
+		}
+	}
+	if high >= 0 {
+		out.append((high * 16) as u8)
+	}
+	out
+}
+
+// ASCII base-85 (§7.4.3): groups of five characters to four bytes, `z`
+// for four zeros, `~>` at the end.
+fn ascii85(data: []u8) -> ReadError![..]u8 {
+	let mut out: [..]u8
+	let mut group: [..]i64
+	let mut i := 0
+	while i < len(data) {
+		let c := data[i]
+		i += 1
+		if c == '~' {
+			break
+		}
+		if lex.is_space(c) {
+			continue
+		}
+		if c == 'z' and len(group) == 0 {
+			for _ in 0..4 {
+				out.append(0)
+			}
+			continue
+		}
+		if c < '!' or c > 'u' {
+			return ReadError.Broken("a bad ASCII85 character")
+		}
+		group.append((c - '!') as i64)
+		if len(group) == 5 {
+			let mut v := 0
+			for g in group {
+				v = v * 85 + g
+			}
+			for shift in [24, 16, 8, 0] {
+				out.append(((v >> shift) & 0xFF) as u8)
+			}
+			group = []
+		}
+	}
+	if len(group) > 1 {
+		// A partial group: pad with 'u' and keep n − 1 bytes.
+		let n := len(group)
+		while len(group) < 5 {
+			group.append(84)
+		}
+		let mut v := 0
+		for g in group {
+			v = v * 85 + g
+		}
+		let shifts := [24, 16, 8, 0]
+		for k in 0..n - 1 {
+			out.append(((v >> shifts[k]) & 0xFF) as u8)
+		}
+	}
+	out
+}
+
+fn run_length(data: []u8) -> [..]u8 {
+	let mut out: [..]u8
+	let mut i := 0
+	while i < len(data) {
+		let n := data[i] as i64
+		i += 1
+		if n == 128 {
+			break
+		}
+		if n < 128 {
+			for k in 0..n + 1 {
+				if i + k < len(data) {
+					out.append(data[i + k])
+				}
+			}
+			i += n + 1
+		} else if i < len(data) {
+			for _ in 0..257 - n {
+				out.append(data[i])
+			}
+			i += 1
+		}
+	}
+	out
+}
+
+// LZW (§7.4.4): codes of 9 to 12 bits, 256 clears, 257 ends; EarlyChange 1
+// (the default) widens a code one entry early.
+fn lzw(data: []u8, p: lex.Dict, r: mut Reader) -> ReadError![..]u8 {
+	let early := lex.int(r.get(p, "EarlyChange")) else 1
+	let mut out: [..]u8
+	let mut table: [..][..]u8
+	let reset := fn(t: mut [..][..]u8) {
+		t.clear()
+		for k in 0..256 {
+			t.append([k as u8])
+		}
+		t.append([])
+		t.append([])
+	}
+	reset(table)
+	let mut width := 9
+	let mut bits := 0
+	let mut acc := 0
+	let mut prev: [..]u8
+	let mut i := 0
+	while i < len(data) or bits >= width {
+		while bits < width and i < len(data) {
+			acc = (acc << 8) | data[i] as i64
+			bits += 8
+			i += 1
+		}
+		if bits < width {
+			break
+		}
+		let code := (acc >> (bits - width)) & ((1 << width) - 1)
+		bits -= width
+		acc &= (1 << bits) - 1
+		if code == 256 {
+			reset(table)
+			width = 9
+			prev = []
+			continue
+		}
+		if code == 257 {
+			break
+		}
+		let mut entry: [..]u8
+		if code < len(table) {
+			entry = table[code].clone()
+		} else if code == len(table) and len(prev) > 0 {
+			entry = prev.clone()
+			entry.append(prev[0])
+		} else {
+			return ReadError.Broken("a bad LZW code")
+		}
+		out.append_all(entry)
+		if len(out) > MAX_STREAM {
+			return ReadError.Broken("an LZW stream too large")
+		}
+		if len(prev) > 0 {
+			let mut add := prev.clone()
+			add.append(entry[0])
+			table.append(add)
+		}
+		prev = entry
+		if len(table) + early >= (1 << width) and width < 12 {
+			width += 1
+		}
+	}
+	out
+}

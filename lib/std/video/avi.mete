@@ -1,0 +1,548 @@
+// AVI files, written and read.
+//
+// Writing goes straight to a file, so a long video never sits in memory:
+// the headers are written first with room for what is known only at the
+// end (frame counts, sizes, index entries) and filled in by `finish`.
+//
+// A file holds one RIFF `AVI ` segment and, past `segment` bytes (1 GB by
+// default), more RIFF `AVIX` segments (OpenDML, "AVI 2.0"). Each segment's
+// `movi` list holds the chunks, `00dc` for video frames and `01wb` for
+// sound, interleaved as the caller adds them, then one OpenDML standard
+// index per stream (`ix00`, `ix01`). The first segment also ends with the
+// old index (`idx1`), which every player reads; each stream header has a
+// super index (`indx`) pointing at the standard indexes, which players
+// that know OpenDML use to reach past the first segment.
+//
+// Reading walks every segment's chunks (not the indexes), so a file whose
+// index is damaged still reads.
+
+const fs := @import("std/fs")
+const io := @import("std/io")
+
+/// What is wrong with a video file.
+pub error VideoError {
+	Unsupported(what: str)
+	Corrupt(what: str)
+}
+
+/// A PCM sound stream: frames a second, channels, bits a sample (8 or 16).
+pub struct Audio {
+	pub rate: i64
+	pub channels: i64
+	pub bits: i64 = 16
+
+	/// Bytes of one frame (all channels).
+	pub fn block(self) -> i64 {
+		self.channels * self.bits / 8
+	}
+}
+
+/// The most segments a file has room for in its super indexes: at 1 GB a
+/// segment, 256 GB of video.
+const SEGMENTS := 256
+/// AVI_INDEX_OF_CHUNKS / AVI_INDEX_OF_INDEXES.
+const OF_CHUNKS := 1
+const OF_INDEXES := 0
+
+// One chunk of a segment's `movi` list, for the indexes: where its data
+// starts in the file and how big it is.
+struct Entry {
+	at: i64
+	size: i64
+}
+
+// One segment's index of one stream, once written.
+struct Part {
+	at: i64
+	size: i64
+	duration: i64
+}
+
+/// An AVI file being written.
+pub struct Writer {
+	file: fs.File
+	w: i64
+	h: i64
+	codec: str
+	sound: ?Audio
+	limit: i64
+	// Where things are, to fill in at the end.
+	riff_at: i64
+	movi_at: i64
+	avih_at: i64
+	video_strh_at: i64
+	audio_strh_at: i64
+	video_indx_at: i64
+	audio_indx_at: i64
+	dmlh_at: i64
+	at: i64
+	// The chunks of the segment being written, per stream.
+	video_entries: [..]Entry = []
+	audio_entries: [..]Entry = []
+	// Every segment's standard indexes, for the super indexes.
+	video_parts: [..]Part = []
+	audio_parts: [..]Part = []
+	// Counts: frames and sound blocks in all, and in the first segment.
+	frames: i64 = 0
+	blocks: i64 = 0
+	first_frames: i64 = -1
+	first_blocks: i64 = 0
+	largest: i64 = 0
+	segments: i64 = 1
+	// The first segment's chunks for `idx1`: (id, offset of the chunk from
+	// the `movi` list's fourcc, size).
+	old: [..](str, i64, i64) = []
+
+	/// Adds a video frame: the bytes of one picture in the stream's codec
+	/// (a JPEG for MJPEG).
+	pub fn video(mut self, data: []u8) -> io.IoError! {
+		try self.room(8 + len(data))
+		let at := try self.chunk("00dc", data)
+		self.video_entries.append(Entry{at: at, size: len(data)})
+		if self.segments == 1 {
+			self.old.append(("00dc", at - 8 - (self.movi_at + 8), len(data)))
+		}
+		self.frames += 1
+	}
+
+	/// Adds sound: whole frames of PCM, little-endian, interleaved.
+	pub fn audio(mut self, data: []u8) -> io.IoError! {
+		let a := self.sound else {
+			return io.IoError.InvalidData("this AVI has no sound stream")
+		}
+		try self.room(8 + len(data))
+		let at := try self.chunk("01wb", data)
+		self.audio_entries.append(Entry{at: at, size: len(data)})
+		if self.segments == 1 {
+			self.old.append(("01wb", at - 8 - (self.movi_at + 8), len(data)))
+			self.first_blocks += len(data) / a.block()
+		}
+		self.blocks += len(data) / a.block()
+	}
+
+	/// Ends the file: the last segment's indexes, the first segment's old
+	/// index, and every count, size and super index entry the headers kept
+	/// room for.
+	pub fn finish(own self) -> io.IoError! {
+		let mut wr := self
+		try wr.end_segment()
+		// The first segment's frame count is every frame when there is one.
+		if wr.first_frames < 0 {
+			wr.first_frames = wr.frames
+		}
+		try wr.put32(wr.avih_at + 16, wr.first_frames)
+		try wr.put32(wr.avih_at + 28, wr.largest)
+		try wr.put32(wr.video_strh_at + 32, wr.frames)
+		try wr.put32(wr.video_strh_at + 36, wr.largest)
+		try wr.put32(wr.dmlh_at, wr.frames)
+		try wr.super_index(wr.video_indx_at, wr.video_parts.clone())
+		if wr.sound != none {
+			try wr.put32(wr.audio_strh_at + 32, wr.blocks)
+			try wr.super_index(wr.audio_indx_at, wr.audio_parts.clone())
+		}
+		wr.file.close()
+	}
+
+	// --- inside ---
+
+	// Starts a new segment when `size` more bytes would take this one past
+	// the limit.
+	fn room(mut self, size: i64) -> io.IoError! {
+		if self.at - self.riff_at + size + 1024 <= self.limit or len(self.video_entries) + len(self.audio_entries) == 0 {
+			return
+		}
+		try self.end_segment()
+		if self.first_frames < 0 {
+			self.first_frames = self.frames
+		}
+		// RIFF 'AVIX', LIST 'movi'.
+		self.riff_at = self.at
+		try self.write_tag("RIFF")
+		try self.write32(0)
+		try self.write_tag("AVIX")
+		self.movi_at = self.at
+		try self.write_tag("LIST")
+		try self.write32(0)
+		try self.write_tag("movi")
+		self.segments += 1
+	}
+
+	// The segment's standard indexes, then (for the first) the old index;
+	// the segment's sizes filled in.
+	fn end_segment(mut self) -> io.IoError! {
+		let vp := try self.standard_index("ix00", "00dc", self.video_entries.clone())
+		self.video_parts.append(Part{at: vp.0, size: vp.1, duration: len(self.video_entries)})
+		if let a := self.sound {
+			let mut blocks := 0
+			for e in self.audio_entries {
+				blocks += e.size / a.block()
+			}
+			let ap := try self.standard_index("ix01", "01wb", self.audio_entries.clone())
+			self.audio_parts.append(Part{at: ap.0, size: ap.1, duration: blocks})
+		}
+		// The movi list ends here.
+		try self.put32(self.movi_at + 4, self.at - self.movi_at - 8)
+		if self.segments == 1 {
+			try self.write_tag("idx1")
+			try self.write32(len(self.old) * 16)
+			let old := self.old.clone()
+			for o in old {
+				try self.write_tag(o.0)
+				// AVIIF_KEYFRAME: every MJPEG frame and sound chunk stands alone.
+				try self.write32(0x10)
+				try self.write32(o.1)
+				try self.write32(o.2)
+			}
+		}
+		try self.put32(self.riff_at + 4, self.at - self.riff_at - 8)
+		self.video_entries = []
+		self.audio_entries = []
+	}
+
+	// An OpenDML standard index of `entries` as chunk `fcc`: where it is
+	// and its whole size.
+	fn standard_index(mut self, fcc: str, id: str, entries: [..]Entry) -> io.IoError!(i64, i64) {
+		let at := self.at
+		// Offsets are from a base: the first entry's data, so each fits 32
+		// bits within a segment.
+		let base := if len(entries) > 0 { entries[0].at } else { 0 }
+		let size := 24 + 8 * len(entries)
+		try self.write_tag(fcc)
+		try self.write32(size)
+		try self.write16(2)
+		try self.write_bytes([0 as u8, OF_CHUNKS as u8])
+		try self.write32(len(entries))
+		try self.write_tag(id)
+		try self.write64(base)
+		try self.write32(0)
+		for e in entries {
+			try self.write32(e.at - base)
+			try self.write32(e.size)
+		}
+		(at, size + 8)
+	}
+
+	// A super index's entries filled into the room kept at `indx`.
+	fn super_index(mut self, indx: i64, parts: [..]Part) -> io.IoError! {
+		try self.put32(indx + 12, len(parts))
+		for i in 0..len(parts) {
+			if i >= SEGMENTS {
+				break
+			}
+			let at := indx + 32 + 16 * i
+			try self.put64(at, parts[i].at)
+			try self.put32(at + 8, parts[i].size)
+			try self.put32(at + 12, parts[i].duration)
+		}
+	}
+
+	// A chunk: its id, size, data and a pad byte to an even size. Gives
+	// where its data starts.
+	fn chunk(mut self, id: str, data: []u8) -> io.IoError!i64 {
+		try self.write_tag(id)
+		try self.write32(len(data))
+		let at := self.at
+		try self.write_bytes(data)
+		if len(data) % 2 == 1 {
+			try self.write_bytes([0 as u8])
+		}
+		if len(data) > self.largest {
+			self.largest = len(data)
+		}
+		at
+	}
+
+	fn write_bytes(mut self, data: []u8) -> io.IoError! {
+		let mut done := 0
+		while done < len(data) {
+			let n := try self.file.write(data[done..len(data)])
+			if n <= 0 {
+				return io.IoError.InvalidData("the AVI file took no more bytes")
+			}
+			done += n
+		}
+		self.at += len(data)
+	}
+
+	fn write_tag(mut self, t: str) -> io.IoError! {
+		try self.write_bytes(t.bytes())
+	}
+
+	fn write16(mut self, v: i64) -> io.IoError! {
+		try self.write_bytes([(v & 0xff) as u8, ((v >> 8) & 0xff) as u8])
+	}
+
+	fn write32(mut self, v: i64) -> io.IoError! {
+		try self.write_bytes(le32(v))
+	}
+
+	fn write64(mut self, v: i64) -> io.IoError! {
+		try self.write32(v & 0xffffffff)
+		try self.write32((v >> 32) & 0xffffffff)
+	}
+
+	// A 32-bit value written at `at`, then back to the end.
+	fn put32(mut self, at: i64, v: i64) -> io.IoError! {
+		try self.file.seek(io.Seek.Start(at))
+		let b := le32(v)
+		let mut done := 0
+		while done < 4 {
+			done += try self.file.write(b[done..4])
+		}
+		try self.file.seek(io.Seek.Start(self.at))
+	}
+
+	fn put64(mut self, at: i64, v: i64) -> io.IoError! {
+		try self.put32(at, v & 0xffffffff)
+		try self.put32(at + 4, (v >> 32) & 0xffffffff)
+	}
+}
+
+fn le32(v: i64) -> [4]u8 {
+	[(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8, ((v >> 24) & 0xff) as u8]
+}
+
+/// Starts an AVI file at `path`: `w` × `h` frames of `codec` (four
+/// letters; `MJPG` for JPEG frames) at `rate / scale` frames a second, and
+/// a PCM sound stream when `audio` is given. A segment grows to `segment`
+/// bytes before the next begins (1 GB, as players expect).
+pub fn create(path: str, w: i64, h: i64, rate: i64, scale: i64 = 1, audio: ?Audio = none, codec: str = "MJPG", segment: i64 = 1 << 30) -> io.IoError!Writer {
+	let file := try fs.create(path)
+	let mut wr := Writer{file: file, w: w, h: h, codec: codec, sound: audio, limit: segment, riff_at: 0, movi_at: 0, avih_at: 0, video_strh_at: 0, audio_strh_at: 0, video_indx_at: 0, audio_indx_at: 0, dmlh_at: 0, at: 0}
+	let streams := if audio != none { 2 } else { 1 }
+	try wr.write_tag("RIFF")
+	try wr.write32(0)
+	try wr.write_tag("AVI ")
+	// The header list's size is known once its parts are: written at the
+	// end of it.
+	let hdrl := wr.at
+	try wr.write_tag("LIST")
+	try wr.write32(0)
+	try wr.write_tag("hdrl")
+	// avih: µs a frame, bytes a second (unknown: 0), flags HASINDEX |
+	// ISINTERLEAVED, frames (filled in), initial frames, streams, the
+	// largest chunk (filled in), the size.
+	try wr.write_tag("avih")
+	try wr.write32(56)
+	wr.avih_at = wr.at
+	try wr.write32(1000000 * scale / rate)
+	try wr.write32(0)
+	try wr.write32(0)
+	try wr.write32(0x110)
+	try wr.write32(0)
+	try wr.write32(0)
+	try wr.write32(streams)
+	try wr.write32(0)
+	try wr.write32(w)
+	try wr.write32(h)
+	for _ in 0..4 {
+		try wr.write32(0)
+	}
+	// The video stream.
+	let vlist := wr.at
+	try wr.write_tag("LIST")
+	try wr.write32(0)
+	try wr.write_tag("strl")
+	wr.video_strh_at = try stream_header(wr, "vids", codec, scale, rate, 0, w, h)
+	try wr.write_tag("strf")
+	try wr.write32(40)
+	try wr.write32(40)
+	try wr.write32(w)
+	try wr.write32(h)
+	try wr.write16(1)
+	try wr.write16(24)
+	try wr.write_tag(codec)
+	try wr.write32(w * h * 3)
+	for _ in 0..4 {
+		try wr.write32(0)
+	}
+	wr.video_indx_at = try super_room(wr, "00dc")
+	try wr.put32(vlist + 4, wr.at - vlist - 8)
+	// The sound stream: PCM, `scale` a block, `rate` bytes a second.
+	if let a := audio {
+		let alist := wr.at
+		try wr.write_tag("LIST")
+		try wr.write32(0)
+		try wr.write_tag("strl")
+		wr.audio_strh_at = try stream_header(wr, "auds", "\0\0\0\0", a.block(), a.rate * a.block(), a.block(), 0, 0)
+		try wr.write_tag("strf")
+		try wr.write32(18)
+		try wr.write16(1)
+		try wr.write16(a.channels)
+		try wr.write32(a.rate)
+		try wr.write32(a.rate * a.block())
+		try wr.write16(a.block())
+		try wr.write16(a.bits)
+		try wr.write16(0)
+		wr.audio_indx_at = try super_room(wr, "01wb")
+		try wr.put32(alist + 4, wr.at - alist - 8)
+	}
+	// OpenDML's extended header: every frame of every segment.
+	try wr.write_tag("LIST")
+	try wr.write32(4 + 8 + 248)
+	try wr.write_tag("odml")
+	try wr.write_tag("dmlh")
+	try wr.write32(248)
+	wr.dmlh_at = wr.at
+	try wr.write_bytes(zeros(248))
+	try wr.put32(hdrl + 4, wr.at - hdrl - 8)
+	wr.movi_at = wr.at
+	try wr.write_tag("LIST")
+	try wr.write32(0)
+	try wr.write_tag("movi")
+	wr
+}
+
+// A stream header (`strh`): where its length and largest chunk go.
+fn stream_header(wr: mut Writer, kind: str, handler: str, scale: i64, rate: i64, sample_size: i64, w: i64, h: i64) -> io.IoError!i64 {
+	try wr.write_tag("strh")
+	try wr.write32(56)
+	let at := wr.at
+	try wr.write_tag(kind)
+	try wr.write_bytes(handler.bytes())
+	try wr.write32(0)
+	try wr.write32(0)
+	try wr.write32(0)
+	try wr.write32(scale)
+	try wr.write32(rate)
+	try wr.write32(0)
+	try wr.write32(0)
+	try wr.write32(0)
+	// Quality: the default.
+	try wr.write32(0xffffffff)
+	try wr.write32(sample_size)
+	try wr.write16(0)
+	try wr.write16(0)
+	try wr.write16(w)
+	try wr.write16(h)
+	at
+}
+
+// Room for a super index of `SEGMENTS` entries; where it starts.
+fn super_room(wr: mut Writer, id: str) -> io.IoError!i64 {
+	try wr.write_tag("indx")
+	try wr.write32(24 + 16 * SEGMENTS)
+	let at := wr.at - 8
+	try wr.write16(4)
+	try wr.write_bytes([0 as u8, OF_INDEXES as u8])
+	try wr.write32(0)
+	try wr.write_tag(id)
+	try wr.write_bytes(zeros(12 + 16 * SEGMENTS))
+	at
+}
+
+fn zeros(n: i64) -> [..]u8 {
+	let mut out: [..]u8
+	out.resize(n, 0)
+	out
+}
+
+// --- reading -----------------------------------------------------------------
+
+/// What an AVI file holds.
+pub struct Movie {
+	pub w: i64
+	pub h: i64
+	/// Frames a second: `rate / scale`.
+	pub rate: i64
+	pub scale: i64
+	/// The video stream's codec (four letters).
+	pub codec: str
+	/// Every frame's bytes, in order.
+	pub frames: [..][..]u8
+	/// The sound stream, and all its bytes.
+	pub audio: ?Audio = none
+	pub pcm: [..]u8 = []
+	/// How many RIFF segments the file has (more than one: OpenDML).
+	pub segments: i64 = 0
+	/// What the headers say: frames in all (OpenDML) and in the old index.
+	pub total_frames: i64 = 0
+	pub indexed: i64 = 0
+}
+
+fn r32(b: []u8, at: i64) -> i64 {
+	(b[at] as i64) | (b[at + 1] as i64) << 8 | (b[at + 2] as i64) << 16 | (b[at + 3] as i64) << 24
+}
+
+fn r16(b: []u8, at: i64) -> i64 {
+	(b[at] as i64) | (b[at + 1] as i64) << 8
+}
+
+fn tag(b: []u8, at: i64) -> str {
+	str.from_utf8(b[at..at + 4]) else "????"
+}
+
+/// The movie in an AVI file's bytes.
+pub fn read(b: []u8) -> VideoError!Movie {
+	if len(b) < 12 or tag(b, 0) != "RIFF" or tag(b, 8) != "AVI " {
+		return VideoError.Corrupt("not an AVI file")
+	}
+	let mut m := Movie{w: 0, h: 0, rate: 0, scale: 1, codec: "", frames: []}
+	let mut pos := 0
+	let mut stream := 0
+	let mut kinds: [..]str
+	while pos + 12 <= len(b) {
+		if tag(b, pos) != "RIFF" {
+			return VideoError.Corrupt("a segment that is not RIFF at {pos}")
+		}
+		let size := r32(b, pos + 4)
+		let end := pos + 8 + size
+		if end > len(b) {
+			return VideoError.Corrupt("a RIFF segment runs past the end of the file")
+		}
+		m.segments += 1
+		try walk(b, pos + 12, end, m, stream, kinds)
+		pos = end + size % 2
+	}
+	if m.rate == 0 {
+		return VideoError.Corrupt("an AVI without a video stream header")
+	}
+	m
+}
+
+// The chunks and lists between `from` and `to`.
+fn walk(b: []u8, from: i64, to: i64, m: mut Movie, stream: mut i64, kinds: mut [..]str) -> VideoError! {
+	let mut pos := from
+	while pos + 8 <= to {
+		let id := tag(b, pos)
+		let size := r32(b, pos + 4)
+		let body := pos + 8
+		if body + size > to {
+			return VideoError.Corrupt("chunk `{id}` runs past its list")
+		}
+		if id == "LIST" {
+			try walk(b, body + 4, body + size, m, stream, kinds)
+		} else if id == "strh" {
+			kinds.append(tag(b, body))
+			if tag(b, body) == "vids" {
+				m.codec = tag(b, body + 4)
+				m.scale = r32(b, body + 20)
+				m.rate = r32(b, body + 24)
+			}
+		} else if id == "strf" {
+			if len(kinds) > 0 and kinds[len(kinds) - 1] == "auds" {
+				if r16(b, body) != 1 {
+					return VideoError.Unsupported("sound of format {r16(b, body)} (only PCM)")
+				}
+				m.audio = Audio{rate: r32(b, body + 4), channels: r16(b, body + 2), bits: r16(b, body + 14)}
+			}
+		} else if id == "avih" {
+			m.w = r32(b, body + 32)
+			m.h = r32(b, body + 36)
+			m.indexed = r32(b, body + 16)
+		} else if id == "dmlh" {
+			m.total_frames = r32(b, body)
+		} else if len(id) == 4 and id.ends_with("dc") {
+			m.frames.append(b[body..body + size].clone())
+		} else if len(id) == 4 and id.ends_with("wb") {
+			m.pcm.append_all(b[body..body + size])
+		}
+		pos = body + size + size % 2
+	}
+}
+
+/// The movie in the AVI file named `file`.
+pub fn read_file(file: str) -> !Movie {
+	let bytes := try fs.read_file(file)
+	try read(bytes)
+}

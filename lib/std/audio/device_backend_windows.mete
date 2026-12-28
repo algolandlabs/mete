@@ -1,0 +1,393 @@
+// Sound out through WASAPI in shared mode. `ole32.dll` is opened when an output
+// is first asked for, not linked, as CoreAudio is on macOS.
+//
+// A thread of the output's own opens the default sound card, and whenever
+// the card has room for a buffer it fills one from the shared ring
+// (`device_shared.fill`). Windows converts the rate and the channels.
+//
+// The user may choose another card, or pull this one out: the thread looks
+// once a second which one is the default, and goes over to it. While there
+// is none, samples are taken as fast as a card would, so a program that
+// waits for room in the ring goes on.
+//
+// The thread is the system's, not one of Mete's: nothing in it allocates
+// from the program's heap, takes a lock or panics.
+
+const shared := @import("device_shared.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+
+extern fn LoadLibraryExW(name: *u16, file: usize, flags: u32) -> usize
+extern fn GetProcAddress(module: usize, name: *u8) -> ?*any
+extern fn CreateEventW(security: ?*any, manual: i32, set: i32, name: ?*u16) -> usize
+extern fn SetEvent(h: usize) -> i32
+extern fn WaitForSingleObject(h: usize, ms: u32) -> u32
+extern fn WaitForMultipleObjects(n: u32, handles: *usize, all: i32, ms: u32) -> u32
+extern fn CloseHandle(h: usize) -> i32
+extern fn CreateThread(security: ?*any, stack: usize, run: extern fn(*any) -> u32, arg: *any, flags: u32, id: ?*u32) -> usize
+extern fn SetThreadPriority(thread: usize, priority: i32) -> i32
+extern fn GetTickCount64() -> u64
+
+// The classes and interfaces, as two words of 64 bits each.
+let ENUMERATOR: [2]u64 = [0x467ce52fbcde0395, 0x2e69919257c43d8e]
+let I_ENUMERATOR: [2]u64 = [0x4f359614a95664d2, 0xe61736b68dde46a7]
+let I_CLIENT: [2]u64 = [0x4c32dbfa1cb9ad4c, 0xb203a768f5c278b1]
+let I_RENDER: [2]u64 = [0x44833146f294acfc, 0xe260c2a7dcadbfa7]
+
+// Places in the interfaces' tables of functions (mmdeviceapi.h,
+// audioclient.h); 0 to 2 are every interface's.
+const RELEASE: i64 = 2
+const GET_DEFAULT: i64 = 4
+const ACTIVATE: i64 = 3
+const GET_ID: i64 = 5
+const INITIALIZE: i64 = 3
+const GET_BUFFER_SIZE: i64 = 4
+const GET_PADDING: i64 = 6
+const START: i64 = 10
+const STOP: i64 = 11
+const SET_EVENT: i64 = 13
+const GET_SERVICE: i64 = 14
+const GET_BUFFER: i64 = 3
+const RELEASE_BUFFER: i64 = 4
+
+// AUDCLNT_STREAMFLAGS_EVENTCALLBACK, _AUTOCONVERTPCM and
+// _SRC_DEFAULT_QUALITY.
+const STREAM: u32 = 0x00040000 | 0x80000000 | 0x08000000
+// AUDCLNT_BUFFERFLAGS_SILENT.
+const SILENT: u32 = 2
+// CLSCTX_ALL.
+const ANY_CONTEXT: u32 = 23
+// WAVE_FORMAT_IEEE_FLOAT.
+const FLOAT: u32 = 3
+
+// How often the default card is asked for, and how long a wait without a
+// card lasts, in milliseconds.
+const LOOK_MS: u64 = 1000
+const NO_CARD_MS: i64 = 100
+
+const ID_MOST: i64 = 256
+
+// What the output and its thread share: on the heap.
+extern struct State {
+	rate: i64
+	channels: i64
+	buffers: i64
+	frames: i64
+	// Events: stop the thread; the card has room; the thread has tried to
+	// open the card, and `works` says whether it could.
+	stop: usize
+	room: usize
+	ready: usize
+	works: i32
+	thread: usize
+	// ole32's functions.
+	init: ?*any
+	uninit: ?*any
+	create: ?*any
+	free: ?*any
+	// The open card: 0 without one. Only the thread uses what follows.
+	cards: usize
+	client: usize
+	render: usize
+	size: i64
+	id: [256]u16
+}
+
+// The function at `place` of the interface `o`.
+fn method(o: usize, place: i64) -> *any {
+	let first: *usize = @ptr(o)
+	let table: *usize = @ptr(first.*)
+	@ptr(table.offset(place).*)
+}
+
+fn release(o: usize) {
+	if o != 0 {
+		let f := method(o, RELEASE) as extern fn(usize) -> u32
+		f(o)
+	}
+}
+
+// The default card, or 0.
+fn default_card(s: *State) -> usize {
+	let mut card: usize = 0
+	// For playing (0), what the system calls the console's part (0).
+	let f := method(s.*.cards, GET_DEFAULT) as extern fn(usize, u32, u32, *usize) -> i32
+	if f(s.*.cards, 0, 0, &card) < 0 { 0 } else { card }
+}
+
+// The name the system knows `card` by, into `out`, ended by a 0.
+fn id_of(s: *State, card: usize, out: *u16) {
+	@checks(false)
+	out.* = 0
+	let mut text: usize = 0
+	let f := method(card, GET_ID) as extern fn(usize, *usize) -> i32
+	if f(card, &text) < 0 or text == 0 {
+		return
+	}
+	let from: *u16 = @ptr(text)
+	let mut n: i64 = 0
+	while n < ID_MOST - 1 and from.offset(n).* != 0 {
+		out.offset(n).* = from.offset(n).*
+		n += 1
+	}
+	out.offset(n).* = 0
+	if let give := s.*.free {
+		let f := give as extern fn(usize)
+		f(text)
+	}
+}
+
+// Whether another card is the default now (no card at all is none).
+fn another_card(s: *State) -> bool {
+	@checks(false)
+	let card := default_card(s)
+	if card == 0 {
+		return false
+	}
+	let mut now: [256]u16 = [0; 256]
+	id_of(s, card, &now[0])
+	release(card)
+	let mut i: i64 = 0
+	while now[i] == s.*.id[i] {
+		if now[i] == 0 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+// Opens the default card and starts it, its buffer full of silence.
+fn open_card(s: *State) -> bool {
+	let card := default_card(s)
+	if card == 0 {
+		return false
+	}
+	id_of(s, card, &s.*.id[0])
+	let activate := method(card, ACTIVATE) as extern fn(usize, *u64, u32, ?*any, *usize) -> i32
+	let made := activate(card, &I_CLIENT[0], ANY_CONTEXT, none, &s.*.client)
+	release(card)
+	if made < 0 {
+		s.*.client = 0
+		return false
+	}
+	if not start_card(s) {
+		close_card(s)
+		return false
+	}
+	true
+}
+
+fn start_card(s: *State) -> bool {
+	@checks(false)
+	let c := s.*.client
+	// `WAVEFORMATEX`: kind | channels << 16, rate, bytes a second, bytes a
+	// frame | bits << 16, no more bytes.
+	let frame := (4 * s.*.channels) as u32
+	let rate := s.*.rate as u32
+	let format: [5]u32 = [FLOAT | (s.*.channels as u32) << 16, rate, rate * frame, frame | 32 << 16, 0]
+	// The buffer's length in units of 100 ns.
+	let length := s.*.buffers * s.*.frames * 10000000 / s.*.rate + 1
+	let initialize := method(c, INITIALIZE) as extern fn(usize, u32, u32, i64, i64, *u32, ?*any) -> i32
+	if initialize(c, 0, STREAM, length, 0, &format[0], none) < 0 {
+		return false
+	}
+	let set_event := method(c, SET_EVENT) as extern fn(usize, usize) -> i32
+	let get_size := method(c, GET_BUFFER_SIZE) as extern fn(usize, *u32) -> i32
+	let get_service := method(c, GET_SERVICE) as extern fn(usize, *u64, *usize) -> i32
+	let mut size: u32 = 0
+	if set_event(c, s.*.room) < 0 or get_size(c, &size) < 0 or get_service(c, &I_RENDER[0], &s.*.render) < 0 {
+		return false
+	}
+	s.*.size = size as i64
+	let mut at: usize = 0
+	let get := method(s.*.render, GET_BUFFER) as extern fn(usize, u32, *usize) -> i32
+	let put := method(s.*.render, RELEASE_BUFFER) as extern fn(usize, u32, u32) -> i32
+	if get(s.*.render, size, &at) < 0 or put(s.*.render, size, SILENT) < 0 {
+		return false
+	}
+	let start := method(c, START) as extern fn(usize) -> i32
+	start(c) >= 0
+}
+
+fn close_card(s: *State) {
+	if s.*.client != 0 {
+		let stop := method(s.*.client, STOP) as extern fn(usize) -> i32
+		stop(s.*.client)
+	}
+	release(s.*.render)
+	release(s.*.client)
+	s.*.render = 0
+	s.*.client = 0
+}
+
+// Fills whole buffers of `frames` while the card has room for one: false
+// when the card is gone.
+fn feed(s: *State) -> bool {
+	@checks(false)
+	let padding := method(s.*.client, GET_PADDING) as extern fn(usize, *u32) -> i32
+	let get := method(s.*.render, GET_BUFFER) as extern fn(usize, u32, *usize) -> i32
+	let put := method(s.*.render, RELEASE_BUFFER) as extern fn(usize, u32, u32) -> i32
+	let n := if s.*.frames < s.*.size { s.*.frames } else { s.*.size }
+	while true {
+		let mut full: u32 = 0
+		if padding(s.*.client, &full) < 0 {
+			return false
+		}
+		if s.*.size - (full as i64) < n {
+			return true
+		}
+		let mut at: usize = 0
+		if get(s.*.render, n as u32, &at) < 0 {
+			return false
+		}
+		shared.fill(@ptr(at), n * s.*.channels)
+		if put(s.*.render, n as u32, 0) < 0 {
+			return false
+		}
+	}
+	true
+}
+
+// Takes what a card would have played in `ms`.
+fn take_unheard(s: *State, ms: i64) {
+	@checks(false)
+	let mut nowhere: [256]f32 = [0.0; 256]
+	let mut left := s.*.rate * s.*.channels * ms / 1000
+	while left > 0 {
+		let n := if left < 256 { left } else { 256 }
+		shared.fill(&nowhere[0], n)
+		left -= n
+	}
+}
+
+// The output's thread.
+extern fn run(arg: *any) -> u32 {
+	let s := arg as *State
+	let init := s.*.init else return 1
+	let uninit := s.*.uninit else return 1
+	let create := s.*.create else return 1
+	// COINIT_MULTITHREADED.
+	let begin := init as extern fn(?*any, u32) -> i32
+	begin(none, 0)
+	let make := create as extern fn(*u64, ?*any, u32, *u64, *usize) -> i32
+	let made := make(&ENUMERATOR[0], none, ANY_CONTEXT, &I_ENUMERATOR[0], &s.*.cards)
+	if made >= 0 and open_card(s) {
+		s.*.works = 1
+	}
+	let works := s.*.works != 0
+	SetEvent(s.*.ready)
+	if works {
+		play(s)
+	}
+	close_card(s)
+	if made >= 0 {
+		release(s.*.cards)
+	}
+	let end := uninit as extern fn()
+	end()
+	0
+}
+
+fn play(s: *State) {
+	let waits: [2]usize = [s.*.stop, s.*.room]
+	let mut looked := GetTickCount64()
+	while true {
+		if s.*.client == 0 {
+			if WaitForSingleObject(s.*.stop, NO_CARD_MS as u32) == 0 {
+				return
+			}
+			if not open_card(s) {
+				take_unheard(s, NO_CARD_MS)
+				continue
+			}
+			looked = GetTickCount64()
+		}
+		// (With a limit: a card that is gone may set no event.)
+		if WaitForMultipleObjects(2, &waits[0], 0, LOOK_MS as u32) == 0 {
+			return
+		}
+		let mut good := feed(s)
+		let now := GetTickCount64()
+		if good and now - looked >= LOOK_MS {
+			looked = now
+			good = not another_card(s)
+		}
+		if not good {
+			close_card(s)
+		}
+	}
+}
+
+/// An output of WASAPI in shared mode, fed from the ring by its thread.
+pub struct Queue {
+	/// The device's name.
+	pub name: str
+	state: *State
+
+	/// An output for `rate` Hz and `channels` channels, the card's buffer of
+	/// `buffers` times `frames` frames, started (playing silence until the
+	/// ring has samples); `none` without a sound card.
+	pub fn start(rate: i64, channels: i64, buffers: i64, frames: i64) -> ?Queue {
+		let mut name: [16]u16 = [0; 16]
+		let text := "ole32.dll".bytes()
+		for i in 0..len(text) {
+			name[i] = text[i] as u16
+		}
+		// LOAD_LIBRARY_SEARCH_SYSTEM32: the system's own, not one beside the
+		// program. It stays open: the program may ask again.
+		let lib := LoadLibraryExW(&name[0], 0, 0x800)
+		if lib == 0 {
+			return none
+		}
+		let s := mete_heap_zero(@sizeOf(State) as usize) as *State
+		if @intFromPtr(s) == 0 {
+			return none
+		}
+		s.*.rate = rate
+		s.*.channels = channels
+		s.*.buffers = buffers
+		s.*.frames = frames
+		s.*.init = GetProcAddress(lib, "CoInitializeEx".c_str())
+		s.*.uninit = GetProcAddress(lib, "CoUninitialize".c_str())
+		s.*.create = GetProcAddress(lib, "CoCreateInstance".c_str())
+		s.*.free = GetProcAddress(lib, "CoTaskMemFree".c_str())
+		s.*.stop = CreateEventW(none, 1, 0, none)
+		s.*.room = CreateEventW(none, 0, 0, none)
+		s.*.ready = CreateEventW(none, 1, 0, none)
+		let mut q := Queue{name: "default output", state: s}
+		if s.*.init == none or s.*.uninit == none or s.*.create == none or s.*.stop == 0 or s.*.room == 0 or s.*.ready == 0 {
+			q.stop()
+			return none
+		}
+		s.*.thread = CreateThread(none, 0, run, s as *any, 0, none)
+		if s.*.thread == 0 {
+			q.stop()
+			return none
+		}
+		// THREAD_PRIORITY_HIGHEST: a busy program must not make gaps.
+		SetThreadPriority(s.*.thread, 2)
+		WaitForSingleObject(s.*.ready, 0xFFFFFFFF)
+		if s.*.works == 0 {
+			q.stop()
+			return none
+		}
+		q
+	}
+
+	/// Stops at once and frees the thread and the card.
+	pub fn stop(mut self) {
+		let s := self.state
+		if s.*.thread != 0 {
+			SetEvent(s.*.stop)
+			WaitForSingleObject(s.*.thread, 0xFFFFFFFF)
+		}
+		for h in [s.*.thread, s.*.stop, s.*.room, s.*.ready] {
+			if h != 0 {
+				CloseHandle(h)
+			}
+		}
+		mete_heap_put(s as *any)
+	}
+}

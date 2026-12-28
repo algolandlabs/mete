@@ -1,0 +1,316 @@
+// A compressor and a brick-wall limiter.
+//
+// Input: two channels of `f64` samples, block by block (and, for a
+// side-chain, a key signal). Output: the same channels, their level
+// controlled.
+//
+// The compressor follows Giannoulis, Massberg and Reiss ("Digital Dynamic
+// Range Compressor Design", JAES 2012): a smooth decoupled peak detector
+// (a peak hold falling with the release, smoothed with the attack), then a
+// gain computer with a soft knee in decibels.
+//
+// The limiter guarantees its ceiling, in true peak (the level between
+// samples, ITU-R BS.1770 annex 2, by 4× oversampling):
+//
+//   1. for each sample, the gain that would keep its true peak at the
+//      ceiling (`required`, at most 1);
+//   2. the lowest required gain over the next `lookahead` samples (`hold`);
+//   3. the mean of `hold` over the last `lookahead` samples: a smooth ramp
+//      that is, at each sample, no higher than that sample's required gain,
+//      since every `hold` averaged covers it;
+//   4. a release: the gain may come back up only as fast as `release`
+//      allows, never above the ramp;
+//   5. the input, delayed by the oversampler's half length and the
+//      lookahead, times that gain.
+//
+// So no output sample, nor the signal between samples, goes over the
+// ceiling, and the gain never jumps.
+
+const math := @import("std/math")
+
+/// A stereo compressor.
+pub struct Compressor {
+	pub rate: f64
+	/// The level, dB, above which it compresses.
+	pub threshold: f64 = -18.0
+	/// How much: 4 means 4 dB over the threshold come out as 1.
+	pub ratio: f64 = 4.0
+	/// Seconds to clamp down, and to let go.
+	pub attack: f64 = 0.01
+	pub release: f64 = 0.1
+	/// The width of the soft knee, dB (0: a hard knee).
+	pub knee: f64 = 6.0
+	/// Gain after compressing, dB.
+	pub makeup: f64 = 0.0
+	// The peak detector's two stages: the held peak and its smoothed level.
+	held: f64 = 0.0
+	envelope: f64 = 0.0
+
+	/// A compressor for samples at `rate` Hz with the default settings.
+	pub fn new(rate: f64) -> Compressor {
+		Compressor{rate: rate}
+	}
+
+	/// Compresses both channels by their own level (the louder of the two
+	/// at each sample), in place.
+	pub fn process(mut self, left: []mut f64, right: []mut f64) {
+		for i in 0..len(left) {
+			let r := if i < len(right) { right[i] } else { 0.0 }
+			let g := self.gain(max_f(math.abs(left[i]), math.abs(r)))
+			left[i] *= g
+			if i < len(right) {
+				right[i] *= g
+			}
+		}
+	}
+
+	/// Compresses both channels by the level of `key` (a side-chain: the
+	/// bass dipping under the bass drum), in place.
+	pub fn process_keyed(mut self, left: []mut f64, right: []mut f64, key: []f64) {
+		for i in 0..len(left) {
+			let g := self.gain(if i < len(key) { math.abs(key[i]) } else { 0.0 })
+			left[i] *= g
+			if i < len(right) {
+				right[i] *= g
+			}
+		}
+	}
+
+	/// How long it acts after the input stops.
+	pub fn tail(self) -> f64 {
+		self.release
+	}
+
+	// The gain for a detector input `level` (linear). The level is followed
+	// by Giannoulis' smooth decoupled peak detector: a peak hold that
+	// falls with `release`, then smoothed with `attack`; so a steady tone
+	// is measured at its peak, not at every point of its wave.
+	fn gain(mut self, level: f64) -> f64 {
+		let ar := math.exp(-1.0 / (max_f(self.release, 1.0e-6) * self.rate))
+		let aa := math.exp(-1.0 / (max_f(self.attack, 1.0e-6) * self.rate))
+		self.held = max_f(level, ar * self.held + (1.0 - ar) * level)
+		self.envelope = aa * self.envelope + (1.0 - aa) * self.held
+		let x := 20.0 * math.log10(max_f(self.envelope, 1.0e-9))
+		let reduction := curve(x, self.threshold, self.ratio, self.knee) - x
+		math.pow(10.0, (reduction + self.makeup) / 20.0)
+	}
+}
+
+/// The compressor's static curve: the output level, dB, for an input level
+/// `x`, dB (Giannoulis et al., equation 4).
+pub fn curve(x: f64, threshold: f64, ratio: f64, knee: f64) -> f64 {
+	let r := max_f(ratio, 1.0)
+	let over := x - threshold
+	if 2.0 * over < -knee {
+		return x
+	}
+	if knee > 0.0 and 2.0 * math.abs(over) <= knee {
+		let d := over + knee / 2.0
+		return x + (1.0 / r - 1.0) * d * d / (2.0 * knee)
+	}
+	threshold + over / r
+}
+
+// The oversampler's half length: taps on each side of a sample.
+const HALF := 6
+
+/// A stereo brick-wall limiter. Its output is late by `latency()` samples:
+/// feed that many zeros after the sound to get the end of it out.
+pub struct Limiter {
+	pub rate: f64
+	/// The highest true peak let through, dB.
+	pub ceiling: f64 = -1.0
+	/// Seconds it looks ahead to start lowering the gain.
+	pub lookahead: f64 = 0.005
+	/// Seconds for the gain to come back up (to about 63%).
+	pub release: f64 = 0.05
+	// The last inputs, by absolute index modulo their length.
+	in_l: [..]f64 = []
+	in_r: [..]f64 = []
+	// The required gains, and `hold`, by absolute index likewise.
+	required: [..]f64 = []
+	holds: [..]f64 = []
+	// The sliding minimum's candidates (absolute indexes, their gains
+	// rising), as a plain list with a start.
+	queue: [..]i64 = []
+	queue_start: i64 = 0
+	// The mean's running sum, and the gain last given.
+	sum: f64 = 0.0
+	last: f64 = 1.0
+	// How many samples went in.
+	count: i64 = 0
+	// The oversampler's taps: phase p (1 .. 3) at index (p - 1) * 2 * HALF.
+	taps: [..]f64 = []
+
+	/// A limiter for samples at `rate` Hz with the default settings.
+	pub fn new(rate: f64) -> Limiter {
+		Limiter{rate: rate}
+	}
+
+	/// How many samples late the output is.
+	pub fn latency(self) -> i64 {
+		HALF + self.window()
+	}
+
+	/// Limits both channels, in place: each output sample is the input from
+	/// `latency()` samples earlier, its gain lowered as needed (the first
+	/// `latency()` samples of the first block are silence).
+	pub fn process(mut self, left: []mut f64, right: []mut f64) {
+		self.prepare()
+		let ceiling := math.pow(10.0, self.ceiling / 20.0)
+		let w := self.window()
+		let up := 1.0 - math.exp(-1.0 / (max_f(self.release, 1.0e-6) * self.rate))
+		let size := len(self.in_l)
+		for i in 0..len(left) {
+			let n := self.count
+			self.in_l[n % size] = left[i]
+			self.in_r[n % size] = if i < len(right) { right[i] } else { 0.0 }
+			self.count += 1
+			// 1. The required gain of the sample whose taps are all in.
+			let m := n - HALF
+			if m >= 0 {
+				let peak := self.true_peak(m)
+				self.required[m % size] = if peak > ceiling { ceiling / peak } else { 1.0 }
+				self.push_min(m)
+			}
+			// 2. `hold` of j = m - w: the least required gain of j .. m.
+			let j := m - w
+			let mut out_l := 0.0
+			let mut out_r := 0.0
+			if j >= 0 {
+				let hold := self.min_from(j)
+				self.holds[j % size] = hold
+				// 3. The mean of hold over j - w .. j (missing ones count 1).
+				self.sum += hold
+				let gone := j - w - 1
+				self.sum -= if gone >= 0 { self.holds[gone % size] } else { 1.0 }
+				let ramp := self.sum / (w + 1) as f64
+				// 4. Down at once, up no faster than the release; and never
+				// above the sample's own required gain (rounding in the sum).
+				let mut g := if ramp < self.last { ramp } else { self.last + (ramp - self.last) * up }
+				g = min_f(g, self.required[j % size])
+				self.last = g
+				// 5. The delayed input times the gain, held under the ceiling
+				// against the last bit of rounding.
+				out_l = clamp(self.in_l[j % size] * g, ceiling)
+				out_r = clamp(self.in_r[j % size] * g, ceiling)
+			}
+			left[i] = out_l
+			if i < len(right) {
+				right[i] = out_r
+			}
+		}
+	}
+
+	// The lookahead in samples.
+	fn window(self) -> i64 {
+		max_i(math.round(self.lookahead * self.rate) as i64, 1)
+	}
+
+	// The buffers and the oversampler's taps, once.
+	fn prepare(mut self) {
+		if len(self.taps) > 0 {
+			return
+		}
+		let size := self.window() + 4 * HALF + 4
+		self.in_l.resize(size, 0.0)
+		self.in_r.resize(size, 0.0)
+		self.required.resize(size, 1.0)
+		self.holds.resize(size, 1.0)
+		self.sum = (self.window() + 1) as f64
+		self.taps = oversampler_taps()
+	}
+
+	// The true peak at sample m: the larger of its own level and the three
+	// points between it and the next sample, interpolated from the samples
+	// m - HALF + 1 .. m + HALF, over both channels.
+	fn true_peak(self, m: i64) -> f64 {
+		let size := len(self.in_l)
+		let mut peak := max_f(math.abs(self.in_l[m % size]), math.abs(self.in_r[m % size]))
+		for p in 0..3 {
+			let mut l := 0.0
+			let mut r := 0.0
+			for k in 0..2 * HALF {
+				let at := m - HALF + 1 + k
+				if at < 0 {
+					continue
+				}
+				let c := self.taps[p * 2 * HALF + k]
+				l += c * self.in_l[at % size]
+				r += c * self.in_r[at % size]
+			}
+			peak = max_f(peak, max_f(math.abs(l), math.abs(r)))
+		}
+		peak
+	}
+
+	// Adds sample m's required gain to the sliding minimum: drops the
+	// candidates it beats (a monotonic queue).
+	fn push_min(mut self, m: i64) {
+		let size := len(self.required)
+		let g := self.required[m % size]
+		while len(self.queue) > self.queue_start and self.required[self.queue[len(self.queue) - 1] % size] >= g {
+			self.queue.pop()
+		}
+		self.queue.append(m)
+	}
+
+	// The least required gain from j to the newest: drops candidates
+	// before j first.
+	fn min_from(mut self, j: i64) -> f64 {
+		while self.queue[self.queue_start] < j {
+			self.queue_start += 1
+		}
+		// Keep the list short: move what is left to the front now and then.
+		if self.queue_start > 4096 {
+			let mut rest: [..]i64
+			for k in self.queue_start..len(self.queue) {
+				rest.append(self.queue[k])
+			}
+			self.queue = rest
+			self.queue_start = 0
+		}
+		self.required[self.queue[self.queue_start] % len(self.required)]
+	}
+}
+
+// The 4× oversampler's taps for the three points between samples (offsets
+// 1/4, 2/4, 3/4): a windowed sinc (Blackman) over 2 * HALF samples, each
+// phase normalized to sum 1 so a constant stays itself.
+fn oversampler_taps() -> [..]f64 {
+	let mut out: [..]f64
+	for p in 1..4 {
+		let frac := p as f64 / 4.0
+		let start := len(out)
+		let mut sum := 0.0
+		for k in 0..2 * HALF {
+			// Sample m - HALF + 1 + k sits at distance t from the point.
+			let t := (k - HALF + 1) as f64 - frac
+			let sinc := if math.abs(t) < 1.0e-12 { 1.0 } else { math.sin(math.PI * t) / (math.PI * t) }
+			let x := (t + HALF as f64) / (2.0 * HALF as f64)
+			let blackman := 0.42 - 0.5 * math.cos(2.0 * math.PI * x) + 0.08 * math.cos(4.0 * math.PI * x)
+			out.append(sinc * blackman)
+			sum += sinc * blackman
+		}
+		for k in start..len(out) {
+			out[k] /= sum
+		}
+	}
+	out
+}
+
+fn clamp(x: f64, c: f64) -> f64 {
+	if x > c { c } else if x < -c { -c } else { x }
+}
+
+fn max_f(a: f64, b: f64) -> f64 {
+	if a > b { a } else { b }
+}
+
+fn min_f(a: f64, b: f64) -> f64 {
+	if a < b { a } else { b }
+}
+
+fn max_i(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}

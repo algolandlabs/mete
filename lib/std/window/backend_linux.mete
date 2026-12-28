@@ -1,0 +1,641 @@
+// Windows on Linux (several): a Wayland compositor's when `WAYLAND_DISPLAY`
+// names one, else an X server's (`DISPLAY`), as SDL and winit choose. Both
+// protocols are spoken in Mete: no C library. One connection holds every
+// window; the events read are kept for their windows (`queue.mete`) until each
+// (or the app) asks.
+
+const ev := @import("event.mete")
+const files := @import("files.mete")
+const desk_ := @import("freedesktop.mete")
+const holes := @import("holes.mete")
+const menu := @import("menu.mete")
+const portal := @import("portal.mete")
+const q := @import("queue.mete")
+const atomic := @import("std/atomic")
+const image := @import("std/image")
+const net := @import("std/net")
+const os := @import("std/os")
+const time := @import("std/time")
+const sys := @import("system.mete")
+const wl := @import("wayland.mete")
+const wlw := @import("wayland_window.mete")
+const xw := @import("x11_window.mete")
+
+// `struct pollfd`, and `poll` of the C library.
+extern struct PollFd {
+	fd: i32
+	events: i16
+	revents: i16
+}
+extern fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
+
+// `POLLIN`.
+const READABLE: i16 = 1
+
+// The pipe `wake` writes to and the loop's wait watches, its ends' numbers
+// (-1: not made yet). Made once and kept while the program runs: a `wake`
+// late by a moment never writes into another file. `WOKEN` is 1 while a
+// byte is in it, so it holds one at most.
+let WAKE_READ := atomic.Atomic[i64].new(-1)
+let WAKE_WRITE := atomic.Atomic[i64].new(-1)
+let WOKEN := atomic.Atomic[i64].new(0)
+
+extern fn write(fd: i32, bytes: *u8, n: u64) -> i64
+extern fn read(fd: i32, bytes: *u8, n: u64) -> i64
+extern fn pipe2(ends: *i32, flags: i32) -> i32
+
+// `O_CLOEXEC`: not passed on to the programs this one starts.
+const CLOSE_ON_EXEC: i32 = 0x80000
+
+// The pipe made, the first time a display opens.
+fn make_wake_pipe() {
+	if WAKE_READ.load() >= 0 {
+		return
+	}
+	let mut ends: [2]i32 = [-1, -1]
+	if pipe2(&ends[0], CLOSE_ON_EXEC) == 0 {
+		WAKE_WRITE.store(ends[1] as i64)
+		WAKE_READ.store(ends[0] as i64)
+	}
+}
+
+/// The languages the system's settings prefer: the environment's are
+/// taken (`LANGUAGE`, `LANG`, … read by `window.languages`).
+pub fn languages() -> [..]str {
+	[..][]
+}
+
+/// The loop's wait ended, from any thread.
+pub fn wake() {
+	let fd := WAKE_WRITE.load()
+	if fd >= 0 and WOKEN.compare_exchange(0, 1) {
+		let one: [1]u8 = [1]
+		let _ := write(fd as i32, &one[0], 1)
+	}
+}
+
+// Waits until `fd` has something to read, `wake` is called, `look` (the
+// portal's bus) or `desk` (the desktop's, -1: none) has something, or `ns`
+// nanoseconds passed (below 0: for ever); whether `wake` was called, and
+// whether each bus has something.
+fn wait_fds(fd: i64, look: i64, desk: i64, ns: i64) -> (bool, bool, bool) {
+	// Rounded up: a wait a little short would turn the loop for nothing.
+	let ms := if ns < 0 { -1 } else if ns > 1000000000000 { 1000000 } else { (ns + 999999) / 1000000 }
+	let mut fds := [PollFd{fd: fd as i32, events: READABLE, revents: 0}, PollFd{fd: WAKE_READ.load() as i32, events: READABLE, revents: 0}, PollFd{fd: look as i32, events: READABLE, revents: 0}, PollFd{fd: desk as i32, events: READABLE, revents: 0}]
+	if poll(&fds[0], 4, ms as i32) <= 0 {
+		return (false, false, false)
+	}
+	let looks := fds[2].revents & READABLE != 0
+	let desks := fds[3].revents & READABLE != 0
+	if fds[1].revents & READABLE == 0 {
+		return (false, looks, desks)
+	}
+	// The byte out first: a `wake` after it writes another.
+	let mut one: [1]u8 = [0]
+	let _ := read(fds[1].fd, &one[0], 1)
+	WOKEN.store(0)
+	(true, looks, desks)
+}
+
+// The display server: an X server's, a Wayland compositor's.
+enum Server {
+	X(d: xw.X11Display)
+	Wl(d: wlw.WlDisplay)
+}
+
+/// Linux's display: a Wayland compositor's or an X server's, one
+/// connection for every window; its windows by id and their
+/// events.
+pub struct Display {
+	server: Server
+	next_id: i64 = 1
+	queue: q.Queue
+	// The XDG desktop portal: the look the desktop asks for.
+	looks: portal.Portal
+	// The desktop's side: notifications, a launcher's count, a tray icon.
+	desk: desk_.Desk
+
+	/// The display: Wayland's when `WAYLAND_DISPLAY` names a compositor
+	/// that answers, else X11's (`DISPLAY`); `none` without either.
+	pub fn open() -> ?Display {
+		make_wake_pipe()
+		if compositor_there() {
+			if let d := wlw.WlDisplay.open() {
+				return Display{server: Server.Wl(d), queue: q.Queue{items: []}, looks: portal.Portal.open(), desk: desk_.Desk.new()}
+			}
+		}
+		let x := xw.X11Display.open() else { return none }
+		Display{server: Server.X(x), queue: q.Queue{items: []}, looks: portal.Portal.open(), desk: desk_.Desk.new()}
+	}
+
+	/// A window titled `title`, `w` x `h` points; its id, or `none`.
+	pub fn open_window(mut self, title: str, w: i64, h: i64) -> ?i64 {
+		let id := self.next_id
+		let made := match self.server {
+			X(mut d) => {
+				let ok := d.open_window(id, title, w, h)
+				if ok {
+					self.queue.push(id, ev.Event.Redraw)
+				}
+				ok
+			}
+			Wl(mut d) => d.open_window(id, title, w, h, self.queue)
+		}
+		if not made {
+			return none
+		}
+		self.next_id += 1
+		id
+	}
+
+	/// A popup of window `parent`: `w` x `h` points at (`x`, `y`) of its
+	/// content; its id, or `none`.
+	pub fn open_popup(mut self, parent: i64, x: i64, y: i64, w: i64, h: i64, kind: ev.PopupKind) -> ?i64 {
+		let id := self.next_id
+		let made := match self.server {
+			X(mut d) => {
+				let ok := d.open_popup(id, parent, x, y, w, h, kind, self.queue)
+				if ok {
+					self.queue.push(id, ev.Event.Redraw)
+				}
+				ok
+			}
+			Wl(mut d) => d.open_popup(id, parent, x, y, w, h, kind, self.queue)
+		}
+		if not made {
+			return none
+		}
+		self.next_id += 1
+		id
+	}
+
+	/// The next event of window `id` (below 0: any), waiting up to
+	/// `seconds` (below 0: for ever; 0: only those there now).
+	pub fn next(mut self, id: i64, seconds: f64) -> ?q.Tagged {
+		// The monotonic clock's nanoseconds when the wait ends.
+		let deadline := time.now() + (if seconds > 0.0 { seconds * 1.0e9 } else { 0.0 }) as i64
+		while true {
+			if let t := self.queue.take(id) {
+				return t
+			}
+			// No window, and no tray icon to keep the program.
+			if (id >= 0 and not self.is_open(id)) or (self.count() == 0 and not self.desk.keeps()) {
+				return none
+			}
+			// What is there already.
+			let came := match self.server {
+				X(mut d) => d.pump(0, self.queue)
+				Wl(mut d) => d.pump(0, self.queue)
+			}
+			if came {
+				continue
+			}
+			let left := deadline - time.now()
+			let fd := self.fd()
+			// Nothing came in time, or the display is gone.
+			if fd < 0 or (seconds >= 0.0 and left <= 0) {
+				return self.queue.take(id)
+			}
+			// No longer than until a held key repeats.
+			let due := self.due()
+			let ns := if seconds < 0.0 or (due >= 0 and due < left) { due } else { left }
+			let woken, looks, desks := wait_fds(fd, self.looks.fd(), self.desk.fd(), ns)
+			if woken {
+				self.queue.push(self.first(), ev.Event.Wake)
+			}
+			// The desktop's look changed: drawn again.
+			if looks and self.looks.changed() {
+				self.queue.push(self.first(), ev.Event.Redraw)
+			}
+			// A notification pressed, the tray's menu chosen from (0: no
+			// window open).
+			if desks {
+				for e in self.desk.pump() {
+					self.queue.push(self.first(), e)
+				}
+			}
+		}
+		none
+	}
+
+	// The connection's descriptor, -1 once it is lost.
+	fn fd(self) -> i64 {
+		match self.server {
+			X(d) => d.fd()
+			Wl(d) => d.fd()
+		}
+	}
+
+	// The nanoseconds until something is due without an event, -1 for
+	// nothing (an X server repeats keys itself).
+	fn due(self) -> i64 {
+		match self.server {
+			X(_) => -1
+			Wl(d) => d.due()
+		}
+	}
+
+	// The first window's id.
+	fn first(self) -> i64 {
+		match self.server {
+			X(d) => d.first()
+			Wl(d) => d.first()
+		}
+	}
+
+	// How many windows are open.
+	fn count(self) -> i64 {
+		match self.server {
+			X(d) => d.count()
+			Wl(d) => d.count()
+		}
+	}
+
+	/// Whether window `id` is open.
+	pub fn is_open(self, id: i64) -> bool {
+		match self.server {
+			X(d) => d.is_open(id)
+			Wl(d) => d.is_open(id)
+		}
+	}
+
+	/// Whether events of window `id` wait.
+	pub fn has(self, id: i64) -> bool {
+		self.queue.has(id)
+	}
+
+	/// The content's size in points.
+	pub fn size(self, id: i64) -> (i64, i64) {
+		match self.server {
+			X(d) => d.size(id)
+			Wl(d) => d.size(id)
+		}
+	}
+
+	/// Pixels a point.
+	pub fn scale(self, id: i64) -> f64 {
+		match self.server {
+			X(d) => d.scale()
+			Wl(d) => d.scale(id)
+		}
+	}
+
+	/// Whether the system asks for less motion: not known here yet (as
+	/// `dark`).
+	pub fn reduce_motion(self) -> bool {
+		false
+	}
+
+	/// Whether the system's appearance is dark: not known here yet (the
+	/// desktop portal's `color-scheme` over D-Bus would tell it).
+	pub fn dark(self, id: i64) -> bool {
+		let _ := id
+		self.looks.look.dark
+	}
+
+	/// The desktop's accent colour (the XDG portal's), none without one.
+	pub fn accent(self) -> ?ev.Rgb {
+		self.looks.look.accent
+	}
+
+	/// Whether the desktop asks for more contrast (the XDG portal's).
+	pub fn more_contrast(self) -> bool {
+		self.looks.look.contrast
+	}
+
+	/// Where window `id` is.
+	pub fn place(mut self, id: i64) -> ev.Place {
+		match self.server {
+			X(mut d) => d.place(id)
+			Wl(d) => d.place(id)
+		}
+	}
+
+	/// Window `id` moved and sized.
+	pub fn set_place(mut self, id: i64, p: ev.Place) {
+		match self.server {
+			X(mut d) => d.set_place(id, p)
+			Wl(mut d) => d.set_place(id, p)
+		}
+	}
+
+	/// The title shown.
+	pub fn set_title(mut self, id: i64, title: str) {
+		match self.server {
+			X(mut d) => d.set_title(id, title)
+			Wl(mut d) => d.set_title(id, title)
+		}
+	}
+
+	/// The content's colour where no frame is shown.
+	pub fn set_background(mut self, id: i64, r: u8, g: u8, b: u8) {
+		match self.server {
+			X(mut d) => d.set_background(id, r, g, b)
+			Wl(mut d) => d.set_background(id, r, g, b)
+		}
+	}
+
+	/// The pointer's shape over the content.
+	pub fn set_cursor(mut self, id: i64, c: ev.Cursor) {
+		match self.server {
+			X(mut d) => d.set_cursor(id, c)
+			Wl(mut d) => d.set_cursor(id, c)
+		}
+	}
+
+	/// The pointer locked: X11's grab, Wayland's
+	/// pointer-constraints; its motion relative.
+	pub fn lock_pointer(mut self, id: i64, on: bool) -> bool {
+		match self.server {
+			X(mut d) => d.lock_pointer(id, on)
+			Wl(mut d) => d.lock_pointer(id, on)
+		}
+	}
+
+	/// Whether keys go to the input method (Wayland's text-input, X11's
+	/// XIM).
+	pub fn set_text_input(mut self, id: i64, on: bool) {
+		match self.server {
+			X(mut d) => d.set_text_input(id, on)
+			Wl(mut d) => d.set_text_input(id, on)
+		}
+	}
+
+	/// Where the text being typed is.
+	pub fn set_text_area(mut self, id: i64, x: i64, y: i64, w: i64, h: i64) {
+		match self.server {
+			X(mut d) => d.set_text_area(id, x, y, w, h)
+			Wl(mut d) => d.set_text_area(id, x, y, w, h)
+		}
+	}
+
+	/// A `Frame` when the compositor wants the next one; X11 has none.
+	pub fn request_frame(mut self, id: i64) -> bool {
+		match self.server {
+			X(_) => false
+			Wl(mut d) => d.request_frame(id, self.queue)
+		}
+	}
+
+	/// The pixels shown: `w` x `h`, RGBA; all of them, whatever `changed`.
+	pub fn show(mut self, id: i64, w: i64, h: i64, rgba: []u8, _changed: ?[]ev.Area) {
+		match self.server {
+			X(mut d) => d.show(id, w, h, rgba)
+			Wl(mut d) => d.show(id, w, h, rgba)
+		}
+	}
+
+	/// The system: "wayland" or "x11".
+	pub fn system(self) -> str {
+		match self.server {
+			X(_) => "x11"
+			Wl(_) => "wayland"
+		}
+	}
+
+	/// The system's handle of window `id` (a Wayland surface's or an X
+	/// window's id, as an address-sized number).
+	pub fn view(self, id: i64) -> *any {
+		match self.server {
+			X(d) => d.view(id)
+			Wl(d) => d.view(id)
+		}
+	}
+
+	/// Window `id` closed, its events dropped.
+	pub fn close(mut self, id: i64) {
+		let gone := match self.server {
+			X(mut d) => d.close(id)
+			Wl(mut d) => d.close(id)
+		}
+		// Its popups' events go with its own.
+		for g in gone {
+			self.queue.drop_window(g)
+		}
+	}
+
+	/// The clipboard's text (CLIPBOARD's selection); the other windows'
+	/// events read meanwhile kept.
+	pub fn clipboard(mut self) -> ?str {
+		match self.server {
+			X(mut d) => d.clipboard(self.queue)
+			Wl(mut d) => d.clipboard(self.queue)
+		}
+	}
+
+	/// The clipboard's bytes in form `mime`.
+	pub fn clipboard_data(mut self, mime: str) -> ?[..]u8 {
+		match self.server {
+			X(mut d) => d.clipboard_data(mime, self.queue)
+			Wl(mut d) => d.clipboard_data(mime, self.queue)
+		}
+	}
+
+	/// Window `id` as another library's view finds it.
+	pub fn native(self, id: i64) -> ev.Native {
+		match self.server {
+			X(d) => d.native(id)
+			Wl(_) => ev.Native.Wayland
+		}
+	}
+
+	/// The holes of window `id`: under X11 another view is a child window,
+	/// which the server gives its own events; they tell which one a press
+	/// that gave it the keys was in.
+	pub fn set_holes(mut self, id: i64, list: [..]holes.Hole) {
+		match self.server {
+			X(mut d) => d.set_holes(id, list)
+			Wl(_) => {}
+		}
+	}
+
+	/// A drag of `items` to other programs from window `id`.
+	pub fn start_drag(mut self, id: i64, items: [..]ev.ClipItem, icon: ?image.Image) -> bool {
+		match self.server {
+			X(mut d) => d.start_drag(id, items, icon)
+			Wl(mut d) => d.start_drag(id, items, icon)
+		}
+	}
+
+	/// The clipboard's forms set: the program owns the selection.
+	pub fn set_clipboard_data(mut self, items: [..]ev.ClipItem) {
+		match self.server {
+			X(mut d) => d.set_clipboard_data(items)
+			Wl(mut d) => d.set_clipboard_data(items)
+		}
+	}
+
+	/// The clipboard's text set: the program owns the selection.
+	pub fn set_clipboard(mut self, text: str) {
+		match self.server {
+			X(mut d) => d.set_clipboard(text)
+			Wl(mut d) => d.set_clipboard(text)
+		}
+	}
+
+	/// A file dialog of the system's: none yet (the desktop portal speaks
+	/// D-Bus, which std has no client of): the program shows its own.
+	pub fn choose_file(mut self, _ask: files.FileAsk) -> files.FileChoice {
+		files.FileChoice.NoDialog
+	}
+
+	/// The application's menu: neither X11 nor Wayland has one.
+	pub fn set_menu(mut self, menus: [..]menu.Menu, quit: ?i64) -> bool {
+		len(menus) < 0 and quit != none
+	}
+
+	/// `n` shown by the desktop's notification server; false without one.
+	pub fn notify(mut self, n: sys.Notification) -> bool {
+		self.desk.notify(n)
+	}
+
+	/// The notification of id `id` taken back.
+	pub fn withdraw(mut self, id: str) {
+		self.desk.withdraw(id)
+	}
+
+	/// `text` as the launcher's count, where it is a number.
+	pub fn set_badge(mut self, text: str) -> bool {
+		self.desk.set_badge(text)
+	}
+
+	/// The windows marked as asking for attention (X11); Wayland has no
+	/// way without a token of the user's: false.
+	pub fn request_attention(mut self, _critical: bool) -> bool {
+		match self.server {
+			X(mut d) => d.request_attention()
+			Wl(_) => false
+		}
+	}
+
+	/// `url` opened through the desktop portal, else `xdg-open`.
+	pub fn open_url(mut self, url: str) -> bool {
+		self.desk.open_url(url)
+	}
+
+	/// The file at `path` shown by the file manager, else its folder opened.
+	pub fn show_file(mut self, path: str) -> bool {
+		self.desk.show_file(path)
+	}
+
+	/// Window `id` in front (X11); Wayland has no way without a token.
+	pub fn raise(mut self, id: i64) -> bool {
+		match self.server {
+			X(mut d) => d.raise(id)
+			Wl(_) => false
+		}
+	}
+
+	/// Window `id`'s own title bar: the system's frame off.
+	pub fn set_title_bar(mut self, id: i64, on: bool) -> bool {
+		match self.server {
+			X(mut d) => d.set_title_bar(id, on)
+			Wl(mut d) => d.set_title_bar(id, on)
+		}
+	}
+
+	/// What the system's bar leaves window `id`'s own.
+	pub fn bar_insets(mut self, id: i64) -> ev.BarInsets {
+		match self.server {
+			X(mut d) => d.bar_insets(id)
+			Wl(mut d) => d.bar_insets(id)
+		}
+	}
+
+	/// Window `id` moved by the system from the last press.
+	pub fn start_move(mut self, id: i64) -> bool {
+		match self.server {
+			X(mut d) => d.start_move(id)
+			Wl(mut d) => d.start_move(id)
+		}
+	}
+
+	/// Window `id` sized by `edge` by the system from the last press.
+	pub fn start_resize(mut self, id: i64, edge: ev.Edge) -> bool {
+		match self.server {
+			X(mut d) => d.start_resize(id, edge)
+			Wl(mut d) => d.start_resize(id, edge)
+		}
+	}
+
+	/// A double click on window `id`'s own bar: zoomed.
+	pub fn bar_double_click(mut self, id: i64) {
+		match self.server {
+			X(mut d) => d.bar_double_click(id)
+			Wl(mut d) => d.bar_double_click(id)
+		}
+	}
+
+	/// Window `id` full screen, or back.
+	pub fn set_full_screen(mut self, id: i64, on: bool) -> bool {
+		match self.server {
+			X(mut d) => d.set_full_screen(id, on)
+			Wl(mut d) => d.set_full_screen(id, on)
+		}
+	}
+
+	/// Window `id` minimized.
+	pub fn minimize(mut self, id: i64) -> bool {
+		match self.server {
+			X(mut d) => d.minimize(id)
+			Wl(mut d) => d.minimize(id)
+		}
+	}
+
+	/// Window `id` maximized, or back.
+	pub fn zoom(mut self, id: i64) -> bool {
+		match self.server {
+			X(mut d) => d.zoom(id)
+			Wl(mut d) => d.zoom(id)
+		}
+	}
+
+	/// Window `id` kept on top, or not (not on Wayland).
+	pub fn set_on_top(mut self, id: i64, on: bool) -> bool {
+		match self.server {
+			X(mut d) => d.set_on_top(id, on)
+			Wl(mut d) => d.set_on_top(id, on)
+		}
+	}
+
+	/// How window `id` is shown.
+	pub fn state(mut self, id: i64) -> ev.WindowState {
+		match self.server {
+			X(mut d) => d.state(id)
+			Wl(mut d) => d.state(id)
+		}
+	}
+
+	/// The screens: X11's root; none on Wayland.
+	pub fn screens(mut self) -> [..]ev.Screen {
+		match self.server {
+			X(mut d) => d.screens()
+			Wl(mut d) => d.screens()
+		}
+	}
+
+	/// `t` as the tray icon (a StatusNotifierItem); whether a host took it.
+	pub fn set_tray(mut self, t: ?sys.Tray) -> bool {
+		self.desk.set_tray(t)
+	}
+
+	/// Every window closed, the display let go.
+	pub fn close_all(mut self) {
+		match self.server {
+			X(mut d) => d.close_all()
+			Wl(mut d) => d.close_all()
+		}
+		self.queue = q.Queue{items: []}
+	}
+}
+
+// Whether `WAYLAND_DISPLAY` names a compositor that answers (a socket
+// that takes a connection).
+fn compositor_there() -> bool {
+	let display := os.env("WAYLAND_DISPLAY") else { return false }
+	let runtime := os.env("XDG_RUNTIME_DIR") else ""
+	let socket := wl.socket_path(display, runtime) else { return false }
+	let mut sock := net.unix.UnixConn.connect(socket) else { return false }
+	sock.close()
+	true
+}

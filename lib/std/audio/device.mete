@@ -1,0 +1,203 @@
+// `std.audio.device`: sound out through the sound card.
+//
+//     let mut out := try audio.device.open(48000, 2)
+//     try out.write(block)       // waits while the queue is full
+//     out.drain()                // until all of it is heard
+//     out.close()
+//
+// The program writes samples into a lock-free ring (`device_shared`);
+// the system's audio thread takes them as its buffers come round, and
+// plays silence (an underrun, counted) when the ring is empty. Writing
+// waits while the ring is full, so a program that renders ahead is paced
+// by the sound card. macOS: CoreAudio's AudioQueue
+// (`device_backend_macos.mete`); Windows: WASAPI
+// (`device_backend_windows.mete`); elsewhere `open` finds no device yet.
+
+const backend := @import("device_backend.mete")
+const shared := @import("device_shared.mete")
+const snd := @import("sound.mete")
+const time := @import("std/time")
+
+/// What can go wrong opening or writing an output.
+pub error DeviceError {
+	/// No sound output on this system (or the system refused the format).
+	NoDevice
+	/// An output is open already: one at a time.
+	Busy
+	/// `rate` or `channels` the output does not take.
+	BadFormat(what: str)
+	/// A sound of another rate or channel count than the output's.
+	Mismatch(what: str)
+}
+
+// The system's buffers: 4 of 2048 frames (43 ms each at 48 kHz).
+const BUFFERS := 4
+const FRAMES := 2048
+// How long `write` sleeps while the ring is full.
+const WAIT_MS := 2
+
+/// An open sound output.
+pub struct Output {
+	/// Samples a second.
+	pub rate: i64
+	/// Channels a frame.
+	pub channels: i64
+	// `none` for a virtual output.
+	queue: ?backend.Queue
+	closed: bool = false
+
+	/// The device's name.
+	pub fn name(self) -> str {
+		if let q := self.queue { q.name } else { "virtual" }
+	}
+
+	/// A virtual output's card: takes `n` samples as the audio thread
+	/// would (silence where the ring is dry, an underrun counted while
+	/// playing).
+	pub fn pull(mut self, n: i64) -> [..]f32 {
+		let mut out: [..]f32
+		out.resize(n, 0.0)
+		if n > 0 {
+			let _ := shared.fill(&out[0], n)
+		}
+		out
+	}
+
+	/// Samples the card has taken so far.
+	pub fn played(self) -> i64 {
+		shared.played()
+	}
+
+	/// Plays `s` after what was written before; waits while the ring is
+	/// full. Its rate and channels must be the output's.
+	pub fn write(mut self, s: snd.Sound) -> DeviceError! {
+		if s.rate != self.rate or s.channels != self.channels {
+			return DeviceError.Mismatch("the sound: {s.rate} Hz, {s.channels} channel(s); the output: {self.rate} Hz, {self.channels}")
+		}
+		let scale := 1.0 / snd.FULL as f64
+		let mut block: [..]f32
+		for v in s.data {
+			block.append((v as f64 * scale) as f32)
+		}
+		self.write_samples(block)
+	}
+
+	/// Plays interleaved samples (-1 … 1) after what was written before;
+	/// waits while the ring is full.
+	pub fn write_samples(mut self, xs: []f32) {
+		for x in xs {
+			while not shared.push(x) {
+				// Full: playing has to start, or the wait never ends.
+				shared.set_state(shared.PLAYING)
+				time.sleep(time.Duration.millis(WAIT_MS))
+			}
+		}
+		self.start_when_ready()
+	}
+
+	// Playing starts once the ring holds a buffer of the card's: the
+	// first buffers are whole, not a stutter.
+	fn start_when_ready(self) {
+		if shared.state() == shared.WAITING and shared.queued() >= FRAMES * self.channels {
+			shared.set_state(shared.PLAYING)
+		}
+	}
+
+	/// Writes what fits in the ring without waiting; how many were taken.
+	pub fn try_write_samples(mut self, xs: []f32) -> i64 {
+		let mut n := 0
+		for x in xs {
+			if not shared.push(x) {
+				shared.set_state(shared.PLAYING)
+				break
+			}
+			n += 1
+		}
+		self.start_when_ready()
+		n
+	}
+
+	/// Seconds written but not yet heard: the ring and the system's buffers.
+	pub fn latency(self) -> f64 {
+		let card := if self.queue == none { 0 } else { BUFFERS * FRAMES * self.channels }
+		let queued := shared.queued() + card
+		queued as f64 / (self.rate * self.channels) as f64
+	}
+
+	/// Seconds written and waiting in the ring, not yet handed to the
+	/// sound card (`latency` less the card's own buffers): what a program
+	/// rendering ahead keeps topped up.
+	pub fn buffered(self) -> f64 {
+		shared.queued() as f64 / (self.rate * self.channels) as f64
+	}
+
+	/// Buffers the sound card played (part) silent because nothing was
+	/// written in time.
+	pub fn underruns(self) -> i64 {
+		shared.underruns()
+	}
+
+	/// Waits until everything written has been heard.
+	pub fn drain(mut self) {
+		// A sound shorter than a buffer has not started yet; the short
+		// buffer at its end is not an underrun.
+		shared.set_state(shared.DRAINING)
+		if self.queue == none {
+			return
+		}
+		while shared.queued() > 0 {
+			time.sleep(time.Duration.millis(WAIT_MS))
+		}
+		// The ring is empty: the last samples are in the system's buffers.
+		let in_flight := (BUFFERS * FRAMES) as f64 / self.rate as f64
+		time.sleep(time.Duration.millis((in_flight * 1000.0) as i64 + 20))
+		shared.set_state(shared.WAITING)
+	}
+
+	/// Stops at once (what is not yet heard is dropped) and frees the output.
+	pub fn close(mut self) {
+		if self.closed {
+			return
+		}
+		self.closed = true
+		if let q := self.queue {
+			let mut stopping := q
+			stopping.stop()
+		}
+		shared.set_state(shared.WAITING)
+		shared.clear()
+		shared.release()
+	}
+}
+
+/// The default output at `rate` Hz (8000 … 192000) with `channels`
+/// channels (1 or 2).
+pub fn open(rate: i64, channels: i64) -> DeviceError!Output {
+	if rate < 8000 or rate > 192000 {
+		return DeviceError.BadFormat("rate {rate} Hz: 8000 … 192000")
+	}
+	if channels != 1 and channels != 2 {
+		return DeviceError.BadFormat("{channels} channels: 1 or 2")
+	}
+	if not shared.take() {
+		return DeviceError.Busy
+	}
+	let q := backend.Queue.start(rate, channels, BUFFERS, FRAMES) else {
+		shared.release()
+		return DeviceError.NoDevice
+	}
+	Output{rate: rate, channels: channels, queue: q}
+}
+
+/// An output without a sound card: nothing takes samples but `pull`,
+/// which does what the audio thread would. For tests, and programs that
+/// play through something else.
+pub fn open_virtual(rate: i64, channels: i64) -> DeviceError!Output {
+	if channels != 1 and channels != 2 {
+		return DeviceError.BadFormat("{channels} channels: 1 or 2")
+	}
+	if not shared.take() {
+		return DeviceError.Busy
+	}
+	Output{rate: rate, channels: channels, queue: none}
+}

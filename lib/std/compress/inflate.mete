@@ -1,0 +1,695 @@
+// DEFLATE decompression (RFC 1951).
+
+const tables := @import("tables.mete")
+
+/// What can be wrong with compressed data.
+pub error Error {
+	// The data ends before the stream does.
+	Truncated
+	// A block type, a code, or a distance that the format does not allow.
+	Corrupt(why: str)
+	// The result would be longer than the limit given (a "zip bomb": a few
+	// bytes that open into gigabytes).
+	TooLarge
+	// A zlib or gzip header, or its checksum or length, is wrong.
+	BadWrapper(why: str)
+}
+
+/// A one-line message for `e`.
+pub fn describe(e: Error) -> str {
+	match e {
+		Truncated => "the compressed data ends too soon"
+		Corrupt(why) => "corrupt compressed data: {why}"
+		TooLarge => "the data is larger than the limit"
+		BadWrapper(why) => "bad header or trailer: {why}"
+	}
+}
+
+/// The bits read so far: bytes are taken from the data a few at a time into
+/// `buf`, least significant bit first, as DEFLATE sends them.
+pub struct Bits {
+	pub pos: i64
+	pub buf: u64
+	pub cnt: i64
+}
+
+// Fills `buf` with as many whole bytes as fit. Away from the end of the data,
+// eight bytes are read at once and as many kept as fit (a byte a time was most
+// of a symbol's decoding).
+fn refill(data: []u8, b: mut Bits) {
+	if b.cnt <= 56 and b.pos + 8 <= len(data) {
+		@checks(false) // `pos + 8 <= len(data)`: the eight bytes are inside
+		let mut word: u64 = 0
+		for k in 0..8 {
+			word = word | ((data[b.pos + k] as u64) << ((8 * k) as u64))
+		}
+		b.buf = b.buf | (word << (b.cnt as u64))
+		let take := (63 - b.cnt) / 8
+		b.pos += take
+		b.cnt += take * 8
+		return
+	}
+	while b.cnt <= 56 and b.pos < len(data) {
+		b.buf = b.buf | ((data[b.pos] as u64) << (b.cnt as u64))
+		b.pos += 1
+		b.cnt += 8
+	}
+}
+
+/// The next `n` bits (0 to 16) as a number.
+pub fn getbits(data: []u8, b: mut Bits, n: i64) -> Error!i64 {
+	if n == 0 {
+		return 0
+	}
+	// Only when the bits run short: one refill gives 56 or more, enough for
+	// several symbols (a refill per call was a third of inflate's time).
+	if b.cnt < n {
+		refill(data, b)
+	}
+	if b.cnt < n {
+		return Error.Truncated
+	}
+	let v := (b.buf & ((1 << (n as u64)) - 1)) as i64
+	b.buf = b.buf >> (n as u64)
+	b.cnt -= n
+	v
+}
+
+/// A Huffman code to decode with, in two levels as zlib's
+/// (one entry for every pattern of the longest code, 15 bits, was a 256 KB
+/// table built for every block and read out of cache). The first `bits`
+/// bits (at most `PRIMARY`) index the primary table: `symbol * 16 + length`
+/// of the code they start, 0 for none, or, for codes longer than `bits`,
+/// `-(offset * 16 + sub)`: the next `sub` bits index the part of `table`
+/// that starts at `offset`, whose entries are `symbol * 16 + length` too.
+pub struct Decoder {
+	pub table: [..]i64
+	pub bits: i64
+}
+
+// The width of a primary table: 1024 entries cover the common codes.
+const PRIMARY: i64 = 10
+
+fn zeros(n: i64) -> [..]i64 {
+	let mut a: [..]i64
+	a.reserve(n)
+	for _ in 0..n {
+		a.append(0)
+	}
+	a
+}
+
+// The decoder for code lengths `lengths` (0 = unused). An error when the code is
+// over-subscribed, or incomplete (RFC 1951 allows an incomplete code only for a
+// single distance code, `single_ok`).
+fn build(lengths: []i64, single_ok: bool) -> Error!Decoder {
+	let mut count: [16]i64
+	let mut max: i64 = 0
+	let mut used: i64 = 0
+	for l in lengths {
+		count[l] += 1
+		if l > 0 {
+			used += 1
+		}
+		if l > max {
+			max = l
+		}
+	}
+	if max == 0 {
+		// No codes at all: any use of it is an error, found when decoding.
+		return Decoder{table: [0], bits: 0}
+	}
+	let mut left: i64 = 1
+	for l in 1..16 {
+		left = left * 2 - count[l]
+		if left < 0 {
+			return Error.Corrupt("an over-subscribed code")
+		}
+	}
+	if left > 0 and not (single_ok and used == 1) {
+		return Error.Corrupt("an incomplete code")
+	}
+	// The first code of each length (canonical Huffman, RFC 1951 §3.2.2).
+	let mut next: [16]i64
+	let mut code: i64 = 0
+	for l in 1..16 {
+		code = (code + (if l == 1 { 0 } else { count[l - 1] })) * 2
+		next[l] = code
+	}
+	let bits := if max < PRIMARY { max } else { PRIMARY }
+	let size: i64 = 1 << bits
+	// Every second-level table is as wide as the longest code needs.
+	let sub := max - bits
+	let mut table := zeros(size)
+	for sym in 0..len(lengths) {
+		let l := lengths[sym]
+		if l == 0 {
+			continue
+		}
+		// A code goes out most significant bit first and is read least
+		// significant first: the table is indexed by the reversed code.
+		let c := next[l]
+		next[l] += 1
+		let mut rev: i64 = 0
+		for k in 0..l {
+			if (c >> k) & 1 != 0 {
+				rev = rev | (1 << (l - 1 - k))
+			}
+		}
+		if l <= bits {
+			let mut i := rev
+			while i < size {
+				table[i] = sym * 16 + l
+				i += 1 << l
+			}
+			continue
+		}
+		// A long code: its first `bits` bits lead to a second-level table,
+		// made the first time that prefix is met.
+		let prefix := rev & (size - 1)
+		let mut offset := len(table)
+		if table[prefix] == 0 {
+			for _ in 0..(1 << sub) {
+				table.append(0)
+			}
+			table[prefix] = -(offset * 16 + sub)
+		} else {
+			offset = (-table[prefix]) >> 4
+		}
+		let mut j := rev >> bits
+		while j < (1 << sub) {
+			table[offset + j] = sym * 16 + l
+			j += 1 << (l - bits)
+		}
+	}
+	Decoder{table: table, bits: bits}
+}
+
+// The next symbol.
+fn decode(data: []u8, b: mut Bits, d: Decoder) -> Error!i64 {
+	decode_in(data, b, d.table[..], d.bits)
+}
+
+/// `decode` with the decoder's table as a view and its
+/// width: a view travels in registers, so the block loop does not reload the
+/// table's header for every symbol as it did through the `Decoder` (passed
+/// by reference). An entry is `symbol * 16 + length`, both not negative.
+pub fn decode_in(data: []u8, b: mut Bits, table: []i64, bits: i64) -> Error!i64 {
+	if bits == 0 {
+		return Error.Corrupt("a symbol from an empty code")
+	}
+	// A code is at most 15 bits.
+	if b.cnt < 15 {
+		refill(data, b)
+	}
+	// The indexes are inside the table by construction (`build`): the
+	// primary one is under `1 << bits`, a second-level one under its
+	// `offset + (1 << sub)`.
+	@checks(false)
+	let mut entry := table[(b.buf & ((1 << (bits as u64)) - 1)) as i64]
+	let mut read := bits
+	if entry < 0 {
+		let link := -entry
+		let sub := link & 15
+		entry = table[(link >> 4) + ((b.buf >> (bits as u64)) & ((1 << (sub as u64)) - 1)) as i64]
+		read = bits + sub
+	}
+	if entry == 0 {
+		// Either the bits are not a code, or the data ended inside one.
+		if b.cnt < read {
+			return Error.Truncated
+		}
+		return Error.Corrupt("a bit pattern that is not a code")
+	}
+	let l := entry & 15
+	if l > b.cnt {
+		return Error.Truncated
+	}
+	b.buf = b.buf >> (l as u64)
+	b.cnt -= l
+	entry >> 4
+}
+
+// A decoder's table for the quick loop: every entry of a symbol carries what
+// the loop would look up next, so the bits of a match are taken in one chain of
+// shifts with no table read in between (a read of `LEN_BASE` and one of
+// `LEN_EXTRA` after every length code were a third of a match's time). A
+// positive entry is
+//
+//     value << 16 | kind << 8 | extra bits << 4 | code length
+//
+// with `value` the literal's byte, or the smallest length or distance of
+// the code. Links to second-level tables (negative) and unused patterns
+// (0) stay as they are.
+const KIND_LITERAL: i64 = 0
+const KIND_BASE: i64 = 1
+const KIND_END: i64 = 2
+// A code the format does not allow (a length code above 285, a distance
+// code above 29): the careful loop reports it.
+const KIND_BAD: i64 = 3
+
+pub fn quick_table(table: []i64, distances: bool) -> [..]i64 {
+	let mut out: [..]i64
+	out.reserve(len(table))
+	for entry in table {
+		if entry <= 0 {
+			out.append(entry)
+			continue
+		}
+		let sym := entry >> 4
+		let l := entry & 15
+		let mut kind := KIND_BASE
+		let mut value := sym
+		let mut extra: i64 = 0
+		if distances {
+			if sym > 29 {
+				kind = KIND_BAD
+			} else {
+				value = tables.DIST_BASE[sym]
+				extra = tables.DIST_EXTRA[sym]
+			}
+		} else if sym < 256 {
+			kind = KIND_LITERAL
+		} else if sym == 256 {
+			kind = KIND_END
+		} else if sym > 285 {
+			kind = KIND_BAD
+		} else {
+			value = tables.LEN_BASE[sym - 257]
+			extra = tables.LEN_EXTRA[sym - 257]
+		}
+		out.append((value << 16) | (kind << 8) | (extra << 4) | l)
+	}
+	out
+}
+
+/// What the quick loop needs ahead of it in the output: the longest match
+/// (258 bytes) and the 7 bytes a copy by eights may write past its end.
+pub const QUICK_ROOM: i64 = 258 + 8
+
+/// The symbols of a block decoded without looking back at every
+/// step: while 8 bytes of input and `QUICK_ROOM` bytes of output are
+/// ahead, a symbol needs no test for the end of the data or for room, and a
+/// literal is one table read and one store. Stops at the end of the block
+/// (true), or before a symbol it will not handle: near the end of the input
+/// or of the room, or one that is wrong in some way. The careful loop of
+/// `inflate_sized` then takes that one symbol, and reports what is wrong.
+///
+/// `out` is a view (a `[..]u8` passed by reference had its header read
+/// again after every byte stored); `start` bytes of it hold data.
+/// Returns how many do now.
+///
+/// A length and its distance take at most 15 + 5 + 15 + 13 = 48 bits. The
+/// buffer is filled when it holds fewer (to 56 or more, all real input),
+/// so every symbol starts with at least 48.
+pub fn quick_symbols(
+	data: []u8,
+	b: mut Bits,
+	out: []mut u8,
+	start: i64,
+	max_size: i64,
+	lit: []i64,
+	lit_bits: i64,
+	dist: []i64,
+	dist_bits: i64,
+) -> (i64, bool) {
+	// `lit` and `dist` are in the quick loop's form (`quick_table`).
+	let mut n := start
+	let mut buf := b.buf
+	let mut cnt := b.cnt
+	let mut pos := b.pos
+	let in_end := len(data) - 8
+	let mut out_end := len(out) - QUICK_ROOM
+	if max_size - 258 < out_end {
+		out_end = max_size - 258
+	}
+	let lit_mask: u64 = (1 << (lit_bits as u64)) - 1
+	let dist_mask: u64 = (1 << (dist_bits as u64)) - 1
+	let mut ended := false
+	// Every index is inside: the tables by construction (`build`), the
+	// input by `pos <= in_end`, the output by `n <= out_end` and
+	// `d <= n`.
+	@checks(false)
+	while pos <= in_end and n <= out_end {
+		// Only when fewer bits are left than the longest symbol takes: a
+		// refill then serves several literals.
+		if cnt < 48 {
+			let mut word: u64 = 0
+			for k in 0..8 {
+				word = word | ((data[pos + k] as u64) << ((8 * k) as u64))
+			}
+			buf = buf | (word << (cnt as u64))
+			let take := (63 - cnt) / 8
+			pos += take
+			cnt += take * 8
+		}
+		let mut entry := lit[(buf & lit_mask) as i64]
+		if entry <= 0 {
+			if entry == 0 {
+				break
+			}
+			// A long code: its second-level table.
+			let link := -entry
+			let sub := (link & 15) as u64
+			entry = lit[(link >> 4) + ((buf >> (lit_bits as u64)) & ((1 << sub) - 1)) as i64]
+			if entry == 0 {
+				break
+			}
+		}
+		let l := (entry & 15) as u64
+		let kind := (entry >> 8) & 3
+		if kind == KIND_LITERAL {
+			buf = buf >> l
+			cnt -= l as i64
+			out[n] = (entry >> 16) as u8
+			n += 1
+			continue
+		}
+		if kind == KIND_END {
+			buf = buf >> l
+			cnt -= l as i64
+			ended = true
+			break
+		}
+		if kind == KIND_BAD {
+			break
+		}
+		// A match. Nothing is kept until all of it is known to be right:
+		// `bits` and `left` are the buffer after it.
+		let le := ((entry >> 4) & 15) as u64
+		let mut bits := buf >> l
+		let length := (entry >> 16) + (bits & ((1 << le) - 1)) as i64
+		bits = bits >> le
+		let mut far := dist[(bits & dist_mask) as i64]
+		let mut used := l + le
+		if far <= 0 {
+			if far == 0 {
+				break
+			}
+			let link := -far
+			let sub := (link & 15) as u64
+			far = dist[(link >> 4) + ((bits >> (dist_bits as u64)) & ((1 << sub) - 1)) as i64]
+			if far == 0 {
+				break
+			}
+		}
+		if (far >> 8) & 3 != KIND_BASE {
+			break
+		}
+		let dl := (far & 15) as u64
+		let de := ((far >> 4) & 15) as u64
+		bits = bits >> dl
+		let d := (far >> 16) + (bits & ((1 << de) - 1)) as i64
+		if d > n {
+			break
+		}
+		used += dl + de
+		buf = bits >> de
+		cnt -= used as i64
+		let from := n - d
+		if d >= 8 {
+			// Eight bytes at a time: the eight read are all behind the
+			// eight written. The last step may write up to 7 bytes too
+			// many, into room that the next symbol writes over.
+			let mut k := 0
+			while k < length {
+				let mut word: u64 = 0
+				for j in 0..8 {
+					word = word | ((out[from + k + j] as u64) << ((8 * j) as u64))
+				}
+				for j in 0..8 {
+					out[n + k + j] = (word >> ((8 * j) as u64)) as u8
+				}
+				k += 8
+			}
+		} else {
+			// A short distance is a run: each byte is there when it is
+			// read.
+			for k in 0..length {
+				out[n + k] = out[from + k]
+			}
+		}
+		n += length
+	}
+	b.buf = buf
+	b.cnt = cnt
+	b.pos = pos
+	(n, ended)
+}
+
+// Room in `out` for `extra` more bytes after the first `n`: its length at
+// least doubles (zeros, written over by the caller), so making room costs
+// as much as the output itself, once.
+fn room(out: mut [..]u8, n: i64, extra: i64) {
+	let mut size := len(out) * 2
+	if size < n + extra {
+		size = n + extra
+	}
+	if size < 4096 {
+		size = 4096
+	}
+	out.resize(size, 0)
+}
+
+fn fixed_lengths() -> [288]i64 {
+	let mut l: [288]i64
+	for i in 0..144 {
+		l[i] = 8
+	}
+	for i in 144..256 {
+		l[i] = 9
+	}
+	for i in 256..280 {
+		l[i] = 7
+	}
+	for i in 280..288 {
+		l[i] = 8
+	}
+	l
+}
+
+/// The two codes that a block of type 2 starts with (RFC 1951, 3.2.7).
+pub fn block_codes(data: []u8, b: mut Bits) -> Error!(Decoder, Decoder) {
+	let hlit := (try getbits(data, b, 5)) + 257
+	let hdist := (try getbits(data, b, 5)) + 1
+	let hclen := (try getbits(data, b, 4)) + 4
+	if hlit > 286 or hdist > 30 {
+		return Error.Corrupt("too many literal or distance codes")
+	}
+	let mut cl: [19]i64
+	for i in 0..hclen {
+		cl[tables.CL_ORDER[i]] = try getbits(data, b, 3)
+	}
+	let cl_code := try build(cl[0..19], false)
+	// The lengths of the literal/length and distance codes, one run.
+	let total := hlit + hdist
+	let mut lens := zeros(total)
+	let mut i: i64 = 0
+	while i < total {
+		let sym := try decode(data, b, cl_code)
+		if sym < 16 {
+			lens[i] = sym
+			i += 1
+			continue
+		}
+		let mut value: i64 = 0
+		let mut repeat: i64 = 0
+		if sym == 16 {
+			if i == 0 {
+				return Error.Corrupt("a repeat with nothing before it")
+			}
+			value = lens[i - 1]
+			repeat = 3 + (try getbits(data, b, 2))
+		} else if sym == 17 {
+			repeat = 3 + (try getbits(data, b, 3))
+		} else {
+			repeat = 11 + (try getbits(data, b, 7))
+		}
+		if i + repeat > total {
+			return Error.Corrupt("a run of lengths past the end")
+		}
+		for _ in 0..repeat {
+			lens[i] = value
+			i += 1
+		}
+	}
+	if lens[256] == 0 {
+		return Error.Corrupt("no code for the end of the block")
+	}
+	(try build(lens[0..hlit], false), try build(lens[hlit..total], true))
+}
+
+/// The two codes of a block of type 1.
+pub fn fixed_codes() -> (Decoder, Decoder) {
+	let mut dist: [32]i64
+	for i in 0..32 {
+		dist[i] = 5
+	}
+	// All 32 five-bit distance codes; 30 and 31 never occur in valid data
+	// (`decode` hands them out, and who reads the symbols refuses them).
+	let lit := build(fixed_lengths()[0..288], false) else panic("the fixed code is one")
+	(lit, build(dist[0..32], false) else panic("the fixed code is one"))
+}
+
+/// Decompressed data and where the stream ended in the input.
+pub struct Inflated {
+	pub data: [..]u8
+	/// The index just after the last byte of the DEFLATE stream.
+	pub end: i64
+}
+
+/// Decompresses the DEFLATE stream that starts at `start` in `data` (RFC 1951,
+/// no header). The result may be up to `max_size` bytes; more is `TooLarge`.
+/// A `start` past the end is `Truncated`; a negative one is a panic.
+pub fn inflate_at(data: []u8, start: i64, max_size: i64) -> Error!Inflated {
+	inflate_sized(data, start, max_size, 0)
+}
+
+/// `inflate_at`, with room made at once for `expect` bytes of output (a gzip
+/// member's ISIZE); the room is never more than `max_size`.
+pub fn inflate_sized(data: []u8, start: i64, max_size: i64, expect: i64) -> Error!Inflated {
+	// `refill` reads without index checks and only looks at the end of the
+	// data: a start outside it must not get that far.
+	if start < 0 {
+		panic("compress.inflate_at: the start is {start}")
+	}
+	if start > len(data) {
+		return Error.Truncated
+	}
+	let mut b := Bits{pos: start, buf: 0, cnt: 0}
+	// The output is written by index into room made ahead (`room`), and `n` is
+	// how much of it holds data: an `append` per byte was most of the work
+	// left. The room is cut off at the end.
+	let mut out: [..]u8
+	let mut n: i64 = 0
+	if expect > 0 {
+		// All the room at once, with what the quick loop wants ahead of it:
+		// room that only doubles passes the expected size at its last step, and
+		// moves everything written so far.
+		let known := if expect < max_size { expect } else { max_size }
+		out.resize(known + QUICK_ROOM, 0)
+	}
+	let fixed_lit, fixed_dist := fixed_codes()
+	let mut last := false
+	while not last {
+		last = (try getbits(data, b, 1)) == 1
+		let kind := try getbits(data, b, 2)
+		if kind == 0 {
+			// Stored: the bits up to the next byte are thrown away, then LEN and
+			// NLEN, then LEN bytes. The bytes already in `buf` go back first.
+			let drop := b.cnt % 8
+			b.buf = b.buf >> (drop as u64)
+			b.cnt -= drop
+			b.pos -= b.cnt / 8
+			b.buf = 0
+			b.cnt = 0
+			if b.pos + 4 > len(data) {
+				return Error.Truncated
+			}
+			let stored := (data[b.pos] as i64) + (data[b.pos + 1] as i64) * 256
+			let not_n := (data[b.pos + 2] as i64) + (data[b.pos + 3] as i64) * 256
+			if stored + not_n != 65535 {
+				return Error.Corrupt("a stored block whose length does not match its complement")
+			}
+			b.pos += 4
+			if b.pos + stored > len(data) {
+				return Error.Truncated
+			}
+			if n + stored > max_size {
+				return Error.TooLarge
+			}
+			out.truncate(n)
+			out.append_all(data[b.pos..b.pos + stored])
+			n = len(out)
+			b.pos += stored
+			continue
+		}
+		if kind == 3 {
+			return Error.Corrupt("a block of type 3")
+		}
+		let mut lit := fixed_lit.clone()
+		let mut dist := fixed_dist.clone()
+		if kind == 2 {
+			let a, d := try block_codes(data, b)
+			lit = a
+			dist = d
+		}
+		// The symbols of the block, with the tables as views (`decode_in`).
+		let lit_table := lit.table[..]
+		let dist_table := dist.table[..]
+		// Whether the quick loop can run: both codes exist. It reads them
+		// from tables of its own form.
+		let quick := lit.bits > 0 and dist.bits > 0
+		let lit_quick := quick_table(lit_table, false)
+		let dist_quick := quick_table(dist_table, true)
+		while true {
+			if quick {
+				// Room for the quick loop to work in, unless the limit is
+				// near (then the careful loop goes on to it byte by byte).
+				if n + QUICK_ROOM > len(out) and n + QUICK_ROOM <= max_size {
+					room(out, n, QUICK_ROOM)
+				}
+				let reached, ended := quick_symbols(data, b, out, n, max_size, lit_quick, lit.bits, dist_quick, dist.bits)
+				n = reached
+				if ended {
+					break
+				}
+			}
+			// One symbol with every check: the quick loop stopped before it.
+			let sym := try decode_in(data, b, lit_table, lit.bits)
+			if sym < 256 {
+				if n >= max_size {
+					return Error.TooLarge
+				}
+				if n == len(out) {
+					room(out, n, 1)
+				}
+				// `n < len(out)`: just made sure.
+				@checks(false)
+				out[n] = sym as u8
+				n += 1
+				continue
+			}
+			if sym == 256 {
+				break
+			}
+			if sym > 285 {
+				return Error.Corrupt("a length code that is not one")
+			}
+			let li := sym - 257
+			let length := tables.LEN_BASE[li] + (try getbits(data, b, tables.LEN_EXTRA[li]))
+			let ds := try decode_in(data, b, dist_table, dist.bits)
+			if ds > 29 {
+				return Error.Corrupt("a distance code that is not one")
+			}
+			let d := tables.DIST_BASE[ds] + (try getbits(data, b, tables.DIST_EXTRA[ds]))
+			if d > n {
+				return Error.Corrupt("a distance past the start of the data")
+			}
+			if n + length > max_size {
+				return Error.TooLarge
+			}
+			if n + length > len(out) {
+				room(out, n, length)
+			}
+			let from := n - d
+			// A byte at a time, each one there when it is read: the source
+			// may overlap what is written (a run). Every index is under
+			// `n + length <= len(out)`, just made sure.
+			@checks(false)
+			for k in 0..length {
+				out[n + k] = out[from + k]
+			}
+			n += length
+		}
+	}
+	out.truncate(n)
+	// What is left in `buf` as whole bytes was not used.
+	Inflated{data: out, end: b.pos - b.cnt / 8}
+}
+
+/// Decompresses a DEFLATE stream (no header), at most `max_size` bytes.
+pub fn inflate(data: []u8, max_size: i64) -> Error![..]u8 {
+	let r := try inflate_at(data, 0, max_size)
+	r.data
+}

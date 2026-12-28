@@ -1,0 +1,771 @@
+// Requests, responses and what they hold.
+//
+// A `Request` is what the server read from the wire; a handler reads it
+// (`req.query("page")`, `req.json()`, `req.param("id")`) and answers with a
+// `Response`, built in one chain:
+//
+//     Response.json(user).status(status.CREATED).header("Location", "/users/7")
+
+const date := @import("date.mete")
+const headers := @import("headers.mete")
+const mime := @import("mime.mete")
+const multipart := @import("multipart.mete")
+const signed := @import("signed.mete")
+const status := @import("status.mete")
+const encoding := @import("std/encoding")
+const json := @import("std/encoding/json")
+const net := @import("std/net")
+const time := @import("std/time")
+const url := @import("url.mete")
+const wires := @import("wire.mete")
+
+/// What a response sends after its head.
+pub enum Body {
+	Empty
+	// Text, sent as it is (no copy: a `str` is shared).
+	Text(text: str)
+	Bytes(data: [..]u8)
+	// `length` bytes of the file `path` from `start`, read in pieces as they
+	// are sent, so a big file never sits in memory whole.
+	File(path: str, start: i64, length: i64)
+	// Written by `run` while the response is sent, with chunked transfer
+	// encoding: server-sent events, progress, a download made on the fly.
+	Stream(run: fn(mut BodyWriter))
+	// After the head (status 101 `Switching Protocols`) the connection is no
+	// longer HTTP: `run` gets it, and the server closes it when `run` returns
+	// (WebSockets, `websocket.mete`).
+	Upgrade(run: fn(own Upgraded))
+}
+
+/// The connection of an upgraded request, as the program's to read and write:
+/// what the client sent after the request head is read first.
+pub struct Upgraded {
+	conn: wires.Wire
+	prefix: [..]u8
+	at: i64
+
+	/// A connection taken over from the server; `prefix` is what was read past the request.
+	pub fn new(conn: wires.Wire, prefix: own [..]u8) -> Upgraded {
+		Upgraded{conn: conn, prefix: prefix, at: 0}
+	}
+
+	/// Reads what has arrived, waiting for at least one byte; 0 at the end.
+	pub fn read(mut self, buf: []mut u8) -> net.NetError!i64 {
+		if self.at < len(self.prefix) {
+			let left := len(self.prefix) - self.at
+			let n := if len(buf) < left { len(buf) } else { left }
+			for i in 0..n {
+				buf[i] = self.prefix[self.at + i]
+			}
+			self.at += n
+			return n
+		}
+		self.conn.read(buf)
+	}
+
+	/// Writes `data`; the bytes written.
+	pub fn write(self, data: []u8) -> net.NetError!i64 {
+		match self.conn {
+			Plain(c) => c.write(data)
+			Secure(_) => if self.conn.write_all(data) { len(data) } else { net.NetError.WriteFailed }
+		}
+	}
+
+	/// Each read may wait this long (zero: for ever); see `net.Conn`.
+	pub fn set_read_timeout(self, d: time.Duration) {
+		self.conn.socket().set_read_timeout(d)
+	}
+
+	/// The address of the other end.
+	pub fn peer_addr(self) -> str {
+		self.conn.socket().peer_addr()
+	}
+
+	/// The connection under it, for a writer another task holds
+	/// (`websocket.Writer`).
+	pub fn wire(self) -> wires.Wire {
+		self.conn
+	}
+
+	/// The TCP socket: its limits, its address. Over TLS (`wire()` is
+	/// `Secure`) nothing may be read from it or written to it directly.
+	pub fn socket(self) -> net.Conn {
+		self.conn.socket()
+	}
+
+	/// Closes the connection.
+	pub fn close(self) {
+		self.conn.close()
+	}
+}
+
+/// Where a streaming body writes. The server gives `Stream.run` one of these;
+/// every `write` goes out as a chunk. Writing stops quietly once the client
+/// has gone: `open()` says so.
+pub struct BodyWriter {
+	// Takes the bytes of one write to the connection; false when it fails.
+	sink: fn([]u8) -> bool
+	alive: bool
+
+	/// `own`: the writer keeps `sink` (Closures).
+	pub fn new(sink: own fn([]u8) -> bool) -> BodyWriter {
+		BodyWriter{sink: sink, alive: true}
+	}
+
+	/// Whether the client is still there (a write has not failed yet).
+	pub fn open(self) -> bool {
+		self.alive
+	}
+
+	/// Sends `data` to the client; nothing once the client is gone.
+	pub fn write(mut self, data: []u8) {
+		if self.alive and len(data) > 0 {
+			let send := self.sink
+			self.alive = send(data)
+		}
+	}
+
+	/// Sends `text` to the client.
+	pub fn write_str(mut self, text: str) {
+		self.write(text.bytes())
+	}
+}
+
+/// How a cookie is limited to same-site requests (RFC 6265bis).
+pub enum SameSite {
+	// Sent with every request: needed for a cookie another site's page must
+	// use (and then it must be `secure`).
+	None
+	// Sent with navigation to this site, not with sub-requests of other
+	// sites: the default of browsers.
+	Lax
+	// Sent only for requests that start on this site.
+	Strict
+}
+
+/// A cookie to set with `Response.cookie`. The defaults are the safe ones: the
+/// whole site (`path` "/"), hidden from scripts (`http_only`), `Lax`.
+pub struct Cookie {
+	pub name: str
+	pub value: str
+	pub path: str = "/"
+	pub domain: str = ""
+	/// Seconds the browser keeps it; -1 (the default) makes it a session cookie,
+	/// 0 deletes it.
+	pub max_age: i64 = -1
+	/// Only over HTTPS.
+	pub secure: bool = false
+	pub http_only: bool = true
+	pub same_site: SameSite = SameSite.Lax
+
+	/// The value of the `Set-Cookie` header. The name must be a token and
+	/// the value is percent-encoded where it has characters a cookie cannot
+	/// hold (so any text is safe to give).
+	pub fn header_value(self) -> str {
+		let mut parts: [..]str
+		parts.append("{self.name}={url.encode_component(self.value)}")
+		if len(self.path) > 0 {
+			parts.append("Path={headers.clean_value(self.path)}")
+		}
+		if len(self.domain) > 0 {
+			parts.append("Domain={headers.clean_value(self.domain)}")
+		}
+		if self.max_age >= 0 {
+			parts.append("Max-Age={self.max_age}")
+			if self.max_age == 0 {
+				parts.append("Expires={date.format(0)}")
+			}
+		}
+		if self.secure or self.same_site == SameSite.None {
+			parts.append("Secure")
+		}
+		if self.http_only {
+			parts.append("HttpOnly")
+		}
+		match self.same_site {
+			None => parts.append("SameSite=None")
+			Lax => parts.append("SameSite=Lax")
+			Strict => parts.append("SameSite=Strict")
+		}
+		parts.join("; ")
+	}
+}
+
+/// Why a request body could not be read as asked.
+pub error BodyError {
+	// The body is not UTF-8.
+	NotText
+	// The body is not valid JSON (or not what was asked for); `why` says where.
+	BadJson(why: str)
+	// A form body that cannot be read.
+	BadForm
+}
+
+/// An HTTP request as a handler sees it.
+pub struct Request {
+	pub method: status.Method
+	/// The request target as written: `/users/7?x=1`.
+	pub target: str
+	/// The path of the target, still percent-encoded: `/users/7`.
+	pub path: str
+	/// The query decoded: `?a=1&b=2`.
+	pub query: url.Query
+	/// The version of HTTP it came by: 1 and `minor` 0 or 1, or 2 and `minor` 0.
+	pub major: i64
+	pub minor: i64
+	pub headers: headers.Headers
+	pub body: [..]u8
+	/// The address of the other end, `ip:port`, "" if unknown.
+	pub remote: str
+	/// The address of the client without the port: the peer, or, behind a proxy
+	/// named in `ServerOptions.trusted_proxies`, what the proxy says (see
+	/// `proxy.mete`). Use it, not `X-Forwarded-For`, for limits and logs.
+	pub client_ip: str
+	/// "http" or "https": what the client used, as far as the server knows (a
+	/// trusted proxy says in `X-Forwarded-Proto`).
+	pub scheme: str
+	/// What the router took from the path: `/users/:id` gives `id`.
+	pub params: url.Query
+	/// Values middleware leaves for the handler (`user`, `request_id`).
+	pub locals: map[str]str
+
+	/// A request made by hand (tests, a client to itself). `target` may carry
+	/// a query.
+	pub fn new(method: status.Method, target: str) -> Request {
+		let mut path := target
+		let mut raw_query := ""
+		if let at := target.find("?") {
+			path = target[0..at]
+			raw_query = target[at + 1..len(target)]
+		}
+		Request{method: method, target: target, path: path, query: url.Query.parse(raw_query), major: 1, minor: 1, headers: headers.Headers.new(), body: [], remote: "", client_ip: "", scheme: "http", params: url.Query.new(), locals: {}}
+	}
+
+	/// Whether the client used HTTPS.
+	pub fn is_secure(self) -> bool {
+		self.scheme == "https"
+	}
+
+	/// A header of the request.
+	pub fn header(self, name: str) -> ?str {
+		self.headers.get(name)
+	}
+
+	/// The first value of `name` in the query.
+	pub fn query_value(self, name: str) -> ?str {
+		self.query.get(name)
+	}
+
+	/// A path parameter (`/users/:id`), decoded.
+	pub fn param(self, name: str) -> ?str {
+		self.params.get(name)
+	}
+
+	/// A path parameter as a whole number; none when missing or not one.
+	pub fn param_i64(self, name: str) -> ?i64 {
+		let text := self.params.get(name) else return none
+		text.parse_int()
+	}
+
+	/// What middleware stored with `set_local`.
+	pub fn local(self, name: str) -> ?str {
+		if name in self.locals {
+			self.locals[name]
+		} else {
+			none
+		}
+	}
+
+	/// Keeps `value` under `name` for later handlers of this request.
+	pub fn set_local(mut self, name: str, value: str) {
+		self.locals[name] = value
+	}
+
+	// --- The session (see `session.mete`, and `middleware.session`) ---------------------
+	// What a handler keeps for the same browser between requests. The values
+	// are kept on the server; the browser holds only a signed id. A handler
+	// reads it here and changes it on its answer (`Response.set_session`,
+	// `clear_session`, `regenerate_session`), which the middleware applies.
+
+	/// A value of the session; none when it was not set.
+	pub fn session(self, name: str) -> ?str {
+		self.local("session:{name}")
+	}
+
+	/// The id of the session, when the browser had one.
+	pub fn session_id(self) -> ?str {
+		self.local("session#id")
+	}
+
+	/// The `Host` header without the port ("example.com").
+	pub fn host(self) -> str {
+		let h := self.headers.get("host") else return ""
+		if h.starts_with("[") {
+			if let close := h.find("]") {
+				return h[0..close + 1]
+			}
+		}
+		if let colon := h.find(":") {
+			return h[0..colon]
+		}
+		h
+	}
+
+	/// The media type of the body without parameters, lower case
+	/// ("application/json"); "" when there is no `Content-Type`.
+	pub fn content_type(self) -> str {
+		let ct := self.headers.get("content-type") else return ""
+		let head := if let semi := ct.find(";") { ct[0..semi] } else { ct }
+		head.trim().lower()
+	}
+
+	/// A parameter of the `Content-Type` (`charset`, `boundary`): its value
+	/// without quotes.
+	pub fn content_type_param(self, name: str) -> ?str {
+		let ct := self.headers.get("content-type") else return none
+		let pieces := ct.split(";")
+		for i in 1..len(pieces) {
+			let piece := pieces[i].trim()
+			if let eq := piece.find("=") {
+				if headers.equal_fold(piece[0..eq].trim(), name) {
+					let raw := piece[eq + 1..len(piece)].trim()
+					if len(raw) >= 2 and raw.starts_with("\"") and raw.ends_with("\"") {
+						return raw[1..len(raw) - 1]
+					}
+					return raw
+				}
+			}
+		}
+		none
+	}
+
+	/// Whether the body is JSON (`application/json` or `+json`).
+	pub fn is_json(self) -> bool {
+		let ct := self.content_type()
+		ct == "application/json" or ct.ends_with("+json")
+	}
+
+	/// The body as text.
+	pub fn text(self) -> BodyError!str {
+		str.from_utf8(self.body) else return BodyError.NotText
+	}
+
+	/// The body as a JSON document.
+	pub fn json(self) -> BodyError!json.Value {
+		let text := try self.text()
+		match json.parse(text) {
+			ok(v) => v
+			UnexpectedEnd(line, col) => return BodyError.BadJson("unexpected end at {line}:{col}")
+			Unexpected(line, col, found, expected) => return BodyError.BadJson("unexpected `{found}` at {line}:{col}, expected {expected}")
+			BadNumber(line, col) => return BodyError.BadJson("bad number at {line}:{col}")
+			BadEscape(line, col) => return BodyError.BadJson("bad escape at {line}:{col}")
+			LoneSurrogate(line, col) => return BodyError.BadJson("lone surrogate at {line}:{col}")
+			ControlCharacter(line, col) => return BodyError.BadJson("control character at {line}:{col}")
+			TooDeep(line, col) => return BodyError.BadJson("nested too deep at {line}:{col}")
+			TrailingData(line, col) => return BodyError.BadJson("text after the document at {line}:{col}")
+			DuplicateKey(line, col, key) => return BodyError.BadJson("repeated key {key} at {line}:{col}")
+		}
+	}
+
+	/// The body of an HTML form (`application/x-www-form-urlencoded`).
+	pub fn form(self) -> BodyError!url.Query {
+		let text := try self.text()
+		url.Query.parse(text)
+	}
+
+	/// The body of a form with files (`multipart/form-data`), read with the
+	/// default limits; see `multipart.mete`.
+	pub fn multipart(self) -> multipart.Error!multipart.Form {
+		multipart.parse(self.headers.get_or("content-type", ""), self.body, multipart.Limits{})
+	}
+
+	/// The cookies the browser sent: `Cookie: a=1; b=2`.
+	pub fn cookies(self) -> url.Query {
+		let mut out := url.Query.new()
+		for line in self.headers.get_all("cookie") {
+			for piece in line.split(";") {
+				let t := piece.trim()
+				if len(t) == 0 {
+					continue
+				}
+				if let eq := t.find("=") {
+					let value := t[eq + 1..len(t)]
+					let unquoted := if len(value) >= 2 and value.starts_with("\"") and value.ends_with("\"") { value[1..len(value) - 1] } else { value }
+					out.add(t[0..eq], url.decode(unquoted, false) else unquoted)
+				}
+			}
+		}
+		out
+	}
+
+	/// The value of the cookie called `name`.
+	pub fn cookie(self, name: str) -> ?str {
+		self.cookies().get(name)
+	}
+
+	/// The value of a cookie made with `Response.signed_cookie`, when its
+	/// signature is right for `key`; none when the cookie is missing, was
+	/// changed, or was signed with another key.
+	pub fn signed_cookie(self, key: []u8, name: str) -> ?str {
+		let raw := self.cookie(name) else return none
+		signed.unsign(key, raw)
+	}
+
+	/// The user name and password of `Authorization: Basic ...`; none when
+	/// the header is missing or malformed.
+	pub fn basic_auth(self) -> ?(str, str) {
+		let value := self.headers.get("authorization") else return none
+		if len(value) < 7 or not headers.equal_fold(value[0..6], "basic ") {
+			return none
+		}
+		let decoded := base64_decode(value[6..len(value)].trim()) else return none
+		let text := str.from_utf8(decoded) else return none
+		let colon := text.find(":") else return none
+		(text[0..colon], text[colon + 1..len(text)])
+	}
+
+	/// The token of `Authorization: Bearer ...`.
+	pub fn bearer(self) -> ?str {
+		let value := self.headers.get("authorization") else return none
+		if len(value) < 8 or not headers.equal_fold(value[0..7], "bearer ") {
+			return none
+		}
+		value[7..len(value)].trim()
+	}
+
+	/// Whether the connection stays open after the response (RFC 9112 §9.3):
+	/// HTTP/1.1 (and 2) unless `Connection: close`, HTTP/1.0 only with `keep-alive`.
+	pub fn keep_alive(self) -> bool {
+		if self.headers.has_token("connection", "close") {
+			return false
+		}
+		if self.major > 1 or self.minor >= 1 {
+			return true
+		}
+		self.headers.has_token("connection", "keep-alive")
+	}
+
+	/// The best of `offers` for the `Accept` header (content negotiation, RFC
+	/// 9110 §12.5.1): the offer whose match has the highest quality and is
+	/// the most specific one; the first offer wins a tie. None when nothing
+	/// is acceptable. Without an `Accept` header the first offer is chosen.
+	pub fn accepts(self, offers: []str) -> ?str {
+		if len(offers) == 0 {
+			return none
+		}
+		if not self.headers.has("accept") {
+			return offers[0]
+		}
+		let ranges := self.headers.get_list("accept")
+		let mut best := ""
+		let mut best_q := 0.0
+		let mut found := false
+		for offer in offers {
+			let q := quality_of(ranges, offer)
+			if q > best_q {
+				best_q = q
+				best = offer
+				found = true
+			}
+		}
+		if found { best } else { none }
+	}
+}
+
+// The quality an `Accept` list gives to a media type: the `q` of the most
+// specific range that matches (`text/html` over `text/*` over `*/*`).
+fn quality_of(ranges: []str, offer: str) -> f64 {
+	let mut best_specificity := -1
+	let mut quality := 0.0
+	let offer_lower := offer.lower()
+	for range in ranges {
+		let pieces := range.split(";")
+		let kind := pieces[0].trim().lower()
+		let mut q := 1.0
+		for i in 1..len(pieces) {
+			let p := pieces[i].trim()
+			if p.starts_with("q=") or p.starts_with("Q=") {
+				q = p[2..len(p)].parse_float() else 0.0
+			}
+		}
+		let mut specificity := -1
+		if kind == offer_lower {
+			specificity = 2
+		} else if kind == "*/*" {
+			specificity = 0
+		} else if kind.ends_with("/*") and offer_lower.starts_with(kind[0..len(kind) - 1]) {
+			specificity = 1
+		}
+		if specificity > best_specificity {
+			best_specificity = specificity
+			quality = q
+		}
+	}
+	quality
+}
+
+// Base64 for `Authorization: Basic`: the standard alphabet with padding.
+fn base64_decode(text: str) -> ?[..]u8 {
+	let decoded := encoding.base64.decode(text) else return none
+	decoded
+}
+
+/// A change a handler asks of the session; see `Response.set_session`.
+pub enum SessionOp {
+	Set(name: str, value: str)
+	Remove(name: str)
+	Clear
+	Renew
+}
+
+/// An HTTP response: a status, header fields and a body.
+pub struct Response {
+	/// The status code: 200, 404, ... (see `status`). `Response.status(code)`
+	/// sets it.
+	pub code: i64
+	pub headers: headers.Headers
+	pub body: Body
+	/// Changes to the session that the session middleware makes after the
+	/// handler: see `set_session`.
+	pub session_ops: [..]SessionOp
+
+	/// An empty response with this status.
+	pub fn new(code: i64) -> Response {
+		Response{code: code, headers: headers.Headers.new(), body: Body.Empty, session_ops: []}
+	}
+
+	// --- The session: what this answer changes (see `session.mete`) -------------------
+
+	/// Sets a value of the session.
+	pub fn set_session(own self, name: str, value: str) -> Response {
+		let mut r := self
+		r.session_ops.append(SessionOp.Set(name, value))
+		r
+	}
+
+	/// The response, removing `name` from the session.
+	pub fn remove_session(own self, name: str) -> Response {
+		let mut r := self
+		r.session_ops.append(SessionOp.Remove(name))
+		r
+	}
+
+	/// Ends the session: its data is deleted, and the browser's cookie too (log out).
+	pub fn clear_session(own self) -> Response {
+		let mut r := self
+		r.session_ops.append(SessionOp.Clear)
+		r
+	}
+
+	/// Gives the session a new id, the data staying: do it when the user logs in,
+	/// so that an id someone planted in the browser before is useless.
+	pub fn regenerate_session(own self) -> Response {
+		let mut r := self
+		r.session_ops.append(SessionOp.Renew)
+		r
+	}
+
+	/// A text body, `text/plain; charset=utf-8`.
+	pub fn text(body: str) -> Response {
+		let mut r := Response.new(status.OK)
+		r.headers.add("Content-Type", "text/plain; charset=utf-8")
+		r.body = Body.Text(body)
+		r
+	}
+
+	/// An HTML body.
+	pub fn html(body: str) -> Response {
+		let mut r := Response.new(status.OK)
+		r.headers.add("Content-Type", "text/html; charset=utf-8")
+		r.body = Body.Text(body)
+		r
+	}
+
+	/// A JSON body from a document.
+	pub fn json(value: json.Value) -> Response {
+		Response.json_text(json.encode(value))
+	}
+
+	/// A JSON body from text that is JSON already.
+	pub fn json_text(text: str) -> Response {
+		let mut r := Response.new(status.OK)
+		r.headers.add("Content-Type", "application/json")
+		r.body = Body.Text(text)
+		r
+	}
+
+	/// A body of bytes with the given media type.
+	pub fn bytes(data: own [..]u8, content_type: str) -> Response {
+		let mut r := Response.new(status.OK)
+		r.headers.add("Content-Type", content_type)
+		r.body = Body.Bytes(data)
+		r
+	}
+
+	/// A redirect (302 Found); `redirect(url).status(status.MOVED_PERMANENTLY)`
+	/// changes the kind.
+	pub fn redirect(location: str) -> Response {
+		let mut r := Response.new(status.FOUND)
+		r.headers.add("Location", location)
+		r
+	}
+
+	/// An error as `application/problem+json` (RFC 9457): `title` is the short
+	/// name, `detail` what happened this time.
+	pub fn problem(code: i64, title: str, detail: str) -> Response {
+		let mut fields: map[str]json.Value
+		fields["type"] = json.Value.Str("about:blank")
+		fields["title"] = json.Value.Str(title)
+		fields["status"] = json.Value.Int(code)
+		if len(detail) > 0 {
+			fields["detail"] = json.Value.Str(detail)
+		}
+		let mut r := Response.new(code)
+		r.headers.add("Content-Type", "application/problem+json")
+		r.body = Body.Text(json.encode(json.Value.Object(fields)))
+		r
+	}
+
+	/// A response whose body is written by `run` as it is sent (see `Body.Stream`).
+	/// `own`: `run` is called after the handler has returned, so a closure
+	/// written here keeps its own copy of what it uses (Closures).
+	pub fn stream(content_type: str, run: own fn(mut BodyWriter)) -> Response {
+		let mut r := Response.new(status.OK)
+		r.headers.add("Content-Type", content_type)
+		r.body = Body.Stream(run)
+		r
+	}
+
+	/// A server-sent events stream (`text/event-stream`): `run` writes events
+	/// with `Events`.
+	pub fn events(run: own fn(mut BodyWriter)) -> Response {
+		let mut r := Response.stream("text/event-stream", run)
+		r.headers.add("Cache-Control", "no-cache")
+		r.headers.add("X-Accel-Buffering", "no")
+		r
+	}
+
+	/// The response with the status `code`.
+	pub fn status(own self, code: i64) -> Response {
+		let mut r := self
+		r.code = code
+		r
+	}
+
+	/// Adds a header (the ones with that name stay).
+	pub fn header(own self, name: str, value: str) -> Response {
+		let mut r := self
+		r.headers.add(name, value)
+		r
+	}
+
+	/// Makes the header have this one value.
+	pub fn set_header(own self, name: str, value: str) -> Response {
+		let mut r := self
+		r.headers.set(name, value)
+		r
+	}
+
+	/// The response with the `Content-Type` set to `value`.
+	pub fn content_type(own self, value: str) -> Response {
+		self.set_header("Content-Type", value)
+	}
+
+	/// The response with the `Cache-Control` set to `value`.
+	pub fn cache_control(own self, value: str) -> Response {
+		self.set_header("Cache-Control", value)
+	}
+
+	/// A cookie whose value is signed with `key` (see `signed.mete`): the browser
+	/// can read it but not change it. `Request.signed_cookie` reads it back.
+	pub fn signed_cookie(own self, key: []u8, cookie: Cookie) -> Response {
+		let mut c := cookie
+		c.value = signed.sign(key, cookie.value)
+		self.cookie(c)
+	}
+
+	/// The response, setting `cookie`.
+	pub fn cookie(own self, cookie: Cookie) -> Response {
+		let mut r := self
+		r.headers.add("Set-Cookie", cookie.header_value())
+		r
+	}
+
+	/// The response with `body` as its body.
+	pub fn with_body(own self, body: own Body) -> Response {
+		let mut r := self
+		r.body = body
+		r
+	}
+
+	/// The length of the body when it is known without sending it.
+	pub fn body_length(self) -> ?i64 {
+		match self.body {
+			Empty => 0
+			Text(text) => len(text)
+			Bytes(data) => len(data)
+			File(_, _, length) => length
+			Stream(_) => none
+			Upgrade(_) => none
+		}
+	}
+}
+
+/// Writes server-sent events (`text/event-stream`, WHATWG HTML §9.2) to a
+/// `BodyWriter`.
+pub struct Events {
+	/// Sends `data` as an unnamed event.
+	pub fn send(w: mut BodyWriter, data: str) {
+		Events.send_event(w, "", "", data)
+	}
+
+	/// One event: `event` (the name, "" for the default), `id` ("" for none)
+	/// and `data`, which may hold line breaks (each line gets its own `data:`).
+	pub fn send_event(w: mut BodyWriter, event: str, id: str, data: str) {
+		let mut out: [..]str
+		if len(event) > 0 {
+			out.append("event: {headers.clean_value(event)}")
+		}
+		if len(id) > 0 {
+			out.append("id: {headers.clean_value(id)}")
+		}
+		for line in data.split("\n") {
+			out.append("data: {line}")
+		}
+		w.write_str("{out.join("\n")}\n\n")
+	}
+
+	/// A comment line, to keep the connection from idling out.
+	pub fn comment(w: mut BodyWriter, text: str) {
+		w.write_str(": {headers.clean_value(text)}\n\n")
+	}
+}
+
+// --- Handlers and middleware ---------------------------------------------------------
+//
+// Plain function types: `own` parameters are part of them, so a closure can
+// keep the functions it wraps.
+
+/// What a route runs: it reads the request and returns the answer, so it is plain
+/// to call in a test. (`app.get("/", fn(req: Request) -> Response { ... })`.)
+pub type Handler = fn(Request) -> Response
+
+/// The rest of the chain, which middleware calls as `next(req)`: the same as a
+/// `Handler`, except that it may change the request on its way down (the router
+/// adds the path parameters).
+pub type Next = fn(mut Request) -> Response
+
+/// Code that runs around a handler: it gets the request and `next`. It may
+/// change the request before `next(req)`, change the response after, or not
+/// call `next` at all and answer itself (an authentication check, a cache, a
+/// rate limit).
+pub type Middleware = fn(mut Request, Next) -> Response
+
+/// What answers the errors the framework finds (see `App.on_error`): the
+/// request, the status code and what happened.
+pub type ErrorHandler = fn(Request, i64, str) -> Response
+
+/// A `Handler` as the chain's `Next`.
+pub fn next_of(h: own Handler) -> Next {
+	fn(req: mut Request) -> Response { h(req) }
+}

@@ -1,0 +1,731 @@
+// WebP, decode.
+//
+// Input: a WebP file's bytes. Output: its picture as RGBA (or RGB when it
+// has no alpha), or an `ImageError`.
+//
+// The container (RFC 9649, section 2) is RIFF: a simple file holds one
+// `VP8 ` (lossy, vp8.mete) or `VP8L` (lossless) chunk; an extended one
+// (`VP8X`) adds an `ALPH` chunk beside a lossy picture, metadata, or an
+// animation, whose first frame is shown on its canvas.
+//
+// VP8L (RFC 9649, section 3) codes ARGB pixels with prefix codes and LZ77
+// back-references, a colour cache of recent pixels, and up to four
+// transforms undone at the end: predictors, a colour transform, "subtract
+// green" and a palette (colour indexing). ALPH holds an alpha plane raw
+// or as a VP8L picture's green channel, with a predictive filter.
+
+const im := @import("image.mete")
+const Image := im.Image
+const ImageError := im.ImageError
+const ops := @import("ops.mete")
+const vp8 := @import("vp8.mete")
+
+/// Whether `b` starts like a WebP file (`RIFF` … `WEBP`).
+pub fn is_webp(b: []u8) -> bool {
+	len(b) >= 16 and b[0] == 'R' and b[1] == 'I' and b[2] == 'F' and b[3] == 'F' and b[8] == 'W' and b[9] == 'E' and b[10] == 'B' and b[11] == 'P'
+}
+
+// A chunk of the container: its four-letter name and where its data is.
+struct Chunk {
+	name: str
+	at: i64
+	size: i64
+}
+
+// The chunks from byte `from` to `end`, each padded to an even size.
+fn chunks(b: []u8, from: i64, end: i64) -> ImageError![..]Chunk {
+	let mut out: [..]Chunk
+	let mut at := from
+	while at + 8 <= end {
+		let name := str.from_utf8(b[at..at + 4]) else "????"
+		let size := le32(b, at + 4)
+		if size < 0 or at + 8 + size > end {
+			return ImageError.Corrupt("WebP chunk `{name}` runs past the file")
+		}
+		out.append(Chunk{name: name, at: at + 8, size: size})
+		at += 8 + size + (size & 1)
+	}
+	out
+}
+
+/// The picture of a WebP file: lossy, lossless, with alpha, or an
+/// animation's first frame on its canvas.
+pub fn decode(b: []u8) -> ImageError!Image {
+	if not is_webp(b) {
+		return ImageError.Corrupt("not a WebP file")
+	}
+	let riff := le32(b, 4) + 8
+	let end := if riff < len(b) { riff } else { len(b) }
+	let cs := try chunks(b, 12, end)
+	if len(cs) == 0 {
+		return ImageError.Corrupt("WebP file with no chunk")
+	}
+	let first := cs[0].clone()
+	if first.name == "VP8 " {
+		let mut img := try vp8.decode(b[first.at..first.at + first.size])
+		img.meta = im.Meta{format: "webp", color: "rgb", detail: "lossy"}
+		return img
+	}
+	if first.name == "VP8L" {
+		let mut img := try decode_vp8l(b[first.at..first.at + first.size])
+		img.meta = im.Meta{format: "webp", color: "rgba", detail: "lossless"}
+		return img
+	}
+	if first.name != "VP8X" or first.size < 10 {
+		return ImageError.Corrupt("WebP file starting with chunk `{first.name}`")
+	}
+	// VP8X: flags, then the canvas's width and height less one (24 bits).
+	let cw := le24(b, first.at + 4) + 1
+	let ch := le24(b, first.at + 7) + 1
+	try im.check_size(cw, ch)
+	for c in cs {
+		if c.name == "ANMF" {
+			return first_frame(b, c, cw, ch)
+		}
+	}
+	let pic := try frame(b, cs)
+	if pic.w != cw or pic.h != ch {
+		return ImageError.Corrupt("WebP picture of {pic.w}x{pic.h} on a canvas of {cw}x{ch}")
+	}
+	pic
+}
+
+// A frame's picture from its chunks: `VP8L`, or `VP8 ` with an optional
+// `ALPH` before it.
+fn frame(b: []u8, cs: [..]Chunk) -> ImageError!Image {
+	let mut alpha := -1
+	for i in 0..len(cs) {
+		let c := cs[i].clone()
+		if c.name == "ALPH" {
+			alpha = i
+		}
+		if c.name == "VP8L" {
+			let mut img := try decode_vp8l(b[c.at..c.at + c.size])
+			img.meta = im.Meta{format: "webp", color: "rgba", detail: "lossless"}
+			return img
+		}
+		if c.name == "VP8 " {
+			let rgb := try vp8.decode(b[c.at..c.at + c.size])
+			if alpha < 0 {
+				let mut img := rgb
+				img.meta = im.Meta{format: "webp", color: "rgb", detail: "lossy"}
+				return img
+			}
+			let a := cs[alpha].clone()
+			let plane := try decode_alpha(b[a.at..a.at + a.size], rgb.w, rgb.h)
+			let mut img := Image.new(rgb.w, rgb.h, 4)
+			for k in 0..rgb.w * rgb.h {
+				img.px[4 * k] = rgb.px[3 * k]
+				img.px[4 * k + 1] = rgb.px[3 * k + 1]
+				img.px[4 * k + 2] = rgb.px[3 * k + 2]
+				img.px[4 * k + 3] = plane[k]
+			}
+			img.meta = im.Meta{format: "webp", color: "rgba", detail: "lossy with alpha"}
+			return img
+		}
+	}
+	ImageError.Corrupt("WebP file with no picture chunk")
+}
+
+// An animation's first frame, at its offset on a transparent canvas.
+fn first_frame(b: []u8, c: Chunk, cw: i64, ch: i64) -> ImageError!Image {
+	if c.size < 16 {
+		return ImageError.Corrupt("WebP ANMF chunk too short")
+	}
+	// Offsets are stored halved; then the frame's size less one, its
+	// duration and flags, then its own chunks.
+	let fx := le24(b, c.at) * 2
+	let fy := le24(b, c.at + 3) * 2
+	let inner := try chunks(b, c.at + 16, c.at + c.size)
+	let pic := try frame(b, inner)
+	let src := ops.convert(pic, 4)
+	let mut out := Image.new(cw, ch, 4)
+	for y in 0..src.h {
+		for x in 0..src.w {
+			let tx := fx + x
+			let ty := fy + y
+			if tx < cw and ty < ch {
+				for k in 0..4 {
+					out.px[4 * (ty * cw + tx) + k] = src.px[4 * (y * src.w + x) + k]
+				}
+			}
+		}
+	}
+	out.meta = im.Meta{format: "webp", color: "rgba", detail: "animation, first frame"}
+	out
+}
+
+fn le24(b: []u8, at: i64) -> i64 {
+	b[at] as i64 | (b[at + 1] as i64 << 8) | (b[at + 2] as i64 << 16)
+}
+
+fn le32(b: []u8, at: i64) -> i64 {
+	le24(b, at) | (b[at + 3] as i64 << 24)
+}
+
+// --- VP8L: the bit reader and prefix codes ---
+
+// Bits read least significant first (RFC 9649, 3.3); reading past the end
+// gives zeros and marks the reader, which the decoder then reports.
+struct Bits {
+	b: [..]u8
+	pos: i64 = 0
+	// The bits not yet used, and how many there are.
+	acc: i64 = 0
+	n: i64 = 0
+	past: bool = false
+
+	fn read(mut self, count: i64) -> i64 {
+		while self.n < count {
+			if self.pos < len(self.b) {
+				self.acc |= self.b[self.pos] as i64 << self.n
+				self.pos += 1
+			} else {
+				self.past = true
+			}
+			self.n += 8
+		}
+		let v := self.acc & ((1 << count) - 1)
+		self.acc >>= count
+		self.n -= count
+		v
+	}
+}
+
+// A canonical prefix code (as DEFLATE's): how many codes of each length,
+// the symbols in code order; one symbol alone takes no bits.
+struct Code {
+	counts: [16]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	symbols: [..]i64 = []
+	single: i64 = -1
+
+	// The next symbol, its bits read one at a time (as puff does).
+	fn read(self, r: mut Bits) -> ImageError!i64 {
+		if self.single >= 0 {
+			return self.single
+		}
+		let mut code := 0
+		let mut first := 0
+		let mut index := 0
+		for length in 1..16 {
+			code |= r.read(1)
+			let count := self.counts[length]
+			if code - count < first {
+				return self.symbols[index + (code - first)]
+			}
+			index += count
+			first = (first + count) << 1
+			code <<= 1
+		}
+		ImageError.Corrupt("WebP lossless: a prefix code matches nothing")
+	}
+}
+
+// A code from each symbol's length (0: not used).
+fn code_of(lengths: [..]i64) -> ImageError!Code {
+	let mut c := Code{}
+	let mut used := 0
+	let mut last := 0
+	for s in 0..len(lengths) {
+		if lengths[s] > 0 {
+			used += 1
+			last = s
+			c.counts[lengths[s]] += 1
+		}
+	}
+	if used == 0 {
+		return ImageError.Corrupt("WebP lossless: an empty prefix code")
+	}
+	if used == 1 {
+		c.single = last
+		return c
+	}
+	for length in 1..16 {
+		for s in 0..len(lengths) {
+			if lengths[s] == length {
+				c.symbols.append(s)
+			}
+		}
+	}
+	c
+}
+
+// The order code-length code lengths are written in (RFC 9649, 3.7.2.1.2).
+const CODE_LENGTH_ORDER := [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+// One prefix code of `size` symbols: simple (one or two symbols written
+// out) or normal (its lengths coded by a code of code lengths, with runs).
+fn read_code(r: mut Bits, size: i64) -> ImageError!Code {
+	let mut lengths: [..]i64
+	for _ in 0..size {
+		lengths.append(0)
+	}
+	if r.read(1) == 1 {
+		let n := r.read(1) + 1
+		let wide := r.read(1)
+		let s0 := r.read(1 + 7 * wide)
+		if s0 >= size {
+			return ImageError.Corrupt("WebP lossless: symbol {s0} of a code of {size}")
+		}
+		lengths[s0] = 1
+		if n == 2 {
+			let s1 := r.read(8)
+			if s1 >= size {
+				return ImageError.Corrupt("WebP lossless: symbol {s1} of a code of {size}")
+			}
+			lengths[s1] = 1
+		}
+		return code_of(lengths)
+	}
+	let mut cl: [..]i64
+	for _ in 0..19 {
+		cl.append(0)
+	}
+	let count := r.read(4) + 4
+	for i in 0..count {
+		cl[CODE_LENGTH_ORDER[i]] = r.read(3)
+	}
+	let lc := try code_of(cl)
+	// How many lengths are written (the rest are 0).
+	let mut max := size
+	if r.read(1) == 1 {
+		let bits := 2 + 2 * r.read(3)
+		max = 2 + r.read(bits)
+		if max > size {
+			return ImageError.Corrupt("WebP lossless: {max} code lengths for {size} symbols")
+		}
+	}
+	let mut prev := 8
+	let mut s := 0
+	while s < size and max > 0 {
+		max -= 1
+		let v := try lc.read(r)
+		if v < 16 {
+			lengths[s] = v
+			s += 1
+			if v != 0 {
+				prev = v
+			}
+			continue
+		}
+		// 16: the previous length again, 3–6 times; 17: 3–10 zeros;
+		// 18: 11–138 zeros.
+		let repeat := if v == 16 { 3 + r.read(2) } else if v == 17 { 3 + r.read(3) } else { 11 + r.read(7) }
+		let what := if v == 16 { prev } else { 0 }
+		if s + repeat > size {
+			return ImageError.Corrupt("WebP lossless: code lengths run past {size} symbols")
+		}
+		for _ in 0..repeat {
+			lengths[s] = what
+			s += 1
+		}
+	}
+	code_of(lengths)
+}
+
+// --- VP8L: pictures ---
+
+/// A lossless picture (a `VP8L` chunk's data) as RGBA.
+fn decode_vp8l(b: []u8) -> ImageError!Image {
+	if len(b) < 5 or b[0] != 0x2f {
+		return ImageError.Corrupt("not a WebP lossless picture")
+	}
+	let mut r := Bits{b: b[1..len(b)].clone()}
+	let w := r.read(14) + 1
+	let h := r.read(14) + 1
+	let _alpha_hint := r.read(1)
+	if r.read(3) != 0 {
+		return ImageError.Unsupported("WebP lossless version other than 0")
+	}
+	try im.check_size(w, h)
+	let argb := try image_stream(r, w, h, true)
+	let mut img := Image.new(w, h, 4)
+	for k in 0..w * h {
+		let p := argb[k]
+		img.px[4 * k] = ((p >> 16) & 0xff) as u8
+		img.px[4 * k + 1] = ((p >> 8) & 0xff) as u8
+		img.px[4 * k + 2] = (p & 0xff) as u8
+		img.px[4 * k + 3] = ((p >> 24) & 0xff) as u8
+	}
+	img
+}
+
+// A transform read before the pixels: its kind (0 predictor, 1 colour,
+// 2 subtract green, 3 colour indexing), the width it applies at, its
+// block size's bits, its data (a sub-image or the palette).
+struct Transform {
+	kind: i64
+	w: i64
+	bits: i64 = 0
+	data: [..]i64 = []
+}
+
+// An image stream (RFC 9649, 3.6 and 5): at level 0 its transforms and
+// meta prefix codes, then its pixels; the transforms undone. ARGB pixels.
+fn image_stream(r: mut Bits, w0: i64, h: i64, level0: bool) -> ImageError![..]i64 {
+	let mut w := w0
+	let mut transforms: [..]Transform
+	if level0 {
+		let mut seen := 0
+		while r.read(1) == 1 {
+			let kind := r.read(2)
+			if seen & (1 << kind) != 0 {
+				return ImageError.Corrupt("WebP lossless: a transform given twice")
+			}
+			seen |= 1 << kind
+			let mut t := Transform{kind: kind, w: w}
+			if kind == 0 or kind == 1 {
+				t.bits = r.read(3) + 2
+				t.data = try image_stream(r, sub_size(w, t.bits), sub_size(h, t.bits), false)
+			} else if kind == 3 {
+				let n := r.read(8) + 1
+				let pal := try image_stream(r, n, 1, false)
+				// The palette is coded as differences, each from the one
+				// before it, channel by channel.
+				let mut full: [..]i64
+				for i in 0..n {
+					full.append(if i == 0 { pal[0] } else { add_pixels(full[i - 1], pal[i]) })
+				}
+				t.data = full
+				t.bits = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+				w = sub_size(w, t.bits)
+			}
+			transforms.append(t)
+		}
+	}
+	let mut cache_bits := 0
+	if r.read(1) == 1 {
+		cache_bits = r.read(4)
+		if cache_bits < 1 or cache_bits > 11 {
+			return ImageError.Corrupt("WebP lossless: colour cache of {cache_bits} bits")
+		}
+	}
+	// Meta prefix codes: a sub-image naming each block's group of codes.
+	let mut meta_bits := 0
+	let mut meta: [..]i64
+	let mut groups := 1
+	if level0 and r.read(1) == 1 {
+		meta_bits = r.read(3) + 2
+		meta = try image_stream(r, sub_size(w, meta_bits), sub_size(h, meta_bits), false)
+		for k in 0..len(meta) {
+			let g := (meta[k] >> 8) & 0xffff
+			meta[k] = g
+			if g + 1 > groups {
+				groups = g + 1
+			}
+		}
+	}
+	let cache_size := if cache_bits > 0 { 1 << cache_bits } else { 0 }
+	let mut codes: [..]Code
+	for _ in 0..groups {
+		codes.append(try read_code(r, 256 + 24 + cache_size))
+		codes.append(try read_code(r, 256))
+		codes.append(try read_code(r, 256))
+		codes.append(try read_code(r, 256))
+		codes.append(try read_code(r, 40))
+	}
+	let mut px := try pixels(r, w, h, codes, meta, meta_bits, cache_bits)
+	if r.past {
+		return ImageError.Corrupt("WebP lossless picture is cut short")
+	}
+	// Transforms undone last first.
+	let mut k := len(transforms) - 1
+	while k >= 0 {
+		px = undo(transforms[k], px, h)
+		k -= 1
+	}
+	px
+}
+
+fn sub_size(n: i64, bits: i64) -> i64 {
+	(n + (1 << bits) - 1) >> bits
+}
+
+// The pixels: literals, back-references and colour cache entries.
+fn pixels(r: mut Bits, w: i64, h: i64, codes: [..]Code, meta: [..]i64, meta_bits: i64, cache_bits: i64) -> ImageError![..]i64 {
+	let total := w * h
+	let mut px: [..]i64
+	let mut cache: [..]i64
+	for _ in 0..(if cache_bits > 0 { 1 << cache_bits } else { 0 }) {
+		cache.append(0)
+	}
+	let mut cached := 0
+	let mw := sub_size(w, meta_bits)
+	while len(px) < total {
+		if r.past {
+			return ImageError.Corrupt("WebP lossless picture is cut short")
+		}
+		let at := len(px)
+		let g := if len(meta) > 0 { meta[((at / w) >> meta_bits) * mw + ((at % w) >> meta_bits)] * 5 } else { 0 }
+		let s := try codes[g].read(r)
+		if s < 256 {
+			let red := try codes[g + 1].read(r)
+			let blue := try codes[g + 2].read(r)
+			let alpha := try codes[g + 3].read(r)
+			px.append((alpha << 24) | (red << 16) | (s << 8) | blue)
+		} else if s < 256 + 24 {
+			let length := prefix_value(r, s - 256)
+			let dsym := try codes[g + 4].read(r)
+			let dcode := prefix_value(r, dsym)
+			let dist := distance(dcode, w)
+			if dist > at or at + length > total {
+				return ImageError.Corrupt("WebP lossless: a back-reference out of the picture")
+			}
+			for i in 0..length {
+				px.append(px[at - dist + i])
+			}
+		} else {
+			let k := s - 280
+			if k >= len(cache) {
+				return ImageError.Corrupt("WebP lossless: colour cache entry {k} of {len(cache)}")
+			}
+			px.append(cache[k])
+		}
+		// Every new pixel goes into the cache, at its hash.
+		if cache_bits > 0 {
+			while cached < len(px) {
+				let p := px[cached]
+				cache[((p * 0x1e35a7bd) & 0xffffffff) >> (32 - cache_bits)] = p
+				cached += 1
+			}
+		}
+	}
+	px
+}
+
+// A length or distance code's value: small ones as they are, larger ones
+// with extra bits (RFC 9649, 5.2.2).
+fn prefix_value(r: mut Bits, prefix: i64) -> i64 {
+	if prefix < 4 {
+		return prefix + 1
+	}
+	let extra := (prefix - 2) >> 1
+	let offset := (2 + (prefix & 1)) << extra
+	offset + r.read(extra) + 1
+}
+
+// The first 120 distance codes are 2-D neighbourhoods (x, y) close to the
+// pixel; the rest are distances in scan order less 120.
+const DISTANCES := [(0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0), (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0), (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1), (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7)]
+
+fn distance(code: i64, w: i64) -> i64 {
+	if code > 120 {
+		return code - 120
+	}
+	let d := DISTANCES[code - 1]
+	let v := d.0 + d.1 * w
+	if v < 1 { 1 } else { v }
+}
+
+// Channel by channel, modulo 256.
+fn add_pixels(a: i64, b: i64) -> i64 {
+	let mut out := 0
+	for s in [0, 8, 16, 24] {
+		out |= ((((a >> s) & 0xff) + ((b >> s) & 0xff)) & 0xff) << s
+	}
+	out
+}
+
+// --- VP8L: the transforms undone ---
+
+fn undo(t: Transform, px: own [..]i64, h: i64) -> [..]i64 {
+	match t.kind {
+		0 => undo_predict(t, px, h)
+		1 => undo_colour(t, px, h)
+		2 => {
+			// Green was taken from red and blue.
+			let mut out := px
+			for k in 0..len(out) {
+				let p := out[k]
+				let g := (p >> 8) & 0xff
+				let r := (((p >> 16) & 0xff) + g) & 0xff
+				let b := ((p & 0xff) + g) & 0xff
+				out[k] = (p & 0xff00ff00) | (r << 16) | b
+			}
+			out
+		}
+		_ => undo_palette(t, px, h)
+	}
+}
+
+// Each pixel was coded as its difference from a prediction from its
+// neighbours, by its block's mode (the sub-image's green).
+fn undo_predict(t: Transform, px: own [..]i64, h: i64) -> [..]i64 {
+	let w := t.w
+	let mut out := px
+	let bw := sub_size(w, t.bits)
+	for y in 0..h {
+		for x in 0..w {
+			let k := y * w + x
+			let pred := if y == 0 and x == 0 { 0xff000000 } else if y == 0 { out[k - 1] } else if x == 0 { out[k - w] } else {
+				let mode := (t.data[(y >> t.bits) * bw + (x >> t.bits)] >> 8) & 0xf
+				predict(mode, out[k - 1], out[k - w], out[k - w - 1], out[k - w + 1])
+			}
+			out[k] = add_pixels(out[k], pred)
+		}
+	}
+	out
+}
+
+// The fourteen predictors (RFC 9649, 4.1); `tr` past the row's end is the
+// row's own first pixel, as the scan order gives it.
+fn predict(mode: i64, l: i64, t: i64, tl: i64, tr: i64) -> i64 {
+	match mode {
+		0 => 0xff000000
+		1 => l
+		2 => t
+		3 => tr
+		4 => tl
+		5 => average(average(l, tr), t)
+		6 => average(l, tl)
+		7 => average(l, t)
+		8 => average(tl, t)
+		9 => average(t, tr)
+		10 => average(average(l, tl), average(t, tr))
+		11 => select(l, t, tl)
+		12 => per_channel3(l, t, tl, fn(a: i64, b: i64, c: i64) -> i64 { clamp(a + b - c) })
+		13 => per_channel3(average(l, t), tl, 0, fn(a: i64, b: i64, _c: i64) -> i64 { clamp(a + trunc_half(a - b)) })
+		_ => 0xff000000
+	}
+}
+
+// C's division by 2 (toward zero).
+fn trunc_half(v: i64) -> i64 {
+	if v < 0 { -((-v) / 2) } else { v / 2 }
+}
+
+fn clamp(v: i64) -> i64 {
+	if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+fn average(a: i64, b: i64) -> i64 {
+	per_channel3(a, b, 0, fn(x: i64, y: i64, _z: i64) -> i64 { (x + y) >> 1 })
+}
+
+fn per_channel3(a: i64, b: i64, c: i64, f: fn(i64, i64, i64) -> i64) -> i64 {
+	let mut out := 0
+	for s in [0, 8, 16, 24] {
+		out |= (f((a >> s) & 0xff, (b >> s) & 0xff, (c >> s) & 0xff) & 0xff) << s
+	}
+	out
+}
+
+// The left or the top pixel, whichever is closer to their gradient
+// estimate L + T − TL.
+fn select(l: i64, t: i64, tl: i64) -> i64 {
+	let mut pl := 0
+	let mut pt := 0
+	for s in [0, 8, 16, 24] {
+		let a := (l >> s) & 0xff
+		let b := (t >> s) & 0xff
+		let c := (tl >> s) & 0xff
+		pl += abs(b - c)
+		pt += abs(a - c)
+	}
+	if pl < pt { l } else { t }
+}
+
+fn abs(v: i64) -> i64 {
+	if v < 0 { -v } else { v }
+}
+
+// Red and blue were decorrelated from green (and blue from red) by each
+// block's three signed 3.5 fixed-point multipliers.
+fn undo_colour(t: Transform, px: own [..]i64, h: i64) -> [..]i64 {
+	let w := t.w
+	let bw := sub_size(w, t.bits)
+	let mut out := px
+	for y in 0..h {
+		for x in 0..w {
+			let m := t.data[(y >> t.bits) * bw + (x >> t.bits)]
+			let g2r := signed8(m & 0xff)
+			let g2b := signed8((m >> 8) & 0xff)
+			let r2b := signed8((m >> 16) & 0xff)
+			let k := y * w + x
+			let p := out[k]
+			let g := signed8((p >> 8) & 0xff)
+			let r := (((p >> 16) & 0xff) + ((g2r * g) >> 5)) & 0xff
+			let b := ((p & 0xff) + ((g2b * g) >> 5) + ((r2b * signed8(r)) >> 5)) & 0xff
+			out[k] = (p & 0xff00ff00) | (r << 16) | b
+		}
+	}
+	out
+}
+
+fn signed8(v: i64) -> i64 {
+	if v >= 128 { v - 256 } else { v }
+}
+
+// Palette indices (green), several to a pixel when the palette is small,
+// looked up; an index past the palette is transparent black.
+fn undo_palette(t: Transform, px: own [..]i64, h: i64) -> [..]i64 {
+	let w := t.w
+	let packed := sub_size(w, t.bits)
+	let per := 1 << t.bits
+	let bits := 8 >> t.bits
+	let mask := (1 << bits) - 1
+	let mut out: [..]i64
+	for y in 0..h {
+		for x in 0..w {
+			let p := (px[y * packed + (x >> t.bits)] >> 8) & 0xff
+			let i := (p >> ((x & (per - 1)) * bits)) & mask
+			out.append(if i < len(t.data) { t.data[i] } else { 0 })
+		}
+	}
+	out
+}
+
+// --- ALPH ---
+
+// The alpha plane of a lossy picture `w` x `h` (RFC 9649, 2.7.1): raw or
+// lossless-coded, then a filter undone.
+fn decode_alpha(b: []u8, w: i64, h: i64) -> ImageError![..]u8 {
+	if len(b) < 1 {
+		return ImageError.Corrupt("WebP ALPH chunk is empty")
+	}
+	let method := b[0] & 3
+	let filter := (b[0] >> 2) & 3
+	let mut a: [..]u8
+	if method == 0 {
+		if len(b) - 1 < w * h {
+			return ImageError.Corrupt("WebP ALPH chunk is cut short")
+		}
+		a = b[1..1 + w * h].clone()
+	} else if method == 1 {
+		let mut r := Bits{b: b[1..len(b)].clone()}
+		let argb := try image_stream(r, w, h, true)
+		for p in argb {
+			a.append(((p >> 8) & 0xff) as u8)
+		}
+	} else {
+		return ImageError.Corrupt("WebP ALPH compression {method}")
+	}
+	unfilter(a, w, h, filter)
+	a
+}
+
+// The alpha filters: each value was coded as its difference from its left
+// (1), top (2) or gradient (3) neighbour; the first row predicts from the
+// left, the first column from the top.
+fn unfilter(a: mut [..]u8, w: i64, h: i64, filter: u8) {
+	if filter == 0 {
+		return
+	}
+	for y in 0..h {
+		for x in 0..w {
+			let k := y * w + x
+			let pred := if y == 0 {
+				if x == 0 { 0 } else { a[k - 1] as i64 }
+			} else if x == 0 {
+				a[k - w] as i64
+			} else if filter == 1 {
+				a[k - 1] as i64
+			} else if filter == 2 {
+				a[k - w] as i64
+			} else {
+				clamp(a[k - 1] as i64 + a[k - w] as i64 - a[k - w - 1] as i64)
+			}
+			a[k] = ((a[k] as i64 + pred) & 0xff) as u8
+		}
+	}
+}

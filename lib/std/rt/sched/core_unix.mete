@@ -1,0 +1,2355 @@
+// The scheduler: workers, finding work, running tasks, waiting, tasks on OS
+// threads. Windows' too (core_windows.mete): what differs from system to system
+// is in host.mete.
+//
+// Every `extern fn` here that is not one of the runtime's entry points
+// (`mete_...`) has a name of its own (`gs_...`): a function of the
+// runtime written in Mete takes the place of a C one of the same name
+// when the runtime is linked.
+//
+// In the `server` profile `task.spawn` and `sc.spawn` start *green* tasks: each
+// has a small stack of its own and runs on one of a few worker OS threads (one
+// per core, M:N). A green task that has to wait (a channel, a lock, `join`, a
+// socket) *parks*: its worker switches to another task, and the one that ends
+// the wait *unparks* it onto a run queue. Workers take tasks from their own
+// `next` slot and ring, then from the global queue, then steal half of another
+// worker's ring; one without work spins a while, then sleeps.
+//
+// Waiting is the same for every kind of waiter (a wait queue): an OS
+// thread sleeps on a condition variable of its own; a green task parks.
+// Every wait is done with the waited-for object's lock held, and every
+// wake happens with that lock held, so a wake can never come between
+// "decided to wait" and "parked".
+//
+// Sockets and deadlines wait through the kernel's queue (kqueue, epoll), polled
+// by the workers themselves ("The poller" below).
+
+const sys := @import("../sys/sys.mete")
+const thread := @import("../sys/thread.mete")
+const host := @import("host.mete")
+const queues := @import("queues.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn mete_time_now_ns() -> i64
+extern fn mete_time_sleep_ns(ns: i64)
+extern fn mete_os_getenv(name: *u8, nlen: u64, buf: *u8, cap: u64) -> i64
+// stdio.mete's: what `print` left in its buffer goes out before a thread
+// sleeps.
+extern fn mete_flush_before_wait()
+// task.mete's: the record of the task this thread runs, and the slot it
+// is kept in made ready (with the threads' heaps).
+extern fn mete_task_slot_set(t: *any)
+extern fn mete_task_slot_ready()
+// counts.mete's: counts are shared between threads from now on.
+extern fn mete_set_threads_started(v: i32)
+// The profile's I/O table (sys/net_unix.mete): the one whose
+// sockets wait in the poller, for new tasks and for the main one.
+extern fn mete_use_event_io()
+// What `task.select` asks of a channel (channel.mete).
+extern fn mete_channel_ready(h: *any, sends: i32) -> i32
+extern fn mete_channel_watch(h: *any, w: *Watch)
+extern fn mete_channel_unwatch(h: *any, w: *Watch)
+// The context switch (sys/switch_<os>.mete).
+extern fn mete_switch(save: **any, load: *any)
+extern fn mete_switch_first_frame(top: usize, arg: *any, entry: extern fn(*any)) -> *any
+// The stacks (stacks.mete).
+extern fn mete_stack_get() -> *any
+extern fn mete_stack_put(stack: *any)
+// The run queues (queues.mete).
+extern fn mete_sched_lock()
+extern fn mete_sched_unlock()
+extern fn mete_inject_push(g: usize)
+extern fn mete_inject_drain()
+extern fn mete_globalq_push(g: usize)
+extern fn mete_globalq_pop() -> usize
+extern fn mete_globalq_len(ordered: i32) -> i64
+extern fn mete_globalq_grab(q: *queues.Ring, max: i64, workers: i64) -> usize
+extern fn mete_global_waiting(ordered: i32) -> i32
+extern fn mete_ring_put(q: *queues.Ring, g: usize)
+extern fn mete_ring_get(q: *queues.Ring) -> usize
+extern fn mete_ring_grab(q: *queues.Ring, batch: *usize) -> u32
+extern fn mete_ring_len(q: *queues.Ring) -> u32
+extern fn mete_ring_has(q: *queues.Ring, ordered: i32) -> i32
+// The deadlines (timers.mete).
+extern fn mete_timers_init(workers: i64, on_fire: extern fn(*Timer))
+extern fn mete_timer_add(t: *Timer, worker: i64)
+extern fn mete_timer_del(t: *Timer)
+extern fn mete_timers_run(worker: i64)
+extern fn mete_timers_due(worker: i64) -> i64
+extern fn mete_timers_next_due() -> i64
+// The kernel's queue (sys/poll_<os>.mete).
+extern fn mete_poll_open() -> i32
+extern fn mete_poll_wait(q: i32, tags: **any, modes: *i32, max: i32, wait_ns: i64) -> i32
+// The system's lock, in eight words, and a thread's own slots.
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+extern fn pthread_key_create(key: *usize, destructor: *any) -> i32
+extern fn pthread_getspecific(key: usize) -> *any
+extern fn pthread_setspecific(key: usize, value: *any) -> i32
+
+const NEVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+// --- Records ------------------------------------------------------------------
+
+// What a task is doing.
+const RUNNABLE: i32 = 0
+// On a worker.
+const RUNNING: i32 = 1
+// Switching away to wait.
+const PARKING: i32 = 2
+// Waiting; a wake makes it runnable.
+const PARKED: i32 = 3
+// Woken while still parking.
+const NOTIFIED: i32 = 4
+// Giving its worker up (preempted); the worker queues it.
+const YIELDING: i32 = 5
+// Returned or panicked; its worker frees it.
+const DONE: i32 = 6
+
+/// A green task. (Eight words; queues.mete links the inject list through
+/// the seventh.)
+extern struct Green {
+	// The saved stack pointer while it is not running.
+	sp: *any
+	// Its stack's mapping, guard first; null until its first run.
+	stack: usize
+	entry: extern fn(*any)
+	// The payload behind the record (`gs_green_new`).
+	arg: *any
+	// Lets go of the block the record lives in (none: the heap's free).
+	on_free: ?extern fn(*any)
+	// The task's context (task.mete's record).
+	record: *any
+	inject_next: usize
+	// Atomic.
+	state: i32
+}
+
+// Room for the record, then the payload, at a multiple of 16.
+const PAYLOAD: usize = 64
+
+// Stacks a worker keeps for its next tasks, in front of the global cache.
+const WORKER_STACKS: i64 = 16
+
+extern struct Worker {
+	// The worker's own stack while a task runs.
+	sched_sp: *any
+	// Atomic: the task it runs (0: none), and the task to run before the
+	// ring.
+	current: usize
+	next: usize
+	queue: queues.Ring
+	// Looking for work to steal (`find_work`).
+	spinning: i32
+	// In the idle list (under the scheduler's lock), and its links there.
+	on_idle: i32
+	idle_next: *Worker
+	idle_prev: *Worker
+	// The semaphore it sleeps on: `wakes` under `lock`, signalled by
+	// `cond`.
+	lock: [8]u64
+	cond: [8]u64
+	wakes: i32
+	// Turns of `find_work`, for the 1-in-61 rule.
+	tick: u32
+	// Atomic: switches to a task; the monitor sees a long run as a tick
+	// that stays.
+	schedtick: u64
+	// Atomic: the monitor asks the running task to yield.
+	preempt: i32
+	// For choosing whom to steal from.
+	seed: u32
+	stacks: [16]usize
+	nstacks: i64
+	// Its number: the place of its heap of timers.
+	index: i64
+}
+
+// A descriptor's record. One per descriptor number, made on first use
+// and never freed (the kernel may still hand out an event with its
+// address after the descriptor is closed: a stale event only makes the
+// next wait on that number spurious, and every wait is in a retry loop).
+extern struct FdDesc {
+	fd: i32
+	// Atomic: in the kernel's set, both directions.
+	registered: i32
+	// Atomic: 0, a `ready_of`, or the parked task; [0] read, [1] write.
+	waiter: [2]usize
+	// Atomic: how often a descriptor with this number was closed.
+	closes: i64
+	// Set by the timer before it wakes the waiter.
+	timed_out: [2]i32
+	// What the host keeps with the descriptor (Windows: its questions to
+	// the kernel).
+	kept: usize
+}
+
+// What a slot holds for "ready": odd, which a task's address is not, and
+// another for each descriptor that had this number. A task that comes back from
+// a wait clears only its own descriptor's: the slot may be the next one's by
+// then.
+fn ready_of(d: *FdDesc) -> usize {
+	let closes: i64 = @intrinsic("atomic_load_at", &d.*.closes, atomic.Order.Acquire)
+	(closes as usize) << 1 | 1
+}
+
+// A timer as timers.mete lays it out (its `Timer`, whose fields are its
+// own: the same words here).
+extern struct Timer {
+	when: i64
+	task: usize
+	wait: *FdDesc
+	mode: i32
+	heap: usize
+	home: usize
+	index: i64
+	gate: *i32
+}
+
+// Everything of the scheduler that is one a process: made when it starts
+// (a global holds only atomics).
+//
+// The two presets (19 `sched`): one engine, five knobs. `throughput` schedules
+// like Go: a woken or new task goes to the `next` slot of the worker that made
+// it runnable and runs there at once (cache-hot, no cross-thread wake); a busy
+// task keeps its worker for 10 ms; every task made runnable wakes an idle
+// worker; the idle list is a stack (the warmest cache first); the first task an
+// event batch wakes runs on the polling worker. `fair` schedules like BEAM:
+// tasks run in the order they became ready (the tail of the ring, never
+// `next`); a busy task gives its worker up after 1 ms; an idle worker is woken
+// only when a ring holds two or more tasks, and the lowest-numbered idle worker
+// first, so that under a light load the others sleep on; every polled task goes
+// through the global queue, in order.
+extern struct Sched {
+	workers: i64
+	all: *Worker
+	// The slot a worker's thread keeps its record in.
+	worker_key: usize
+	// Workers asleep, most recent first (under the scheduler's lock).
+	idle: *Worker
+	// Atomic: the length of `idle`; workers in `find_work`'s stealing
+	// phase; green tasks not finished yet; workers asked to yield that
+	// have not yet; semaphore posts (tests).
+	nidle: i64
+	nspinning: i64
+	live: i64
+	overdue: i64
+	wakes: i64
+	// The preset: 1 `fair`, 0 `throughput`.
+	fair: i32
+	// K1: a task made runnable goes to `next` (1) or the ring's tail (0).
+	wake_next: i32
+	// K2: how long a busy task keeps its worker while work waits, and how
+	// often the monitor looks.
+	slice_ns: i64
+	monitor_ns: i64
+	// K4: wake an idle worker when the ring holds this many; wake the
+	// lowest-numbered idle worker, not the last one in.
+	wake_threshold: u32
+	compact: i32
+	// K5: every polled task goes through the global queue.
+	strict_fifo: i32
+	// The poller: the kernel's queue; what wakes the worker blocked in
+	// the kernel (host.mete's, whose address its event carries, to tell
+	// it from a descriptor's); the table of descriptors' records by
+	// number, its lock (for growing) and its size (atomic).
+	pfd: i32
+	wake: [2]i32
+	table_lock: [8]u64
+	table: usize
+	cap: i64
+	// Atomic: the worker blocked in the kernel (0: none); when it will
+	// return by itself (`NEVER`: an event only); when the kernel was last
+	// asked; descriptors registered now.
+	blocker: usize
+	block_until: i64
+	last_poll: i64
+	fds: i64
+}
+
+// The scheduler started, and its record.
+let active := atomic.Atomic[i32].new(0)
+let sched_at := atomic.Atomic[usize].new(0)
+// Set while any worker is asked to yield: the one load every safepoint does;
+// the per-worker answer is in its `preempt`. Generated code reads it by this
+// name: a global of the runtime named `mete_...` has that name in the object
+// file too.
+let mete_preempt_pending := atomic.Atomic[i32].new(0)
+
+fn sched() -> *Sched {
+	@inline(true)
+	@ptr(@intrinsic("atomic_load_at", &sched_at as *any as *usize, atomic.Order.Relaxed))
+}
+
+fn is_active() -> bool {
+	@inline(true)
+	let on: i32 = @intrinsic("atomic_load_at", &active as *any as *i32, atomic.Order.Relaxed)
+	on != 0
+}
+
+fn fail(msg: str) -> never {
+	@inline(false)
+	let m := msg.bytes()
+	let at := "runtime".bytes()
+	mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+}
+
+fn worker_at(s: *Sched, i: i64) -> *Worker {
+	@ptr(@intFromPtr(s.*.all) + (i as usize) * (@sizeOf(Worker) as usize))
+}
+
+// The worker the calling OS thread is (null for other threads).
+fn this_worker() -> *Worker {
+	if not is_active() {
+		return @ptr(0)
+	}
+	pthread_getspecific(sched().*.worker_key) as *Worker
+}
+
+// The green task running on this thread, if any.
+fn current_green() -> *Green {
+	let w := this_worker()
+	if @intFromPtr(w) == 0 {
+		return @ptr(0)
+	}
+	@ptr(w.*.current)
+}
+
+// A hint to the core that this is a spin loop.
+fn relax() {
+	@inline(true)
+	@intrinsic("atomic_fence", atomic.Order.Relaxed)
+}
+
+fn state_is(g: *Green, from: i32, to: i32) -> bool {
+	@inline(true)
+	@intrinsic("atomic_cas_at", &g.*.state, from, to, atomic.Order.AcqRel)
+}
+
+fn set_state(g: *Green, to: i32) {
+	@inline(true)
+	@intrinsic("atomic_store_at", &g.*.state, to, atomic.Order.Release)
+}
+
+// --- Workers: sleeping and waking ---------------------------------------------
+//
+// A worker without work *spins* for a while (looks at every queue a few times,
+// stealing from the others), then sleeps on a semaphore of its own. A thread
+// that makes a task runnable wakes a sleeping worker only when no worker is
+// spinning: a spinner will find the task. Before it sleeps, a spinner stops
+// counting as one and looks at every queue once more, so a push that trusted it
+// is not lost (Go's `wakep` / `findRunnable`). The checks on both sides are
+// sequentially consistent (a ring's tail, the counts below): one side always
+// sees the other's write.
+
+fn worker_sleep(w: *Worker) {
+	mete_flush_before_wait()
+	pthread_mutex_lock(&w.*.lock[0])
+	while w.*.wakes == 0 {
+		thread.cond_wait(&w.*.cond[0], &w.*.lock[0])
+	}
+	w.*.wakes -= 1
+	pthread_mutex_unlock(&w.*.lock[0])
+}
+
+fn worker_post(w: *Worker) {
+	let s := sched()
+	let _: i64 = @intrinsic("atomic_add_at", &s.*.wakes, 1 as i64, atomic.Order.Relaxed)
+	pthread_mutex_lock(&w.*.lock[0])
+	w.*.wakes += 1
+	thread.cond_signal(&w.*.cond[0])
+	pthread_mutex_unlock(&w.*.lock[0])
+}
+
+// The scheduler's lock is held for the three below. The idle list is a
+// stack (`throughput`: the worker that went to sleep last has the warmest
+// cache) or sorted by number (`fair`: the lowest-numbered idle worker is
+// woken first, so that the high-numbered ones sleep on under a light
+// load).
+fn idle_push(s: *Sched, w: *Worker) {
+	let mut after: *Worker = @ptr(0)
+	if s.*.compact != 0 {
+		let mut i := s.*.idle
+		while @intFromPtr(i) != 0 and @intFromPtr(i) < @intFromPtr(w) {
+			after = i
+			i = i.*.idle_next
+		}
+	}
+	w.*.idle_prev = after
+	w.*.idle_next = if @intFromPtr(after) != 0 { after.*.idle_next } else { s.*.idle }
+	if @intFromPtr(w.*.idle_next) != 0 {
+		w.*.idle_next.*.idle_prev = w
+	}
+	if @intFromPtr(after) != 0 {
+		after.*.idle_next = w
+	} else {
+		s.*.idle = w
+	}
+	w.*.on_idle = 1
+	let _: i64 = @intrinsic("atomic_add_at", &s.*.nidle, 1 as i64, atomic.Order.SeqCst)
+}
+
+fn idle_unlink(s: *Sched, w: *Worker) {
+	if @intFromPtr(w.*.idle_prev) != 0 {
+		w.*.idle_prev.*.idle_next = w.*.idle_next
+	} else {
+		s.*.idle = w.*.idle_next
+	}
+	if @intFromPtr(w.*.idle_next) != 0 {
+		w.*.idle_next.*.idle_prev = w.*.idle_prev
+	}
+	w.*.on_idle = 0
+	let _: i64 = @intrinsic("atomic_add_at", &s.*.nidle, -1 as i64, atomic.Order.SeqCst)
+}
+
+fn idle_pop(s: *Sched) -> *Worker {
+	let w := s.*.idle
+	if @intFromPtr(w) != 0 {
+		idle_unlink(s, w)
+	}
+	w
+}
+
+fn blocker(s: *Sched) -> usize {
+	@intrinsic("atomic_load_at", &s.*.blocker, atomic.Order.SeqCst)
+}
+
+fn poller_wake(s: *Sched) {
+	host.wake_post(&s.*.wake[0])
+}
+
+// New work arrived: wakes one sleeping worker, as a spinner, unless a
+// worker already spins (it will find the work, or wake another before it
+// sleeps).
+fn wake_worker() {
+	let s := sched()
+	// The worker blocked in the kernel (`idle_wait`) is not on the idle
+	// list: it is woken through its pipe only when no other worker is
+	// idle, so that a wake costs no system call while another worker can
+	// take the work (Go leaves its netpoll thread alone the same way).
+	let nidle: i64 = @intrinsic("atomic_load_at", &s.*.nidle, atomic.Order.SeqCst)
+	if nidle == 0 and blocker(s) == 0 {
+		return
+	}
+	let spinning: i64 = @intrinsic("atomic_load_at", &s.*.nspinning, atomic.Order.SeqCst)
+	if spinning != 0 {
+		return
+	}
+	if not @intrinsic("atomic_cas_at", &s.*.nspinning, 0 as i64, 1 as i64, atomic.Order.SeqCst) {
+		return
+	}
+	mete_sched_lock()
+	let w := idle_pop(s)
+	mete_sched_unlock()
+	if @intFromPtr(w) == 0 {
+		let _: i64 = @intrinsic("atomic_add_at", &s.*.nspinning, -1 as i64, atomic.Order.SeqCst)
+		if blocker(s) != 0 {
+			poller_wake(s)
+		}
+		return
+	}
+	// It wakes as the spinner this function counted.
+	w.*.spinning = 1
+	worker_post(w)
+}
+
+// Puts `g` in `w`'s `next` slot; the task that was there goes to the
+// ring. Only `w` itself calls this.
+fn put_next(w: *Worker, g: usize) {
+	// An exchange: the old task is taken as the new one goes in.
+	while true {
+		let old: usize = @intrinsic("atomic_load_at", &w.*.next, atomic.Order.SeqCst)
+		if @intrinsic("atomic_cas_at", &w.*.next, old, g, atomic.Order.SeqCst) {
+			if old != 0 {
+				mete_ring_put(&w.*.queue, old)
+			}
+			return
+		}
+	}
+}
+
+// Empties the `next` slot of `w` (its owner, or a thief on its last
+// round).
+fn take_next(w: *Worker) -> usize {
+	let g: usize = @intrinsic("atomic_load_at", &w.*.next, atomic.Order.Acquire)
+	if g != 0 and @intrinsic("atomic_cas_at", &w.*.next, g, 0 as usize, atomic.Order.AcqRel) {
+		return g
+	}
+	0
+}
+
+// Makes `g` runnable. From a worker: its `next` slot (`next`) or the tail
+// of its ring; from any other thread: the inject list. An idle worker is
+// woken for it, unless the preset waits for more (`fair`: a ring with one
+// task will run it soon; a second one is worth another worker).
+fn enqueue(g: *Green, next: bool) {
+	set_state(g, RUNNABLE)
+	let w := this_worker()
+	if @intFromPtr(w) != 0 {
+		if next {
+			put_next(w, @intFromPtr(g))
+		} else {
+			mete_ring_put(&w.*.queue, @intFromPtr(g))
+		}
+		// A task handed to `next` runs on this worker as soon as the current
+		// one parks or ends (a channel reply, a ring of channels's ring): no
+		// other worker is woken for it, only for what waits in the ring (a wake
+		// per hand-off kept every idle worker cycling through sleep and wake).
+		// If the current task runs on, the monitor's slice (K2) ends it and the
+		// next one runs.
+		if mete_ring_len(&w.*.queue) < sched().*.wake_threshold {
+			return
+		}
+	} else {
+		mete_inject_push(@intFromPtr(g))
+	}
+	wake_worker()
+}
+
+// Wakes a waiting task. If it is still switching away, it is only
+// marked; its worker queues it once it is off its stack.
+fn unpark(g: *Green) {
+	while true {
+		if state_is(g, PARKED, RUNNABLE) {
+			enqueue(g, sched().*.wake_next != 0)
+			return
+		}
+		if state_is(g, PARKING, NOTIFIED) {
+			return
+		}
+		// Between the two: it became parked just now.
+	}
+}
+
+// Is any task runnable anywhere? The last look of a worker before it
+// sleeps (sequentially consistent loads, see `mete_ring_put`).
+fn work_visible(s: *Sched) -> bool {
+	if mete_global_waiting(1) != 0 {
+		return true
+	}
+	let mut i: i64 = 0
+	while i < s.*.workers {
+		let v := worker_at(s, i)
+		let next: usize = @intrinsic("atomic_load_at", &v.*.next, atomic.Order.SeqCst)
+		if next != 0 or mete_ring_has(&v.*.queue, 1) != 0 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+// Steals from `victim` into `w`'s ring; returns one task to run. On the
+// last round the victim's `next` slot is fair game too, but only after a
+// moment: the victim is likely about to run it itself, and the point of
+// the slot is that it does.
+fn steal(w: *Worker, victim: *Worker, last_round: bool) -> usize {
+	// A busy victim cannot run its timers: a thief does it for it.
+	mete_timers_run(victim.*.index)
+	let mut batch: [128]usize = [0; 128]
+	let n := mete_ring_grab(&victim.*.queue, &batch[0])
+	if n == 0 {
+		let next: usize = @intrinsic("atomic_load_at", &victim.*.next, atomic.Order.Acquire)
+		if not last_round or next == 0 {
+			return 0
+		}
+		let current: usize = @intrinsic("atomic_load_at", &victim.*.current, atomic.Order.Relaxed)
+		if current != 0 {
+			sys.sys_sleep(3000)
+		}
+		return take_next(victim)
+	}
+	let mut i: u32 = 1
+	while i < n {
+		mete_ring_put(&w.*.queue, batch[i as i64])
+		i += 1
+	}
+	batch[0]
+}
+
+// A number to start stealing at (xorshift: any spread will do).
+fn next_random(w: *Worker) -> u32 {
+	let mut x := w.*.seed
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	w.*.seed = x
+	x
+}
+
+// How many tasks a worker takes from the global queue at once, at most: `len /
+// workers + 1` of them. It was one while the poller woke every connection
+// through this queue (a batch turned its FIFO into per-worker runs; p99 12 ms
+// against 5.5 at 512 connections). A woken task goes now to the worker that
+// polled, and this queue holds what OS threads start (`main`'s spawns): one
+// task per lock made 1 M spawns spend 2 s waiting for the lock (a program of a
+// million tasks).
+const GLOBAL_BATCH: i64 = 128
+
+// The next task for `w`: it looks, spins, then sleeps, and never returns
+// without a task.
+fn find_work(w: *Worker) -> *Green {
+	let s := sched()
+	while true {
+		w.*.tick += 1
+		let mut g: usize = 0
+		mete_timers_run(w.*.index)
+		// Fairness: the global queue once in a while, before local work.
+		if w.*.tick % 61 == 0 and mete_global_waiting(0) != 0 {
+			mete_sched_lock()
+			g = mete_globalq_grab(&w.*.queue, 1, s.*.workers)
+			mete_sched_unlock()
+			if g != 0 {
+				return @ptr(g)
+			}
+		}
+		g = take_next(w)
+		if g == 0 {
+			g = mete_ring_get(&w.*.queue)
+		}
+		if g != 0 {
+			return @ptr(g)
+		}
+		if mete_global_waiting(0) != 0 {
+			mete_sched_lock()
+			g = mete_globalq_grab(&w.*.queue, GLOBAL_BATCH, s.*.workers)
+			mete_sched_unlock()
+			if g != 0 {
+				return @ptr(g)
+			}
+		}
+		// The kernel's ready descriptors, without waiting: the woken tasks are
+		// this worker's. Not when no descriptor is registered: there is nothing
+		// to ask for (a system call per miss was 10 % of a program of a million
+		// tasks).
+		if blocker(s) == 0 and registered_fds(s) > 0 {
+			let ready := poll_once(w, 0)
+			if @intFromPtr(ready) != 0 {
+				return ready
+			}
+		}
+		// Steal, unless half of the busy workers already spin (more
+		// spinners than that burn CPU for nothing, Go's rule).
+		let nidle: i64 = @intrinsic("atomic_load_at", &s.*.nidle, atomic.Order.Relaxed)
+		let nspinning: i64 = @intrinsic("atomic_load_at", &s.*.nspinning, atomic.Order.Relaxed)
+		if w.*.spinning != 0 or 2 * nspinning < s.*.workers - nidle {
+			if w.*.spinning == 0 {
+				w.*.spinning = 1
+				let _: i64 = @intrinsic("atomic_add_at", &s.*.nspinning, 1 as i64, atomic.Order.SeqCst)
+			}
+			let mut round: i64 = 0
+			while round < 4 {
+				let start := next_random(w)
+				let mut i: i64 = 0
+				while i < s.*.workers {
+					let victim := worker_at(s, ((start as i64 + i) % s.*.workers))
+					if @intFromPtr(victim) != @intFromPtr(w) {
+						g = steal(w, victim, round == 3)
+						if g != 0 {
+							return @ptr(g)
+						}
+					}
+					i += 1
+				}
+				round += 1
+			}
+		}
+		// A spinner waits a moment before it sleeps: an OS thread starting
+		// tasks one by one (a program of a million tasks's `main`) makes a task
+		// every few hundred nanoseconds, and a worker that slept between them
+		// was woken again through its condition variable for each, which was
+		// most of the kernel time. About 10 µs of pauses, looking at every
+		// queue, costs less than a sleep and a wake.
+		if w.*.spinning != 0 {
+			let mut found := false
+			let mut spin: i64 = 1
+			while spin <= 1024 and not found {
+				relax()
+				// The queues only now and then: a spinner reading the OS
+				// threads' list on every pause kept its cache line away from
+				// `main`, whose push then waited for it (a program of a million
+				// tasks).
+				if spin % 16 == 0 {
+					found = mete_global_waiting(0) != 0 or (spin % 64 == 0 and work_visible(s))
+				}
+				spin += 1
+			}
+			if found {
+				continue
+			}
+		}
+		// Nothing anywhere: sleep. Counted idle *before* the last look,
+		// and not spinning any more, so that a push after that look wakes
+		// us.
+		mete_sched_lock()
+		mete_inject_drain()
+		if mete_globalq_len(0) > 0 {
+			g = mete_globalq_grab(&w.*.queue, GLOBAL_BATCH, s.*.workers)
+			mete_sched_unlock()
+			return @ptr(g)
+		}
+		idle_push(s, w)
+		let was_spinning := w.*.spinning != 0
+		if was_spinning {
+			w.*.spinning = 0
+			let _: i64 = @intrinsic("atomic_add_at", &s.*.nspinning, -1 as i64, atomic.Order.SeqCst)
+		}
+		mete_sched_unlock()
+		if was_spinning and work_visible(s) {
+			// A push while we spun trusted us to find it: look again, as
+			// a spinner. If a waker took us off the idle list meanwhile,
+			// it made us a spinner itself and its post is consumed here.
+			mete_sched_lock()
+			let ours := w.*.on_idle != 0
+			if ours {
+				idle_unlink(s, w)
+			}
+			mete_sched_unlock()
+			if ours {
+				w.*.spinning = 1
+				let _: i64 = @intrinsic("atomic_add_at", &s.*.nspinning, 1 as i64, atomic.Order.SeqCst)
+			} else {
+				worker_sleep(w)
+			}
+			continue
+		}
+		// Sleep, or block in the kernel for everybody. Back here off the idle
+		// list: either `wake_worker` took us (a spinner now) or the kernel had
+		// something for us.
+		idle_wait(w)
+	}
+	@ptr(0)
+}
+
+// --- Running tasks ------------------------------------------------------------
+
+fn stack_get(w: *Worker) -> usize {
+	if w.*.nstacks > 0 {
+		w.*.nstacks -= 1
+		return w.*.stacks[w.*.nstacks]
+	}
+	@intFromPtr(mete_stack_get())
+}
+
+fn stack_put(w: *Worker, stack: usize) {
+	if w.*.nstacks < WORKER_STACKS {
+		w.*.stacks[w.*.nstacks] = stack
+		w.*.nstacks += 1
+		return
+	}
+	mete_stack_put(@ptr(stack))
+}
+
+// The worker is done with `g`: its stack goes back to the pool, and the
+// block it lives in to whoever owns it (`on_free`: a spawn record shared
+// with `join`, released after the task is off its stack).
+fn green_free(w: *Worker, g: *Green) {
+	if g.*.stack != 0 {
+		host.stack_left(g.*.stack, STACK, g.*.sp)
+		stack_put(w, g.*.stack)
+	}
+	if let release := g.*.on_free {
+		release(g.*.arg)
+	} else {
+		mete_heap_put(g as *any)
+	}
+}
+
+// Switches from the running task back to its worker's loop.
+fn to_scheduler(g: *Green) {
+	let w := this_worker()
+	mete_switch(&g.*.sp, w.*.sched_sp)
+}
+
+// How far below the end of its mapping a task's stack starts: one of 256 cache
+// lines (16 KB), picked from the task's address. Every mapping is 8 MB, so
+// without it the tops of all stacks have the same address bits below 8 MB: the
+// frames the switch saves and loads all fall into the same few sets of the
+// cache, which then holds only a few of them. A ring of 10 000 tasks missed the
+// cache at every switch.
+fn stack_color(g: *Green) -> usize {
+	// The bits of a heap address above its alignment, mixed (shifts and
+	// exclusive-ors: a multiplication here would have to wrap, which the
+	// runtime has no operator for).
+	let mut x: u64 = (@intFromPtr(g) as u64) >> 4
+	x ^= x >> 9
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	(((x >> 24) & 0xFF) * 64) as usize
+}
+
+// The bytes of a task's stack (stacks.mete's).
+const STACK: usize = 8388608
+
+// Where a green task starts (from the trampoline).
+extern fn gs_green_main(arg: *any) {
+	let g := arg as *Green
+	let entry := g.*.entry
+	entry(g.*.arg)
+	set_state(g, DONE)
+	to_scheduler(g)
+	// A finished task is never resumed.
+	fail("a finished task ran again")
+}
+
+// Gives a task its stack before its first run: the first switch to the
+// task "returns" into the trampoline, which calls `gs_green_main(g)`.
+fn green_first_stack(w: *Worker, g: *Green) {
+	g.*.stack = stack_get(w)
+	let top := (g.*.stack + STACK - stack_color(g)) & ~(15 as usize)
+	g.*.sp = mete_switch_first_frame(top, g as *any, gs_green_main)
+	host.stack_first(g.*.stack, STACK, g.*.sp)
+}
+
+// A worker: runs tasks until the program ends (workers are never
+// stopped; the end of the process ends them).
+extern fn gs_worker_loop(arg: *any) -> *any {
+	let w := arg as *Worker
+	let s := sched()
+	pthread_setspecific(s.*.worker_key, arg)
+	// Every thread that runs Mete code has a stack for signal handlers (a stack
+	// overflow is handled on it).
+	host.thread_ready()
+	while true {
+		let g := find_work(w)
+		if w.*.spinning != 0 {
+			// Found work as a spinner: another may spin in our place, in
+			// case more arrived while we looked.
+			w.*.spinning = 0
+			let _: i64 = @intrinsic("atomic_add_at", &s.*.nspinning, -1 as i64, atomic.Order.SeqCst)
+			wake_worker()
+		}
+		if g.*.stack == 0 {
+			green_first_stack(w, g)
+		}
+		@intrinsic("atomic_store_at", &w.*.current, @intFromPtr(g), atomic.Order.Relaxed)
+		@intrinsic("atomic_store_at", &g.*.state, RUNNING, atomic.Order.Relaxed)
+		let _: u64 = @intrinsic("atomic_add_at", &w.*.schedtick, 1 as u64, atomic.Order.Relaxed)
+		mete_task_slot_set(g.*.record)
+		mete_switch(&w.*.sched_sp, g.*.sp)
+		// Back here: the task parked or ended, and is off its stack.
+		let nobody: *any = @ptr(0)
+		mete_task_slot_set(nobody)
+		@intrinsic("atomic_store_at", &w.*.current, 0 as usize, atomic.Order.Relaxed)
+		let state: i32 = @intrinsic("atomic_load_at", &g.*.state, atomic.Order.Acquire)
+		if state == DONE {
+			green_free(w, g)
+			let _: i64 = @intrinsic("atomic_add_at", &s.*.live, -1 as i64, atomic.Order.Release)
+			continue
+		}
+		if state == YIELDING {
+			// Preempted: what waited in the global queue comes into this
+			// worker's ring, and the task goes behind it, so that everything it
+			// kept from running runs before it does again. Go sends the task to
+			// the global queue instead; measured on a busy server with half the
+			// cores busy, that spread the busy tasks over every worker and cost
+			// 15 % of the server's requests (98 k against 116 k req/s); taking
+			// one global task and running the task again next gave 931 req/s
+			// with every core busy (one request per slice per worker).
+			//
+			// With every core busy no worker runs out of work, so nobody polled
+			// but the monitor (every 5 ms) and one preempted worker took the
+			// whole global queue (a busy server with all cores busy: 7 k req/s,
+			// p99 30 ms). Now a preempted worker asks the kernel first, without
+			// waiting (the woken tasks are its own). It still takes the whole
+			// global queue: with every core busy the next yield is a slice
+			// away, and a share left behind waited for it (2.9 k req/s).
+			if blocker(s) == 0 and registered_fds(s) > 0 {
+				let ready := poll_once(w, 0)
+				if @intFromPtr(ready) != 0 {
+					mete_ring_put(&w.*.queue, @intFromPtr(ready))
+				}
+			}
+			mete_sched_lock()
+			mete_inject_drain()
+			let mut room := queues.RING - mete_ring_len(&w.*.queue)
+			while room > 1 {
+				let t := mete_globalq_pop()
+				if t == 0 {
+					break
+				}
+				mete_ring_put(&w.*.queue, t)
+				room -= 1
+			}
+			mete_sched_unlock()
+			enqueue(g, false)
+			continue
+		}
+		// Off its stack now: parked, unless a wake came while it switched.
+		if not state_is(g, PARKING, PARKED) {
+			enqueue(g, s.*.wake_next != 0)
+		}
+	}
+	@ptr(0)
+}
+
+// A new green task that will run `entry(arg)`, where `arg` is `payload` bytes
+// behind the record in the same block (zeroed): one allocation for the task,
+// its spawn record and its closure. Its stack comes from the worker that first
+// runs it.
+fn green_new(entry: extern fn(*any), payload: usize) -> *Green {
+	let g := mete_heap_zero(PAYLOAD + payload) as *Green
+	if @intFromPtr(g) == 0 {
+		fail("out of memory")
+	}
+	g.*.entry = entry
+	g.*.arg = @ptr(@intFromPtr(g) + PAYLOAD)
+	g
+}
+
+// Starts a green task made with `green_new`: on the current worker's
+// `next` slot, or the global queue from an OS thread.
+fn start_green(g: *Green) {
+	let s := sched()
+	let _: i64 = @intrinsic("atomic_add_at", &s.*.live, 1 as i64, atomic.Order.Relaxed)
+	enqueue(g, s.*.wake_next != 0)
+}
+
+// --- Preemption -------------------------------------------------
+//
+// A green task that computes without waiting keeps its worker. `server` code
+// checks at every function entry and loop back-edge (the safepoint, emitted by
+// the compiler): one load of `preempt_pending`. A monitor thread sets it, and
+// the worker's own `preempt`, when the worker has run the same task for a slice
+// while work waits: its own queue, the global one, or a due timer in its heap.
+// The task then yields at its next safepoint. Other workers' tasks also take
+// the slow path while the flag is up, find their own `preempt` clear and go on:
+// the flag is up only until the overdue tasks have yielded (`overdue`),
+// microseconds after a monitor tick.
+
+// Gives the worker up if the monitor asked this worker's task to;
+// nothing otherwise (another worker's task was asked, or an OS thread is
+// here).
+extern fn mete_yield_slow() {
+	@inline(false)
+	let w := this_worker()
+	if @intFromPtr(w) == 0 {
+		return
+	}
+	let asked: i32 = @intrinsic("atomic_load_at", &w.*.preempt, atomic.Order.Acquire)
+	if asked == 0 or w.*.current == 0 {
+		return
+	}
+	let g: *Green = @ptr(w.*.current)
+	// A task half-way into parking (`PARKING`, its slot taken) is not stopped
+	// there: it is about to give the worker up anyway, and a yield would
+	// overwrite the state its waker looks at. The request stays (`preempt`, the
+	// monitor raises the flag again), so a safepoint after it answers.
+	let state: i32 = @intrinsic("atomic_load_at", &g.*.state, atomic.Order.Acquire)
+	if state != RUNNING {
+		return
+	}
+	let s := sched()
+	@intrinsic("atomic_store_at", &w.*.preempt, 0 as i32, atomic.Order.Release)
+	let before: i64 = @intrinsic("atomic_add_at", &s.*.overdue, -1 as i64, atomic.Order.AcqRel)
+	if before == 1 {
+		@intrinsic("atomic_store_at", &mete_preempt_pending as *any as *i32, 0 as i32, atomic.Order.Release)
+	}
+	set_state(g, YIELDING)
+	to_scheduler(g)
+}
+
+/// The safepoint itself (the compiler calls it at every function entry and loop
+/// back-edge of `server` code; small, so that it is inlined).
+extern fn mete_safepoint() {
+	@inline(true)
+	let pending: i32 = @intrinsic("atomic_load_at", &mete_preempt_pending as *any as *i32, atomic.Order.Relaxed)
+	if pending != 0 {
+		mete_yield_slow()
+	}
+}
+
+// Is there something the busy worker `w` keeps from running?
+fn work_pending(w: *Worker, now: i64) -> bool {
+	if mete_global_waiting(0) != 0 {
+		return true
+	}
+	let next: usize = @intrinsic("atomic_load_at", &w.*.next, atomic.Order.Relaxed)
+	if next != 0 or mete_ring_has(&w.*.queue, 0) != 0 {
+		return true
+	}
+	mete_timers_due(w.*.index) <= now
+}
+
+// The slice of a busy task while other tasks wait that no worker runs: the
+// `fair` preset's slice, 1 ms.
+const WAITING_SLICE: i64 = 1000000
+
+// The monitor (Go's `sysmon`, only this part of it): every few ms, asks
+// every worker that has run one task for a slice, with work waiting, to
+// yield. A worker is "still on the same task" when its `schedtick` has
+// not moved since the last look.
+extern fn gs_monitor_loop(arg: *any) -> *any {
+	let s := sched()
+	let n := s.*.workers
+	let last_tick := mete_heap_zero((n * 8) as usize) as *u64
+	let since := mete_heap_zero((n * 8) as usize) as *i64
+	if @intFromPtr(last_tick) == 0 or @intFromPtr(since) == 0 {
+		fail("out of memory")
+	}
+	while true {
+		// Every millisecond while every worker is busy or tasks wait that
+		// nobody runs, so that the short slice below is noticed in time;
+		// the preset's period otherwise.
+		let nidle: i64 = @intrinsic("atomic_load_at", &s.*.nidle, atomic.Order.Relaxed)
+		let pressed := nidle == 0 or mete_global_waiting(0) != 0
+		let period: i64 = if pressed and WAITING_SLICE < s.*.monitor_ns { WAITING_SLICE } else { s.*.monitor_ns }
+		mete_time_sleep_ns(period)
+		let now := mete_time_now_ns()
+		// Workers poll the kernel only when they run out of work; with every
+		// worker busy (a busy server: a compute task each, the global queue
+		// never empty) nobody would, and no connection could ever wake. The
+		// monitor asks then, as Go's `sysmon` does after 10 ms without a poll;
+		// the tasks go to the global queue. At the monitor's own period (1 ms
+		// while every worker is busy): a ready connection waited up to 5 ms in
+		// the kernel.
+		let last_poll: i64 = @intrinsic("atomic_load_at", &s.*.last_poll, atomic.Order.Relaxed)
+		if now - last_poll > period and blocker(s) == 0 {
+			let nobody: *Worker = @ptr(0)
+			poll_once(nobody, 0)
+		}
+		// The worker that waited for the timers of all (`idle_wait`) may have a
+		// task now, and the idle ones sleep until somebody posts: nobody would
+		// see a deadline before a worker runs out of work. One idle worker is
+		// woken; it finds nothing to run and waits in the kernel.
+		if nidle > 0 and blocker(s) == 0 and mete_timers_next_due() != NEVER {
+			wake_worker()
+		}
+		let mut asked_any := false
+		let mut i: i64 = 0
+		while i < n {
+			let w := worker_at(s, i)
+			let tick: u64 = @intrinsic("atomic_load_at", &w.*.schedtick, atomic.Order.Relaxed)
+			let current: usize = @intrinsic("atomic_load_at", &w.*.current, atomic.Order.Relaxed)
+			if tick != last_tick.offset(i).* or current == 0 {
+				last_tick.offset(i).* = tick
+				since.offset(i).* = now
+				i += 1
+				continue
+			}
+			let asked: i32 = @intrinsic("atomic_load_at", &w.*.preempt, atomic.Order.Acquire)
+			if asked != 0 {
+				// Asked already, not yet at a safepoint.
+				asked_any = true
+				i += 1
+				continue
+			}
+			// Work waiting behind a busy task (`work_pending`: the global
+			// queue, its ring, its timers) gets it after `WAITING_SLICE` at
+			// most: with every core busy, woken connections waited for a 10 ms
+			// slice (a busy server: 7 k req/s, p99 30 ms). A task alone on its
+			// worker is never preempted.
+			let slice: i64 = if WAITING_SLICE < s.*.slice_ns { WAITING_SLICE } else { s.*.slice_ns }
+			if now - since.offset(i).* >= slice and work_pending(w, now) {
+				@intrinsic("atomic_store_at", &w.*.preempt, 1 as i32, atomic.Order.Release)
+				let _: i64 = @intrinsic("atomic_add_at", &s.*.overdue, 1 as i64, atomic.Order.AcqRel)
+				asked_any = true
+			}
+			i += 1
+		}
+		// Raised again on every tick while someone is asked: a yield that
+		// cleared the flag just as a new request came must not hide it.
+		if asked_any {
+			@intrinsic("atomic_store_at", &mete_preempt_pending as *any as *i32, 1 as i32, atomic.Order.Release)
+		}
+	}
+	@ptr(0)
+}
+
+// --- The start ----------------------------------------------------------------
+
+// Whether the variable `name` of the environment is `value`.
+fn env_is(name: str, value: str) -> bool {
+	let n := name.bytes()
+	let v := value.bytes()
+	let mut buf: [32]u8 = [0; 32]
+	let got := mete_os_getenv(&n[0] as *u8, len(n) as u64, &buf[0], 32)
+	if got != len(v) {
+		return false
+	}
+	for i in 0..len(v) {
+		if buf[i] != v[i] {
+			return false
+		}
+	}
+	true
+}
+
+// How many workers to start: one per core, or `METE_WORKERS` (1 … 1024) from
+// the environment, as Go's `GOMAXPROCS`. Tests use 1 to make the scheduler's
+// orderings easy to hit.
+fn worker_count() -> i64 {
+	let name := "METE_WORKERS".bytes()
+	let mut buf: [8]u8 = [0; 8]
+	let got := mete_os_getenv(&name[0] as *u8, len(name) as u64, &buf[0], 8)
+	if got >= 1 and got <= 4 {
+		let mut n: i64 = 0
+		let mut digits := true
+		for i in 0..got {
+			digits = digits and buf[i] >= '0' and buf[i] <= '9'
+			n = n * 10 + (buf[i] as i64 - 48)
+		}
+		if digits and n >= 1 and n <= 1024 {
+			return n
+		}
+	}
+	let cores := sys.sys_cpu_count()
+	if cores > 0 { cores } else { 1 }
+}
+
+// A worker's and the monitor's own stacks: they run the scheduler only.
+const SCHED_STACK: usize = 1048576
+
+// Starts `workers` workers with the preset (`fair` or `throughput`).
+// Once a process.
+fn start(workers: i64, fair: bool) {
+	// From here on there are several threads: the slot of a thread's
+	// task record and a heap for each thread (task.mete, heap.mete),
+	// while this thread is still the only one.
+	mete_task_slot_ready()
+	mete_set_threads_started(1)
+	let s := mete_heap_zero(@sizeOf(Sched) as usize) as *Sched
+	if @intFromPtr(s) == 0 {
+		fail("out of memory")
+	}
+	let no_attr: *any = @ptr(0)
+	pthread_key_create(&s.*.worker_key, no_attr)
+	s.*.workers = workers
+	s.*.fair = if fair { 1 } else { 0 }
+	s.*.wake_next = if fair { 0 } else { 1 }
+	s.*.slice_ns = if fair { 1000000 } else { 10000000 }
+	s.*.monitor_ns = if fair { 1000000 } else { 5000000 }
+	s.*.wake_threshold = if fair { 2 } else { 1 }
+	s.*.compact = if fair { 1 } else { 0 }
+	s.*.strict_fifo = if fair { 1 } else { 0 }
+	s.*.all = mete_heap_zero((workers as usize) * (@sizeOf(Worker) as usize)) as *Worker
+	if @intFromPtr(s.*.all) == 0 {
+		fail("out of memory")
+	}
+	let mut i: i64 = 0
+	while i < workers {
+		let w := worker_at(s, i)
+		pthread_mutex_init(&w.*.lock[0], no_attr)
+		thread.cond_init(&w.*.cond[0])
+		// Different for each worker, never 0 (`next_random` stays at 0).
+		w.*.seed = ((i as u32 + 1) ^ 0x9E3779B9) | 1
+		w.*.index = i
+		i += 1
+	}
+	// The poller: the kernel's queue and what wakes the worker blocked
+	// in it.
+	s.*.pfd = mete_poll_open()
+	s.*.block_until = NEVER
+	pthread_mutex_init(&s.*.table_lock[0], no_attr)
+	host.wake_open(s.*.pfd, &s.*.wake[0])
+	mete_timers_init(workers, gs_timer_fired as *any as extern fn(*Timer))
+	@intrinsic("atomic_store_at", &sched_at as *any as *usize, @intFromPtr(s), atomic.Order.Release)
+	let nothing: *any = @ptr(0)
+	thread.thread_start(gs_monitor_loop, nothing, SCHED_STACK)
+	// `context.io` waits in the poller from now on.
+	mete_use_event_io()
+	@intrinsic("atomic_store_at", &active as *any as *i32, 1 as i32, atomic.Order.Release)
+	i = 0
+	while i < workers {
+		thread.thread_start(gs_worker_loop, worker_at(s, i) as *any, SCHED_STACK)
+		i += 1
+	}
+}
+
+/// Starts the workers: the `server` profile, with the preset of its `sched`
+/// switch (`fair` 1) unless `METE_SCHED` in the environment says otherwise.
+extern fn mete_use_green_threads(fair: i32) {
+	let mut want := fair != 0
+	if env_is("METE_SCHED", "fair") {
+		want = true
+	} else if env_is("METE_SCHED", "throughput") {
+		want = false
+	}
+	start(worker_count(), want)
+}
+
+// --- Wait queues --------------------------------------------------------------
+
+// One task waiting in a wait queue (a record in its own frame).
+extern struct Waiter {
+	// A green task to unpark, or null: an OS thread sleeps on `cond`.
+	g: *Green
+	cond: [8]u64
+	woken: i32
+	next: *Waiter
+}
+
+// How long an OS thread spins for its wake before it sleeps.
+const WAIT_SPIN: i64 = 20000
+
+// An OS thread's wait: first a short spin with `lock` released, then the
+// condition variable. A reply within the spin (a green task answering
+// `main` across a channel) costs no sleep for this thread and no kernel
+// call for the waker either: a signal with nobody waiting on the
+// condition stays in user space. Before, every round trip between `main`
+// and a task paid two kernel wake-ups (6.3 µs against 0.23 µs between
+// two tasks). The waker sets `woken` and signals while it holds `lock`;
+// this thread takes `lock` again before `w` (its frame) goes, so the
+// waker is done with `w` by then.
+fn wait_thread(w: *Waiter, lock: *u64) {
+	mete_flush_before_wait()
+	thread.cond_init(&w.*.cond[0])
+	pthread_mutex_unlock(lock)
+	let until := mete_time_now_ns() + WAIT_SPIN
+	let mut i: i64 = 1
+	while true {
+		let woken: i32 = @intrinsic("atomic_load_at", &w.*.woken, atomic.Order.Acquire)
+		if woken != 0 {
+			break
+		}
+		relax()
+		if i & 63 == 0 and mete_time_now_ns() > until {
+			break
+		}
+		i += 1
+	}
+	pthread_mutex_lock(lock)
+	while true {
+		let woken: i32 = @intrinsic("atomic_load_at", &w.*.woken, atomic.Order.Acquire)
+		if woken != 0 {
+			break
+		}
+		thread.cond_wait(&w.*.cond[0], lock)
+	}
+	thread.cond_destroy(&w.*.cond[0])
+}
+
+/// Waits on the queue `q` (its head and its tail) until woken, or for no
+/// reason: the caller checks its condition again. `lock` is held on entry
+/// and on return.
+extern fn mete_waitq_wait(q: *[2]usize, lock: *u64) {
+	let mut w: Waiter = Waiter{g: current_green(), cond: [0; 8], woken: 0, next: @ptr(0)}
+	// At the end: a wake of one wakes the longest waiter.
+	if q.*[1] != 0 {
+		let tail: *Waiter = @ptr(q.*[1])
+		tail.*.next = &w
+	} else {
+		q.*[0] = @intFromPtr(&w)
+	}
+	q.*[1] = @intFromPtr(&w)
+	if @intFromPtr(w.g) == 0 {
+		wait_thread(&w, lock)
+		return
+	}
+	// Park. A wake may come as soon as `lock` is released, even before
+	// the switch below: `unpark` then marks the task, and its worker
+	// requeues it.
+	set_state(w.g, PARKING)
+	pthread_mutex_unlock(lock)
+	to_scheduler(w.g)
+	pthread_mutex_lock(lock)
+}
+
+// Wakes the waiter `w`, already off its queue. The lock it passed is
+// held.
+fn waiter_wake(w: *Waiter) {
+	if @intFromPtr(w.*.g) != 0 {
+		w.*.woken = 1
+		unpark(w.*.g)
+	} else {
+		// A spinning thread may see this before the signal, but it takes
+		// the lock (held here) before it leaves.
+		@intrinsic("atomic_store_at", &w.*.woken, 1 as i32, atomic.Order.Release)
+		thread.cond_signal(&w.*.cond[0])
+	}
+}
+
+/// Wakes every waiter of `q`. The lock the waiters passed is held.
+extern fn mete_waitq_wake_all(q: *[2]usize) {
+	let mut w: *Waiter = @ptr(q.*[0])
+	q.*[0] = 0
+	q.*[1] = 0
+	while @intFromPtr(w) != 0 {
+		// `w` is gone once woken (its frame): its next is read first.
+		let next := w.*.next
+		waiter_wake(w)
+		w = next
+	}
+}
+
+/// Wakes the waiter of `q` that has waited longest, if any (the lock is held):
+/// for a wait that only one waiter can win, such as a mutex's. Waking them all
+/// made every unlock cost a wake-up per waiter, of which all but one went back
+/// to sleep (3000 tasks on one lock: 338% CPU). A waiter leaves the queue only
+/// when woken, so the one woken here always comes back to try; first come,
+/// first served.
+extern fn mete_waitq_wake_one(q: *[2]usize) {
+	let w: *Waiter = @ptr(q.*[0])
+	if @intFromPtr(w) == 0 {
+		return
+	}
+	q.*[0] = @intFromPtr(w.*.next)
+	if q.*[0] == 0 {
+		q.*[1] = 0
+	}
+	waiter_wake(w)
+}
+
+// --- The poller (netpoll) ----------------------------------------------
+//
+// No poller thread: the workers poll the kernel themselves (Go's
+// `netpoll`). A worker without work asks the kernel for ready
+// descriptors with no wait before it steals, and the last worker to go
+// idle blocks in the kernel instead of on its semaphore, until an event,
+// the earliest deadline, or a byte on the wake pipe (a new, earlier
+// deadline; `wake_worker` reaching it).
+//
+// Every descriptor is registered once, for reads and writes together,
+// edge-triggered: the kernel reports a change, not a state, so a task
+// first tries its call, and waits only when it would block. A wait is
+// then one atomic swap on the descriptor's slot for that direction
+// (`FdDesc.waiter`), no system call; the event sets the slot "ready"
+// when nobody waits, so an event between the "would block" and the wait
+// is kept, never lost. (Windows reports only what it was asked, once: there
+// every wait begins with a question, `host.wait_begins`.)
+//
+// Deadlines (socket timeouts, `time.sleep`) are timers in a heap per
+// worker (timers.mete); a timer is removed by its index, so a wait that
+// ends early costs no scan.
+
+// How many descriptors the kernel watches for tasks.
+fn registered_fds(s: *Sched) -> i64 {
+	@intrinsic("atomic_load_at", &s.*.fds, atomic.Order.Acquire)
+}
+
+fn table_entry(table: usize, fd: i64) -> *usize {
+	@ptr(table + (fd as usize) * 8)
+}
+
+// The record of `fd` (made if needed). The table grows under its lock;
+// readers take the entry with one atomic load.
+fn fd_desc_for(s: *Sched, fd: i32) -> *FdDesc {
+	let cap: i64 = @intrinsic("atomic_load_at", &s.*.cap, atomic.Order.Acquire)
+	if (fd as i64) < cap {
+		let table: usize = @intrinsic("atomic_load_at", &s.*.table, atomic.Order.Acquire)
+		let d: usize = @intrinsic("atomic_load_at", table_entry(table, fd as i64), atomic.Order.Acquire)
+		if d != 0 {
+			return @ptr(d)
+		}
+	}
+	pthread_mutex_lock(&s.*.table_lock[0])
+	if fd as i64 >= s.*.cap {
+		let mut bigger: i64 = if s.*.cap > 0 { s.*.cap } else { 1024 }
+		while bigger <= fd as i64 {
+			bigger *= 2
+		}
+		let table := @intFromPtr(mete_heap_zero((bigger * 8) as usize))
+		if table == 0 {
+			fail("out of memory")
+		}
+		let mut i: i64 = 0
+		while i < s.*.cap {
+			table_entry(table, i).* = table_entry(s.*.table, i).*
+			i += 1
+		}
+		// The old table is leaked on purpose: a reader may still be
+		// inside it (growth is rare: only past the first 1024
+		// descriptors).
+		@intrinsic("atomic_store_at", &s.*.table, table, atomic.Order.Release)
+		@intrinsic("atomic_store_at", &s.*.cap, bigger, atomic.Order.Release)
+	}
+	let slot := table_entry(s.*.table, fd as i64)
+	let mut d: *FdDesc = @ptr(slot.*)
+	if @intFromPtr(d) == 0 {
+		d = mete_heap_zero(@sizeOf(FdDesc) as usize) as *FdDesc
+		if @intFromPtr(d) == 0 {
+			fail("out of memory")
+		}
+		d.*.fd = fd
+		@intrinsic("atomic_store_at", slot, @intFromPtr(d), atomic.Order.Release)
+	}
+	pthread_mutex_unlock(&s.*.table_lock[0])
+	d
+}
+
+// An exchange of an atomic word: the value before.
+fn swap(at: *usize, v: usize) -> usize {
+	while true {
+		let old: usize = @intrinsic("atomic_load_at", at, atomic.Order.Acquire)
+		if @intrinsic("atomic_cas_at", at, old, v, atomic.Order.AcqRel) {
+			return old
+		}
+	}
+	0
+}
+
+// Tells the kernel about `d`'s descriptor, both directions,
+// edge-triggered. Only the task that first waits on it calls this (a
+// descriptor is used by one task at a time per direction); a repeat is
+// harmless. False when the descriptor is not open: the kernel will
+// report nothing for it.
+fn fd_register(s: *Sched, d: *FdDesc) -> bool {
+	if not host.watch(s.*.pfd, d.*.fd, d as *any, &d.*.kept) {
+		return false
+	}
+	if @intrinsic("atomic_cas_at", &d.*.registered, 0 as i32, 1 as i32, atomic.Order.AcqRel) {
+		let _: i64 = @intrinsic("atomic_add_at", &s.*.fds, 1 as i64, atomic.Order.AcqRel)
+	}
+	true
+}
+
+/// `fd` is about to be closed: the kernel forgets it by itself; its
+/// record is cleared for the next descriptor with that number, and a task
+/// still waiting on it is woken (its next call fails on the closed
+/// descriptor).
+extern fn mete_fd_forget(fd: i32) {
+	if not is_active() {
+		return
+	}
+	let s := sched()
+	let cap: i64 = @intrinsic("atomic_load_at", &s.*.cap, atomic.Order.Acquire)
+	if fd < 0 or fd as i64 >= cap {
+		return
+	}
+	let table: usize = @intrinsic("atomic_load_at", &s.*.table, atomic.Order.Acquire)
+	let at: usize = @intrinsic("atomic_load_at", table_entry(table, fd as i64), atomic.Order.Acquire)
+	if at == 0 {
+		return
+	}
+	let d: *FdDesc = @ptr(at)
+	let _: i64 = @intrinsic("atomic_add_at", &d.*.closes, 1 as i64, atomic.Order.AcqRel)
+	if @intrinsic("atomic_cas_at", &d.*.registered, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		let _: i64 = @intrinsic("atomic_add_at", &s.*.fds, -1 as i64, atomic.Order.AcqRel)
+		host.unwatch(&d.*.kept)
+	}
+	let mut mode: i64 = 0
+	while mode < 2 {
+		let old := swap(&d.*.waiter[mode], 0)
+		if old != 0 and old & 1 == 0 {
+			unpark(@ptr(old))
+		}
+		mode += 1
+	}
+}
+
+/// Closes the socket `fd`, which was shut down and forgotten; OS threads
+/// that wait for it are woken.
+extern fn mete_fd_close(fd: i32) {
+	host.close_waited(fd)
+}
+
+// A timer's moment came. Its heap's lock is held, so the task that owns
+// `t` (its stack frame) cannot leave `mete_timer_del` before this is
+// over.
+extern fn gs_timer_fired(t: *Timer) {
+	// A `task.select`'s timeout: a channel may have woken the task first, and a
+	// task is unparked once per park.
+	if @intFromPtr(t.*.gate) != 0 {
+		if @intrinsic("atomic_cas_at", t.*.gate, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+			unpark(@ptr(t.*.task))
+		}
+		return
+	}
+	if @intFromPtr(t.*.wait) == 0 {
+		unpark(@ptr(t.*.task))
+		return
+	}
+	// The wait it bounds may have ended already (an event took the task):
+	// only a task still in the slot is told it timed out.
+	let d := t.*.wait
+	if @intrinsic("atomic_cas_at", &d.*.waiter[t.*.mode as i64], t.*.task, 0 as usize, atomic.Order.AcqRel) {
+		d.*.timed_out[t.*.mode as i64] = 1
+		unpark(@ptr(t.*.task))
+	}
+}
+
+// Adds `t` to the current worker's heap (a thread without one uses the
+// first). A deadline earlier than the blocked worker's wake-up time makes
+// it wake up to sleep anew. The orderings: the heap's `next_due` is
+// stored, then `block_until` loaded; the blocker stores `block_until`
+// first, then loads every `next_due` (`idle_wait`); one side sees the
+// other.
+fn timer_add(t: *Timer) {
+	let s := sched()
+	let w := this_worker()
+	mete_timer_add(t, if @intFromPtr(w) != 0 { w.*.index } else { 0 })
+	let until: i64 = @intrinsic("atomic_load_at", &s.*.block_until, atomic.Order.SeqCst)
+	if t.*.when < until {
+		poller_wake(s)
+	}
+}
+
+// Asks the kernel for ready descriptors, waiting up to `until` (monotonic
+// ns; 0: no wait, `NEVER`: an event only). The woken tasks go to the
+// calling worker: the first is returned to run, the others queued. Any
+// worker may poll at any time; the kernel hands each event to one of
+// them. From a thread that is no worker (`w` null: the monitor), every
+// task goes to the global queue and null is returned.
+fn poll_once(w: *Worker, until: i64) -> *Green {
+	let s := sched()
+	@intrinsic("atomic_store_at", &s.*.last_poll, mete_time_now_ns(), atomic.Order.Relaxed)
+	let mut wait_ns: i64 = if until == NEVER { -1 } else { until - mete_time_now_ns() }
+	if wait_ns < 0 and until != NEVER {
+		wait_ns = 0
+	}
+	if wait_ns != 0 {
+		mete_flush_before_wait()
+	}
+	let mut tags: [128]*any = [@ptr(0); 128]
+	let mut ready: [128]i32 = [0; 128]
+	let n := mete_poll_wait(s.*.pfd, &tags[0], &ready[0], 128, wait_ns)
+	let mut first: *Green = @ptr(0)
+	let mut rest: [256]usize = [0; 256]
+	let mut nrest: i64 = 0
+	let mut i: i64 = 0
+	while i < n as i64 {
+		let tag := tags[i]
+		let modes := ready[i]
+		i += 1
+		if @intFromPtr(tag) == @intFromPtr(&s.*.wake[0]) {
+			// The wake is for the worker blocked in the kernel: only it
+			// takes it. A worker polling without waiting leaves it, or
+			// the blocker would sleep on with its wake-up gone.
+			if until != 0 {
+				host.wake_take(&s.*.wake[0])
+			}
+			continue
+		}
+		let d := tag as *FdDesc
+		let mut mode: i64 = 0
+		while mode < 2 {
+			let bit: i32 = if mode == 0 { 1 } else { 2 }
+			let wanted := modes & bit != 0
+			mode += 1
+			if not wanted {
+				continue
+			}
+			// The kernel says `d` is ready in this direction: the waiting
+			// task is taken, or the readiness kept for the next wait.
+			let old := swap(&d.*.waiter[mode - 1], ready_of(d))
+			if old == 0 or old & 1 == 1 {
+				continue
+			}
+			let g: *Green = @ptr(old)
+			// The state machine of `unpark`, without the queue: the task
+			// is the worker's to run or to queue.
+			if not state_is(g, PARKED, RUNNABLE) {
+				// Still switching away: marked, its worker queues it.
+				unpark(g)
+				continue
+			}
+			if @intFromPtr(first) == 0 and @intFromPtr(w) != 0 and s.*.strict_fifo == 0 {
+				first = g
+			} else {
+				rest[nrest] = old
+				nrest += 1
+			}
+		}
+	}
+	// The rest go to the global queue, in the order the kernel gave them, under
+	// one lock: every worker takes from it oldest-first, which keeps the
+	// latency of a busy server even (the alternative, a worker's own ring, was
+	// measured: a p99 of 14 ms against 5.5 ms at 512 connections).
+	if nrest > 0 {
+		mete_sched_lock()
+		i = 0
+		while i < nrest {
+			let g: *Green = @ptr(rest[i])
+			set_state(g, RUNNABLE)
+			mete_globalq_push(rest[i])
+			i += 1
+		}
+		mete_sched_unlock()
+		wake_worker()
+	}
+	first
+}
+
+// The idle wait of a worker (on the idle list, not spinning): the first
+// one to get here leaves the idle list and blocks in the kernel for
+// everybody, until an event, the earliest deadline of any heap, or the
+// wake pipe; the others sleep on their semaphores. Returns with the
+// worker off the idle list.
+fn idle_wait(w: *Worker) {
+	let s := sched()
+	if not @intrinsic("atomic_cas_at", &s.*.blocker, 0 as usize, @intFromPtr(w), atomic.Order.SeqCst) {
+		worker_sleep(w)
+		return
+	}
+	// Off the idle list, so that `wake_worker` prefers a worker whose
+	// wake is a post, not a pipe. A waker may have taken us already
+	// (before we were the blocker): then it posted the semaphore and
+	// wrote no pipe, and blocking in the kernel now would lose that wake
+	// (a hang seen on the spawn benchmark); the post is consumed instead.
+	mete_sched_lock()
+	let ours := w.*.on_idle != 0
+	if ours {
+		idle_unlink(s, w)
+	}
+	mete_sched_unlock()
+	if not ours {
+		@intrinsic("atomic_store_at", &s.*.blocker, 0 as usize, atomic.Order.SeqCst)
+		worker_sleep(w)
+		return
+	}
+	// The last look, now that we are published as the blocker: a push
+	// that found no idle worker and no blocker came before the store
+	// above, so this look sees it; one after the store sees the blocker
+	// and writes the pipe (`wake_worker`; sequentially consistent on both
+	// sides).
+	if work_visible(s) {
+		@intrinsic("atomic_store_at", &s.*.blocker, 0 as usize, atomic.Order.SeqCst)
+		return
+	}
+	// `block_until` is published before the deadlines are read, so that a
+	// deadline added after the read sees it and wakes us (`timer_add`).
+	let mut until := mete_timers_next_due()
+	@intrinsic("atomic_store_at", &s.*.block_until, until, atomic.Order.SeqCst)
+	let again := mete_timers_next_due()
+	if again < until {
+		until = again
+		@intrinsic("atomic_store_at", &s.*.block_until, until, atomic.Order.SeqCst)
+	}
+	let g := poll_once(w, until)
+	@intrinsic("atomic_store_at", &s.*.block_until, NEVER, atomic.Order.SeqCst)
+	@intrinsic("atomic_store_at", &s.*.blocker, 0 as usize, atomic.Order.SeqCst)
+	let mut i: i64 = 0
+	while i < s.*.workers {
+		mete_timers_run(i)
+		i += 1
+	}
+	if @intFromPtr(g) != 0 {
+		enqueue(g, s.*.wake_next != 0)
+	}
+}
+
+// --- Waiting for a descriptor and for time ------------------------------------
+
+/// Waits until `fd` can be read (`write` 0) or written (1), or until the
+/// monotonic time `deadline` (ns; 0 for none): 1 when it is ready, 0 when
+/// the deadline came first, 2 when `fd` was closed meanwhile: its number
+/// may be another's now. `fd` -1 waits for the deadline alone. A green
+/// task parks; an OS thread blocks in `poll`.
+extern fn mete_wait_fd_until(fd: i32, write: i32, deadline: i64) -> i32 {
+	let g := current_green()
+	if @intFromPtr(g) == 0 {
+		return host.wait_thread(fd, write != 0, deadline)
+	}
+	if deadline != 0 and deadline <= mete_time_now_ns() {
+		return 0
+	}
+	let s := sched()
+	let mode: i64 = if write != 0 { 1 } else { 0 }
+	let mut t: Timer = Timer{when: deadline, task: @intFromPtr(g), wait: @ptr(0), mode: mode as i32, heap: 0, home: 0, index: 0, gate: @ptr(0)}
+	if fd < 0 {
+		// A sleep: the timer alone wakes the task.
+		set_state(g, PARKING)
+		timer_add(&t)
+		to_scheduler(g)
+		mete_timer_del(&t)
+		return 0
+	}
+	let d := fd_desc_for(s, fd)
+	let mine := ready_of(d)
+	let registered: i32 = @intrinsic("atomic_load_at", &d.*.registered, atomic.Order.Acquire)
+	// A descriptor closed before the task came to wait on it (by another task,
+	// after `mete_fd_forget` found nobody to wake) would park the task for
+	// ever. The wait ends as "ready" instead, as for a descriptor forgotten
+	// under a waiter: the caller's read or write fails on the closed
+	// descriptor.
+	if registered == 0 and not fd_register(s, d) {
+		return 1
+	}
+	// Takes the slot: an event that came already is consumed instead.
+	while true {
+		let old: usize = @intrinsic("atomic_load_at", &d.*.waiter[mode], atomic.Order.Acquire)
+		if old & 1 == 1 {
+			if @intrinsic("atomic_cas_at", &d.*.waiter[mode], old, 0 as usize, atomic.Order.AcqRel) {
+				return 1
+			}
+			continue
+		}
+		if old != 0 {
+			fail("two tasks wait on the same socket in the same direction")
+		}
+		// Closed since it was told about: as above.
+		if not host.wait_begins(&d.*.kept, mode) {
+			return 1
+		}
+		// Parking is announced before the slot is taken: a wake that
+		// comes right after the swap finds `PARKING` and marks the task.
+		set_state(g, PARKING)
+		d.*.timed_out[mode] = 0
+		if @intrinsic("atomic_cas_at", &d.*.waiter[mode], 0 as usize, @intFromPtr(g), atomic.Order.AcqRel) {
+			break
+		}
+		set_state(g, RUNNING)
+	}
+	if deadline != 0 {
+		t.wait = d
+		timer_add(&t)
+	}
+	to_scheduler(g)
+	// Back: an event, the deadline, or a close. The timer, if it did not
+	// fire, must go before `t` (this frame) does.
+	if deadline != 0 {
+		mete_timer_del(&t)
+	}
+	if ready_of(d) != mine {
+		return 2
+	}
+	let _ := @intrinsic("atomic_cas_at", &d.*.waiter[mode], mine, 0 as usize, atomic.Order.AcqRel)
+	if d.*.timed_out[mode] != 0 { 0 } else { 1 }
+}
+
+/// Waits until `fd` can be read or written (no deadline).
+extern fn mete_wait_fd(fd: i32, write: i32) {
+	mete_wait_fd_until(fd, write, 0)
+}
+
+/// Before a blocking `read` / `write` of `std.io` and `fs.File`: a green task
+/// whose descriptor would block (a pipe, a terminal, standard input) parks in
+/// the poller, and its worker runs other tasks meanwhile. The descriptor stays
+/// blocking (standard input's file description is the shell's too), so
+/// readiness is asked with `poll` and no wait first: a regular file is always
+/// ready and costs one `poll`. The poller is edge-triggered, so after a wake
+/// the loop asks again; an event between the `poll` and the wait is kept in the
+/// descriptor's slot. An OS thread returns at once and blocks in the call
+/// itself.
+extern fn mete_wait_io_ready(fd: i32, write: i32) {
+	if @intFromPtr(current_green()) == 0 {
+		return
+	}
+	while not host.is_ready(fd, write != 0) {
+		mete_wait_fd(fd, write)
+	}
+}
+
+/// Sleeps for `ns` nanoseconds: a green task parks (the worker runs
+/// others), an OS thread sleeps.
+extern fn mete_sleep_ns(ns: i64) {
+	if ns <= 0 {
+		return
+	}
+	if @intFromPtr(current_green()) == 0 {
+		mete_time_sleep_ns(ns)
+		return
+	}
+	let deadline := mete_time_now_ns() + ns
+	while mete_time_now_ns() < deadline {
+		mete_wait_fd_until(-1, 0, deadline)
+	}
+}
+
+/// The number of green tasks not finished (tests).
+extern fn mete_green_live() -> i64 {
+	if not is_active() {
+		return 0
+	}
+	let s := sched()
+	@intrinsic("atomic_load_at", &s.*.live, atomic.Order.Acquire)
+}
+
+// --- OS threads for tasks -----------------------------------
+//
+// Outside `server` every task is an OS thread (`task.spawn`, a scope's
+// task, each piece of `par.map`), and so is a `task.thread` anywhere.
+// Making a thread and its 8 MB stack for each was most of the cost of a
+// short task, so a thread whose task has ended waits a moment for the
+// next one: a program that starts tasks in a loop runs them on the same
+// few threads. Nothing limits how many run at once (a task may block);
+// only threads with nothing to do are kept, and not for long.
+
+// The mark and the resume (sys/switch_<os>.mete).
+extern fn mete_mark(buf: *usize) -> i64
+extern fn mete_resume(buf: *usize)
+extern fn pthread_exit(value: *any) -> never
+// The panic of a task (task.mete).
+extern fn mete_catch_reset()
+extern fn mete_panic_begin(msg: *u8, msg_len: i64, loc: *u8, loc_len: i64)
+extern fn mete_panic_end() -> never
+extern fn mete_stderr_unlock()
+
+// How long a thread waits for another task before it ends.
+const IDLE_THREAD: i64 = 200000000
+
+// The stack of a task's OS thread: as large as the main thread's usual
+// one, so deep recursion behaves the same in a task (secondary threads
+// default to 512 KiB on macOS).
+const TASK_STACK: usize = 8388608
+
+// How much a thread gets that is started now (`task.set_thread_stack`).
+let task_stack := atomic.Atomic[usize].new(TASK_STACK)
+
+/// `bytes` for the threads that are started from now on; less than the usual is
+/// the usual.
+extern fn mete_os_thread_stack(bytes: i64) {
+	let size := if bytes < TASK_STACK as i64 { TASK_STACK } else { bytes as usize }
+	@intrinsic("atomic_store_at", &task_stack as *any as *usize, size, atomic.Order.Release)
+}
+
+// What a thread is to run.
+extern struct Job {
+	entry: ?extern fn(*any) -> *any
+	arg: *any
+}
+
+// A thread waiting for a job, a record in its own frame. Its job's entry
+// is none until one is given. Under the pool's lock.
+extern struct IdleThread {
+	wake: [8]u64
+	job: Job
+	next: *IdleThread
+}
+
+// The pool of waiting threads (made at the first task on a thread: a
+// global holds only atomics): its lock, the threads, the one that waited
+// least first (its stack and caches are still warm), and the slot in
+// which a task's thread keeps its mark.
+extern struct Pool {
+	lock: [8]u64
+	idle: *IdleThread
+	mark_key: usize
+}
+
+let pool_at := atomic.Atomic[usize].new(0)
+
+fn pool() -> *Pool {
+	let cell := &pool_at as *any as *usize
+	let at: usize = @intrinsic("atomic_load_at", cell, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	let fresh := mete_heap_zero(@sizeOf(Pool) as usize) as *Pool
+	if @intFromPtr(fresh) == 0 {
+		fail("out of memory")
+	}
+	let no_attr: *any = @ptr(0)
+	pthread_mutex_init(&fresh.*.lock[0], no_attr)
+	pthread_key_create(&fresh.*.mark_key, no_attr)
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(fresh), atomic.Order.AcqRel) {
+		return fresh
+	}
+	// Another thread made it first (its key stays made and unused).
+	mete_heap_put(fresh as *any)
+	@ptr(@intrinsic("atomic_load_at", cell, atomic.Order.Acquire))
+}
+
+// Waits for the next job of this thread; false when none came in time.
+fn next_job(p: *Pool, job: *Job) -> bool {
+	let mut me: IdleThread = IdleThread{wake: [0; 8], job: Job{entry: none, arg: @ptr(0)}, next: @ptr(0)}
+	thread.cond_init(&me.wake[0])
+	let until := mete_time_now_ns() + IDLE_THREAD
+	pthread_mutex_lock(&p.*.lock[0])
+	me.next = p.*.idle
+	p.*.idle = &me
+	let mut given := false
+	while true {
+		if let _ := me.job.entry {
+			given = true
+			break
+		}
+		let left := until - mete_time_now_ns()
+		if left <= 0 {
+			break
+		}
+		thread.cond_wait_for(&me.wake[0], &p.*.lock[0], left)
+	}
+	// Still in the list when no job came: whoever gives a job takes the
+	// thread out first, under the lock.
+	if not given {
+		if @intFromPtr(p.*.idle) == @intFromPtr(&me) {
+			p.*.idle = me.next
+		} else {
+			let mut at := p.*.idle
+			while @intFromPtr(at.*.next) != @intFromPtr(&me) {
+				at = at.*.next
+			}
+			at.*.next = me.next
+		}
+	}
+	pthread_mutex_unlock(&p.*.lock[0])
+	thread.cond_destroy(&me.wake[0])
+	job.* = me.job
+	given
+}
+
+// A thread that runs tasks: its first job, then any that come while it waits. A
+// task that ends by a panic comes back to the mark (`mete_end_task`, ending the
+// thread there instead ran the library's unwinding over a stack that may be
+// full, and skipped what is below).
+extern fn gs_task_os_thread(arg: *any) -> *any {
+	let p := pool()
+	// In memory, both: read again after a resume.
+	let mut job: Job = (arg as *Job).*
+	mete_heap_put(arg)
+	let mut mark: [24]usize = [0; 24]
+	// Every thread that runs Mete code has a stack for signal handlers. One per
+	// thread, freed with it.
+	let kept := host.thread_ready()
+	pthread_setspecific(p.*.mark_key, &mark[0] as *any)
+	while true {
+		if mete_mark(&mark[0]) == 0 {
+			if let entry := job.entry {
+				entry(job.arg)
+			}
+		}
+		if not next_job(p, &job) {
+			break
+		}
+	}
+	let nothing: *any = @ptr(0)
+	pthread_setspecific(p.*.mark_key, nothing)
+	host.thread_over(kept)
+	nothing
+}
+
+/// Runs `entry(arg)` on a thread of its own: one that waits for a task,
+/// or a new one. 0 when it started.
+extern fn mete_os_thread_start(entry: extern fn(*any) -> *any, arg: *any) -> i32 {
+	let p := pool()
+	pthread_mutex_lock(&p.*.lock[0])
+	let idle := p.*.idle
+	if @intFromPtr(idle) != 0 {
+		p.*.idle = idle.*.next
+		idle.*.job.entry = entry
+		idle.*.job.arg = arg
+		thread.cond_signal(&idle.*.wake[0])
+	}
+	pthread_mutex_unlock(&p.*.lock[0])
+	if @intFromPtr(idle) != 0 {
+		return 0
+	}
+	let first := mete_heap_get(@sizeOf(Job) as usize) as *Job
+	if @intFromPtr(first) == 0 {
+		return 12
+	}
+	first.*.entry = entry
+	first.*.arg = arg
+	let failed := thread.thread_start(gs_task_os_thread, first as *any, counts_load(&task_stack))
+	if failed != 0 {
+		mete_heap_put(first as *any)
+	}
+	failed
+}
+
+/// Ends the running task where it is, without returning (a panic): a green task
+/// goes back to its worker for good; a task on a thread of its own goes back to
+/// where the thread started it, and the thread goes on to its next task or ends
+/// by returning.
+extern fn mete_end_task() -> never {
+	let g := current_green()
+	if @intFromPtr(g) != 0 {
+		set_state(g, DONE)
+		to_scheduler(g)
+	}
+	let at := counts_load(&pool_at)
+	if at != 0 {
+		let p: *Pool = @ptr(at)
+		let mark := pthread_getspecific(p.*.mark_key) as *usize
+		if @intFromPtr(mark) != 0 {
+			mete_resume(mark)
+		}
+	}
+	// A thread that is not ours (C's, calling an `export fn`).
+	let nothing: *any = @ptr(0)
+	pthread_exit(nothing)
+}
+
+fn counts_load(a: *atomic.Atomic[usize]) -> usize {
+	@intrinsic("atomic_load_at", a as *any as *usize, atomic.Order.Acquire)
+}
+
+/// The stack of the running green task, or 0 on an OS thread
+/// (host.mete's: whose stack overflowed).
+extern fn mete_green_stack() -> usize {
+	let g := current_green()
+	if @intFromPtr(g) == 0 { 0 } else { g.*.stack }
+}
+
+// --- What task.mete asks ------------------------------------------------------
+
+/// 1 in `server` (tasks are green), and 1 on a green task.
+extern fn mete_sched_active() -> i32 {
+	if is_active() { 1 } else { 0 }
+}
+
+extern fn mete_on_green() -> i32 {
+	if @intFromPtr(current_green()) != 0 { 1 } else { 0 }
+}
+
+/// A green task that will run `entry(payload)`, with `size` bytes of
+/// payload behind its own record: the payload; the task itself goes to
+/// `g`. `on_free(payload)` lets go of the block once the task is off its
+/// stack (none: the scheduler frees it).
+extern fn mete_green_new(entry: extern fn(*any), size: usize, on_free: ?extern fn(*any), g: **any) -> *any {
+	let made := green_new(entry, size)
+	made.*.on_free = on_free
+	g.* = made as *any
+	made.*.arg
+}
+
+extern fn mete_green_start(g: *any) {
+	start_green(g as *Green)
+}
+
+/// Gives the running task its record: the scheduler sets it on every
+/// switch for a green task; an OS thread keeps it in its slot.
+extern fn mete_bind_record(t: *any) {
+	let g := current_green()
+	if @intFromPtr(g) != 0 {
+		g.*.record = t
+	}
+	mete_task_slot_set(t)
+}
+
+/// The preset in use: 1 `fair`, 0 `throughput` (tests).
+extern fn mete_sched_fair() -> i32 {
+	if not is_active() {
+		return 0
+	}
+	sched().*.fair
+}
+
+/// How many times a sleeping worker was woken so far (tests: `fair`
+/// wakes few under a light load).
+extern fn mete_sched_wakes() -> i64 {
+	if not is_active() {
+		return 0
+	}
+	let s := sched()
+	@intrinsic("atomic_load_at", &s.*.wakes, atomic.Order.Relaxed)
+}
+
+/// For the scheduler's tests: the running green task says it is in `state` (2:
+/// about to park; 1: running), as the slot loop of a wait does.
+extern fn mete_test_green_state(state: i32) {
+	let g := current_green()
+	if @intFromPtr(g) != 0 {
+		set_state(g, state)
+	}
+}
+
+/// How many workers run (tests).
+extern fn mete_sched_workers() -> i64 {
+	if not is_active() {
+		return 0
+	}
+	sched().*.workers
+}
+
+// --- Waiting on several channels: `task.select` -------------------
+//
+// A select first puts a watch on every channel, then looks at each: one
+// with a value (or closed) ends it; a case of `ch.room()` asks for room
+// to send instead of a value. Otherwise it waits until a channel it
+// watches changes (a value, room, the close), or the timeout. A wake for
+// a change the select did not ask for (room, to one that waits for a
+// value) only makes it look again. The watches go up before the look, so
+// a value sent in between still wakes it. `armed` is 1 while it may be
+// woken; whoever takes it to 0 first (a channel, the timer) wakes it,
+// once: a green task is unparked once per park, and an OS thread's
+// condition is signalled once.
+
+extern struct Select {
+	// The waiting task, or null: an OS thread.
+	g: *Green
+	// Atomic.
+	armed: i32
+	// Under `lock`: a channel woke the thread.
+	fired: i32
+	// An OS thread's wait.
+	lock: [8]u64
+	cond: [8]u64
+}
+
+// A select's watch on one channel (channel.mete's `Watch`: the same
+// words).
+extern struct Watch {
+	select: *Select
+	next: *Watch
+	sends: i32
+}
+
+/// Wakes the select `s` unless something already did (channel.mete calls
+/// it for every watch of a channel that changed).
+extern fn mete_select_wake(s: *Select) {
+	if not @intrinsic("atomic_cas_at", &s.*.armed, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		return
+	}
+	if @intFromPtr(s.*.g) != 0 {
+		unpark(s.*.g)
+		return
+	}
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.fired = 1
+	thread.cond_signal(&s.*.cond[0])
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+// The first of the `n` channels at `hs` that is ready, or -1: with a
+// value, or, for a case whose `sends` is not 0 (`ch.room()`), with room
+// to send; or closed.
+fn select_ready(hs: **any, sends: *u8, n: i64) -> i64 {
+	let mut i: i64 = 0
+	while i < n {
+		if mete_channel_ready(hs.offset(i).*, sends.offset(i).* as i32) != 0 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+// An OS thread's wait for `s`, until woken or `deadline` (0: none).
+// Returns when a channel woke it or the timeout took `armed` back.
+fn select_wait_thread(s: *Select, deadline: i64) {
+	let mut until := deadline
+	pthread_mutex_lock(&s.*.lock[0])
+	while s.*.fired == 0 {
+		if until == 0 {
+			thread.cond_wait(&s.*.cond[0], &s.*.lock[0])
+			continue
+		}
+		let left := until - mete_time_now_ns()
+		if left > 0 and not thread.cond_wait_for(&s.*.cond[0], &s.*.lock[0], left) {
+			continue
+		}
+		// The timeout: unless a channel is waking it right now.
+		if @intrinsic("atomic_cas_at", &s.*.armed, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+			break
+		}
+		// A channel took `armed` first and is about to signal (it needs
+		// the lock, which only the wait gives up): wait for it without a
+		// deadline. Looping on the passed deadline held the lock for
+		// ever.
+		until = 0
+	}
+	s.*.fired = 0
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+/// `task.select(cases, timeout:)`: the index of the first of the `n` channels
+/// in `hs` that is ready (a value, or room to send where `sends` says so, or
+/// closed); -1 when `timeout_ns` (0: do not wait; negative: no timeout) passed
+/// first.
+extern fn mete_channel_select(hs: **any, sends: *u8, n: i64, timeout_ns: i64) -> i64 {
+	let first := select_ready(hs, sends, n)
+	if first >= 0 or timeout_ns == 0 {
+		return first
+	}
+	let deadline: i64 = if timeout_ns > 0 { mete_time_now_ns() + timeout_ns } else { 0 }
+	let g := current_green()
+	let on_thread := @intFromPtr(g) == 0
+	let mut s: Select = Select{g: g, armed: 0, fired: 0, lock: [0; 8], cond: [0; 8]}
+	if on_thread {
+		let no_attr: *any = @ptr(0)
+		pthread_mutex_init(&s.lock[0], no_attr)
+		thread.cond_init(&s.cond[0])
+	}
+	// The watches: in this frame for a few channels, in a block for many.
+	let mut few: [16]Watch = [Watch{select: &s, next: @ptr(0), sends: 0}; 16]
+	let mut ws: *Watch = &few[0]
+	if n > 16 {
+		ws = mete_heap_get((n as usize) * (@sizeOf(Watch) as usize)) as *Watch
+		if @intFromPtr(ws) == 0 {
+			fail("out of memory")
+		}
+	}
+	let mut i: i64 = 0
+	while i < n {
+		let w := ws.offset(i)
+		w.*.select = &s
+		w.*.next = @ptr(0)
+		w.*.sends = sends.offset(i).* as i32
+		mete_channel_watch(hs.offset(i).*, w)
+		i += 1
+	}
+	let mut result: i64 = -1
+	while true {
+		// Parking is announced before arming: a channel that wakes the
+		// task right after finds `PARKING` and marks it (`unpark`).
+		if not on_thread {
+			set_state(g, PARKING)
+		}
+		@intrinsic("atomic_store_at", &s.armed, 1 as i32, atomic.Order.SeqCst)
+		result = select_ready(hs, sends, n)
+		let timed_out := result < 0 and deadline != 0 and mete_time_now_ns() >= deadline
+		if result >= 0 or timed_out {
+			if @intrinsic("atomic_cas_at", &s.armed, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+				if not on_thread {
+					set_state(g, RUNNING)
+				}
+			} else if not on_thread {
+				// A wake is on its way: take it, it finds the task
+				// parking.
+				to_scheduler(g)
+			} else {
+				select_wait_thread(&s, 0)
+			}
+			break
+		}
+		if not on_thread {
+			let mut t: Timer = Timer{when: deadline, task: @intFromPtr(g), wait: @ptr(0), mode: 0, heap: 0, home: 0, index: 0, gate: &s.armed}
+			if deadline != 0 {
+				timer_add(&t)
+			}
+			to_scheduler(g)
+			if deadline != 0 {
+				mete_timer_del(&t)
+			}
+		} else {
+			select_wait_thread(&s, deadline)
+		}
+	}
+	i = 0
+	while i < n {
+		mete_channel_unwatch(hs.offset(i).*, ws.offset(i))
+		i += 1
+	}
+	if n > 16 {
+		mete_heap_put(ws as *any)
+	}
+	if on_thread {
+		thread.cond_destroy(&s.cond[0])
+	}
+	result
+}
+
+// What the tests' tasks share: a lock and a wait queue, counters, an
+// order of arrival, a descriptor.
+extern struct Shared {
+	lock: [8]u64
+	q: [2]usize
+	count: i64
+	ready: i64
+	woke: i64
+	order: [8]i64
+	fd: i32
+	got: i32
+}
+
+// A task's payload: what it shares, and a number of its own.
+extern struct TestJob {
+	shared: *Shared
+	n: i64
+}
+
+fn spawn(entry: extern fn(*any), shared: *Shared, n: i64) {
+	let g := green_new(entry, @sizeOf(TestJob) as usize)
+	let job := g.*.arg as *TestJob
+	job.*.shared = shared
+	job.*.n = n
+	start_green(g)
+}
+
+extern fn gs_test_count_one(arg: *any) {
+	let job := arg as *TestJob
+	let _: i64 = @intrinsic("atomic_add_at", &job.*.shared.*.count, job.*.n, atomic.Order.AcqRel)
+}
+
+// Starts ten more tasks, from a worker (its ring and `next` slot).
+extern fn gs_test_fan_out(arg: *any) {
+	let job := arg as *TestJob
+	let mut i: i64 = 0
+	while i < 10 {
+		spawn(gs_test_count_one, job.*.shared, 1)
+		i += 1
+	}
+}
+
+// Sleeps for its number of milliseconds, then takes the next place.
+extern fn gs_test_sleep_then_note(arg: *any) {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	mete_sleep_ns(job.*.n * 1000000)
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.order[s.*.count] = job.*.n
+	s.*.count += 1
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+// Waits on the queue until `ready`, then says so.
+extern fn gs_test_wait_for_ready(arg: *any) {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	pthread_mutex_lock(&s.*.lock[0])
+	while s.*.ready == 0 {
+		mete_waitq_wait(&s.*.q, &s.*.lock[0])
+	}
+	s.*.woke += 1
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+// Sleeps a moment, then makes it ready and wakes whoever waits: all of
+// them (`n` 0) or one.
+extern fn gs_test_make_ready(arg: *any) {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	mete_sleep_ns(20000000)
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.ready = 1
+	if job.*.n == 0 {
+		mete_waitq_wake_all(&s.*.q)
+	} else {
+		mete_waitq_wake_one(&s.*.q)
+	}
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+// Waits until its descriptor can be read (for `n` ms at most; 0: for
+// ever), then reads a byte: what the wait said in `got`, the byte in
+// `woke`.
+extern fn gs_test_read_when_ready(arg: *any) {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	let deadline: i64 = if job.*.n > 0 { mete_time_now_ns() + job.*.n * 1000000 } else { 0 }
+	let ready := mete_wait_fd_until(s.*.fd, 0, deadline)
+	let mut b: [1]u8 = [0]
+	if ready != 0 {
+		host.pipe_read(s.*.fd, &b[0], 1)
+	}
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.got = ready
+	s.*.woke = b[0] as i64
+	s.*.count += 1
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+// Computes with safepoints until told to stop, counting its rounds.
+extern fn gs_test_busy(arg: *any) {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	while true {
+		let stop: i64 = @intrinsic("atomic_load_at", &s.*.ready, atomic.Order.Acquire)
+		if stop != 0 {
+			break
+		}
+		let _: i64 = @intrinsic("atomic_add_at", &s.*.count, 1 as i64, atomic.Order.Relaxed)
+		mete_safepoint()
+	}
+}
+
+// A job for a pooled thread: adds its number, then says it is done.
+extern fn gs_test_job(arg: *any) -> *any {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.count += job.*.n
+	s.*.woke += 1
+	mete_waitq_wake_all(&s.*.q)
+	pthread_mutex_unlock(&s.*.lock[0])
+	@ptr(0)
+}
+
+// A job that ends its task where it is, as a panic does.
+extern fn gs_test_ending_job(arg: *any) -> *any {
+	let job := arg as *TestJob
+	let s := job.*.shared
+	pthread_mutex_lock(&s.*.lock[0])
+	s.*.woke += 1
+	mete_waitq_wake_all(&s.*.q)
+	pthread_mutex_unlock(&s.*.lock[0])
+	mete_end_task()
+}

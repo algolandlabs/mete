@@ -1,0 +1,2989 @@
+// The SPIR-V writer for Vulkan (the design).
+//
+// Input: a `Checked` module without errors and `Options` (the override
+// values, as for MSL). Output: `Spirv`: the words of one SPIR-V 1.3
+// module with every function and every entry point of the WGSL module,
+// the entry points' resources (the same reflection as `msl.reflect`:
+// WGSL's group and binding are Vulkan's descriptor set and binding), and
+// diagnostics.
+//
+// The decisions taken from the MSL writer: the whole module is translated;
+// overrides become constants; every array, vector and matrix index is clamped
+// into range; WGSL's defined results replace what SPIR-V leaves undefined
+// (integer division and remainder by zero and MIN / -1, shifts by the bit width
+// or more, float to integer conversion out of range); constant expressions are
+// written as their values.
+//
+// What SPIR-V needs that WGSL does not say (naga's and Tint's SPIR-V
+// writers solve the same problems the same way):
+//
+//   * Types in buffers carry their layout (`Offset`, `ArrayStride`,
+//     `MatrixStride`); a type with them may not be used elsewhere. So a
+//     WGSL structure or array is written in up to three forms: plain
+//     (values, locals, private and workgroup memory), laid out (inside a
+//     buffer), and as a buffer's `Block`. A value moves between the forms
+//     member by member (`relayout`).
+//   * A buffer whose type is not a structure is a `Block` structure of
+//     one member (`wrapped`).
+//   * Control flow is structured: every `if` and `switch` names its
+//     merge block, every loop its merge and continue blocks; code after
+//     a `break` / `continue` / `return` in the same block is dead and not
+//     written. `&&` and `||` are a branch and an `OpPhi`.
+//   * An entry point is a wrapper: a `void()` function that reads the
+//     `Input` variables (builtins, locations), calls the WGSL function and
+//     writes its result to the `Output` variables. A compute entry point
+//     clears the workgroup memory first (WGSL starts it at zero, Vulkan
+//     does not): invocation 0 writes zeros, then a barrier.
+//   * Function variables are declared at the top of the function and
+//     written where WGSL declares them (a `var` in a loop starts again
+//     each time).
+
+const ast := @import("ast.mete")
+const check := @import("check.mete")
+const ce := @import("consteval.mete")
+const diag := @import("diag.mete")
+const msl := @import("msl.mete")
+const sm := @import("spirv_module.mete")
+const types := @import("types.mete")
+const ExprId := ast.ExprId
+const StmtId := ast.StmtId
+const Scalar := types.Scalar
+const Type := types.Type
+const TypeId := types.TypeId
+const AddressSpace := types.AddressSpace
+const Access := types.Access
+const NONE := sm.NONE
+
+/// A checked module.
+pub const Checked := check.Checked
+
+/// How to translate (the same as for MSL).
+pub struct Options {
+	/// The override values, by `@id` or name.
+	pub constants: map[str]f64
+	/// Whether vertex entry points write a point size of 1 (a point-list
+	/// pipeline: Vulkan leaves the size undefined otherwise).
+	pub point_size: bool = false
+	/// Which samples the fragment entry points write (WebGPU's
+	/// `multisample.mask`); all bits: nothing is added.
+	pub sample_mask: u32 = 0xFFFFFFFF
+}
+
+/// The module.
+pub struct Spirv {
+	pub words: [..]u32
+	/// The entry points and their resources (`msl.reflect`'s).
+	pub entry_points: [..]msl.EntryPoint
+	pub diagnostics: [..]diag.Diagnostic
+
+	/// Whether the module is complete (no error).
+	pub fn ok(self) -> bool {
+		for d in self.diagnostics {
+			if d.severity == diag.Severity.Error {
+				return false
+			}
+		}
+		true
+	}
+}
+
+/// The SPIR-V module of checked module `c`.
+pub fn to_spirv(c: Checked, options: Options) -> Spirv {
+	if not c.ok() {
+		return Spirv{words: [], entry_points: [], diagnostics: c.errors()}
+	}
+	let again := check.with_overrides(c, options.constants)
+	if not again.ok() {
+		return Spirv{words: [], entry_points: [], diagnostics: again.diagnostics.clone()}
+	}
+	let reflected := msl.reflect(c, msl.Options{constants: options.constants.clone()})
+	let mut w := new_writer(again)
+	w.point_size = options.point_size
+	w.sample_mask = options.sample_mask
+	w.run()
+	let mut diagnostics := reflected.diagnostics.clone()
+	diagnostics.append_all(w.diagnostics)
+	Spirv{words: w.m.words(), entry_points: reflected.entry_points.clone(), diagnostics: diagnostics}
+}
+
+// The forms a type is written in (the file's header).
+const PLAIN: i64 = 0
+const LAYOUT: i64 = 1
+const BLOCK: i64 = 2
+
+/// A module-scope variable: its id, storage class, whether it is a one
+/// member `Block` around its WGSL type, and that type.
+struct Global {
+	id: u32
+	class: u32
+	wrapped: bool
+	store: TypeId
+}
+
+/// A memory view: a pointer, its storage class, the WGSL type it points
+/// to and the form that type is written in there.
+struct Place {
+	id: u32
+	class: u32
+	store: TypeId
+	mode: i64
+}
+
+fn new_writer(c: own Checked) -> Writer {
+	Writer{c: c, m: sm.new_module(), type_ids: {}, globals: {}, fn_ids: {}, fvars: [], fbody: [], lets: {}, var_ptrs: {}, params: {}, breaks: [], continues: [], io: [], io_vars: {}, diagnostics: []}
+}
+
+struct Writer {
+	c: Checked
+	m: sm.Module
+	point_size: bool = false
+	sample_mask: u32 = 0xFFFFFFFF
+	// SPIR-V type ids by "type number/form".
+	type_ids: map[str]u32
+	globals: map[i64]Global
+	// Function ids by declaration.
+	fn_ids: map[i64]u32
+	// The function being written: its variables, its code, its current
+	// block and whether that block has ended.
+	fvars: [..]u32
+	fbody: [..]u32
+	block: u32 = 0
+	ended: bool = false
+	current: i64 = 0
+	// `let` values and `var` pointers by statement; parameters by
+	// "decl/k".
+	lets: map[i64]u32
+	var_ptrs: map[i64]u32
+	params: map[str]u32
+	// Where `break` and `continue` go, innermost last.
+	breaks: [..]u32
+	continues: [..]u32
+	// The entry point being written: its `Input` / `Output` variables.
+	io: [..]u32
+	io_vars: map[str]u32
+	diagnostics: [..]diag.Diagnostic
+
+	fn run(mut self) {
+		self.m.capability(sm.CAP_SHADER)
+		self.m.logical_glsl450()
+		let n := len(self.c.module.decls)
+		for i in 0..n {
+			match self.c.module.decls[i].kind {
+				Function(_, _, _, _) => {
+					let id := self.m.id()
+					self.fn_ids[i] = id
+					// An entry point's WGSL function is not the entry point
+					// (its wrapper is): a name of its own (SPIRV-Cross,
+					// MoltenVK's, writes one MSL function per name).
+					let name := self.c.module.decls[i].name.name
+					self.m.name(id, if msl_is_entry(self.c.module.decls[i].attrs) { "{name}_body" } else { name })
+				}
+				_ => {}
+			}
+		}
+		for i in 0..n {
+			match self.c.module.decls[i].kind {
+				Var(_, _, _) => self.global(i)
+				_ => {}
+			}
+		}
+		for i in 0..n {
+			match self.c.module.decls[i].kind {
+				Function(_, _, _, _) => self.function(i)
+				_ => {}
+			}
+		}
+		for i in 0..n {
+			if msl_is_entry(self.c.module.decls[i].attrs) {
+				self.entry_point(i)
+			}
+		}
+	}
+
+	fn fail(mut self, start: i64, end: i64, message: str) {
+		self.diagnostics.append(diag.Diagnostic{severity: diag.Severity.Error, start: start, end: end, message: message, rule: ""})
+	}
+
+	fn fail_at(mut self, e: ExprId, message: str) {
+		self.fail(self.c.module.expr_start(e), self.c.module.expr_end(e), message)
+	}
+
+	// --- Types ------------------------------------------------------------
+
+	fn scalar_type(mut self, s: Scalar) -> u32 {
+		match s {
+			Bool => self.m.bool_type()
+			I32, AbstractInt => self.m.int_type(32, true)
+			U32 => self.m.int_type(32, false)
+			F32, AbstractFloat => self.m.float_type(32)
+			F16 => self.m.float_type(16)
+		}
+	}
+
+	/// The SPIR-V type of WGSL type `t` in form `mode` (a memory view: what
+	/// it stores).
+	fn ty(mut self, t: TypeId, mode: i64) -> u32 {
+		let form := match self.c.type(t) {
+			Struct(_, _, _, _) => mode
+			_ => if mode == BLOCK { LAYOUT } else { mode }
+		}
+		let key := "{t.number()}/{form}"
+		if let found := self.type_ids.get(key) {
+			return found
+		}
+		let id := match self.c.type(t) {
+			Scalar(s) => self.scalar_type(s)
+			Vector(n, s) => {
+				let e := self.scalar_type(s)
+				self.m.vector_type(e, n as u32)
+			}
+			Matrix(cols, rows, s) => {
+				let e := self.scalar_type(s)
+				let col := self.m.vector_type(e, rows as u32)
+				self.m.matrix_type(col, cols as u32)
+			}
+			Array(e, n) => {
+				let inner := if form == PLAIN { PLAIN } else { LAYOUT }
+				let el := self.ty(e, inner)
+				if n > 0 {
+					let stride: u32 = if form == PLAIN { 0 } else { self.c.stride_of(e) as u32 }
+					self.m.array_type(el, n as u32, stride)
+				} else {
+					self.m.runtime_array_type(el, self.c.stride_of(e) as u32)
+				}
+			}
+			Struct(name, members, _, _) => self.struct_type(name, members, form)
+			Atomic(s, _) => self.scalar_type(s)
+			Ptr(space, store, _) => {
+				let class := class_of(space)
+				let pointee := self.ty(store, mode_of(class))
+				self.m.pointer_type(class, pointee)
+			}
+			Ref(_, store, _) => self.ty(store, form)
+			Sampler(_) => self.m.sampler_type()
+			Texture(kind, dim, sampled, format, access) => self.image_type(kind, dim, sampled, format, access)
+			_ => self.m.void_type()
+		}
+		self.type_ids[key] = id
+		id
+	}
+
+	/// A structure in form `mode`: laid out ones get each member's offset
+	/// and matrix layout; a `Block` is a buffer's own type.
+	fn struct_type(mut self, name: str, members: [..]types.StructMember, mode: i64) -> u32 {
+		let inner := if mode == PLAIN { PLAIN } else { LAYOUT }
+		let mut ids: [..]u32
+		for mb in members {
+			ids.append(self.ty(mb.ty, inner))
+		}
+		let s := self.m.struct_type(ids[..])
+		self.m.name(s, name)
+		for k, mb in members {
+			self.m.member_name(s, k as u32, mb.name)
+			if mode != PLAIN {
+				self.m.member_decorate(s, k as u32, sm.DEC_OFFSET, [mb.offset as u32])
+				self.matrix_layout(s, k as u32, mb.ty)
+			}
+		}
+		if mode == BLOCK {
+			self.m.decorate(s, sm.DEC_BLOCK, NONE)
+		}
+		s
+	}
+
+	/// A member that holds a matrix (also through arrays) says how its
+	/// columns are laid out: column-major, WGSL's column stride.
+	fn matrix_layout(mut self, s: u32, k: u32, t: TypeId) {
+		let mut inner := t
+		while true {
+			match self.c.type(inner) {
+				Array(e, _) => inner = e
+				_ => break
+			}
+		}
+		match self.c.type(inner) {
+			Matrix(_, rows, sc) => {
+				let stride := (if rows == 2 { 2 } else { 4 }) * types.scalar_size(sc)
+				self.m.member_decorate(s, k, sm.DEC_COL_MAJOR, NONE)
+				self.m.member_decorate(s, k, sm.DEC_MATRIX_STRIDE, [stride as u32])
+			}
+			_ => {}
+		}
+	}
+
+	/// Whether values of `t` differ between the forms (they hold a
+	/// structure or an array).
+	fn aggregate(self, t: TypeId) -> bool {
+		match self.c.type(t) {
+			Array(_, _) => true
+			Struct(_, _, _, _) => true
+			_ => false
+		}
+	}
+
+	/// Value `v` of WGSL type `t` written in form `from`, rebuilt in form
+	/// `to`, member by member.
+	fn relayout(mut self, v: u32, t: TypeId, from: i64, to: i64) -> u32 {
+		if from == to or not self.aggregate(t) {
+			return v
+		}
+		let inner_from := if from == PLAIN { PLAIN } else { LAYOUT }
+		let inner_to := if to == PLAIN { PLAIN } else { LAYOUT }
+		let mut parts: [..]u32
+		match self.c.type(t) {
+			Array(e, n) => {
+				for k in 0..n {
+					let x := self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(e, inner_from), [v, k as u32])
+					parts.append(self.relayout(x, e, inner_from, inner_to))
+				}
+			}
+			Struct(_, members, _, _) => {
+				for k, mb in members {
+					let x := self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(mb.ty, inner_from), [v, k as u32])
+					parts.append(self.relayout(x, mb.ty, inner_from, inner_to))
+				}
+			}
+			_ => return v
+		}
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.ty(t, to), parts[..])
+	}
+
+	/// The leaf scalar of a scalar, vector or matrix (or atomic).
+	fn leaf(self, t: TypeId) -> ?Scalar {
+		match self.c.type(self.c.load(t)) {
+			Scalar(s) => s
+			Vector(_, s) => s
+			Matrix(_, _, s) => s
+			Atomic(s, _) => s
+			_ => none
+		}
+	}
+
+	fn is_float(self, t: TypeId) -> bool {
+		let s := self.leaf(t) else return false
+		s == Scalar.F32 or s == Scalar.F16 or s == Scalar.AbstractFloat
+	}
+
+	fn is_signed(self, t: TypeId) -> bool {
+		let s := self.leaf(t) else return false
+		s == Scalar.I32 or s == Scalar.AbstractInt
+	}
+
+	fn is_bool(self, t: TypeId) -> bool {
+		self.leaf(t) == Scalar.Bool
+	}
+
+	fn width(self, t: TypeId) -> i64 {
+		match self.c.type(self.c.load(t)) {
+			Vector(n, _) => n
+			_ => 1
+		}
+	}
+
+	fn is_matrix(self, t: TypeId) -> bool {
+		match self.c.type(self.c.load(t)) {
+			Matrix(_, _, _) => true
+			_ => false
+		}
+	}
+
+	/// The type of shape `t` with scalar `s` (`vec3<bool>` from `vec3<f32>`).
+	fn shaped(mut self, t: TypeId, s: Scalar) -> TypeId {
+		self.c.with_scalar(t, s)
+	}
+
+	fn scalar_t(mut self, s: Scalar) -> TypeId {
+		self.c.intern(Type.Scalar(s))
+	}
+
+	fn same_kind(self, a: TypeId, b: TypeId) -> bool {
+		let ka := kind_number(self.c.type(a))
+		ka == kind_number(self.c.type(b)) and ka != 0
+	}
+
+	/// The concrete type expression `e` is written as, `want` being what
+	/// its place asks for: an abstract number takes `want`'s scalar.
+	fn target(mut self, e: ExprId, want: TypeId) -> TypeId {
+		let t := self.c.load(self.c.type_of(e))
+		if not self.c.is_abstract(t) {
+			return t
+		}
+		if not self.c.is_unknown(want) and not self.c.is_abstract(want) {
+			if self.same_kind(t, want) {
+				return want
+			}
+			if let s := self.leaf(want) {
+				return self.c.with_scalar(t, s)
+			}
+		}
+		self.c.concretize(t)
+	}
+
+	// --- Constants --------------------------------------------------------
+
+	/// Constant `v` written as type `t`.
+	fn constant(mut self, v: ce.Value, t: TypeId) -> u32 {
+		match self.c.type(t) {
+			Scalar(s) => self.scalar_const(v, s)
+			Vector(_, s) => {
+				let st := self.scalar_t(s)
+				self.composite_const(v, t, [st])
+			}
+			Matrix(_, rows, s) => {
+				let col := self.c.intern(Type.Vector(rows, s))
+				self.composite_const(v, t, [col])
+			}
+			Array(e, _) => self.composite_const(v, t, [e])
+			Struct(_, members, _, _) => {
+				let mut ts: [..]TypeId
+				for mb in members {
+					ts.append(mb.ty)
+				}
+				self.composite_const(v, t, ts[..])
+			}
+			_ => self.m.null(self.ty(t, PLAIN))
+		}
+	}
+
+	// The parts of `v`, part k of type `ts[k]` (or `ts[0]` for all).
+	fn composite_const(mut self, v: ce.Value, t: TypeId, ts: []TypeId) -> u32 {
+		let mut ids: [..]u32
+		let parts := ce.parts(v.clone())
+		for k, p in parts {
+			let pt := if len(ts) == 1 { ts[0] } else { ts[k] }
+			ids.append(self.constant(p, pt))
+		}
+		let ty := self.ty(t, PLAIN)
+		// A vector written from one scalar (a splat folded to one value).
+		match self.c.type(t) {
+			Vector(n, _) => if len(ids) == 1 and n > 1 {
+				let one := ids[0]
+				for _ in 1..n {
+					ids.append(one)
+				}
+			}
+			_ => {}
+		}
+		self.m.const_composite(ty, ids[..])
+	}
+
+	fn scalar_const(mut self, v: ce.Value, s: Scalar) -> u32 {
+		match s {
+			Bool => self.m.const_bool(match v {
+				Bool(b) => b
+				Int(x) => x != 0
+				_ => false
+			})
+			I32, AbstractInt => self.m.const_i32(int_of(v) as i32)
+			U32 => self.m.const_u32(int_of(v) as u32)
+			F32, AbstractFloat => self.m.const_f32(float_of(v) as f32)
+			F16 => {
+				let h := float_of(v) as f16
+				let t := self.m.float_type(16)
+				self.m.constant(t, @bitCast[u16](h) as u32)
+			}
+		}
+	}
+
+	/// Scalar constant `x` (an integer, or a float) of the scalar of `t`,
+	/// as a vector of `t`'s width when `t` is a vector.
+	fn number(mut self, x: f64, t: TypeId) -> u32 {
+		let s := self.leaf(t) else Scalar.F32
+		let v := if s == Scalar.F32 or s == Scalar.F16 or s == Scalar.AbstractFloat { ce.Value.Float(x) } else { ce.Value.Int(x as i64) }
+		let one := self.scalar_const(v, s)
+		self.splat_const(one, t)
+	}
+
+	fn splat_const(mut self, one: u32, t: TypeId) -> u32 {
+		let n := self.width(t)
+		if n == 1 {
+			return one
+		}
+		let mut ids: [..]u32
+		for _ in 0..n {
+			ids.append(one)
+		}
+		self.m.const_composite(self.ty(t, PLAIN), ids[..])
+	}
+
+	// --- Code -------------------------------------------------------------
+
+	/// An instruction with a result: its type, a new id, `operands`.
+	fn emit(mut self, op: u32, ty: u32, operands: []u32) -> u32 {
+		let r := self.m.id()
+		let mut ops: [..]u32 = [ty, r]
+		ops.append_all(operands)
+		sm.emit(self.fbody, op, ops[..])
+		r
+	}
+
+	/// An instruction without a result.
+	fn op(mut self, op: u32, operands: []u32) {
+		sm.emit(self.fbody, op, operands)
+	}
+
+	/// A `GLSL.std.450` instruction.
+	fn glsl(mut self, inst: u32, ty: u32, args: []u32) -> u32 {
+		let set := self.m.glsl()
+		let mut ops: [..]u32 = [set, inst]
+		ops.append_all(args)
+		self.emit(sm.OP_EXT_INST, ty, ops[..])
+	}
+
+	fn start_block(mut self, label: u32) {
+		self.op(sm.OP_LABEL, [label])
+		self.block = label
+		self.ended = false
+	}
+
+	fn branch(mut self, target: u32) {
+		if not self.ended {
+			self.op(sm.OP_BRANCH, [target])
+			self.ended = true
+		}
+	}
+
+	/// A function variable (declared at the top of the function).
+	fn local_var(mut self, t: TypeId) -> u32 {
+		let p := self.m.pointer_type(sm.SC_FUNCTION, self.ty(t, PLAIN))
+		let v := self.m.id()
+		sm.emit(self.fvars, sm.OP_VARIABLE, [p, v, sm.SC_FUNCTION])
+		v
+	}
+
+	fn u32_const(mut self, v: u32) -> u32 {
+		self.m.const_u32(v)
+	}
+
+	// --- Module-scope variables ------------------------------------------
+
+	/// The address space and access of module variable `v` (as MSL's
+	/// `var_ref`); a handle (texture, sampler) has none.
+	fn space_of(mut self, v: i64) -> ?(AddressSpace, Access) {
+		let d := self.c.module.decls[v].clone()
+		let template := match d.kind {
+			Var(t, _, _) => t
+			_ => return none
+		}
+		let space := if len(template) > 0 { self.word(template[0]) } else { "" }
+		let access := if len(template) > 1 { self.word(template[1]) } else { "" }
+		let sp := match space {
+			"private" => AddressSpace.Private
+			"workgroup" => AddressSpace.Workgroup
+			"uniform" => AddressSpace.Uniform
+			"storage" => AddressSpace.Storage
+			_ => return none
+		}
+		let ac := match access {
+			"read_write" => Access.ReadWrite
+			"write" => Access.Write
+			_ => if sp == AddressSpace.Private or sp == AddressSpace.Workgroup { Access.ReadWrite } else { Access.Read }
+		}
+		(sp, ac)
+	}
+
+	fn word(self, e: ExprId) -> str {
+		match self.c.module.expr(e).kind {
+			Name(n, _) => n
+			_ => ""
+		}
+	}
+
+	/// Module variable `v`: its `OpVariable` and decorations.
+	fn global(mut self, v: i64) {
+		let d := self.c.module.decls[v].clone()
+		let store := self.c.decl_type(v)
+		let found := self.space_of(v)
+		let space, access := found else (AddressSpace.Handle, Access.Read)
+		let class := class_of(space)
+		let mut wrapped := false
+		let pointee := match space {
+			Uniform, Storage => match self.c.type(store) {
+				Struct(_, _, _, _) => self.ty(store, BLOCK)
+				_ => {
+					// A one member `Block` around a type that is no structure.
+					wrapped = true
+					let inner := self.ty(store, LAYOUT)
+					let s := self.m.struct_type([inner])
+					self.m.member_decorate(s, 0, sm.DEC_OFFSET, [0])
+					self.matrix_layout(s, 0, store)
+					self.m.decorate(s, sm.DEC_BLOCK, NONE)
+					s
+				}
+			}
+			_ => self.ty(store, PLAIN)
+		}
+		let ptr := self.m.pointer_type(class, pointee)
+		let init := if space == AddressSpace.Private {
+			match d.kind {
+				Var(_, _, i) => if let e := i {
+					if let value := self.c.value_of(e) { self.constant(value, store) } else { self.m.null(pointee) }
+				} else {
+					self.m.null(pointee)
+				}
+				_ => 0
+			}
+		} else {
+			0
+		}
+		let id := self.m.global_variable(ptr, class, init)
+		self.m.name(id, d.name.name)
+		if let g := msl_find_attr(d.attrs, "group") {
+			self.m.decorate(id, sm.DEC_DESCRIPTOR_SET, [self.int_arg(g) as u32])
+		}
+		if let b := msl_find_attr(d.attrs, "binding") {
+			self.m.decorate(id, sm.DEC_BINDING, [self.int_arg(b) as u32])
+		}
+		if space == AddressSpace.Storage and access == Access.Read {
+			self.m.decorate(id, sm.DEC_NON_WRITABLE, NONE)
+		}
+		self.texture_access(id, store)
+		self.globals[v] = Global{id: id, class: class, wrapped: wrapped, store: store}
+	}
+
+	fn int_arg(self, a: ast.Attribute) -> i64 {
+		if len(a.args) == 0 {
+			return 0
+		}
+		match self.c.value_of(a.args[0]) {
+			some(v) => int_of(v)
+			none => 0
+		}
+	}
+
+	/// The place module variable `v` names.
+	fn global_place(mut self, v: i64) -> Place {
+		let g := self.globals[v]
+		let mode := mode_of(g.class)
+		if g.wrapped {
+			let p := self.m.pointer_type(g.class, self.ty(g.store, LAYOUT))
+			let id := self.emit(sm.OP_ACCESS_CHAIN, p, [g.id, self.u32_const(0)])
+			return Place{id: id, class: g.class, store: g.store, mode: LAYOUT}
+		}
+		let form := match self.c.type(g.store) {
+			Struct(_, _, _, _) => if mode == LAYOUT { BLOCK } else { mode }
+			_ => mode
+		}
+		Place{id: g.id, class: g.class, store: g.store, mode: form}
+	}
+
+	// --- Functions --------------------------------------------------------
+
+	fn begin_function(mut self) {
+		self.fvars.clear()
+		self.fbody.clear()
+		self.lets = {}
+		self.var_ptrs = {}
+		self.breaks.clear()
+		self.continues.clear()
+		self.ended = false
+	}
+
+	/// Function `f`: its parameters (pointers stay pointers), its body.
+	fn function(mut self, f: i64) {
+		let d := self.c.module.decls[f].clone()
+		let params, body := match d.kind {
+			Function(ps, _, _, b) => (ps, b)
+			_ => return
+		}
+		self.begin_function()
+		self.current = f
+		let result := self.c.result_type(f)
+		let void := self.c.is_unknown(result) or self.c.type_is_void(result)
+		let rt := if void { self.m.void_type() } else { self.ty(result, PLAIN) }
+		let mut head: [..]u32
+		let mut ptypes: [..]u32
+		let mut pids: [..]u32
+		for k in 0..len(params) {
+			let pt := self.ty(self.c.param_type(f, k), PLAIN)
+			let pid := self.m.id()
+			self.params["{f}/{k}"] = pid
+			ptypes.append(pt)
+			pids.append(pid)
+			self.m.name(pid, params[k].name.name)
+		}
+		let fnt := self.m.function_type(rt, ptypes[..])
+		let fid := self.fn_ids[f]
+		sm.emit(head, sm.OP_FUNCTION, [rt, fid, 0, fnt])
+		for k in 0..len(pids) {
+			sm.emit(head, sm.OP_FUNCTION_PARAMETER, [ptypes[k], pids[k]])
+		}
+		let entry := self.m.id()
+		sm.emit(head, sm.OP_LABEL, [entry])
+		self.block = entry
+		self.block_body(body)
+		if not self.ended {
+			if void {
+				self.op(sm.OP_RETURN, NONE)
+			} else {
+				self.op(sm.OP_UNREACHABLE, NONE)
+			}
+		}
+		self.m.code_words(head[..])
+		self.m.code_words(self.fvars[..])
+		self.m.code_words(self.fbody[..])
+		self.m.code(sm.OP_FUNCTION_END, NONE)
+	}
+
+	// --- Statements -------------------------------------------------------
+
+	/// The statements of block `s`; none after one that ends the block.
+	fn block_body(mut self, s: StmtId) {
+		match self.c.module.stmt(s).kind {
+			Compound(stmts) => {
+				for x in stmts {
+					if self.ended {
+						break
+					}
+					self.stmt(x)
+				}
+			}
+			_ => self.stmt(s)
+		}
+	}
+
+	fn stmt(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		match st.kind {
+			Empty => {}
+			ConstAssert(_) => {}
+			Compound(_) => self.block_body(s)
+			Local(kind, _, _, _, init) => self.local(s, kind, init)
+			Assign(target, op, value) => self.assign(target, op, value)
+			Increment(t) => self.step(t, ast.BinaryOp.Add)
+			Decrement(t) => self.step(t, ast.BinaryOp.Subtract)
+			Call(call) => {
+				let _ := self.value(call, self.c.unknown_type())
+			}
+			Return(value) => {
+				if let e := value {
+					let x := self.value(e, self.c.result_type(self.current))
+					self.op(sm.OP_RETURN_VALUE, [x])
+				} else {
+					self.op(sm.OP_RETURN, NONE)
+				}
+				self.ended = true
+			}
+			Discard => {
+				self.op(sm.OP_KILL, NONE)
+				self.ended = true
+			}
+			Break => if len(self.breaks) > 0 {
+				self.branch(self.breaks[len(self.breaks) - 1])
+			}
+			Continue => if len(self.continues) > 0 {
+				self.branch(self.continues[len(self.continues) - 1])
+			}
+			// Only as the last statement of a `continuing` block: written
+			// by `loop_stmt`.
+			BreakIf(_) => {}
+			If(branches, otherwise) => self.if_stmt(branches[..], 0, otherwise)
+			Switch(selector, _, clauses) => self.switch_stmt(selector, clauses)
+			Loop(_, body, continuing) => self.loop_stmt(body, continuing)
+			For(init, cond, update, body) => {
+				if let i := init {
+					self.stmt(i)
+				}
+				self.while_loop(cond, body, update)
+			}
+			While(cond, body) => self.while_loop(cond, body, none)
+		}
+	}
+
+	/// `var` (a function variable written here), `let` (a value); a
+	/// `const` is written as its value where used.
+	fn local(mut self, s: StmtId, kind: ast.LocalKind, init: ?ExprId) {
+		if kind == ast.LocalKind.Const {
+			return
+		}
+		let t := self.c.load(self.c.local_type(s))
+		if kind == ast.LocalKind.Let {
+			let e := init else return
+			self.lets[s.number()] = self.value(e, t)
+			return
+		}
+		let p := self.local_var(t)
+		self.var_ptrs[s.number()] = p
+		let v := if let e := init { self.value(e, t) } else { self.m.null(self.ty(t, PLAIN)) }
+		self.op(sm.OP_STORE, [p, v])
+	}
+
+	/// Value `v` (plain) stored at place `p`.
+	fn store(mut self, p: Place, v: u32) {
+		let x := self.relayout(v, p.store, PLAIN, p.mode)
+		self.op(sm.OP_STORE, [p.id, x])
+	}
+
+	/// The value at place `p` (plain).
+	fn load(mut self, p: Place) -> u32 {
+		let raw := self.emit(sm.OP_LOAD, self.ty(p.store, p.mode), [p.id])
+		self.relayout(raw, p.store, p.mode, PLAIN)
+	}
+
+	fn assign(mut self, target: ?ExprId, op: ast.AssignOp, value: ExprId) {
+		let t := target else {
+			let _ := self.value(value, self.c.unknown_type())
+			return
+		}
+		let store := self.c.load(self.c.type_of(t))
+		let p := self.pointer(t)
+		match op {
+			Plain => {
+				let v := self.value(value, store)
+				self.store(p, v)
+			}
+			Compound(bop) => {
+				let shift := bop == ast.BinaryOp.ShiftLeft or bop == ast.BinaryOp.ShiftRight
+				let rt0 := self.c.load(self.c.type_of(value))
+				let rt := if shift { self.c.with_scalar(rt0, Scalar.U32) } else if self.c.is_abstract(rt0) { if self.same_kind(rt0, store) { store } else { self.c.with_scalar(rt0, self.leaf(store) else Scalar.I32) } } else { rt0 }
+				let cur := self.load(p)
+				let rv := self.value(value, rt)
+				let combined := self.operate(bop, cur, rv, store, rt, store)
+				self.store(p, combined)
+			}
+		}
+	}
+
+	/// `a++`, `a--`.
+	fn step(mut self, target: ExprId, op: ast.BinaryOp) {
+		let t := self.c.load(self.c.type_of(target))
+		let p := self.pointer(target)
+		let cur := self.load(p)
+		let one := self.number(1.0, t)
+		let combined := self.operate(op, cur, one, t, t, t)
+		self.store(p, combined)
+	}
+
+	/// `if` and its `else if`s from branch `k` on, then `otherwise`.
+	fn if_stmt(mut self, branches: []ast.IfBranch, k: i64, otherwise: ?StmtId) {
+		let bool_t := self.scalar_t(Scalar.Bool)
+		let c := self.value(branches[k].cond, bool_t)
+		let then := self.m.id()
+		let merge := self.m.id()
+		let more := k + 1 < len(branches) or otherwise != none
+		let other := if more { self.m.id() } else { merge }
+		self.op(sm.OP_SELECTION_MERGE, [merge, sm.CONTROL_NONE])
+		self.op(sm.OP_BRANCH_CONDITIONAL, [c, then, other])
+		self.ended = true
+		self.start_block(then)
+		self.block_body(branches[k].body)
+		self.branch(merge)
+		if more {
+			self.start_block(other)
+			if k + 1 < len(branches) {
+				self.if_stmt(branches, k + 1, otherwise)
+			} else if let o := otherwise {
+				self.block_body(o)
+			}
+			self.branch(merge)
+		}
+		self.start_block(merge)
+	}
+
+	/// `switch`: each clause ends at the merge block (WGSL's clauses do not
+	/// fall through).
+	fn switch_stmt(mut self, selector: ExprId, clauses: [..]ast.Clause) {
+		let st := self.c.concretize(self.c.load(self.c.type_of(selector)))
+		let sel := self.value(selector, st)
+		let merge := self.m.id()
+		let mut labels: [..]u32
+		let mut default := merge
+		let mut cases: [..]u32
+		for cl in clauses {
+			let label := self.m.id()
+			labels.append(label)
+			for x in cl.selectors {
+				if let e := x {
+					let v := self.c.value_of(e) else ce.Value.Int(0)
+					cases.append(int_of(v) as u32)
+					cases.append(label)
+				} else {
+					default = label
+				}
+			}
+		}
+		self.op(sm.OP_SELECTION_MERGE, [merge, sm.CONTROL_NONE])
+		let mut ops: [..]u32 = [sel, default]
+		ops.append_all(cases[..])
+		self.op(sm.OP_SWITCH, ops[..])
+		self.ended = true
+		self.breaks.append(merge)
+		for k, cl in clauses {
+			self.start_block(labels[k])
+			self.block_body(cl.body)
+			self.branch(merge)
+		}
+		let _ := self.breaks.pop()
+		self.start_block(merge)
+	}
+
+	/// `loop { body continuing { c; break if x; } }`.
+	fn loop_stmt(mut self, body: StmtId, continuing: ?StmtId) {
+		let header := self.m.id()
+		let start := self.m.id()
+		let cont := self.m.id()
+		let merge := self.m.id()
+		self.branch(header)
+		self.start_block(header)
+		self.op(sm.OP_LOOP_MERGE, [merge, cont, sm.CONTROL_NONE])
+		self.op(sm.OP_BRANCH, [start])
+		self.ended = true
+		self.start_block(start)
+		self.breaks.append(merge)
+		self.continues.append(cont)
+		self.block_body(body)
+		self.branch(cont)
+		let _ := self.continues.pop()
+		let _ := self.breaks.pop()
+		self.start_block(cont)
+		let mut break_if: ?ExprId = none
+		if let c := continuing {
+			match self.c.module.stmt(c).kind {
+				Compound(stmts) => {
+					for x in stmts {
+						match self.c.module.stmt(x).kind {
+							BreakIf(cond) => break_if = cond
+							_ => self.stmt(x)
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+		if let cond := break_if {
+			let c := self.value(cond, self.scalar_t(Scalar.Bool))
+			self.op(sm.OP_BRANCH_CONDITIONAL, [c, merge, header])
+			self.ended = true
+		} else {
+			self.branch(header)
+		}
+		self.start_block(merge)
+	}
+
+	/// `while cond { body }`, and `for`'s loop (`update` its continuing).
+	fn while_loop(mut self, cond: ?ExprId, body: StmtId, update: ?StmtId) {
+		let header := self.m.id()
+		let check := self.m.id()
+		let start := self.m.id()
+		let cont := self.m.id()
+		let merge := self.m.id()
+		self.branch(header)
+		self.start_block(header)
+		self.op(sm.OP_LOOP_MERGE, [merge, cont, sm.CONTROL_NONE])
+		self.op(sm.OP_BRANCH, [check])
+		self.ended = true
+		self.start_block(check)
+		if let e := cond {
+			let c := self.value(e, self.scalar_t(Scalar.Bool))
+			self.op(sm.OP_BRANCH_CONDITIONAL, [c, start, merge])
+			self.ended = true
+		} else {
+			self.branch(start)
+		}
+		self.start_block(start)
+		self.breaks.append(merge)
+		self.continues.append(cont)
+		self.block_body(body)
+		self.branch(cont)
+		let _ := self.continues.pop()
+		let _ := self.breaks.pop()
+		self.start_block(cont)
+		if let u := update {
+			self.stmt(u)
+		}
+		self.branch(header)
+		self.start_block(merge)
+	}
+
+	// --- Places -----------------------------------------------------------
+
+	/// The place a pointer value `id` of WGSL pointer type `t` points to.
+	fn place_of_pointer(mut self, id: u32, t: TypeId) -> Place {
+		match self.c.type(t) {
+			Ptr(space, store, _) => {
+				let class := class_of(space)
+				Place{id: id, class: class, store: store, mode: mode_of(class)}
+			}
+			Ref(space, store, _) => {
+				let class := class_of(space)
+				Place{id: id, class: class, store: store, mode: mode_of(class)}
+			}
+			_ => Place{id: id, class: sm.SC_FUNCTION, store: t, mode: PLAIN}
+		}
+	}
+
+	/// The memory view expression `e` is (an assignment's target, `&e`'s
+	/// operand, a value read from memory).
+	fn pointer(mut self, e: ExprId) -> Place {
+		match self.c.module.expr(e).kind {
+			Paren(x) => self.pointer(x)
+			Name(_, _) => match self.c.resolve(e) {
+				Local(s) => {
+					if let p := self.var_ptrs.get(s) {
+						let t := self.c.load(self.c.local_type(self.c.module.stmt_id(s)))
+						return Place{id: p, class: sm.SC_FUNCTION, store: t, mode: PLAIN}
+					}
+					let v := self.lets.get(s) else 0
+					self.place_of_pointer(v, self.c.local_type(self.c.module.stmt_id(s)))
+				}
+				Param(f, k) => {
+					let v := self.params.get("{f}/{k}") else 0
+					self.place_of_pointer(v, self.c.param_type(f, k))
+				}
+				Decl(i) => self.global_place(i)
+				_ => {
+					self.fail_at(e, "SPIR-V: not a memory view")
+					Place{id: 0, class: 0, store: self.c.unknown_type(), mode: PLAIN}
+				}
+			}
+			Unary(op, x) => {
+				let v := self.value(x, self.c.unknown_type())
+				let _ := op
+				self.place_of_pointer(v, self.c.type_of(x))
+			}
+			Index(b, i) => self.index_place(b, i)
+			Member(b, name) => self.member_place(b, name)
+			_ => {
+				self.fail_at(e, "SPIR-V: not a memory view")
+				Place{id: 0, class: 0, store: self.c.unknown_type(), mode: PLAIN}
+			}
+		}
+	}
+
+	/// The place `b` is, or points to (WGSL lets a pointer be indexed).
+	fn base_place(mut self, b: ExprId) -> Place {
+		let bt := self.c.type_of(b)
+		match self.c.type(bt) {
+			Ptr(_, _, _) => {
+				let v := self.value(b, self.c.unknown_type())
+				self.place_of_pointer(v, bt)
+			}
+			_ => self.pointer(b)
+		}
+	}
+
+	fn index_place(mut self, b: ExprId, i: ExprId) -> Place {
+		let base := self.base_place(b)
+		let elem, count := match self.c.type(base.store) {
+			Array(el, n) => (el, n)
+			Vector(n, s) => (self.scalar_t(s), n)
+			Matrix(cols, rows, s) => (self.c.intern(Type.Vector(rows, s)), cols)
+			_ => (base.store, -1)
+		}
+		let idx := self.index_of(b, i, count)
+		let inner := if base.mode == PLAIN { PLAIN } else { LAYOUT }
+		let p := self.m.pointer_type(base.class, self.ty(elem, inner))
+		let id := self.emit(sm.OP_ACCESS_CHAIN, p, [base.id, idx])
+		Place{id: id, class: base.class, store: elem, mode: inner}
+	}
+
+	/// The index of `b[i]` as a `u32`, clamped into `count` items (`0`: a
+	/// runtime-sized array: its length); a constant index into a fixed
+	/// size is in range already (checking proved it).
+	fn index_of(mut self, b: ExprId, i: ExprId, count: i64) -> u32 {
+		// A constant index into a fixed-size array was checked in range;
+		// into a runtime-sized one it is clamped like any other.
+		if count != 0 {
+			if let v := self.c.value_of(i) {
+				return self.u32_const(int_of(v) as u32)
+			}
+		}
+		let it := self.c.concretize(self.c.load(self.c.type_of(i)))
+		let raw := self.value(i, it)
+		let u32t := self.m.int_type(32, false)
+		let ix := if self.is_signed(it) { self.emit(sm.OP_BITCAST, u32t, [raw]) } else { raw }
+		if count > 0 {
+			return self.glsl(GL_UMIN, u32t, [ix, self.u32_const((count - 1) as u32)])
+		}
+		if count == 0 {
+			if let n := self.runtime_length(b) {
+				let last := self.emit(sm.OP_I_SUB, u32t, [n, self.u32_const(1)])
+				return self.glsl(GL_UMIN, u32t, [ix, last])
+			}
+		}
+		ix
+	}
+
+	/// The element count of the runtime-sized array that `e` names (a
+	/// buffer or its last member): `OpArrayLength`.
+	fn runtime_length(mut self, e: ExprId) -> ?u32 {
+		let v := self.root_var(e) else return none
+		let g := self.globals.get(v) else return none
+		let member := if g.wrapped {
+			0
+		} else {
+			match self.c.type(g.store) {
+				Struct(_, members, _, _) => len(members) - 1
+				_ => return none
+			}
+		}
+		let u32t := self.m.int_type(32, false)
+		self.emit(sm.OP_ARRAY_LENGTH, u32t, [g.id, member as u32])
+	}
+
+	/// The module variable a memory view or pointer expression starts at.
+	fn root_var(self, e: ExprId) -> ?i64 {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Decl(i) => match self.c.module.decls[i].kind {
+					Var(_, _, _) => i
+					_ => none
+				}
+				_ => none
+			}
+			Paren(x) => self.root_var(x)
+			Unary(_, x) => self.root_var(x)
+			Member(b, _) => self.root_var(b)
+			Index(b, _) => self.root_var(b)
+			_ => none
+		}
+	}
+
+	fn member_place(mut self, b: ExprId, name: str) -> Place {
+		let base := self.base_place(b)
+		let inner := if base.mode == PLAIN { PLAIN } else { LAYOUT }
+		match self.c.type(base.store) {
+			Struct(_, members, _, _) => {
+				for k, mb in members {
+					if mb.name == name {
+						let p := self.m.pointer_type(base.class, self.ty(mb.ty, inner))
+						let id := self.emit(sm.OP_ACCESS_CHAIN, p, [base.id, self.u32_const(k as u32)])
+						return Place{id: id, class: base.class, store: mb.ty, mode: inner}
+					}
+				}
+				Place{id: 0, class: 0, store: base.store, mode: PLAIN}
+			}
+			Vector(_, s) => {
+				// One component of a vector in memory.
+				let st := self.scalar_t(s)
+				let p := self.m.pointer_type(base.class, self.ty(st, inner))
+				let id := self.emit(sm.OP_ACCESS_CHAIN, p, [base.id, self.u32_const(component(name, 0))])
+				Place{id: id, class: base.class, store: st, mode: inner}
+			}
+			_ => base
+		}
+	}
+
+	// --- Expressions ------------------------------------------------------
+
+	/// Expression `e` read as a value; `want` is the type its place asks
+	/// for (unknown: none).
+	fn value(mut self, e: ExprId, want: TypeId) -> u32 {
+		if let v := self.c.value_of(e) {
+			let t := self.target(e, want)
+			return self.constant(v, t)
+		}
+		let t := self.c.type_of(e)
+		match self.c.type(t) {
+			Ref(_, _, _) => {
+				let p := self.pointer(e)
+				return self.load(p)
+			}
+			_ => {}
+		}
+		match self.c.module.expr(e).kind {
+			Literal(_, _) => self.m.null(self.ty(self.c.concretize(t), PLAIN))
+			Name(_, _) => self.name_value(e)
+			Paren(x) => self.value(x, want)
+			Unary(op, x) => self.unary(e, op, x, want)
+			Binary(op, l, r) => self.binary(e, op, l, r)
+			Index(b, i) => self.index_value(e, b, i)
+			Member(b, name) => self.member_value(e, b, name)
+			Call(_, _, args) => self.call(e, args)
+		}
+	}
+
+	fn name_value(mut self, e: ExprId) -> u32 {
+		match self.c.resolve(e) {
+			Local(s) => self.lets.get(s) else 0
+			Param(f, k) => self.params.get("{f}/{k}") else 0
+			Decl(i) => {
+				// A texture or sampler: read from its variable.
+				if let g := self.globals.get(i) {
+					return self.emit(sm.OP_LOAD, self.ty(g.store, PLAIN), [g.id])
+				}
+				self.fail_at(e, "SPIR-V: this name has no value here")
+				0
+			}
+			_ => {
+				self.fail_at(e, "SPIR-V: this name has no value here")
+				0
+			}
+		}
+	}
+
+	fn unary(mut self, e: ExprId, op: ast.UnaryOp, x: ExprId, want: TypeId) -> u32 {
+		match op {
+			Address => self.pointer(x).id
+			Indirection => {
+				let p := self.base_place(x)
+				self.load(p)
+			}
+			Not => {
+				let t := self.c.load(self.c.type_of(e))
+				let v := self.value(x, t)
+				self.emit(sm.OP_LOGICAL_NOT, self.ty(t, PLAIN), [v])
+			}
+			Complement => {
+				let t := self.c.concretize(self.c.load(self.c.type_of(e)))
+				let v := self.value(x, t)
+				self.emit(sm.OP_NOT, self.ty(t, PLAIN), [v])
+			}
+			Negate => {
+				let t := self.c.concretize(self.c.load(self.c.type_of(e)))
+				let v := self.value(x, t)
+				let _ := want
+				// Integer negation wraps in SPIR-V, as WGSL wants.
+				let code := if self.is_float(t) { sm.OP_F_NEGATE } else { sm.OP_S_NEGATE }
+				self.emit(code, self.ty(t, PLAIN), [v])
+			}
+		}
+	}
+
+	fn binary(mut self, e: ExprId, op: ast.BinaryOp, l: ExprId, r: ExprId) -> u32 {
+		if op == ast.BinaryOp.LogicalAnd or op == ast.BinaryOp.LogicalOr {
+			return self.short_circuit(op == ast.BinaryOp.LogicalAnd, l, r)
+		}
+		let lt0 := self.c.load(self.c.type_of(l))
+		let rt0 := self.c.load(self.c.type_of(r))
+		let shift := op == ast.BinaryOp.ShiftLeft or op == ast.BinaryOp.ShiftRight
+		// An abstract side takes the other side's scalar; a shift's amount
+		// is a u32.
+		let lt := if self.c.is_abstract(lt0) and not self.c.is_abstract(rt0) and not shift { self.c.with_scalar(lt0, self.leaf(rt0) else Scalar.I32) } else { self.c.concretize(lt0) }
+		let rt := if shift { self.c.with_scalar(rt0, Scalar.U32) } else if self.c.is_abstract(rt0) and not self.c.is_abstract(lt0) { self.c.with_scalar(rt0, self.leaf(lt0) else Scalar.I32) } else { self.c.concretize(rt0) }
+		let a := self.value(l, lt)
+		let b := self.value(r, rt)
+		let result := self.c.concretize(self.c.load(self.c.type_of(e)))
+		self.operate(op, a, b, lt, rt, result)
+	}
+
+	/// `a && b`, `a || b`: `b` only when it decides.
+	fn short_circuit(mut self, is_and: bool, l: ExprId, r: ExprId) -> u32 {
+		let bool_t := self.scalar_t(Scalar.Bool)
+		let a := self.value(l, bool_t)
+		let from := self.block
+		let right := self.m.id()
+		let merge := self.m.id()
+		self.op(sm.OP_SELECTION_MERGE, [merge, sm.CONTROL_NONE])
+		if is_and {
+			self.op(sm.OP_BRANCH_CONDITIONAL, [a, right, merge])
+		} else {
+			self.op(sm.OP_BRANCH_CONDITIONAL, [a, merge, right])
+		}
+		self.ended = true
+		self.start_block(right)
+		let b := self.value(r, bool_t)
+		let right_end := self.block
+		self.branch(merge)
+		self.start_block(merge)
+		let decided := self.m.const_bool(not is_and)
+		self.emit(sm.OP_PHI, self.m.bool_type(), [decided, from, b, right_end])
+	}
+
+	/// `v` (of scalar type `st`) as a vector of type `vt`.
+	fn splat(mut self, v: u32, vt: TypeId) -> u32 {
+		let n := self.width(vt)
+		let mut parts: [..]u32
+		for _ in 0..n {
+			parts.append(v)
+		}
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.ty(vt, PLAIN), parts[..])
+	}
+
+	/// `a op b` with WGSL's meaning, the operands of types `lt` and `rt`
+	/// and the result of type `result`.
+	fn operate(mut self, op: ast.BinaryOp, a0: u32, b0: u32, lt: TypeId, rt: TypeId, result: TypeId) -> u32 {
+		if self.is_matrix(lt) or self.is_matrix(rt) {
+			return self.matrix_op(op, a0, b0, lt, rt, result)
+		}
+		// A vector with a scalar: the scalar is spread over the vector.
+		let mut a := a0
+		let mut b := b0
+		let mut ot := lt
+		let shift := op == ast.BinaryOp.ShiftLeft or op == ast.BinaryOp.ShiftRight
+		if not shift {
+			if self.width(lt) > 1 and self.width(rt) == 1 {
+				b = self.splat(b0, lt)
+			} else if self.width(rt) > 1 and self.width(lt) == 1 {
+				a = self.splat(a0, rt)
+				ot = rt
+			}
+		}
+		let float := self.is_float(ot)
+		let signed := self.is_signed(ot)
+		let ty := self.ty(result, PLAIN)
+		match op {
+			Add => self.emit(if float { sm.OP_F_ADD } else { sm.OP_I_ADD }, ty, [a, b])
+			Subtract => self.emit(if float { sm.OP_F_SUB } else { sm.OP_I_SUB }, ty, [a, b])
+			Multiply => self.emit(if float { sm.OP_F_MUL } else { sm.OP_I_MUL }, ty, [a, b])
+			Divide, Remainder => {
+				let div := op == ast.BinaryOp.Divide
+				if float {
+					return self.emit(if div { sm.OP_F_DIV } else { sm.OP_F_REM }, ty, [a, b])
+				}
+				let safe := self.safe_divisor(a, b, ot)
+				let code := if div { if signed { sm.OP_S_DIV } else { sm.OP_U_DIV } } else { if signed { sm.OP_S_REM } else { sm.OP_U_MOD } }
+				self.emit(code, ty, [a, safe])
+			}
+			ShiftLeft, ShiftRight => {
+				// The amount is masked to the bit width (W3C WGSL, "Bit
+				// Expressions").
+				let mask := self.number(31.0, rt)
+				let amount := self.emit(sm.OP_BITWISE_AND, self.ty(rt, PLAIN), [b, mask])
+				let code := if op == ast.BinaryOp.ShiftLeft { sm.OP_SHIFT_LEFT_LOGICAL } else if self.is_signed(lt) { sm.OP_SHIFT_RIGHT_ARITHMETIC } else { sm.OP_SHIFT_RIGHT_LOGICAL }
+				self.emit(code, ty, [a, amount])
+			}
+			And => self.emit(if self.is_bool(ot) { sm.OP_LOGICAL_AND } else { sm.OP_BITWISE_AND }, ty, [a, b])
+			Or => self.emit(if self.is_bool(ot) { sm.OP_LOGICAL_OR } else { sm.OP_BITWISE_OR }, ty, [a, b])
+			Xor => self.emit(if self.is_bool(ot) { sm.OP_LOGICAL_NOT_EQUAL } else { sm.OP_BITWISE_XOR }, ty, [a, b])
+			LogicalAnd => self.emit(sm.OP_LOGICAL_AND, ty, [a, b])
+			LogicalOr => self.emit(sm.OP_LOGICAL_OR, ty, [a, b])
+			Equal => self.emit(if self.is_bool(ot) { sm.OP_LOGICAL_EQUAL } else if float { sm.OP_F_ORD_EQUAL } else { sm.OP_I_EQUAL }, ty, [a, b])
+			NotEqual => self.emit(if self.is_bool(ot) { sm.OP_LOGICAL_NOT_EQUAL } else if float { sm.OP_F_UNORD_NOT_EQUAL } else { sm.OP_I_NOT_EQUAL }, ty, [a, b])
+			Less => self.emit(if float { sm.OP_F_ORD_LESS_THAN } else if signed { sm.OP_S_LESS_THAN } else { sm.OP_U_LESS_THAN }, ty, [a, b])
+			LessEqual => self.emit(if float { sm.OP_F_ORD_LESS_THAN_EQUAL } else if signed { sm.OP_S_LESS_THAN_EQUAL } else { sm.OP_U_LESS_THAN_EQUAL }, ty, [a, b])
+			Greater => self.emit(if float { sm.OP_F_ORD_GREATER_THAN } else if signed { sm.OP_S_GREATER_THAN } else { sm.OP_U_GREATER_THAN }, ty, [a, b])
+			GreaterEqual => self.emit(if float { sm.OP_F_ORD_GREATER_THAN_EQUAL } else if signed { sm.OP_S_GREATER_THAN_EQUAL } else { sm.OP_U_GREATER_THAN_EQUAL }, ty, [a, b])
+		}
+	}
+
+	/// The divisor of `a / b` with 1 where WGSL's result is defined but
+	/// SPIR-V's is not: `b == 0` (`x / 0` is `x`, `x % 0` is 0), and
+	/// `MIN / -1` for signed integers.
+	fn safe_divisor(mut self, a: u32, b: u32, t: TypeId) -> u32 {
+		let bt := self.ty(self.shaped(t, Scalar.Bool), PLAIN)
+		let zero := self.number(0.0, t)
+		let one := self.number(1.0, t)
+		let mut bad := self.emit(sm.OP_I_EQUAL, bt, [b, zero])
+		if self.is_signed(t) {
+			let min := self.splat_const(self.m.const_i32(-2147483647 - 1), t)
+			let minus_one := self.number(-1.0, t)
+			let am := self.emit(sm.OP_I_EQUAL, bt, [a, min])
+			let bm := self.emit(sm.OP_I_EQUAL, bt, [b, minus_one])
+			let both := self.emit(sm.OP_LOGICAL_AND, bt, [am, bm])
+			bad = self.emit(sm.OP_LOGICAL_OR, bt, [bad, both])
+		}
+		self.emit(sm.OP_SELECT, self.ty(t, PLAIN), [bad, one, b])
+	}
+
+	/// The operators with a matrix side.
+	fn matrix_op(mut self, op: ast.BinaryOp, a: u32, b: u32, lt: TypeId, rt: TypeId, result: TypeId) -> u32 {
+		let ty := self.ty(result, PLAIN)
+		let lm := self.is_matrix(lt)
+		let rm := self.is_matrix(rt)
+		if op == ast.BinaryOp.Multiply {
+			if lm and rm {
+				return self.emit(sm.OP_MATRIX_TIMES_MATRIX, ty, [a, b])
+			}
+			if lm and self.width(rt) > 1 {
+				return self.emit(sm.OP_MATRIX_TIMES_VECTOR, ty, [a, b])
+			}
+			if rm and self.width(lt) > 1 {
+				return self.emit(sm.OP_VECTOR_TIMES_MATRIX, ty, [a, b])
+			}
+			if lm {
+				return self.emit(sm.OP_MATRIX_TIMES_SCALAR, ty, [a, b])
+			}
+			return self.emit(sm.OP_MATRIX_TIMES_SCALAR, ty, [b, a])
+		}
+		// `+` and `-`: column by column.
+		let cols, rows, s := match self.c.type(result) {
+			Matrix(c, r, sc) => (c, r, sc)
+			_ => (1, 1, Scalar.F32)
+		}
+		let col_t := self.ty(self.c.intern(Type.Vector(rows, s)), PLAIN)
+		let code := if op == ast.BinaryOp.Add { sm.OP_F_ADD } else { sm.OP_F_SUB }
+		let mut parts: [..]u32
+		for k in 0..cols {
+			let x := self.emit(sm.OP_COMPOSITE_EXTRACT, col_t, [a, k as u32])
+			let y := self.emit(sm.OP_COMPOSITE_EXTRACT, col_t, [b, k as u32])
+			parts.append(self.emit(code, col_t, [x, y]))
+		}
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, parts[..])
+	}
+
+	/// `b[i]` on a value (not in memory): a vector component, or an array
+	/// element or matrix column through a function variable.
+	fn index_value(mut self, e: ExprId, b: ExprId, i: ExprId) -> u32 {
+		let bt := self.c.concretize(self.c.load(self.c.type_of(b)))
+		let rt := self.c.concretize(self.c.load(self.c.type_of(e)))
+		let base := self.value(b, bt)
+		let count := match self.c.type(bt) {
+			Array(_, n) => n
+			Vector(n, _) => n
+			Matrix(cols, _, _) => cols
+			_ => -1
+		}
+		if let v := self.c.value_of(i) {
+			return self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(rt, PLAIN), [base, int_of(v) as u32])
+		}
+		let idx := self.index_of(b, i, count)
+		match self.c.type(bt) {
+			Vector(_, _) => self.emit(sm.OP_VECTOR_EXTRACT_DYNAMIC, self.ty(rt, PLAIN), [base, idx])
+			_ => {
+				let tmp := self.local_var(bt)
+				self.op(sm.OP_STORE, [tmp, base])
+				let p := self.m.pointer_type(sm.SC_FUNCTION, self.ty(rt, PLAIN))
+				let at := self.emit(sm.OP_ACCESS_CHAIN, p, [tmp, idx])
+				self.emit(sm.OP_LOAD, self.ty(rt, PLAIN), [at])
+			}
+		}
+	}
+
+	/// `b.name` on a value: a structure member or a swizzle.
+	fn member_value(mut self, e: ExprId, b: ExprId, name: str) -> u32 {
+		let bt0 := self.c.type_of(b)
+		let rt := self.c.concretize(self.c.load(self.c.type_of(e)))
+		let base := match self.c.type(bt0) {
+			Ptr(_, _, _) => {
+				let p := self.base_place(b)
+				self.load(p)
+			}
+			_ => self.value(b, self.c.unknown_type())
+		}
+		let bt := match self.c.type(bt0) {
+			Ptr(_, s, _) => s
+			_ => self.c.concretize(self.c.load(bt0))
+		}
+		match self.c.type(bt) {
+			Struct(_, members, _, _) => {
+				for k, mb in members {
+					if mb.name == name {
+						return self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(rt, PLAIN), [base, k as u32])
+					}
+				}
+				0
+			}
+			_ => {
+				if len(name) == 1 {
+					return self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(rt, PLAIN), [base, component(name, 0)])
+				}
+				let mut ops: [..]u32 = [base, base]
+				for k in 0..len(name) {
+					ops.append(component(name, k))
+				}
+				self.emit(sm.OP_VECTOR_SHUFFLE, self.ty(rt, PLAIN), ops[..])
+			}
+		}
+	}
+
+	// --- Calls ------------------------------------------------------------
+
+	fn call(mut self, e: ExprId, args: [..]ExprId) -> u32 {
+		match self.c.resolve(e) {
+			Decl(i) => match self.c.module.decls[i].kind {
+				Function(_, _, _, _) => self.user_call(e, i, args)
+				_ => self.construct(e, args)
+			}
+			Predeclared(p) => if p in check.BUILTIN_FUNCTIONS { self.builtin(e, p, args) } else { self.construct(e, args) }
+			_ => self.construct(e, args)
+		}
+	}
+
+	fn user_call(mut self, e: ExprId, f: i64, args: [..]ExprId) -> u32 {
+		let mut list: [..]u32
+		for k in 0..len(args) {
+			list.append(self.value(args[k], self.c.param_type(f, k)))
+		}
+		let result := self.c.result_type(f)
+		let rt := if self.c.is_unknown(result) or self.c.type_is_void(result) { self.m.void_type() } else { self.ty(result, PLAIN) }
+		let _ := e
+		let mut ops: [..]u32 = [self.fn_ids[f]]
+		ops.append_all(list[..])
+		self.emit(sm.OP_FUNCTION_CALL, rt, ops[..])
+	}
+
+	/// A value constructor or conversion: `vec3<f32>(...)`, `S(...)`,
+	/// `array(...)`, `i32(x)`.
+	fn construct(mut self, e: ExprId, args: [..]ExprId) -> u32 {
+		let t := self.c.concretize(self.c.load(self.c.type_of(e)))
+		if len(args) == 0 {
+			return self.m.null(self.ty(t, PLAIN))
+		}
+		let ty := self.ty(t, PLAIN)
+		match self.c.type(t) {
+			Scalar(s) => self.convert(args[0], s, t)
+			Vector(n, s) => {
+				let st := self.scalar_t(s)
+				if len(args) == 1 {
+					let at := self.c.load(self.c.type_of(args[0]))
+					match self.c.type(at) {
+						// A vector of another scalar type is a conversion.
+						Vector(_, from) => if from != s and not self.c.is_abstract(at) {
+							return self.convert(args[0], s, t)
+						} else {
+							return self.value(args[0], t)
+						}
+						// One scalar: every component.
+						_ => {
+							let v := self.value(args[0], st)
+							return self.splat(v, t)
+						}
+					}
+				}
+				let mut list: [..]u32
+				for a in args {
+					let at := self.c.load(self.c.type_of(a))
+					let w := match self.c.type(at) {
+						Vector(m, _) => self.c.intern(Type.Vector(m, s))
+						_ => st
+					}
+					list.append(self.value(a, w))
+				}
+				let _ := n
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, list[..])
+			}
+			Matrix(cols, rows, s) => {
+				let colt := self.c.intern(Type.Vector(rows, s))
+				let st := self.scalar_t(s)
+				if len(args) == 1 {
+					// A matrix of another float type: column by column.
+					let at := self.c.concretize(self.c.load(self.c.type_of(args[0])))
+					let v := self.value(args[0], at)
+					if at.number() == t.number() {
+						return v
+					}
+					let from_col := match self.c.type(at) {
+						Matrix(_, r, fs) => self.c.intern(Type.Vector(r, fs))
+						_ => colt
+					}
+					let mut parts: [..]u32
+					for k in 0..cols {
+						let x := self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(from_col, PLAIN), [v, k as u32])
+						parts.append(self.emit(sm.OP_F_CONVERT, self.ty(colt, PLAIN), [x]))
+					}
+					return self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, parts[..])
+				}
+				let first := self.c.load(self.c.type_of(args[0]))
+				let by_columns := match self.c.type(first) {
+					Vector(_, _) => true
+					_ => false
+				}
+				let mut parts: [..]u32
+				if by_columns {
+					for a in args {
+						parts.append(self.value(a, colt))
+					}
+				} else {
+					// Scalars, column after column.
+					for k in 0..cols {
+						let mut comps: [..]u32
+						for r in 0..rows {
+							comps.append(self.value(args[k * rows + r], st))
+						}
+						parts.append(self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.ty(colt, PLAIN), comps[..]))
+					}
+				}
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, parts[..])
+			}
+			Array(el, _) => {
+				let mut list: [..]u32
+				for a in args {
+					list.append(self.value(a, el))
+				}
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, list[..])
+			}
+			Struct(_, members, _, _) => {
+				let mut list: [..]u32
+				for k in 0..len(args) {
+					if k < len(members) {
+						list.append(self.value(args[k], members[k].ty))
+					}
+				}
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, list[..])
+			}
+			_ => self.m.null(ty)
+		}
+	}
+
+	/// `T(x)` for scalar `s` (or a vector of it): a float made an integer
+	/// is clamped to the range both types hold (W3C WGSL, "Conversions";
+	/// SPIR-V leaves it undefined out of range).
+	fn convert(mut self, x: ExprId, s: Scalar, t: TypeId) -> u32 {
+		let from_t := self.c.concretize(self.c.load(self.c.type_of(x)))
+		// An abstract constant is written as `t` directly; an abstract
+		// expression that is no constant (`select(1, 2, c)`) has its
+		// concrete type.
+		if self.c.is_abstract(self.c.load(self.c.type_of(x))) and self.c.value_of(x) != none {
+			return self.value(x, t)
+		}
+		let v := self.value(x, from_t)
+		let from := self.leaf(from_t) else s
+		let ty := self.ty(t, PLAIN)
+		if from == s {
+			return v
+		}
+		let to_int := s == Scalar.I32 or s == Scalar.U32
+		let from_float := from == Scalar.F32 or from == Scalar.F16
+		let from_int := from == Scalar.I32 or from == Scalar.U32
+		if s == Scalar.Bool {
+			let zero := self.number(0.0, from_t)
+			let code := if from_float { sm.OP_F_UNORD_NOT_EQUAL } else { sm.OP_I_NOT_EQUAL }
+			return self.emit(code, ty, [v, zero])
+		}
+		if from == Scalar.Bool {
+			return self.emit(sm.OP_SELECT, ty, [v, self.number(1.0, t), self.number(0.0, t)])
+		}
+		if to_int and from_float {
+			let low, high := if s == Scalar.I32 {
+				if from == Scalar.F16 { (-65504.0, 65504.0) } else { (-2147483648.0, 2147483520.0) }
+			} else {
+				if from == Scalar.F16 { (0.0, 65504.0) } else { (0.0, 4294967040.0) }
+			}
+			let lo := self.number(low, from_t)
+			let hi := self.number(high, from_t)
+			let clamped := self.glsl(GL_NCLAMP, self.ty(from_t, PLAIN), [v, lo, hi])
+			return self.emit(if s == Scalar.I32 { sm.OP_CONVERT_F_TO_S } else { sm.OP_CONVERT_F_TO_U }, ty, [clamped])
+		}
+		if from_int and not to_int {
+			return self.emit(if from == Scalar.I32 { sm.OP_CONVERT_S_TO_F } else { sm.OP_CONVERT_U_TO_F }, ty, [v])
+		}
+		if from_int and to_int {
+			return self.emit(sm.OP_BITCAST, ty, [v])
+		}
+		self.emit(sm.OP_F_CONVERT, ty, [v])
+	}
+
+	// --- Builtin functions ------------------------------------------------
+
+	/// The arguments of builtin call `e`: each written as its concrete type,
+	/// an abstract one taking the result's scalar (or `scalars[k]` when it
+	/// is given).
+	fn builtin_args(mut self, args: [..]ExprId, rs: Scalar, scalars: []?Scalar) -> ([..]u32, [..]TypeId) {
+		let mut a: [..]u32
+		let mut at: [..]TypeId
+		for k, x in args {
+			let t0 := self.c.load(self.c.type_of(x))
+			let fixed := if k < len(scalars) { scalars[k] } else { none }
+			let t := if let s := fixed {
+				if self.c.is_abstract(t0) or self.leaf(t0) != s { self.c.with_scalar(t0, s) } else { t0 }
+			} else if self.c.is_abstract(t0) {
+				if rs == Scalar.Bool { self.c.concretize(t0) } else { self.c.with_scalar(t0, rs) }
+			} else {
+				t0
+			}
+			match self.c.type(t) {
+				Ptr(_, _, _) => {
+					a.append(self.value(x, self.c.unknown_type()))
+					at.append(self.c.type_of(x))
+				}
+				_ => {
+					a.append(self.value(x, t))
+					at.append(t)
+				}
+			}
+		}
+		(a, at)
+	}
+
+	/// A builtin function call (W3C WGSL, "Built-in Functions").
+	fn builtin(mut self, e: ExprId, name: str, args: [..]ExprId) -> u32 {
+		let result := self.c.concretize(self.c.load(self.c.type_of(e)))
+		if name.starts_with("texture") and name != "textureBarrier" {
+			return self.texture_builtin(e, name, args, result)
+		}
+		let rs := self.leaf(result) else Scalar.F32
+		let ty := if self.c.is_unknown(result) or self.c.type_is_void(result) { self.m.void_type() } else { self.ty(result, PLAIN) }
+		// Builtins whose arguments are not all of the result's scalar.
+		let none_s: ?Scalar = none
+		let u := Scalar.U32
+		let scalars: [..]?Scalar = match name {
+			"ldexp" => [none_s, Scalar.I32]
+			"extractBits" => [none_s, u, u]
+			"insertBits" => [none_s, none_s, u, u]
+			"select" => [none_s, none_s, Scalar.Bool]
+			"all", "any", "arrayLength", "pack4x8snorm", "pack4x8unorm", "pack2x16snorm", "pack2x16unorm", "pack2x16float", "pack4xI8", "pack4xU8", "pack4xI8Clamp", "pack4xU8Clamp", "dot4I8Packed", "dot4U8Packed", "unpack2x16snorm", "unpack2x16unorm", "unpack2x16float", "unpack4x8snorm", "unpack4x8unorm", "unpack4xI8", "unpack4xU8", "bitcast", "quantizeToF16", "length", "distance", "determinant", "dot", "frexp", "modf", "countLeadingZeros", "countOneBits", "countTrailingZeros", "firstLeadingBit", "firstTrailingBit", "reverseBits", "abs", "sign" => []
+			_ => []
+		}
+		// For these the arguments keep their own concrete types.
+		let own_types := name in ["all", "any", "pack4x8snorm", "pack4x8unorm", "pack2x16snorm", "pack2x16unorm", "pack2x16float", "pack4xI8", "pack4xU8", "pack4xI8Clamp", "pack4xU8Clamp", "dot4I8Packed", "dot4U8Packed", "unpack2x16snorm", "unpack2x16unorm", "unpack2x16float", "unpack4x8snorm", "unpack4x8unorm", "unpack4xI8", "unpack4xU8", "bitcast", "length", "distance", "determinant", "dot", "frexp", "modf"]
+		let a, at := if own_types { self.builtin_args(args, Scalar.Bool, scalars[..]) } else { self.builtin_args(args, rs, scalars[..]) }
+		let float := self.is_float(result)
+		let signed := self.is_signed(result)
+		if let inst := glsl_float(name) {
+			return self.glsl(inst, ty, a[..])
+		}
+		match name {
+			"abs" => if float {
+				self.glsl(GL_FABS, ty, [a[0]])
+			} else if signed {
+				// |MIN| is MIN in WGSL: negate (wrapping) where negative.
+				let neg := self.emit(sm.OP_S_NEGATE, ty, [a[0]])
+				let lt := self.emit(sm.OP_S_LESS_THAN, self.ty(self.shaped(result, Scalar.Bool), PLAIN), [a[0], self.number(0.0, result)])
+				self.emit(sm.OP_SELECT, ty, [lt, neg, a[0]])
+			} else {
+				a[0]
+			}
+			"sign" => self.glsl(if float { GL_FSIGN } else { GL_SSIGN }, ty, [a[0]])
+			"min" => self.glsl(if float { GL_FMIN } else if signed { GL_SMIN } else { GL_UMIN }, ty, a[..])
+			"max" => self.glsl(if float { GL_FMAX } else if signed { GL_SMAX } else { GL_UMAX }, ty, a[..])
+			"clamp" => {
+				let lo := self.glsl(if float { GL_FMAX } else if signed { GL_SMAX } else { GL_UMAX }, ty, [a[0], a[1]])
+				self.glsl(if float { GL_FMIN } else if signed { GL_SMIN } else { GL_UMIN }, ty, [lo, a[2]])
+			}
+			"saturate" => {
+				let lo := self.glsl(GL_FMAX, ty, [a[0], self.number(0.0, result)])
+				self.glsl(GL_FMIN, ty, [lo, self.number(1.0, result)])
+			}
+			"mix" => {
+				let tt := if self.width(at[2]) == 1 and self.width(result) > 1 { self.splat(a[2], result) } else { a[2] }
+				self.glsl(GL_FMIX, ty, [a[0], a[1], tt])
+			}
+			"step", "smoothstep", "fma", "ldexp", "cross", "normalize", "reflect", "faceForward", "pow", "atan2" => self.glsl(glsl_number(name), ty, a[..])
+			"refract" => self.glsl(GL_REFRACT, ty, a[..])
+			"length", "distance", "determinant" => self.glsl(glsl_number(name), ty, a[..])
+			"transpose" => self.emit(sm.OP_TRANSPOSE, ty, [a[0]])
+			"dot" => if self.is_float(at[0]) {
+				self.emit(sm.OP_DOT, ty, a[..])
+			} else {
+				self.int_dot(a[0], a[1], at[0], result)
+			}
+			"all", "any" => if self.width(at[0]) == 1 {
+				a[0]
+			} else {
+				self.emit(if name == "all" { sm.OP_ALL } else { sm.OP_ANY }, ty, [a[0]])
+			}
+			"select" => {
+				let cond := if self.width(at[2]) == 1 and self.width(result) > 1 {
+					self.splat(a[2], self.shaped(result, Scalar.Bool))
+				} else {
+					a[2]
+				}
+				self.emit(sm.OP_SELECT, ty, [cond, a[1], a[0]])
+			}
+			"arrayLength" => {
+				let n := self.runtime_length(args[0]) else {
+					self.fail_at(e, "SPIR-V: arrayLength of something that is no buffer's runtime-sized array")
+					0
+				}
+				n
+			}
+			"bitcast" => self.emit(sm.OP_BITCAST, ty, [a[0]])
+			"countOneBits" => self.emit(sm.OP_BIT_COUNT, ty, [a[0]])
+			"reverseBits" => self.emit(sm.OP_BIT_REVERSE, ty, [a[0]])
+			"firstTrailingBit" => self.glsl(GL_FIND_I_LSB, ty, [a[0]])
+			"firstLeadingBit" => self.glsl(if signed { GL_FIND_S_MSB } else { GL_FIND_U_MSB }, ty, [a[0]])
+			"countLeadingZeros" => {
+				// 31 - the highest set bit (-1 for 0: 32).
+				let it := self.shaped(result, Scalar.I32)
+				let x := if signed { a[0] } else { self.emit(sm.OP_BITCAST, self.ty(it, PLAIN), [a[0]]) }
+				let msb := self.glsl(GL_FIND_U_MSB, self.ty(it, PLAIN), [x])
+				let n := self.emit(sm.OP_I_SUB, self.ty(it, PLAIN), [self.number(31.0, it), msb])
+				if signed { n } else { self.emit(sm.OP_BITCAST, ty, [n]) }
+			}
+			"countTrailingZeros" => {
+				// The lowest set bit, 32 for 0.
+				let lsb := self.glsl(GL_FIND_I_LSB, ty, [a[0]])
+				let zero := self.emit(sm.OP_I_EQUAL, self.ty(self.shaped(result, Scalar.Bool), PLAIN), [a[0], self.number(0.0, result)])
+				self.emit(sm.OP_SELECT, ty, [zero, self.number(32.0, result), lsb])
+			}
+			"extractBits", "insertBits" => self.bit_field(name, ty, a[..], result)
+			"dpdx" => self.emit(sm.OP_DPDX, ty, [a[0]])
+			"dpdy" => self.emit(sm.OP_DPDY, ty, [a[0]])
+			"fwidth" => self.emit(sm.OP_FWIDTH, ty, [a[0]])
+			"dpdxFine", "dpdyFine", "fwidthFine", "dpdxCoarse", "dpdyCoarse", "fwidthCoarse" => {
+				self.m.capability(sm.CAP_DERIVATIVE_CONTROL)
+				let code := match name {
+					"dpdxFine" => sm.OP_DPDX_FINE
+					"dpdyFine" => sm.OP_DPDY_FINE
+					"fwidthFine" => sm.OP_FWIDTH_FINE
+					"dpdxCoarse" => sm.OP_DPDX_COARSE
+					"dpdyCoarse" => sm.OP_DPDY_COARSE
+					_ => sm.OP_FWIDTH_COARSE
+				}
+				self.emit(code, ty, [a[0]])
+			}
+			"modf" => self.glsl(GL_MODF_STRUCT, ty, [a[0]])
+			"frexp" => self.glsl(GL_FREXP_STRUCT, ty, [a[0]])
+			"quantizeToF16" => self.emit(sm.OP_QUANTIZE_TO_F16, ty, [a[0]])
+			"pack4x8snorm" => self.glsl(GL_PACK_SNORM_4X8, ty, [a[0]])
+			"pack4x8unorm" => self.glsl(GL_PACK_UNORM_4X8, ty, [a[0]])
+			"pack2x16snorm" => self.glsl(GL_PACK_SNORM_2X16, ty, [a[0]])
+			"pack2x16unorm" => self.glsl(GL_PACK_UNORM_2X16, ty, [a[0]])
+			"pack2x16float" => self.glsl(GL_PACK_HALF_2X16, ty, [a[0]])
+			"unpack4x8snorm" => self.glsl(GL_UNPACK_SNORM_4X8, ty, [a[0]])
+			"unpack4x8unorm" => self.glsl(GL_UNPACK_UNORM_4X8, ty, [a[0]])
+			"unpack2x16snorm" => self.glsl(GL_UNPACK_SNORM_2X16, ty, [a[0]])
+			"unpack2x16unorm" => self.glsl(GL_UNPACK_UNORM_2X16, ty, [a[0]])
+			"unpack2x16float" => self.glsl(GL_UNPACK_HALF_2X16, ty, [a[0]])
+			"pack4xI8", "pack4xU8", "pack4xI8Clamp", "pack4xU8Clamp" => self.pack_bytes(name, a[0], at[0])
+			"unpack4xI8", "unpack4xU8" => self.unpack_bytes(name == "unpack4xI8", a[0], result)
+			"dot4I8Packed", "dot4U8Packed" => self.dot_bytes(name == "dot4I8Packed", a[0], a[1], result)
+			"workgroupBarrier" => self.barrier(sm.SEM_WORKGROUP_MEMORY)
+			"storageBarrier" => self.barrier(sm.SEM_UNIFORM_MEMORY)
+			"textureBarrier" => self.barrier(sm.SEM_IMAGE_MEMORY)
+			"workgroupUniformLoad" => {
+				let _ := self.barrier(sm.SEM_WORKGROUP_MEMORY)
+				let p := self.place_of_pointer(a[0], at[0])
+				let v := self.load(p)
+				let _ := self.barrier(sm.SEM_WORKGROUP_MEMORY)
+				v
+			}
+			_ => {
+				if name.starts_with("atomic") {
+					return self.atomic(e, name, a[..], at[..], ty)
+				}
+				if name.starts_with("subgroup") or name.starts_with("quad") {
+					return self.subgroup(e, name, a[..], at[..], ty, result)
+				}
+				self.fail_at(e, "SPIR-V: the builtin `{name}` is not written for Vulkan yet")
+				0
+			}
+		}
+	}
+
+	/// `dot` of integer vectors: the sum of the products.
+	fn int_dot(mut self, x: u32, y: u32, vt: TypeId, result: TypeId) -> u32 {
+		let ty := self.ty(result, PLAIN)
+		let p := self.emit(sm.OP_I_MUL, self.ty(vt, PLAIN), [x, y])
+		let mut sum := self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [p, 0])
+		for k in 1..self.width(vt) {
+			let c := self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [p, k as u32])
+			sum = self.emit(sm.OP_I_ADD, ty, [sum, c])
+		}
+		sum
+	}
+
+	/// `extractBits(e, offset, count)` / `insertBits(e, newbits, offset,
+	/// count)` with WGSL's clamping: `o = min(offset, 32)`, `c = min(count,
+	/// 32 - o)`.
+	fn bit_field(mut self, name: str, ty: u32, a: []u32, result: TypeId) -> u32 {
+		let u32t := self.m.int_type(32, false)
+		let k := if name == "extractBits" { 1 } else { 2 }
+		let o := self.glsl(GL_UMIN, u32t, [a[k], self.u32_const(32)])
+		let room := self.emit(sm.OP_I_SUB, u32t, [self.u32_const(32), o])
+		let c := self.glsl(GL_UMIN, u32t, [a[k + 1], room])
+		if name == "insertBits" {
+			return self.emit(sm.OP_BIT_FIELD_INSERT, ty, [a[0], a[1], o, c])
+		}
+		self.emit(if self.is_signed(result) { sm.OP_BIT_FIELD_S_EXTRACT } else { sm.OP_BIT_FIELD_U_EXTRACT }, ty, [a[0], o, c])
+	}
+
+	/// `pack4xI8` & co: the low byte of each lane (clamped first for the
+	/// `Clamp` forms), lane k at bits 8k.
+	fn pack_bytes(mut self, name: str, v: u32, vt: TypeId) -> u32 {
+		let u32t := self.m.int_type(32, false)
+		let signed := name.starts_with("pack4xI8")
+		let et := self.ty(self.scalar_t(if signed { Scalar.I32 } else { Scalar.U32 }), PLAIN)
+		let mut x := v
+		if name == "pack4xI8Clamp" {
+			x = self.glsl(GL_SCLAMP, self.ty(vt, PLAIN), [v, self.number(-128.0, vt), self.number(127.0, vt)])
+		} else if name == "pack4xU8Clamp" {
+			x = self.glsl(GL_UMIN, self.ty(vt, PLAIN), [v, self.number(255.0, vt)])
+		}
+		let mut out := self.u32_const(0)
+		for k in 0..4 {
+			let lane := self.emit(sm.OP_COMPOSITE_EXTRACT, et, [x, k as u32])
+			let bits := if signed { self.emit(sm.OP_BITCAST, u32t, [lane]) } else { lane }
+			let byte := self.emit(sm.OP_BITWISE_AND, u32t, [bits, self.u32_const(0xFF)])
+			let moved := self.emit(sm.OP_SHIFT_LEFT_LOGICAL, u32t, [byte, self.u32_const((8 * k) as u32)])
+			out = self.emit(sm.OP_BITWISE_OR, u32t, [out, moved])
+		}
+		out
+	}
+
+	/// `unpack4xI8` / `unpack4xU8`: byte k (sign-extended or not) as lane k.
+	fn unpack_bytes(mut self, signed: bool, x: u32, result: TypeId) -> u32 {
+		let et := self.ty(self.scalar_t(if signed { Scalar.I32 } else { Scalar.U32 }), PLAIN)
+		let src := if signed { self.emit(sm.OP_BITCAST, et, [x]) } else { x }
+		let mut lanes: [..]u32
+		for k in 0..4 {
+			lanes.append(self.emit(if signed { sm.OP_BIT_FIELD_S_EXTRACT } else { sm.OP_BIT_FIELD_U_EXTRACT }, et, [src, self.u32_const((8 * k) as u32), self.u32_const(8)]))
+		}
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.ty(result, PLAIN), lanes[..])
+	}
+
+	/// `dot4I8Packed` / `dot4U8Packed`: the bytes as numbers, multiplied
+	/// lane by lane and summed.
+	fn dot_bytes(mut self, signed: bool, x: u32, y: u32, result: TypeId) -> u32 {
+		let vt := self.c.intern(Type.Vector(4, if signed { Scalar.I32 } else { Scalar.U32 }))
+		let a := self.unpack_bytes(signed, x, vt)
+		let b := self.unpack_bytes(signed, y, vt)
+		self.int_dot(a, b, vt, result)
+	}
+
+	/// `OpControlBarrier` for the workgroup, ordering memory `semantics`.
+	fn barrier(mut self, semantics: u32) -> u32 {
+		let scope := self.u32_const(sm.SCOPE_WORKGROUP)
+		let sem := self.u32_const(sm.SEM_ACQUIRE_RELEASE | semantics)
+		self.op(sm.OP_CONTROL_BARRIER, [scope, scope, sem])
+		0
+	}
+
+	/// The atomic builtins: the pointer's storage class gives the scope
+	/// (the workgroup's memory, else the device's); relaxed ordering, as
+	/// WGSL's.
+	fn atomic(mut self, e: ExprId, name: str, a: []u32, at: []TypeId, ty: u32) -> u32 {
+		let class, st := match self.c.type(at[0]) {
+			Ptr(space, store, _) => (class_of(space), store)
+			_ => (sm.SC_STORAGE_BUFFER, at[0])
+		}
+		let vt := self.ty(self.scalar_t(self.leaf(st) else Scalar.U32), PLAIN)
+		let scope := self.u32_const(if class == sm.SC_WORKGROUP { sm.SCOPE_WORKGROUP } else { sm.SCOPE_DEVICE })
+		let sem := self.u32_const(sm.SEM_RELAXED)
+		let signed := self.leaf(st) == Scalar.I32
+		match name {
+			"atomicLoad" => self.emit(sm.OP_ATOMIC_LOAD, vt, [a[0], scope, sem])
+			"atomicStore" => {
+				self.op(sm.OP_ATOMIC_STORE, [a[0], scope, sem, a[1]])
+				0
+			}
+			"atomicAdd" => self.emit(sm.OP_ATOMIC_I_ADD, vt, [a[0], scope, sem, a[1]])
+			"atomicSub" => self.emit(sm.OP_ATOMIC_I_SUB, vt, [a[0], scope, sem, a[1]])
+			"atomicMax" => self.emit(if signed { sm.OP_ATOMIC_S_MAX } else { sm.OP_ATOMIC_U_MAX }, vt, [a[0], scope, sem, a[1]])
+			"atomicMin" => self.emit(if signed { sm.OP_ATOMIC_S_MIN } else { sm.OP_ATOMIC_U_MIN }, vt, [a[0], scope, sem, a[1]])
+			"atomicAnd" => self.emit(sm.OP_ATOMIC_AND, vt, [a[0], scope, sem, a[1]])
+			"atomicOr" => self.emit(sm.OP_ATOMIC_OR, vt, [a[0], scope, sem, a[1]])
+			"atomicXor" => self.emit(sm.OP_ATOMIC_XOR, vt, [a[0], scope, sem, a[1]])
+			"atomicExchange" => self.emit(sm.OP_ATOMIC_EXCHANGE, vt, [a[0], scope, sem, a[1]])
+			"atomicCompareExchangeWeak" => {
+				// The old value, and whether it was the one compared with.
+				let old := self.emit(sm.OP_ATOMIC_COMPARE_EXCHANGE, vt, [a[0], scope, sem, sem, a[2], a[1]])
+				let same := self.emit(sm.OP_I_EQUAL, self.m.bool_type(), [old, a[1]])
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, ty, [old, same])
+			}
+			_ => {
+				self.fail_at(e, "SPIR-V: `{name}` is not written for Vulkan yet")
+				0
+			}
+		}
+	}
+
+	/// The subgroup and quad builtins: `OpGroupNonUniform*` over the
+	/// subgroup (scope 3), each with its capability.
+	fn subgroup(mut self, e: ExprId, name: str, a: []u32, at: []TypeId, ty: u32, result: TypeId) -> u32 {
+		let scope := self.u32_const(sm.SCOPE_SUBGROUP)
+		self.m.capability(sm.CAP_GROUP_NON_UNIFORM)
+		let float := self.is_float(result)
+		let signed := self.is_signed(result)
+		let logical := self.is_bool(result)
+		// The reductions and scans: the instruction and the group
+		// operation (0 reduce, 1 inclusive scan, 2 exclusive scan).
+		let reduce := match name {
+			"subgroupAdd", "subgroupInclusiveAdd", "subgroupExclusiveAdd" => if float { sm.OP_GROUP_NON_UNIFORM_F_ADD } else { sm.OP_GROUP_NON_UNIFORM_I_ADD }
+			"subgroupMul", "subgroupInclusiveMul", "subgroupExclusiveMul" => if float { sm.OP_GROUP_NON_UNIFORM_F_MUL } else { sm.OP_GROUP_NON_UNIFORM_I_MUL }
+			"subgroupMin" => if float { sm.OP_GROUP_NON_UNIFORM_F_MIN } else if signed { sm.OP_GROUP_NON_UNIFORM_S_MIN } else { sm.OP_GROUP_NON_UNIFORM_U_MIN }
+			"subgroupMax" => if float { sm.OP_GROUP_NON_UNIFORM_F_MAX } else if signed { sm.OP_GROUP_NON_UNIFORM_S_MAX } else { sm.OP_GROUP_NON_UNIFORM_U_MAX }
+			"subgroupAnd" => if logical { sm.OP_GROUP_NON_UNIFORM_LOGICAL_AND } else { sm.OP_GROUP_NON_UNIFORM_BITWISE_AND }
+			"subgroupOr" => if logical { sm.OP_GROUP_NON_UNIFORM_LOGICAL_OR } else { sm.OP_GROUP_NON_UNIFORM_BITWISE_OR }
+			"subgroupXor" => if logical { sm.OP_GROUP_NON_UNIFORM_LOGICAL_XOR } else { sm.OP_GROUP_NON_UNIFORM_BITWISE_XOR }
+			_ => 0
+		}
+		if reduce != 0 {
+			self.m.capability(sm.CAP_GROUP_NON_UNIFORM_ARITHMETIC)
+			let group: u32 = if name.contains("Inclusive") { 1 } else if name.contains("Exclusive") { 2 } else { 0 }
+			return self.emit(reduce, ty, [scope, group, a[0]])
+		}
+		let _ := at
+		match name {
+			"subgroupElect" => self.emit(sm.OP_GROUP_NON_UNIFORM_ELECT, ty, [scope])
+			"subgroupAll", "subgroupAny" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_VOTE)
+				self.emit(if name == "subgroupAll" { sm.OP_GROUP_NON_UNIFORM_ALL } else { sm.OP_GROUP_NON_UNIFORM_ANY }, ty, [scope, a[0]])
+			}
+			"subgroupBallot" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_BALLOT)
+				let pred := if len(a) > 0 { a[0] } else { self.m.const_bool(true) }
+				self.emit(sm.OP_GROUP_NON_UNIFORM_BALLOT, ty, [scope, pred])
+			}
+			"subgroupBroadcast" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_BALLOT)
+				self.emit(sm.OP_GROUP_NON_UNIFORM_BROADCAST, ty, [scope, a[0], a[1]])
+			}
+			"subgroupBroadcastFirst" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_BALLOT)
+				self.emit(sm.OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, ty, [scope, a[0]])
+			}
+			"subgroupShuffle", "subgroupShuffleXor" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_SHUFFLE)
+				self.emit(if name == "subgroupShuffle" { sm.OP_GROUP_NON_UNIFORM_SHUFFLE } else { sm.OP_GROUP_NON_UNIFORM_SHUFFLE_XOR }, ty, [scope, a[0], a[1]])
+			}
+			"subgroupShuffleUp", "subgroupShuffleDown" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE)
+				self.emit(if name == "subgroupShuffleUp" { sm.OP_GROUP_NON_UNIFORM_SHUFFLE_UP } else { sm.OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN }, ty, [scope, a[0], a[1]])
+			}
+			"quadBroadcast" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_QUAD)
+				self.emit(sm.OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, ty, [scope, a[0], a[1]])
+			}
+			"quadSwapX", "quadSwapY", "quadSwapDiagonal" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM_QUAD)
+				let dir: u32 = if name == "quadSwapX" { 0 } else if name == "quadSwapY" { 1 } else { 2 }
+				self.emit(sm.OP_GROUP_NON_UNIFORM_QUAD_SWAP, ty, [scope, a[0], self.u32_const(dir)])
+			}
+			_ => {
+				self.fail_at(e, "SPIR-V: `{name}` is not written for Vulkan yet")
+				0
+			}
+		}
+	}
+
+	// --- Entry points -----------------------------------------------------
+
+	/// Entry point `f`: a `void()` wrapper around the WGSL function, named
+	/// as in WGSL.
+	fn entry_point(mut self, f: i64) {
+		let d := self.c.module.decls[f].clone()
+		let params, result_attrs := match d.kind {
+			Function(ps, _, ra, _) => (ps, ra)
+			_ => return
+		}
+		let stage := msl_stage_of(d.attrs)
+		self.begin_function()
+		self.io.clear()
+		self.io_vars = {}
+		self.current = f
+		let void := self.m.void_type()
+		let fnt := self.m.function_type(void, NONE)
+		let wrapper := self.m.id()
+		let entry := self.m.id()
+		let mut head: [..]u32
+		sm.emit(head, sm.OP_FUNCTION, [void, wrapper, 0, fnt])
+		sm.emit(head, sm.OP_LABEL, [entry])
+		self.block = entry
+		if stage == "compute" {
+			self.clear_workgroup_memory()
+		}
+		let mut args: [..]u32
+		for k in 0..len(params) {
+			args.append(self.input(stage, params[k].attrs, self.c.param_type(f, k)))
+		}
+		let result := self.c.result_type(f)
+		let has_result := not self.c.is_unknown(result) and not self.c.type_is_void(result)
+		let rt := if has_result { self.ty(result, PLAIN) } else { void }
+		let mut ops: [..]u32 = [self.fn_ids[f]]
+		ops.append_all(args[..])
+		let r := self.emit(sm.OP_FUNCTION_CALL, rt, ops[..])
+		let mut wrote_mask := false
+		if has_result {
+			wrote_mask = self.outputs(stage, result_attrs, result, r)
+		}
+		if stage == "vertex" and self.point_size {
+			let p := self.builtin_output("point_size", sm.BI_POINT_SIZE, self.scalar_t(Scalar.F32))
+			self.op(sm.OP_STORE, [p, self.m.const_f32(1.0)])
+		}
+		// A pipeline's sample mask: a mask of its own when the shader
+		// writes none (ANDed into the shader's in `output`).
+		if stage == "fragment" and self.sample_mask != 0xFFFFFFFF and not wrote_mask {
+			self.store_sample_mask(self.u32_const(self.sample_mask))
+		}
+		self.op(sm.OP_RETURN, NONE)
+		self.m.code_words(head[..])
+		self.m.code_words(self.fvars[..])
+		self.m.code_words(self.fbody[..])
+		self.m.code(sm.OP_FUNCTION_END, NONE)
+		let model := match stage {
+			"vertex" => sm.EM_VERTEX
+			"fragment" => sm.EM_FRAGMENT
+			_ => sm.EM_GL_COMPUTE
+		}
+		self.m.entry_point(model, wrapper, d.name.name, self.io[..])
+		if stage == "compute" {
+			let size := self.workgroup_size(d.attrs)
+			self.m.execution_mode(wrapper, sm.MODE_LOCAL_SIZE, [size[0] as u32, size[1] as u32, size[2] as u32])
+		}
+		if stage == "fragment" {
+			self.m.execution_mode(wrapper, sm.MODE_ORIGIN_UPPER_LEFT, NONE)
+			if "frag_depth" in self.io_vars {
+				self.m.execution_mode(wrapper, sm.MODE_DEPTH_REPLACING, NONE)
+			}
+		}
+	}
+
+	/// WGSL starts workgroup memory at zero; Vulkan does not: invocation 0
+	/// writes zeros into each workgroup variable, then all wait.
+	fn clear_workgroup_memory(mut self) {
+		let mut vars: [..]Global
+		for i in 0..len(self.c.module.decls) {
+			if let g := self.globals.get(i) {
+				if g.class == sm.SC_WORKGROUP {
+					vars.append(g)
+				}
+			}
+		}
+		if len(vars) == 0 {
+			return
+		}
+		let u32t := self.scalar_t(Scalar.U32)
+		let index_var := self.builtin_input_var("local_invocation_index", sm.BI_LOCAL_INVOCATION_INDEX, u32t)
+		let index := self.emit(sm.OP_LOAD, self.ty(u32t, PLAIN), [index_var])
+		let first := self.emit(sm.OP_I_EQUAL, self.m.bool_type(), [index, self.u32_const(0)])
+		let then := self.m.id()
+		let merge := self.m.id()
+		self.op(sm.OP_SELECTION_MERGE, [merge, sm.CONTROL_NONE])
+		self.op(sm.OP_BRANCH_CONDITIONAL, [first, then, merge])
+		self.ended = true
+		self.start_block(then)
+		for g in vars {
+			self.op(sm.OP_STORE, [g.id, self.m.null(self.ty(g.store, PLAIN))])
+		}
+		self.branch(merge)
+		self.start_block(merge)
+		let _ := self.barrier(sm.SEM_WORKGROUP_MEMORY)
+	}
+
+	/// An `Input` variable with a builtin, once per entry point.
+	fn builtin_input_var(mut self, key: str, builtin: u32, t: TypeId) -> u32 {
+		if let v := self.io_vars.get(key) {
+			return v
+		}
+		let p := self.m.pointer_type(sm.SC_INPUT, self.ty(t, PLAIN))
+		let v := self.m.global_variable(p, sm.SC_INPUT, 0)
+		self.m.decorate(v, sm.DEC_BUILT_IN, [builtin])
+		self.io_vars[key] = v
+		self.io.append(v)
+		v
+	}
+
+	/// An `Output` variable with a builtin, once per entry point.
+	fn builtin_output(mut self, key: str, builtin: u32, t: TypeId) -> u32 {
+		if let v := self.io_vars.get(key) {
+			return v
+		}
+		let p := self.m.pointer_type(sm.SC_OUTPUT, self.ty(t, PLAIN))
+		let v := self.m.global_variable(p, sm.SC_OUTPUT, 0)
+		self.m.decorate(v, sm.DEC_BUILT_IN, [builtin])
+		self.io_vars[key] = v
+		self.io.append(v)
+		v
+	}
+
+	/// The value of one WGSL input (a parameter, or a member of a
+	/// structure parameter) of type `t`.
+	fn input(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId) -> u32 {
+		if let b := msl_find_attr(attrs, "builtin") {
+			let which := if len(b.args) > 0 { self.word(b.args[0]) } else { "" }
+			return self.builtin_input(stage, which, t)
+		}
+		if let l := msl_find_attr(attrs, "location") {
+			let loc := self.int_arg(l)
+			let p := self.m.pointer_type(sm.SC_INPUT, self.ty(t, PLAIN))
+			let v := self.m.global_variable(p, sm.SC_INPUT, 0)
+			self.m.decorate(v, sm.DEC_LOCATION, [loc as u32])
+			if stage == "fragment" {
+				self.interpolation(v, attrs, t)
+			}
+			self.io.append(v)
+			return self.emit(sm.OP_LOAD, self.ty(t, PLAIN), [v])
+		}
+		match self.c.type(t) {
+			Struct(_, members, _, _) => {
+				let decl_members := self.struct_members(t)
+				let mut parts: [..]u32
+				for k in 0..len(members) {
+					let mattrs := if k < len(decl_members) { decl_members[k].attrs.clone() } else { [] }
+					parts.append(self.input(stage, mattrs, members[k].ty))
+				}
+				self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.ty(t, PLAIN), parts[..])
+			}
+			_ => self.m.null(self.ty(t, PLAIN))
+		}
+	}
+
+	/// `Flat`, `NoPerspective`, `Centroid`, `Sample` from `@interpolate`;
+	/// an integer is always flat (Vulkan requires it).
+	fn interpolation(mut self, v: u32, attrs: [..]ast.Attribute, t: TypeId) {
+		let a := msl_find_attr(attrs, "interpolate")
+		let kind := if let x := a { if len(x.args) > 0 { self.word(x.args[0]) } else { "" } } else { "" }
+		let sampling := if let x := a { if len(x.args) > 1 { self.word(x.args[1]) } else { "" } } else { "" }
+		if kind == "flat" or not self.is_float(t) {
+			self.m.decorate(v, sm.DEC_FLAT, NONE)
+			return
+		}
+		if kind == "linear" {
+			self.m.decorate(v, sm.DEC_NO_PERSPECTIVE, NONE)
+		}
+		if sampling == "centroid" {
+			self.m.decorate(v, sm.DEC_CENTROID, NONE)
+		} else if sampling == "sample" {
+			self.m.capability(sm.CAP_SAMPLE_RATE_SHADING)
+			self.m.decorate(v, sm.DEC_SAMPLE, NONE)
+		}
+	}
+
+	/// A builtin input, read (or computed from some).
+	fn builtin_input(mut self, stage: str, which: str, t: TypeId) -> u32 {
+		let u3 := self.c.intern(Type.Vector(3, Scalar.U32))
+		let u1 := self.scalar_t(Scalar.U32)
+		let read := fn(w: mut Writer, key: str, bi: u32, ty: TypeId) -> u32 {
+			let v := w.builtin_input_var(key, bi, ty)
+			w.emit(sm.OP_LOAD, w.ty(ty, PLAIN), [v])
+		}
+		match which {
+			"global_invocation_id" => read(self, which, sm.BI_GLOBAL_INVOCATION_ID, u3)
+			"local_invocation_id" => read(self, which, sm.BI_LOCAL_INVOCATION_ID, u3)
+			"local_invocation_index" => read(self, which, sm.BI_LOCAL_INVOCATION_INDEX, u1)
+			"workgroup_id" => read(self, which, sm.BI_WORKGROUP_ID, u3)
+			"num_workgroups" => read(self, which, sm.BI_NUM_WORKGROUPS, u3)
+			"vertex_index" => read(self, which, sm.BI_VERTEX_INDEX, u1)
+			"instance_index" => read(self, which, sm.BI_INSTANCE_INDEX, u1)
+			"position" => read(self, which, sm.BI_FRAG_COORD, self.c.intern(Type.Vector(4, Scalar.F32)))
+			"front_facing" => read(self, which, sm.BI_FRONT_FACING, self.scalar_t(Scalar.Bool))
+			"sample_index" => {
+				self.m.capability(sm.CAP_SAMPLE_RATE_SHADING)
+				read(self, which, sm.BI_SAMPLE_ID, u1)
+			}
+			"sample_mask" => {
+				// `SampleMask` is an array of one word.
+				let arr := self.c.intern(Type.Array(u1, 1))
+				let v := self.builtin_input_var(which, sm.BI_SAMPLE_MASK, arr)
+				let p := self.m.pointer_type(sm.SC_INPUT, self.ty(u1, PLAIN))
+				let at := self.emit(sm.OP_ACCESS_CHAIN, p, [v, self.u32_const(0)])
+				self.emit(sm.OP_LOAD, self.ty(u1, PLAIN), [at])
+			}
+			"subgroup_invocation_id", "subgroup_size" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM)
+				read(self, which, if which == "subgroup_size" { sm.BI_SUBGROUP_SIZE } else { sm.BI_SUBGROUP_LOCAL_INVOCATION_ID }, u1)
+			}
+			"subgroup_id", "num_subgroups" => {
+				self.m.capability(sm.CAP_GROUP_NON_UNIFORM)
+				read(self, which, if which == "subgroup_id" { 40 } else { 38 }, u1)
+			}
+			"global_invocation_index", "workgroup_index" => {
+				// x + y * n.x + z * n.x * n.y over the grid of invocations
+				// (or of workgroups).
+				let global := which == "global_invocation_index"
+				let id := read(self, if global { "global_invocation_id" } else { "workgroup_id" }, if global { sm.BI_GLOBAL_INVOCATION_ID } else { sm.BI_WORKGROUP_ID }, u3)
+				let groups := read(self, "num_workgroups", sm.BI_NUM_WORKGROUPS, u3)
+				let ut := self.ty(u1, PLAIN)
+				let size := self.workgroup_size(self.c.module.decls[self.current].attrs)
+				let mut n: [3]u32 = [0, 0, 0]
+				for k in 0..3 {
+					let g := self.emit(sm.OP_COMPOSITE_EXTRACT, ut, [groups, k as u32])
+					n[k] = if global { self.emit(sm.OP_I_MUL, ut, [g, self.u32_const(size[k] as u32)]) } else { g }
+				}
+				let x := self.emit(sm.OP_COMPOSITE_EXTRACT, ut, [id, 0])
+				let y := self.emit(sm.OP_COMPOSITE_EXTRACT, ut, [id, 1])
+				let z := self.emit(sm.OP_COMPOSITE_EXTRACT, ut, [id, 2])
+				let yn := self.emit(sm.OP_I_MUL, ut, [y, n[0]])
+				let nxy := self.emit(sm.OP_I_MUL, ut, [n[0], n[1]])
+				let zn := self.emit(sm.OP_I_MUL, ut, [z, nxy])
+				let s := self.emit(sm.OP_I_ADD, ut, [x, yn])
+				self.emit(sm.OP_I_ADD, ut, [s, zn])
+			}
+			_ => {
+				let _ := stage
+				self.m.null(self.ty(t, PLAIN))
+			}
+		}
+	}
+
+	/// The members of the structure declaration of type `t`.
+	fn struct_members(self, t: TypeId) -> [..]ast.Member {
+		for i in 0..len(self.c.module.decls) {
+			match self.c.module.decls[i].kind {
+				Struct(members) => if self.c.decl_type(i).number() == t.number() {
+					return members
+				}
+				_ => {}
+			}
+		}
+		[]
+	}
+
+	/// The result `r` of type `t` written to the outputs; whether a sample
+	/// mask was written.
+	fn outputs(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId, r: u32) -> bool {
+		match self.c.type(t) {
+			Struct(_, ms, _, _) => {
+				let decl_members := self.struct_members(t)
+				let mut mask := false
+				for k in 0..len(ms) {
+					let mattrs := if k < len(decl_members) { decl_members[k].attrs.clone() } else { [] }
+					let x := self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(ms[k].ty, PLAIN), [r, k as u32])
+					if self.output(stage, mattrs, ms[k].ty, x) {
+						mask = true
+					}
+				}
+				mask
+			}
+			_ => self.output(stage, attrs, t, r)
+		}
+	}
+
+	/// One output; whether it was the sample mask.
+	fn output(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId, x: u32) -> bool {
+		if let b := msl_find_attr(attrs, "builtin") {
+			let which := self.word(b.args[0])
+			match which {
+				"position" => {
+					let v := self.builtin_output(which, sm.BI_POSITION, t)
+					if msl_find_attr(attrs, "invariant") != none {
+						self.m.decorate(v, 18, NONE)
+					}
+					self.op(sm.OP_STORE, [v, x])
+				}
+				"frag_depth" => {
+					let v := self.builtin_output(which, sm.BI_FRAG_DEPTH, t)
+					self.op(sm.OP_STORE, [v, x])
+				}
+				"sample_mask" => {
+					let masked := if self.sample_mask != 0xFFFFFFFF { self.emit(sm.OP_BITWISE_AND, self.ty(t, PLAIN), [x, self.u32_const(self.sample_mask)]) } else { x }
+					self.store_sample_mask(masked)
+					return true
+				}
+				"clip_distances" => {
+					self.m.capability(32)
+					let v := self.builtin_output(which, 3, t)
+					self.op(sm.OP_STORE, [v, x])
+				}
+				_ => {}
+			}
+			return false
+		}
+		if let l := msl_find_attr(attrs, "location") {
+			let p := self.m.pointer_type(sm.SC_OUTPUT, self.ty(t, PLAIN))
+			let v := self.m.global_variable(p, sm.SC_OUTPUT, 0)
+			self.m.decorate(v, sm.DEC_LOCATION, [self.int_arg(l) as u32])
+			if let src := msl_find_attr(attrs, "blend_src") {
+				self.m.decorate(v, sm.DEC_INDEX, [self.int_arg(src) as u32])
+			}
+			if stage == "vertex" {
+				self.interpolation(v, attrs, t)
+			}
+			self.io.append(v)
+			self.op(sm.OP_STORE, [v, x])
+		}
+		false
+	}
+
+	fn store_sample_mask(mut self, x: u32) {
+		let u1 := self.scalar_t(Scalar.U32)
+		let arr := self.c.intern(Type.Array(u1, 1))
+		let v := self.builtin_output("sample_mask", sm.BI_SAMPLE_MASK, arr)
+		let p := self.m.pointer_type(sm.SC_OUTPUT, self.ty(u1, PLAIN))
+		let at := self.emit(sm.OP_ACCESS_CHAIN, p, [v, self.u32_const(0)])
+		self.op(sm.OP_STORE, [at, x])
+	}
+
+	/// `@workgroup_size(x, y, z)` (a size left out is 1).
+	fn workgroup_size(self, attrs: [..]ast.Attribute) -> [3]i64 {
+		let mut size: [3]i64 = [1, 1, 1]
+		let a := msl_find_attr(attrs, "workgroup_size") else return size
+		for k in 0..len(a.args) {
+			if k < 3 {
+				if let v := self.c.value_of(a.args[k]) {
+					size[k] = int_of(v)
+				}
+			}
+		}
+		size
+	}
+
+	// --- Textures (T08) ---------------------------------------------------
+
+	/// `OpTypeImage` of a WGSL texture type.
+	fn image_type(mut self, kind: types.TextureKind, dim: types.Dim, sampled: TypeId, format: str, access: Access) -> u32 {
+		let sdim: u32 = match dim {
+			D1 => 0
+			D2, D2Array => 1
+			D3 => 2
+			Cube, CubeArray => 3
+		}
+		let arrayed: u32 = if dim == types.Dim.D2Array or dim == types.Dim.CubeArray { 1 } else { 0 }
+		let storage := kind == types.TextureKind.Storage
+		if dim == types.Dim.D1 {
+			self.m.capability(if storage { sm.CAP_IMAGE_1D } else { sm.CAP_SAMPLED_1D })
+		}
+		if dim == types.Dim.CubeArray {
+			self.m.capability(sm.CAP_SAMPLED_CUBE_ARRAY)
+		}
+		let f32t := self.m.float_type(32)
+		match kind {
+			Multisampled => {
+				let st := self.channel_type(sampled)
+				self.m.image_type(st, 1, 0, 0, 1, 1, 0)
+			}
+			Depth => self.m.image_type(f32t, sdim, 1, arrayed, 0, 1, 0)
+			DepthMultisampled => self.m.image_type(f32t, 1, 1, 0, 1, 1, 0)
+			Storage => {
+				let code, channel := storage_format(format)
+				let st := self.scalar_type(channel)
+				if code == 0 {
+					// A format SPIR-V has no name for (`bgra8unorm`): read
+					// and written without one.
+					if access != Access.Write {
+						self.m.capability(sm.CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
+					}
+					if access != Access.Read {
+						self.m.capability(sm.CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
+					}
+				} else if not (code <= 5 or (code >= 21 and code <= 24) or (code >= 30 and code <= 33)) {
+					self.m.capability(sm.CAP_STORAGE_IMAGE_EXTENDED_FORMATS)
+				}
+				let _ := access
+				self.m.image_type(st, sdim, 0, arrayed, 0, 2, code)
+			}
+			_ => {
+				let st := self.channel_type(sampled)
+				self.m.image_type(st, sdim, 0, arrayed, 0, 1, 0)
+			}
+		}
+	}
+
+	/// The sampled type of a texture: f32, i32 or u32.
+	fn channel_type(mut self, sampled: TypeId) -> u32 {
+		match self.leaf(sampled) {
+			some(s) => match s {
+				I32 => self.m.int_type(32, true)
+				U32 => self.m.int_type(32, false)
+				_ => self.m.float_type(32)
+			}
+			none => self.m.float_type(32)
+		}
+	}
+
+	/// A read-only storage texture is `NonWritable`, a write-only one
+	/// `NonReadable`.
+	fn texture_access(mut self, id: u32, store: TypeId) {
+		match self.c.type(store) {
+			Texture(kind, _, _, _, access) => if kind == types.TextureKind.Storage {
+				if access == Access.Read {
+					self.m.decorate(id, sm.DEC_NON_WRITABLE, NONE)
+				} else if access == Access.Write {
+					self.m.decorate(id, sm.DEC_NON_READABLE, NONE)
+				}
+			}
+			_ => {}
+		}
+	}
+
+	/// The scalar of argument `k` of texture builtin `name` when it is
+	/// abstract (MSL's `texture_param_scalar`): sampling coordinates and
+	/// values are floats, the rest integers.
+	fn texture_param_scalar(self, name: str, args: [..]ExprId, k: i64) -> Scalar {
+		let sampling := name.starts_with("textureSample") or name.starts_with("textureGather")
+		if not sampling {
+			return Scalar.I32
+		}
+		let mut tex := -1
+		let mut arrayed := false
+		for i in 0..len(args) {
+			match self.c.type(self.c.type_of(args[i])) {
+				Texture(_, dim, _, _, _) => {
+					tex = i
+					arrayed = dim == types.Dim.D2Array or dim == types.Dim.CubeArray
+				}
+				_ => {}
+			}
+		}
+		if tex < 0 or k <= tex + 1 {
+			return Scalar.I32
+		}
+		let coords := tex + 2
+		if k == coords {
+			return Scalar.F32
+		}
+		let first_value := if arrayed { coords + 2 } else { coords + 1 }
+		if arrayed and k == coords + 1 {
+			return Scalar.I32
+		}
+		let values := match name {
+			"textureSampleGrad" => 2
+			"textureSampleBias", "textureSampleLevel", "textureSampleCompare", "textureSampleCompareLevel", "textureGatherCompare" => 1
+			_ => 0
+		}
+		if k >= first_value and k < first_value + values {
+			return Scalar.F32
+		}
+		Scalar.I32
+	}
+
+	/// The texture builtins (W3C WGSL, "Texture Built-in Functions").
+	fn texture_builtin(mut self, e: ExprId, name: str, args: [..]ExprId, result: TypeId) -> u32 {
+		self.m.capability(sm.CAP_IMAGE_QUERY)
+		let mut a: [..]u32
+		let mut at: [..]TypeId
+		for k, x in args {
+			let t0 := self.c.load(self.c.type_of(x))
+			// The texel of `textureStore` has its format's channel type.
+			let mut want := self.texture_param_scalar(name, args, k)
+			if name == "textureStore" and k == len(args) - 1 {
+				match self.c.type(self.c.type_of(args[0])) {
+					Texture(_, _, _, format, _) => want = storage_format(format).1
+					_ => {}
+				}
+			}
+			let t := if self.c.is_abstract(t0) { self.c.with_scalar(t0, want) } else { t0 }
+			a.append(self.value(x, t))
+			at.append(t)
+		}
+		let mut k := -1
+		for i in 0..len(at) {
+			match self.c.type(at[i]) {
+				Texture(_, _, _, _, _) => if k < 0 {
+					k = i
+				}
+				_ => {}
+			}
+		}
+		if k < 0 {
+			self.fail_at(e, "SPIR-V: `{name}` without a texture")
+			return 0
+		}
+		let kind, dim := match self.c.type(at[k]) {
+			Texture(kd, dm, _, _, _) => (kd, dm)
+			_ => (types.TextureKind.Sampled, types.Dim.D2)
+		}
+		let image := a[k]
+		let image_t := self.ty(at[k], PLAIN)
+		let arrayed := dim == types.Dim.D2Array or dim == types.Dim.CubeArray
+		let ms := kind == types.TextureKind.Multisampled or kind == types.TextureKind.DepthMultisampled
+		let storage := kind == types.TextureKind.Storage
+		let depth := kind == types.TextureKind.Depth or kind == types.TextureKind.DepthMultisampled
+		let ty := if self.c.is_unknown(result) or self.c.type_is_void(result) { self.m.void_type() } else { self.ty(result, PLAIN) }
+		let u32t := self.m.int_type(32, false)
+		match name {
+			"textureDimensions" => {
+				let level := if len(a) > k + 1 { a[k + 1] } else { self.u32_const(0) }
+				let level_t := if len(at) > k + 1 { at[k + 1] } else { self.scalar_t(Scalar.U32) }
+				let size := self.image_size(image, dim, ms or storage, level, level_t)
+				let n := self.width(result)
+				let total := size_count(dim)
+				if total == 1 {
+					return size
+				}
+				if n == 1 {
+					return self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [size, 0])
+				}
+				if total == n {
+					return size
+				}
+				let mut ops: [..]u32 = [size, size]
+				for i in 0..n {
+					ops.append(i as u32)
+				}
+				self.emit(sm.OP_VECTOR_SHUFFLE, ty, ops[..])
+			}
+			"textureNumLayers" => {
+				let size := self.image_size(image, dim, ms or storage, self.u32_const(0), self.scalar_t(Scalar.U32))
+				self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [size, (size_count(dim) - 1) as u32])
+			}
+			"textureNumLevels" => self.emit(sm.OP_IMAGE_QUERY_LEVELS, ty, [image])
+			"textureNumSamples" => self.emit(sm.OP_IMAGE_QUERY_SAMPLES, ty, [image])
+			"textureLoad" => self.texture_load(image, dim, ms, storage, depth, arrayed, a[k + 1..], at[k + 1..], result)
+			"textureStore" => {
+				let coords := self.int_coords(a[k + 1], at[k + 1], if arrayed { a[k + 2] } else { 0 }, if arrayed { at[k + 2] } else { at[k + 1] })
+				self.op(sm.OP_IMAGE_WRITE, [image, coords, a[len(a) - 1]])
+				0
+			}
+			"textureSample", "textureSampleBias", "textureSampleLevel", "textureSampleGrad", "textureSampleBaseClampToEdge", "textureSampleCompare", "textureSampleCompareLevel", "textureGatherCompare" => {
+				let combined := self.combined(image, image_t, a[k + 1])
+				let coords := self.float_coords(a[k + 2], at[k + 2], arrayed, if arrayed { a[k + 3] } else { 0 }, if arrayed { at[k + 3] } else { at[k + 2] })
+				let rest := if arrayed { k + 4 } else { k + 3 }
+				let vec4f := self.m.vector_type(self.m.float_type(32), 4)
+				let f32t := self.m.float_type(32)
+				match name {
+					"textureSample" => {
+						let mut ops: [..]u32 = [combined, coords]
+						self.offset_operand(ops, 0, NONE, a[..], rest)
+						let r := self.emit(sm.OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4f, ops[..])
+						if depth { self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [r, 0]) } else { r }
+					}
+					"textureSampleBias" => {
+						let mut ops: [..]u32 = [combined, coords]
+						self.offset_operand(ops, 0x1, [a[rest]], a[..], rest + 1)
+						self.emit(sm.OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4f, ops[..])
+					}
+					"textureSampleLevel" => {
+						let level := if self.is_float(at[rest]) { a[rest] } else { self.emit(if self.is_signed(at[rest]) { sm.OP_CONVERT_S_TO_F } else { sm.OP_CONVERT_U_TO_F }, f32t, [a[rest]]) }
+						let mut ops: [..]u32 = [combined, coords]
+						self.offset_operand(ops, 0x2, [level], a[..], rest + 1)
+						let r := self.emit(sm.OP_IMAGE_SAMPLE_EXPLICIT_LOD, vec4f, ops[..])
+						if depth { self.emit(sm.OP_COMPOSITE_EXTRACT, ty, [r, 0]) } else { r }
+					}
+					"textureSampleGrad" => {
+						let mut ops: [..]u32 = [combined, coords]
+						self.offset_operand(ops, 0x4, [a[rest], a[rest + 1]], a[..], rest + 2)
+						self.emit(sm.OP_IMAGE_SAMPLE_EXPLICIT_LOD, vec4f, ops[..])
+					}
+					"textureSampleBaseClampToEdge" => {
+						// The coordinates clamped half a texel inside the edges.
+						let v2 := self.c.intern(Type.Vector(2, Scalar.F32))
+						let v2t := self.ty(v2, PLAIN)
+						let size := self.image_size(image, dim, false, self.u32_const(0), self.scalar_t(Scalar.U32))
+						let sizef := self.emit(sm.OP_CONVERT_U_TO_F, v2t, [size])
+						let half := self.emit(sm.OP_F_DIV, v2t, [self.number(0.5, v2), sizef])
+						let high := self.emit(sm.OP_F_SUB, v2t, [self.number(1.0, v2), half])
+						let lo := self.glsl(GL_FMAX, v2t, [coords, half])
+						let clamped := self.glsl(GL_FMIN, v2t, [lo, high])
+						self.emit(sm.OP_IMAGE_SAMPLE_EXPLICIT_LOD, vec4f, [combined, clamped, 0x2, self.m.const_f32(0.0)])
+					}
+					"textureSampleCompare" => {
+						let mut ops: [..]u32 = [combined, coords, a[rest]]
+						self.offset_operand(ops, 0, NONE, a[..], rest + 1)
+						self.emit(sm.OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, f32t, ops[..])
+					}
+					"textureSampleCompareLevel" => {
+						let mut ops: [..]u32 = [combined, coords, a[rest]]
+						self.offset_operand(ops, 0x2, [self.m.const_f32(0.0)], a[..], rest + 1)
+						self.emit(sm.OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, f32t, ops[..])
+					}
+					_ => {
+						let mut ops: [..]u32 = [combined, coords, a[rest]]
+						self.offset_operand(ops, 0, NONE, a[..], rest + 1)
+						self.emit(sm.OP_IMAGE_DREF_GATHER, vec4f, ops[..])
+					}
+				}
+			}
+			"textureGather" => {
+				// `textureGather([component,] t, s, coords[, layer][, offset])`.
+				let component := if k > 0 { int_of(self.c.value_of(args[0]) else ce.Value.Int(0)) } else { 0 }
+				let combined := self.combined(image, image_t, a[k + 1])
+				let coords := self.float_coords(a[k + 2], at[k + 2], arrayed, if arrayed { a[k + 3] } else { 0 }, if arrayed { at[k + 3] } else { at[k + 2] })
+				let rest := if arrayed { k + 4 } else { k + 3 }
+				let mut ops: [..]u32 = [combined, coords, self.u32_const(component as u32)]
+				self.offset_operand(ops, 0, NONE, a[..], rest)
+				self.emit(sm.OP_IMAGE_GATHER, ty, ops[..])
+			}
+			_ => {
+				self.fail_at(e, "SPIR-V: `{name}` is not written for Vulkan yet")
+				0
+			}
+		}
+	}
+
+	/// The texture and the sampler as one sampled image.
+	fn combined(mut self, image: u32, image_t: u32, sampler: u32) -> u32 {
+		let t := self.m.sampled_image_type(image_t)
+		self.emit(sm.OP_SAMPLED_IMAGE, t, [image, sampler])
+	}
+
+	/// The image operands of a sampling call: `mask` with `values`, then a
+	/// constant offset when `a` has an argument at `at`.
+	fn offset_operand(mut self, ops: mut [..]u32, mask: u32, values: []u32, a: []u32, at: i64) {
+		let offset := at < len(a)
+		let m := mask | if offset { 0x8 } else { 0 }
+		if m == 0 {
+			return
+		}
+		ops.append(m)
+		ops.append_all(values)
+		if offset {
+			ops.append(a[at])
+		}
+	}
+
+	/// The size of an image (its layers last when arrayed), as `u32`s: of
+	/// level `level` (clamped to the levels there are) unless `no_level`
+	/// (multisampled and storage images have one).
+	fn image_size(mut self, image: u32, dim: types.Dim, no_level: bool, level: u32, level_t: TypeId) -> u32 {
+		let n := size_count(dim)
+		let u32t := self.m.int_type(32, false)
+		let t := if n == 1 { u32t } else { self.m.vector_type(u32t, n as u32) }
+		if no_level {
+			return self.emit(sm.OP_IMAGE_QUERY_SIZE, t, [image])
+		}
+		let levels := self.emit(sm.OP_IMAGE_QUERY_LEVELS, u32t, [image])
+		let last := self.emit(sm.OP_I_SUB, u32t, [levels, self.u32_const(1)])
+		let l := if self.is_signed(level_t) { self.emit(sm.OP_BITCAST, u32t, [level]) } else { level }
+		let clamped := self.glsl(GL_UMIN, u32t, [l, last])
+		self.emit(sm.OP_IMAGE_QUERY_SIZE_LOD, t, [image, clamped])
+	}
+
+	/// Integer coordinates (with the layer appended when there is one) as
+	/// a vector of `u32`.
+	fn int_coords(mut self, c: u32, ct: TypeId, layer: u32, lt: TypeId) -> u32 {
+		let u32t := self.m.int_type(32, false)
+		let n := self.width(ct)
+		let cu := if self.is_signed(ct) { self.emit(sm.OP_BITCAST, self.ty(self.shaped(ct, Scalar.U32), PLAIN), [c]) } else { c }
+		if layer == 0 {
+			return cu
+		}
+		let lu := if self.is_signed(lt) { self.emit(sm.OP_BITCAST, u32t, [layer]) } else { layer }
+		let mut parts: [..]u32
+		if n == 1 {
+			parts.append(cu)
+		} else {
+			for i in 0..n {
+				parts.append(self.emit(sm.OP_COMPOSITE_EXTRACT, u32t, [cu, i as u32]))
+			}
+		}
+		parts.append(lu)
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.m.vector_type(u32t, (n + 1) as u32), parts[..])
+	}
+
+	/// Float coordinates, with the layer (an integer) appended as a float
+	/// when the texture is arrayed.
+	fn float_coords(mut self, c: u32, ct: TypeId, arrayed: bool, layer: u32, lt: TypeId) -> u32 {
+		if not arrayed {
+			return c
+		}
+		let f32t := self.m.float_type(32)
+		let n := self.width(ct)
+		let lf := self.emit(if self.is_signed(lt) { sm.OP_CONVERT_S_TO_F } else { sm.OP_CONVERT_U_TO_F }, f32t, [layer])
+		let mut parts: [..]u32
+		for i in 0..n {
+			parts.append(self.emit(sm.OP_COMPOSITE_EXTRACT, f32t, [c, i as u32]))
+		}
+		parts.append(lf)
+		self.emit(sm.OP_COMPOSITE_CONSTRUCT, self.m.vector_type(f32t, (n + 1) as u32), parts[..])
+	}
+
+	/// `textureLoad(t, coords[, layer][, level | sample])`: the coordinates
+	/// (and layer, level) clamped into the texture (WebGPU's robust access).
+	fn texture_load(mut self, image: u32, dim: types.Dim, ms: bool, storage: bool, depth: bool, arrayed: bool, a: []u32, at: []TypeId, result: TypeId) -> u32 {
+		let u32t := self.m.int_type(32, false)
+		let mut i := 1
+		let mut level := self.u32_const(0)
+		let mut level_t := self.scalar_t(Scalar.U32)
+		if arrayed {
+			i = 2
+		}
+		let mut sample: u32 = 0
+		if ms {
+			sample = a[i]
+		} else if not storage and i < len(a) {
+			level = a[i]
+			level_t = at[i]
+		}
+		let coords := self.int_coords(a[0], at[0], if arrayed { a[1] } else { 0 }, if arrayed { at[1] } else { at[0] })
+		let n := size_count(dim)
+		let vt := if n == 1 { u32t } else { self.m.vector_type(u32t, n as u32) }
+		let size := self.image_size(image, dim, ms or storage, level, level_t)
+		let one := if n == 1 { self.u32_const(1) } else { self.splat_u32(1, n) }
+		let last := self.emit(sm.OP_I_SUB, vt, [size, one])
+		let clamped := self.glsl(GL_UMIN, vt, [coords, last])
+		let vec4 := if depth { self.m.vector_type(self.m.float_type(32), 4) } else { self.ty(result, PLAIN) }
+		let r := if storage {
+			self.emit(sm.OP_IMAGE_READ, vec4, [image, clamped])
+		} else if ms {
+			self.emit(sm.OP_IMAGE_FETCH, vec4, [image, clamped, 0x40, sample])
+		} else {
+			// The level clamped too (`image_size` clamped its own copy).
+			let levels := self.emit(sm.OP_IMAGE_QUERY_LEVELS, u32t, [image])
+			let lmax := self.emit(sm.OP_I_SUB, u32t, [levels, self.u32_const(1)])
+			let l := if self.is_signed(level_t) { self.emit(sm.OP_BITCAST, u32t, [level]) } else { level }
+			let lc := self.glsl(GL_UMIN, u32t, [l, lmax])
+			self.emit(sm.OP_IMAGE_FETCH, vec4, [image, clamped, 0x2, lc])
+		}
+		if depth { self.emit(sm.OP_COMPOSITE_EXTRACT, self.ty(result, PLAIN), [r, 0]) } else { r }
+	}
+
+	fn splat_u32(mut self, v: u32, n: i64) -> u32 {
+		let mut ids: [..]u32
+		for _ in 0..n {
+			ids.append(self.u32_const(v))
+		}
+		let t := self.m.vector_type(self.m.int_type(32, false), n as u32)
+		self.m.const_composite(t, ids[..])
+	}
+}
+
+/// How many numbers a size query of a texture of `dim` gives: its
+/// dimensions, its layers last when arrayed.
+fn size_count(dim: types.Dim) -> i64 {
+	match dim {
+		D1 => 1
+		D2, Cube => 2
+		D2Array, CubeArray, D3 => 3
+	}
+}
+
+/// SPIR-V's image format of a storage texel format, and its channels'
+/// scalar (0: a format SPIR-V has no name for).
+fn storage_format(f: str) -> (u32, Scalar) {
+	match f {
+		"rgba8unorm" => (4, Scalar.F32)
+		"rgba8snorm" => (5, Scalar.F32)
+		"rgba8uint" => (32, Scalar.U32)
+		"rgba8sint" => (23, Scalar.I32)
+		"rgba16uint" => (31, Scalar.U32)
+		"rgba16sint" => (22, Scalar.I32)
+		"rgba16float" => (2, Scalar.F32)
+		"r32uint" => (33, Scalar.U32)
+		"r32sint" => (24, Scalar.I32)
+		"r32float" => (3, Scalar.F32)
+		"rg32uint" => (35, Scalar.U32)
+		"rg32sint" => (25, Scalar.I32)
+		"rg32float" => (6, Scalar.F32)
+		"rgba32uint" => (30, Scalar.U32)
+		"rgba32sint" => (21, Scalar.I32)
+		"rgba32float" => (1, Scalar.F32)
+		"rgba16unorm" => (10, Scalar.F32)
+		"rgba16snorm" => (16, Scalar.F32)
+		"rg8unorm" => (13, Scalar.F32)
+		"rg8snorm" => (18, Scalar.F32)
+		"rg8uint" => (37, Scalar.U32)
+		"rg8sint" => (27, Scalar.I32)
+		"rg16unorm" => (12, Scalar.F32)
+		"rg16snorm" => (17, Scalar.F32)
+		"rg16uint" => (36, Scalar.U32)
+		"rg16sint" => (26, Scalar.I32)
+		"rg16float" => (7, Scalar.F32)
+		"r8unorm" => (15, Scalar.F32)
+		"r8snorm" => (20, Scalar.F32)
+		"r8uint" => (39, Scalar.U32)
+		"r8sint" => (29, Scalar.I32)
+		"r16unorm" => (14, Scalar.F32)
+		"r16snorm" => (19, Scalar.F32)
+		"r16uint" => (38, Scalar.U32)
+		"r16sint" => (28, Scalar.I32)
+		"r16float" => (9, Scalar.F32)
+		"rgb10a2unorm" => (11, Scalar.F32)
+		"rgb10a2uint" => (34, Scalar.U32)
+		"rg11b10ufloat" => (8, Scalar.F32)
+		_ => (0, Scalar.F32)
+	}
+}
+
+// --- Helpers ------------------------------------------------------------------
+
+/// The storage class of an address space.
+fn class_of(space: AddressSpace) -> u32 {
+	match space {
+		Function => sm.SC_FUNCTION
+		Private => sm.SC_PRIVATE
+		Workgroup => sm.SC_WORKGROUP
+		Uniform => sm.SC_UNIFORM
+		Storage => sm.SC_STORAGE_BUFFER
+		Handle => sm.SC_UNIFORM_CONSTANT
+	}
+}
+
+/// The form types take in a storage class: laid out in buffers.
+fn mode_of(class: u32) -> i64 {
+	if class == sm.SC_UNIFORM or class == sm.SC_STORAGE_BUFFER { LAYOUT } else { PLAIN }
+}
+
+fn kind_number(t: Type) -> i64 {
+	match t {
+		Scalar(_) => 1
+		Vector(n, _) => 10 + n
+		Matrix(cols, rows, _) => 100 + cols * 10 + rows
+		Array(_, _) => 1000
+		_ => 0
+	}
+}
+
+fn int_of(v: ce.Value) -> i64 {
+	match v {
+		Int(x) => x
+		Float(f) => f as i64
+		Bool(b) => if b { 1 } else { 0 }
+		_ => 0
+	}
+}
+
+fn float_of(v: ce.Value) -> f64 {
+	match v {
+		Int(x) => x as f64
+		Float(f) => f
+		Bool(b) => if b { 1.0 } else { 0.0 }
+		_ => 0.0
+	}
+}
+
+/// The component a swizzle letter `name[k]` names.
+fn component(name: str, k: i64) -> u32 {
+	match name[k] {
+		'y', 'g' => 1
+		'z', 'b' => 2
+		'w', 'a' => 3
+		_ => 0
+	}
+}
+
+fn msl_is_entry(attrs: [..]ast.Attribute) -> bool {
+	msl_stage_of(attrs) != ""
+}
+
+fn msl_stage_of(attrs: [..]ast.Attribute) -> str {
+	for a in attrs {
+		if a.name == "compute" or a.name == "vertex" or a.name == "fragment" {
+			return a.name
+		}
+	}
+	""
+}
+
+fn msl_find_attr(attrs: [..]ast.Attribute, name: str) -> ?ast.Attribute {
+	for a in attrs {
+		if a.name == name {
+			return a.clone()
+		}
+	}
+	none
+}
+
+// GLSL.std.450 instructions (GLSL.std.450.h).
+const GL_FABS: u32 = 4
+const GL_FSIGN: u32 = 6
+const GL_SSIGN: u32 = 7
+const GL_MODF_STRUCT: u32 = 36
+const GL_FMIN: u32 = 37
+const GL_UMIN: u32 = 38
+const GL_SMIN: u32 = 39
+const GL_FMAX: u32 = 40
+const GL_UMAX: u32 = 41
+const GL_SMAX: u32 = 42
+const GL_SCLAMP: u32 = 45
+const GL_FMIX: u32 = 46
+const GL_FREXP_STRUCT: u32 = 52
+const GL_PACK_SNORM_4X8: u32 = 54
+const GL_PACK_UNORM_4X8: u32 = 55
+const GL_PACK_SNORM_2X16: u32 = 56
+const GL_PACK_UNORM_2X16: u32 = 57
+const GL_PACK_HALF_2X16: u32 = 58
+const GL_UNPACK_SNORM_2X16: u32 = 60
+const GL_UNPACK_UNORM_2X16: u32 = 61
+const GL_UNPACK_HALF_2X16: u32 = 62
+const GL_UNPACK_SNORM_4X8: u32 = 63
+const GL_UNPACK_UNORM_4X8: u32 = 64
+const GL_REFRACT: u32 = 72
+const GL_FIND_I_LSB: u32 = 73
+const GL_FIND_S_MSB: u32 = 74
+const GL_FIND_U_MSB: u32 = 75
+const GL_NCLAMP: u32 = 81
+
+/// The one-to-one float builtins: the GLSL.std.450 instruction.
+fn glsl_float(name: str) -> ?u32 {
+	match name {
+		"round" => 2
+		"trunc" => 3
+		"floor" => 8
+		"ceil" => 9
+		"fract" => 10
+		"radians" => 11
+		"degrees" => 12
+		"sin" => 13
+		"cos" => 14
+		"tan" => 15
+		"asin" => 16
+		"acos" => 17
+		"atan" => 18
+		"sinh" => 19
+		"cosh" => 20
+		"tanh" => 21
+		"asinh" => 22
+		"acosh" => 23
+		"atanh" => 24
+		"exp" => 27
+		"log" => 28
+		"exp2" => 29
+		"log2" => 30
+		"sqrt" => 31
+		"inverseSqrt" => 32
+		_ => none
+	}
+}
+
+/// The GLSL.std.450 instruction of the builtins with several arguments.
+fn glsl_number(name: str) -> u32 {
+	match name {
+		"atan2" => 25
+		"pow" => 26
+		"determinant" => 33
+		"step" => 48
+		"smoothstep" => 49
+		"fma" => 50
+		"ldexp" => 53
+		"length" => 66
+		"distance" => 67
+		"cross" => 68
+		"normalize" => 69
+		"faceForward" => 70
+		"reflect" => 71
+		_ => 0
+	}
+}

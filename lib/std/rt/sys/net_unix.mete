@@ -1,0 +1,493 @@
+// A socket for Mete, and what `std.net`'s TCP asks of it (`mete_net_*`), on
+// macOS and Linux, and on Windows (net_windows.mete).
+//
+// A socket is a handle that closes its descriptor with the last copy. The
+// timeouts and deadlines (`std.net`) are kept with it; a copy of the handle
+// shares them. Every operation goes through `context.io`: the running task's
+// table says whether the thread waits in the system (`app`) or the task parks
+// (`server`). The two tables are made here (WebAssembly's are net.mete's);
+// their entries are tcp.mete's functions.
+
+const counts := @import("../counts.mete")
+const handle := @import("../handle.mete")
+const mem := @import("mem.mete")
+const abi := @import("sockabi.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn mete_count_buffer(delta: i64)
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn mete_time_now_ns() -> i64
+// The scheduler's: the poller forgets a descriptor about to be closed.
+extern fn mete_fd_forget(fd: i32)
+// task.mete's: the running task's table; the main task's, set.
+extern fn mete_context_io() -> *Io
+// fs.mete's: a whole file, read where reading blocks the thread.
+extern fn mete_blocking_read_text(path: *u8, path_len: u64, out: *any) -> i32
+// For the tests: task.mete's table of the running task, set; str.mete's.
+extern fn mete_set_io(io: *any) -> *any
+extern fn mete_str_from(out: *any, p: *u8, n: u64)
+extern fn mete_str_release(word2: u64)
+
+/// `fs.read_text`: through `context.io`, the running task's table.
+extern fn mete_read_text(path: *u8, path_len: u64, out: *any) -> i32 {
+	let read := mete_context_io().*.read_text
+	read(path, path_len, out)
+}
+// tcp.mete's: `event` says the task parks where the thread would wait.
+extern fn mete_tcp_open(host: *u8, port: i32, listening: i32, nonblocking: i32, deadline: i64) -> i64
+extern fn mete_tcp_accept(fd: i64, deadline: i64, event: i32) -> i64
+extern fn mete_tcp_read(fd: i64, buf: *u8, len: i64, deadline: i64, event: i32) -> i64
+extern fn mete_tcp_write(fd: i64, buf: *u8, len: i64, deadline: i64, event: i32) -> i64
+// tcp.mete's: what needs no table (a socket's own address and settings).
+extern fn mete_tcp_port(fd: i64) -> i64
+extern fn mete_tcp_addr(fd: i64, which: i64, buf: *u8, cap: i64) -> i64
+extern fn mete_tcp_ctl(fd: i64, op: i64, arg: i64) -> i64
+extern fn mete_tcp_close_now(fd: i64)
+extern fn mete_tcp_end(fd: i64)
+// The scheduler's: closes it, and wakes the threads that wait for it.
+extern fn mete_fd_close(fd: i32)
+// The scheduler's: waits for `fd` in a direction until `deadline` (0
+// when it came first).
+extern fn mete_wait_fd_until(fd: i32, write: i32, deadline: i64) -> i32
+
+/// `context.io`'s table (C's `mete_io`): the I/O
+/// operations of the profile. A descriptor, or -1; `read` gives 0 at the
+/// end, `write` writes everything; both -1 on an error. `deadline` is a
+/// point of the monotonic clock (ns, 0 for none): an operation still
+/// waiting at it gives -2.
+extern struct Io {
+	name: *u8
+	read_text: extern fn(*u8, u64, *any) -> i32
+	listen: extern fn(*u8, i32) -> i64
+	accept: extern fn(i64, i64) -> i64
+	connect: extern fn(*u8, i32, i64) -> i64
+	read: extern fn(i64, *u8, i64, i64) -> i64
+	write: extern fn(i64, *u8, i64, i64) -> i64
+}
+
+// --- The profiles' tables -----------------------------------------------------
+
+// `app`: the calling thread waits in the system.
+extern fn gs_blocking_listen(host: *u8, port: i32) -> i64 {
+	mete_tcp_open(host, port, 1, 0, 0)
+}
+
+extern fn gs_blocking_accept(fd: i64, deadline: i64) -> i64 {
+	mete_tcp_accept(fd, deadline, 0)
+}
+
+extern fn gs_blocking_connect(host: *u8, port: i32, deadline: i64) -> i64 {
+	mete_tcp_open(host, port, 0, 0, deadline)
+}
+
+extern fn gs_blocking_read(fd: i64, buf: *u8, n: i64, deadline: i64) -> i64 {
+	mete_tcp_read(fd, buf, n, deadline, 0)
+}
+
+extern fn gs_blocking_write(fd: i64, buf: *u8, n: i64, deadline: i64) -> i64 {
+	mete_tcp_write(fd, buf, n, deadline, 0)
+}
+
+// `server`: sockets do not block; a task that would wait parks in the poller.
+// Files are read as in `app` (they are ready at once, as far as kqueue / epoll
+// can tell).
+extern fn gs_event_listen(host: *u8, port: i32) -> i64 {
+	mete_tcp_open(host, port, 1, 1, 0)
+}
+
+extern fn gs_event_accept(fd: i64, deadline: i64) -> i64 {
+	mete_tcp_accept(fd, deadline, 1)
+}
+
+extern fn gs_event_connect(host: *u8, port: i32, deadline: i64) -> i64 {
+	mete_tcp_open(host, port, 0, 1, deadline)
+}
+
+extern fn gs_event_read(fd: i64, buf: *u8, n: i64, deadline: i64) -> i64 {
+	mete_tcp_read(fd, buf, n, deadline, 1)
+}
+
+extern fn gs_event_write(fd: i64, buf: *u8, n: i64, deadline: i64) -> i64 {
+	mete_tcp_write(fd, buf, n, deadline, 1)
+}
+
+// The two tables, `app`'s then `server`'s, in one block made at the first
+// use (a global cannot hold them: only atomics change inside globals).
+// Two first uses at once: one block wins, the other is given back. The
+// block is the system's memory, not the heap's: the first use may be a
+// thread's that ends, and its heap would never be empty again.
+const TABLES_BYTES: usize = 4096
+let tables_at := atomic.Atomic[usize].new(0)
+// Whether tasks get `server`'s table (the green scheduler started).
+let event_on := atomic.Atomic[i32].new(0)
+
+fn tables() -> *Io {
+	let at := counts.load_usize(&tables_at, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	make_tables()
+}
+
+fn make_tables() -> *Io {
+	@inline(false)
+	let block: *Io = @ptr(mem.pages_map(TABLES_BYTES))
+	if @intFromPtr(block) == 0 {
+		let msg := "out of memory".bytes()
+		let at := "runtime".bytes()
+		mete_panic(&msg[0] as *u8, len(msg), &at[0] as *u8, len(at))
+	}
+	// C reads a table's name as a string that ends with a zero. (A
+	// literal's bytes are the program's data: they stay.)
+	let app := "blocking\0".bytes()
+	let server := "event\0".bytes()
+	block.*.name = &app[0] as *u8
+	block.*.read_text = mete_blocking_read_text
+	block.*.listen = gs_blocking_listen
+	block.*.accept = gs_blocking_accept
+	block.*.connect = gs_blocking_connect
+	block.*.read = gs_blocking_read
+	block.*.write = gs_blocking_write
+	let event: *Io = @ptr(@intFromPtr(block) + (@sizeOf(Io) as usize))
+	event.*.name = &server[0] as *u8
+	event.*.read_text = mete_blocking_read_text
+	event.*.listen = gs_event_listen
+	event.*.accept = gs_event_accept
+	event.*.connect = gs_event_connect
+	event.*.read = gs_event_read
+	event.*.write = gs_event_write
+	let cell := &tables_at as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(block), atomic.Order.AcqRel) {
+		return block
+	}
+	mem.pages_unmap(@intFromPtr(block), TABLES_BYTES)
+	@ptr(counts.load_usize(&tables_at, atomic.Order.Acquire))
+}
+
+/// The I/O of every task that has none of its own: the profile's
+/// (task.mete, `io_of`).
+extern fn mete_process_io() -> *any {
+	let t := tables()
+	if counts.load_i32(&event_on, atomic.Order.Acquire) != 0 {
+		return @ptr(@intFromPtr(t) + (@sizeOf(Io) as usize))
+	}
+	t as *any
+}
+
+/// The green scheduler started (core_unix.mete): `context.io` waits in the
+/// poller from now on, the main task's too.
+extern fn mete_use_event_io() {
+	counts.store_i32(&event_on, 1, atomic.Order.Release)
+}
+
+extern struct Socket {
+	base: handle.Handle
+	// -1 once closed for every copy.
+	fd: i64
+	// Nanoseconds per operation; 0: none.
+	read_timeout: i64
+	write_timeout: i64
+	// Points of the monotonic clock (ns); 0: none.
+	read_deadline: i64
+	write_deadline: i64
+	// Not 0 once another program may hold the same socket: its descriptor was
+	// asked for, to be sent, or came from somebody.
+	shared: i64
+	// Atomic: the reads and writes that go on, and `CLOSED` once it is closed.
+	// The descriptor's number belongs to them until the last is over: closed
+	// under a read, it would be the next socket's, and the read would take that
+	// one's bytes.
+	uses: i64
+	// The descriptor that the last of them closes; -1 when there is none.
+	last: i64
+}
+
+const CLOSED: i64 = 0x1_0000_0000
+
+// A read or write begins; false when the socket is closed.
+fn use_begins(s: *Socket) -> bool {
+	while true {
+		let n: i64 = @intrinsic("atomic_load_at", &s.*.uses, atomic.Order.Acquire)
+		if n >= CLOSED {
+			return false
+		}
+		if @intrinsic("atomic_cas_at", &s.*.uses, n, n + 1, atomic.Order.AcqRel) {
+			return true
+		}
+	}
+	false
+}
+
+// It is over; the last one after a close closes the descriptor.
+fn use_ends(s: *Socket) {
+	let before: i64 = @intrinsic("atomic_add_at", &s.*.uses, -1 as i64, atomic.Order.AcqRel)
+	if before == CLOSED + 1 and s.*.last >= 0 {
+		mete_tcp_close_now(s.*.last)
+	}
+}
+
+// Closes it for every copy of the handle: the others find the socket closed,
+// their reads and writes end.
+fn close_all(s: *Socket) {
+	let fd := s.*.fd
+	if fd < 0 {
+		return
+	}
+	// (Set before `CLOSED` shows it to the last user.)
+	s.*.last = if s.*.shared != 0 { -1 } else { fd }
+	let mut before: i64 = 0
+	while true {
+		before = @intrinsic("atomic_load_at", &s.*.uses, atomic.Order.Acquire)
+		if before >= CLOSED {
+			return
+		}
+		if @intrinsic("atomic_cas_at", &s.*.uses, before, before + CLOSED, atomic.Order.AcqRel) {
+			break
+		}
+	}
+	s.*.fd = -1
+	if s.*.shared != 0 {
+		// Only this program's descriptor: a shutdown is the socket's, whoever
+		// holds it. A waiting task is woken, and an OS thread that waits with a
+		// limit (`app`); one that waits in the read itself is not: only the
+		// shutdown reaches it.
+		mete_fd_forget(fd as i32)
+		mete_fd_close(fd as i32)
+	} else if before == 0 {
+		mete_tcp_close_now(fd)
+	} else {
+		mete_tcp_end(fd)
+	}
+}
+
+// Closes the socket `fd` here, whoever else holds it.
+fn close_one(fd: i64) {
+	mete_fd_forget(fd as i32)
+	abi.close_socket(fd as i32)
+}
+
+extern fn socket_free(h: *handle.Handle) {
+	let s := h as *any as *Socket
+	if s.*.fd >= 0 {
+		close_one(s.*.fd)
+	}
+	mete_heap_put(h as *any)
+	mete_count_buffer(-1)
+}
+
+/// A handle for the descriptor `fd` (null for a negative one).
+extern fn mete_socket_handle(fd: i64) -> *handle.Handle {
+	if fd < 0 {
+		return @ptr(0)
+	}
+	let s := mete_heap_zero(@sizeOf(Socket) as usize) as *Socket
+	if @intFromPtr(s) == 0 {
+		let m := "out of memory".bytes()
+		let at := "runtime".bytes()
+		mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+	}
+	mete_count_buffer(1)
+	handle.init(&s.*.base, socket_free)
+	s.*.fd = fd
+	&s.*.base
+}
+
+extern fn mete_socket_fd_of(h: *handle.Handle) -> i64 {
+	let s := h as *any as *Socket
+	s.*.fd
+}
+
+/// Notes that another program may hold this socket too: closing it here must
+/// not end it there.
+extern fn mete_socket_share(h: *handle.Handle) {
+	let s := h as *any as *Socket
+	s.*.shared = 1
+}
+
+// The time an operation may wait until: the sooner of the socket's
+// deadline and a timeout counted from now; 0 for none.
+fn limit(timeout: i64, deadline: i64) -> i64 {
+	if timeout <= 0 {
+		return deadline
+	}
+	let by_timeout := mete_time_now_ns() + timeout
+	if deadline != 0 and deadline < by_timeout { deadline } else { by_timeout }
+}
+
+fn read_limit(s: *Socket) -> i64 {
+	limit(s.*.read_timeout, s.*.read_deadline)
+}
+
+fn write_limit(s: *Socket) -> i64 {
+	limit(s.*.write_timeout, s.*.write_deadline)
+}
+
+/// Waits for the socket in direction `write` until its limit; 0 when the
+/// limit came first (sock.mete's UDP and Unix sockets wait with it).
+extern fn mete_socket_wait(h: *handle.Handle, write: i32) -> i32 {
+	let s := h as *any as *Socket
+	// (Closed meanwhile: no descriptor to wait for, the call after this says
+	// so.)
+	if s.*.fd < 0 {
+		return 1
+	}
+	mete_wait_fd_until(s.*.fd as i32, write, if write != 0 { write_limit(s) } else { read_limit(s) })
+}
+
+// The longest host of `host:port`, with its zero.
+const HOST_ROOM: i64 = 256
+
+// `host:port` (the last `:` splits; `[::1]:80` keeps its brackets out):
+// the host, zero-terminated, into `host`, and the port; -1 when the text
+// is not one.
+fn split_addr(addr: *u8, n: i64, host: *u8) -> i64 {
+	let mut colon := n
+	let mut i: i64 = 0
+	while i < n {
+		if addr.offset(i).* == ':' {
+			colon = i
+		}
+		i += 1
+	}
+	if colon == n or colon + 1 == n {
+		return -1
+	}
+	let mut port: i64 = 0
+	i = colon + 1
+	while i < n {
+		let c := addr.offset(i).*
+		if c < '0' or c > '9' or port > 65535 {
+			return -1
+		}
+		port = port * 10 + (c - '0') as i64
+		i += 1
+	}
+	let mut start: i64 = 0
+	let mut end := colon
+	if end > 1 and addr.* == '[' and addr.offset(end - 1).* == ']' {
+		start = 1
+		end -= 1
+	}
+	if end - start + 1 > HOST_ROOM or port > 65535 {
+		return -1
+	}
+	memcpy(host as *any, addr.offset(start) as *any, (end - start) as usize)
+	host.offset(end - start).* = 0
+	port
+}
+
+extern fn mete_net_listen(addr: *u8, addr_len: u64) -> *handle.Handle {
+	let mut host: [256]u8 = [0; 256]
+	let port := split_addr(addr, addr_len as i64, &host[0])
+	if port < 0 {
+		return @ptr(0)
+	}
+	let io := mete_context_io()
+	let listen := io.*.listen
+	mete_socket_handle(listen(&host[0], port as i32))
+}
+
+/// Connects, giving up after `timeout_ns` (0: never).
+extern fn mete_net_connect_by(addr: *u8, addr_len: u64, timeout_ns: i64) -> *handle.Handle {
+	let mut host: [256]u8 = [0; 256]
+	let port := split_addr(addr, addr_len as i64, &host[0])
+	if port < 0 {
+		return @ptr(0)
+	}
+	let deadline: i64 = if timeout_ns > 0 { mete_time_now_ns() + timeout_ns } else { 0 }
+	let io := mete_context_io()
+	let connect := io.*.connect
+	mete_socket_handle(connect(&host[0], port as i32, deadline))
+}
+
+extern fn mete_net_connect(addr: *u8, addr_len: u64) -> *handle.Handle {
+	mete_net_connect_by(addr, addr_len, 0)
+}
+
+/// The next connection; null when accepting fails. Accepting waits for as
+/// long as the listener's read timeout or deadline says.
+extern fn mete_net_accept(listener: *handle.Handle) -> *handle.Handle {
+	let l := listener as *any as *Socket
+	let io := mete_context_io()
+	let accept := io.*.accept
+	mete_socket_handle(accept(l.*.fd, read_limit(l)))
+}
+
+/// Reads: the bytes, 0 at the end, -1 on an error, -2 when the timeout or
+/// deadline came first.
+extern fn mete_net_read(conn: *handle.Handle, buf: *u8, n: i64) -> i64 {
+	let s := conn as *any as *Socket
+	let io := mete_context_io()
+	let read := io.*.read
+	if not use_begins(s) {
+		return -1
+	}
+	let r := read(s.*.fd, buf, n, read_limit(s))
+	use_ends(s)
+	r
+}
+
+extern fn mete_net_write(conn: *handle.Handle, buf: *u8, n: i64) -> i64 {
+	let s := conn as *any as *Socket
+	let io := mete_context_io()
+	let write := io.*.write
+	if not use_begins(s) {
+		return -1
+	}
+	let r := write(s.*.fd, buf, n, write_limit(s))
+	use_ends(s)
+	r
+}
+
+/// The local port of a socket (a listener on port 0 gets one from the
+/// system).
+extern fn mete_net_port(h: *handle.Handle) -> i64 {
+	mete_tcp_port(mete_socket_fd_of(h))
+}
+
+/// Settings and actions on a socket: `op` says which (see `std.net`).
+///   1 read timeout (ns)     2 write timeout (ns)
+///   3 read deadline (monotonic ns)     4 write deadline
+///   5 shutdown (0 read, 1 write, 2 both)     6 close
+///   7 TCP no-delay (0 or 1) 8 keep-alive (seconds between probes; 0 off)
+/// 0 when it worked, else -errno. And two questions:
+///   9 1 when a read would not wait, else 0     10 the same of a write
+extern fn mete_net_ctl(h: *handle.Handle, op: i64, arg: i64) -> i64 {
+	let s := h as *any as *Socket
+	let v: i64 = if arg < 0 { 0 } else { arg }
+	if op == 1 {
+		s.*.read_timeout = v
+	} else if op == 2 {
+		s.*.write_timeout = v
+	} else if op == 3 {
+		s.*.read_deadline = v
+	} else if op == 4 {
+		s.*.write_deadline = v
+	} else if op == 6 {
+		close_all(s)
+	} else {
+		// The system's own (5 shutdown, 7 no-delay, 8 keep-alive, 9
+		// and 10 whether a read or a write would wait).
+		return mete_tcp_ctl(s.*.fd, op, arg)
+	}
+	0
+}
+
+/// The address of a socket as text: `which` 0 is this side, 1 the other
+/// (`127.0.0.1:8080`, `[::1]:8080`). The length of the text put in `buf`;
+/// -1 when the socket has none (not connected) or `buf` is too small.
+extern fn mete_net_addr(h: *handle.Handle, which: i64, buf: *u8, cap: i64) -> i64 {
+	mete_tcp_addr(mete_socket_fd_of(h), which, buf, cap)
+}
+
+extern fn mete_handle_release(h: *handle.Handle)
+
+// A test table's `read_text`: every file holds the same words.
+extern fn fake_read_text(path: *u8, path_len: u64, out: *any) -> i32 {
+	let text := "from the fake io".bytes()
+	mete_str_from(out, &text[0] as *u8, len(text) as u64)
+	1
+}

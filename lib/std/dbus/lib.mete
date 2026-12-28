@@ -1,0 +1,355 @@
+// `std.dbus`: a client of a D-Bus message bus: the session bus of a Linux
+// desktop, where the XDG desktop portal, notifications and tray icons answer.
+//
+//     let mut bus := try dbus.session()
+//     let v := try bus.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+//         "org.freedesktop.portal.Settings", "ReadOne", "ss",
+//         [..][dbus.Value.Str("org.freedesktop.appearance"), dbus.Value.Str("color-scheme")])
+//     try bus.add_match("type='signal',interface='org.freedesktop.portal.Settings'")
+//     for s in bus.signals(wait_ms: 50) { … }
+//
+// Over a Unix socket (`unix:path=` or, on Linux, `unix:abstract=`), the
+// EXTERNAL authentication, then `Hello`. A reply is waited for (a time limit);
+// signals that come meanwhile are kept for `signals`. It serves too: a name
+// asked for (`request_name`), the calls made to its objects taken (`calls`) and
+// answered (`reply`, `reply_error`), signals sent (`emit`), as a tray icon is.
+// No bus (none in a container, no address): an error, never a panic.
+
+const net := @import("std/net")
+const os := @import("std/os")
+const time := @import("std/time")
+pub const wire := @import("wire.mete")
+
+pub const Value := wire.Value
+pub const Message := wire.Message
+pub const Kind := wire.Kind
+
+// A message's flag: its caller wants no reply.
+const NO_REPLY: u8 = 1
+
+/// Why a bus could not be used.
+pub error DbusError {
+	// No address, or nobody there.
+	NoBus(why: str)
+	// The bus refused us.
+	Auth(why: str)
+	// The connection broke.
+	Io(why: str)
+	// Bytes that are not D-Bus's, or a value unlike its signature.
+	Wire(why: str)
+	// The other end answered with an error.
+	Remote(name: str, message: str)
+	// No reply in time.
+	TimedOut
+}
+
+/// The socket a bus address names (its first `unix:` one): a path, or
+/// `@name` for an abstract one; none when it names none.
+pub fn socket_of(address: str) -> ?str {
+	for one in address.split(";") {
+		if not one.starts_with("unix:") {
+			continue
+		}
+		for kv in one[5..].split(",") {
+			if kv.starts_with("path=") {
+				return unescape(kv[5..])
+			}
+			if kv.starts_with("abstract=") {
+				return "@{unescape(kv[9..])}"
+			}
+		}
+	}
+	none
+}
+
+// An address's value with its `%XX` escapes turned back into bytes.
+fn unescape(s: str) -> str {
+	let b := s.bytes()
+	let mut out: [..]u8
+	let mut i := 0
+	while i < len(b) {
+		if b[i] == '%' and i + 2 < len(b) {
+			if let n := hex_byte(b[i + 1], b[i + 2]) {
+				out.append(n)
+				i += 3
+				continue
+			}
+		}
+		out.append(b[i])
+		i += 1
+	}
+	str.from_utf8(out) else s
+}
+
+fn hex_byte(a: u8, b: u8) -> ?u8 {
+	let hi := hex_digit(a) else { return none }
+	let lo := hex_digit(b) else { return none }
+	(hi * 16 + lo) as u8
+}
+
+fn hex_digit(c: u8) -> ?i64 {
+	if c >= '0' and c <= '9' {
+		return (c - '0') as i64
+	}
+	if c >= 'a' and c <= 'f' {
+		return (c - 'a') as i64 + 10
+	}
+	if c >= 'A' and c <= 'F' {
+		return (c - 'A') as i64 + 10
+	}
+	none
+}
+
+/// `n`'s decimal digits as hex of their ASCII, as EXTERNAL wants a user id
+/// (1000: "31303030").
+pub fn hex_id(n: i64) -> str {
+	let digits := "0123456789abcdef".bytes()
+	let mut out := ""
+	for c in "{n}".bytes() {
+		out = "{out}{str.from_utf8([..][digits[(c >> 4) as i64], digits[(c & 15) as i64]]) else ""}"
+	}
+	out
+}
+
+/// The session bus (`DBUS_SESSION_BUS_ADDRESS`).
+pub fn session() -> DbusError!Bus {
+	let address := os.env("DBUS_SESSION_BUS_ADDRESS") else { return DbusError.NoBus("DBUS_SESSION_BUS_ADDRESS is not set") }
+	Bus.connect(address)
+}
+
+/// A connection to a bus.
+pub struct Bus {
+	conn: net.UnixConn
+	serial: u32 = 0
+	// Bytes read that are not a whole message yet.
+	inbox: [..]u8 = [..][]
+	// Signals read while a reply was waited for.
+	kept: [..]Message = [..][]
+	/// The name the bus gave this connection (`:1.42`).
+	pub name: str = ""
+
+	/// Connects to the bus at `address`, authenticates and says Hello.
+	pub fn connect(address: str) -> DbusError!Bus {
+		let path := socket_of(address) else { return DbusError.NoBus("no unix: socket in the address") }
+		let conn := net.UnixConn.connect(path) else |e| return DbusError.NoBus("{path}: {e}")
+		let mut bus := Bus{conn: conn}
+		try bus.authenticate()
+		let reply := try bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [..][])
+		if len(reply) > 0 {
+			if let Str(n) := reply[0] {
+				bus.name = n
+			}
+		}
+		bus
+	}
+
+	// EXTERNAL: the user's id, as the socket's peer sees it.
+	fn authenticate(mut self) -> DbusError! {
+		let a, b := net.UnixConn.pair() else |e| return DbusError.Auth("{e}")
+		let me := a.peer_cred() else |e| return DbusError.Auth("{e}")
+		a.close()
+		b.close()
+		try self.send_raw("\0AUTH EXTERNAL {hex_id(me.uid)}\r\n".bytes())
+		let line := try self.line()
+		if not line.starts_with("OK ") {
+			return DbusError.Auth(line)
+		}
+		try self.send_raw("BEGIN\r\n".bytes())
+	}
+
+	// A line of the authentication's, without its "\r\n".
+	fn line(mut self) -> DbusError!str {
+		self.conn.set_read_timeout(time.Duration.secs(5))
+		let mut buf: [256]u8 = [0; 256]
+		while true {
+			if let at := index_of_crlf(self.inbox) {
+				let text := str.from_utf8(self.inbox[0..at]) else ""
+				self.inbox = self.inbox[at + 2..].clone()
+				return text
+			}
+			let n := self.conn.read(buf[..]) else |e| return DbusError.Io("{e}")
+			if n == 0 {
+				return DbusError.Io("the bus closed the connection")
+			}
+			for i in 0..n {
+				self.inbox.append(buf[i])
+			}
+		}
+		DbusError.Io("unreachable")
+	}
+
+	fn send_raw(mut self, b: []u8) -> DbusError! {
+		self.conn.write(b) else |e| return DbusError.Io("{e}")
+	}
+
+	/// Sends `m` with the next serial; that serial.
+	pub fn send(mut self, m: own Message) -> DbusError!u32 {
+		self.serial += 1
+		let mut out := m
+		out.serial = self.serial
+		let b := wire.encode(out) else |e| return DbusError.Wire("{e}")
+		try self.send_raw(b[..])
+		self.serial
+	}
+
+	/// Calls `member` of `iface` on `path` at `dest` with `args` (of
+	/// signature `sig`); the reply's values. An error reply is `Remote`.
+	pub fn call(mut self, dest: str, path: str, iface: str, member: str, sig: str, args: own [..]Value, timeout_ms: i64 = 2000) -> DbusError![..]Value {
+		let serial := try self.send(Message{kind: Kind.Call, dest: dest, path: path, iface: iface, member: member, sig: sig, body: args})
+		let until := time.Instant.now().add(time.Duration.millis(timeout_ms))
+		while true {
+			let left := until.as_nanos() - time.Instant.now().as_nanos()
+			if left <= 0 {
+				return DbusError.TimedOut
+			}
+			let m := try self.next(left / 1000000 + 1) else { continue }
+			if m.reply_to == serial and m.kind == Kind.Return {
+				return m.body
+			}
+			if m.reply_to == serial and m.kind == Kind.Error {
+				let mut text := ""
+				if len(m.body) > 0 {
+					if let Str(t) := m.body[0] {
+						text = t
+					}
+				}
+				return DbusError.Remote(m.error_name, text)
+			}
+			if m.kind == Kind.Signal or m.kind == Kind.Call {
+				self.kept.append(m)
+			}
+		}
+		DbusError.TimedOut
+	}
+
+	/// Asks the bus for name `name` (`org.kde.StatusNotifierItem-…`), not
+	/// queued behind another owner: whether it is ours now.
+	pub fn request_name(mut self, name: str) -> DbusError!bool {
+		// DBUS_NAME_FLAG_DO_NOT_QUEUE; the reply 1: the primary owner.
+		let got := try self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", [..][Value.Str(name), Value.Int(4)])
+		if len(got) == 1 {
+			if let Int(n) := got[0] {
+				return n == 1
+			}
+		}
+		false
+	}
+
+	/// Signal `member` of `iface` sent from object `path` with `args` (of
+	/// signature `sig`), to whoever asked for it.
+	pub fn emit(mut self, path: str, iface: str, member: str, sig: str, args: own [..]Value) -> DbusError! {
+		let _ := try self.send(Message{kind: Kind.Signal, path: path, iface: iface, member: member, sig: sig, body: args})
+	}
+
+	/// Call `to`, served: answered with `args` (of signature `sig`).
+	/// Nothing is sent when its caller wants no reply.
+	pub fn reply(mut self, to: Message, sig: str, args: own [..]Value) -> DbusError! {
+		if to.flags & NO_REPLY != 0 {
+			return
+		}
+		let _ := try self.send(Message{kind: Kind.Return, reply_to: to.serial, dest: to.sender, sig: sig, body: args})
+	}
+
+	/// Call `to` answered with error `name` (`org.freedesktop.DBus.Error.
+	/// UnknownMethod`) and its `text`.
+	pub fn reply_error(mut self, to: Message, name: str, text: str) -> DbusError! {
+		if to.flags & NO_REPLY != 0 {
+			return
+		}
+		let _ := try self.send(Message{kind: Kind.Error, reply_to: to.serial, dest: to.sender, error_name: name, sig: "s", body: [..][Value.Str(text)]})
+	}
+
+	/// Asks the bus for the signals `rule` matches
+	/// (`type='signal',interface='…'`).
+	pub fn add_match(mut self, rule: str) -> DbusError! {
+		let _ := try self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [..][Value.Str(rule)])
+	}
+
+	/// The signals come: those kept while replies were waited for, then
+	/// what comes within `wait_ms` (0: what is already there). The method
+	/// calls that come are kept for `calls`.
+	pub fn signals(mut self, wait_ms: i64 = 0) -> [..]Message {
+		self.taken(Kind.Signal, wait_ms)
+	}
+
+	/// The method calls made to this connection's objects, as `signals`:
+	/// each to be answered (`reply`, `reply_error`) unless its caller wants
+	/// no reply.
+	pub fn calls(mut self, wait_ms: i64 = 0) -> [..]Message {
+		self.taken(Kind.Call, wait_ms)
+	}
+
+	// What comes within `wait_ms` read into `kept`; those of `kind` taken
+	// out of it.
+	fn taken(mut self, kind: Kind, wait_ms: i64) -> [..]Message {
+		let until := time.Instant.now().add(time.Duration.millis(wait_ms))
+		while true {
+			let left := (until.as_nanos() - time.Instant.now().as_nanos()) / 1000000
+			let m := self.next(if left < 1 { 1 } else { left }) else { break }
+			let got := m else { break }
+			if got.kind == Kind.Signal or got.kind == Kind.Call {
+				self.kept.append(got)
+			}
+		}
+		let mut out: [..]Message
+		let mut rest: [..]Message
+		for m in self.kept {
+			if m.kind == kind {
+				out.append(m.clone())
+			} else {
+				rest.append(m.clone())
+			}
+		}
+		self.kept = rest
+		out
+	}
+
+	// The next message, waiting at most `wait_ms`; none when none came.
+	fn next(mut self, wait_ms: i64) -> DbusError!?Message {
+		while true {
+			let need := wire.needed(self.inbox[..]) else |e| return DbusError.Wire("{e}")
+			if let n := need {
+				if len(self.inbox) >= n {
+					let m := wire.decode(self.inbox[0..n]) else |e| return DbusError.Wire("{e}")
+					self.inbox = self.inbox[n..].clone()
+					return m
+				}
+			}
+			self.conn.set_read_timeout(time.Duration.millis(wait_ms))
+			let mut buf: [4096]u8 = [0; 4096]
+			let got := self.conn.read(buf[..]) else |e| {
+				if e == net.NetError.TimedOut {
+					return none
+				}
+				return DbusError.Io("{e}")
+			}
+			if got == 0 {
+				return DbusError.Io("the bus closed the connection")
+			}
+			for i in 0..got {
+				self.inbox.append(buf[i])
+			}
+		}
+		none
+	}
+
+	/// The socket's descriptor, for a loop that waits on several.
+	pub fn fd(self) -> i64 {
+		self.conn.raw_fd()
+	}
+
+	/// Closes the connection.
+	pub fn close(self) {
+		self.conn.close()
+	}
+}
+
+// Where "\r\n" starts in `b`, none when it is not there.
+fn index_of_crlf(b: [..]u8) -> ?i64 {
+	for i in 0..len(b) - 1 {
+		if b[i] == '\r' and b[i + 1] == '\n' {
+			return i
+		}
+	}
+	none
+}

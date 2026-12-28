@@ -1,0 +1,225 @@
+// Faults on Windows: a stack overflow is a panic of its task, as everywhere
+// (sched/overflow.mete); a touch of memory that may not be touched is reported
+// before the system ends the program. (On macOS and Linux the shell says
+// "segmentation fault"; Windows' says nothing.)
+//
+// The system calls the handler on the stack of the thread that faulted, so
+// a full stack needs room kept for it (`thread_begin`). The handler changes
+// where the thread goes on and returns: the system then takes the changed
+// registers. It is a *vectored* handler, called before any other: Windows'
+// other kind is found by unwinding, by tables (`.pdata`) our functions do
+// not have.
+
+const counts := @import("../counts.mete")
+const overflow := @import("../sched/overflow.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys.mete")
+const thread := @import("thread.mete")
+
+extern fn AddVectoredExceptionHandler(first: u32, handler: extern fn(*Pointers) -> i32) -> *any
+extern fn SetThreadStackGuarantee(bytes: *u32) -> i32
+extern fn RtlPcToFileHeader(pc: usize, base: *usize) -> usize
+extern fn VirtualProtect(at: usize, size: usize, protect: u32, old: *u32) -> i32
+
+// `EXCEPTION_RECORD`: what happened; for an access, `info[0]` says how
+// (0 read, 1 written, 8 run) and `info[1]` the address.
+extern struct Record {
+	code: u32
+	flags: u32
+	next: usize
+	address: usize
+	count: u32
+	info: [15]usize
+}
+
+// `EXCEPTION_POINTERS`: the record, and the thread's registers (`CONTEXT`).
+extern struct Pointers {
+	record: *Record
+	context: usize
+}
+
+const ACCESS_VIOLATION: u32 = 0xC0000005
+const STACK_OVERFLOW: u32 = 0xC00000FD
+// Codes from here on are errors (below: a debugger's, a DLL's own notes).
+const ERRORS: u32 = 0xC0000000
+const RUN: usize = 8
+
+// The handler's answers: go on with the registers as they are now; not
+// mine.
+const GO_ON: i32 = -1
+const NOT_MINE: i32 = 0
+
+// Where the stack pointer and the next instruction are in a `CONTEXT` of
+// x86-64.
+const RSP: usize = 0x98
+const RIP: usize = 0xF8
+
+// The room for a handler on a full stack: the system's record of the
+// registers takes a few KiB, more with AVX-512.
+const ROOM: u32 = 0x8000
+
+const PAGE: usize = 4096
+const READ_WRITE: u32 = 4
+const GUARD: u32 = 0x100
+
+let installed := atomic.Atomic[i32].new(0)
+
+/// Installs the handler (at the program's start; once, however often
+/// asked) and prepares the calling thread.
+pub fn install() {
+	if counts.cas_i32(&installed, 0, 1, atomic.Order.AcqRel) {
+		AddVectoredExceptionHandler(1, on_fault)
+	}
+	thread_begin()
+}
+
+/// Keeps room on the calling thread's stack for the handler of its
+/// overflow. Every thread that runs Mete code calls it.
+pub fn thread_begin() {
+	let mut room := ROOM
+	SetThreadStackGuarantee(&room)
+}
+
+extern fn on_fault(p: *Pointers) -> i32 {
+	let r := p.*.record
+	if r.*.code == STACK_OVERFLOW {
+		let mut lo: usize = 0
+		let mut hi: usize = 0
+		thread.stack_bounds(&lo, &hi)
+		let sp: *usize = @ptr(p.*.context + RSP)
+		let pc: *usize = @ptr(p.*.context + RIP)
+		// The stack is spent: the panic runs on its middle, entered as
+		// after a call.
+		sp.* = (lo + (hi - lo) / 2 & ~(15 as usize)) - 8
+		pc.* = landing_at()
+		return GO_ON
+	}
+	if r.*.code >= ERRORS and is_ours(r) {
+		report(r)
+	}
+	// The system ends the program, with the fault's code; a debugger or
+	// the system's own report sees the fault where it was.
+	NOT_MINE
+}
+
+fn landing_at() -> usize {
+	let f: [1]extern fn() = [landed]
+	(&f[0] as *any as *usize).*
+}
+
+// Where an overflow goes on.
+extern fn landed() {
+	guard_again()
+	let f := overflow.landing()
+	(&f as *any as *extern fn()).*()
+}
+
+// The page that reports a stack's end is an ordinary one once it was
+// touched: without another the thread's next overflow would end the
+// program. The new one is above the room the handler has, so that the room
+// is there again too; below it the stack keeps the page that is never
+// used. (The C library's `_resetstkoflw` is for this.)
+fn guard_again() {
+	let mut lo: usize = 0
+	let mut hi: usize = 0
+	thread.stack_bounds(&lo, &hi)
+	let mut old: u32 = 0
+	VirtualProtect(lo + ROOM as usize + 2 * PAGE, PAGE, READ_WRITE | GUARD, &old)
+}
+
+// Whether the fault is the program's: its instruction is in the image this
+// function is in, or a call went to an address that is no code. A DLL may
+// touch memory to see if it can, with a handler of its own.
+fn is_ours(r: *Record) -> bool {
+	if r.*.code == ACCESS_VIOLATION and r.*.info[0] == RUN {
+		return true
+	}
+	let mut here: usize = 0
+	let mut there: usize = 0
+	RtlPcToFileHeader(landing_at(), &here)
+	RtlPcToFileHeader(r.*.address, &there) != 0 and here == there
+}
+
+// One line on stderr, straight to it: what the runtime's own writing needs
+// may be what broke.
+fn report(r: *Record) {
+	let mut text: [128]u8 = [0; 128]
+	let n := words(r, &text)
+	sys.sys_write(2, &text[0], n as usize)
+}
+
+// The report's words into `out`; their count.
+fn words(r: *Record, out: *[128]u8) -> i64 {
+	let mut n: i64 = 0
+	let mut at := r.*.address
+	if r.*.code == ACCESS_VIOLATION {
+		let how := r.*.info[0]
+		put(out, &n, "fault: memory that is not the program's was ")
+		put(out, &n, if how == 0 { "read" } else if how == RUN { "called" } else { "written" })
+		at = r.*.info[1]
+	} else {
+		put(out, &n, "fault: exception ")
+		put_hex(out, &n, r.*.code as usize)
+	}
+	put(out, &n, ", at ")
+	put_hex(out, &n, at)
+	put(out, &n, "\n")
+	n
+}
+
+fn put(out: *[128]u8, n: *i64, text: str) {
+	for b in text.bytes() {
+		out.*[n.*] = b
+		n.* += 1
+	}
+}
+
+// `v` as `0x10`.
+fn put_hex(out: *[128]u8, n: *i64, v: usize) {
+	put(out, n, "0x")
+	let mut shift: i64 = 60
+	while shift > 0 and v >> shift == 0 {
+		shift -= 4
+	}
+	while shift >= 0 {
+		let digit := (v >> shift & 15) as u8
+		out.*[n.*] = if digit < 10 { '0' + digit } else { 'a' + digit - 10 }
+		n.* += 1
+		shift -= 4
+	}
+}
+
+const switch := @import("switch.mete")
+
+extern fn mete_mark(buf: *usize) -> i64
+extern fn mete_resume(buf: *usize) -> never
+
+// How often the test's thread came back from an overflow, and where to.
+let landings := atomic.Atomic[i64].new(0)
+let over := atomic.Atomic[i32].new(0)
+let mark_at := atomic.Atomic[usize].new(0)
+
+// Calls itself until the stack is full.
+fn fall(n: i64) -> i64 {
+	let mut pad: [32]i64 = [n; 32]
+	pad[1] = fall(n + 1)
+	pad[0] + pad[1]
+}
+
+// In place of the panic: back to the thread's mark.
+extern fn test_land() {
+	counts.add_i64(&landings, 1, atomic.Order.AcqRel)
+	mete_resume(@ptr(counts.load_usize(&mark_at, atomic.Order.Acquire)))
+}
+
+extern fn test_overflow(arg: *any) -> *any {
+	let mut mark: [24]usize = [0; 24]
+	counts.store_usize(&mark_at, @intFromPtr(&mark), atomic.Order.Release)
+	thread_begin()
+	mete_mark(&mark[0])
+	if counts.load_i64(&landings, atomic.Order.Acquire) < 3 {
+		fall(0)
+	}
+	counts.store_i32(&over, 1, atomic.Order.Release)
+	@ptr(0)
+}

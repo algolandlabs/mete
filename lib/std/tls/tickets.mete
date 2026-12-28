@@ -1,0 +1,220 @@
+// What makes a second connection cheap
+// (RFC 8446 §2.2, §4.6.1): after a handshake the server hands out tickets; a
+// client that shows one, and proves that it has the secret that went with it,
+// needs no certificate. The key exchange is done anew all the same, so that a
+// stolen ticket key opens no recorded connection.
+//
+// A server keeps nothing for a ticket: all it needs is in it, sealed with a
+// key only it has (`TicketKeys`). A client keeps its tickets in `Tickets`.
+
+const crypto := @import("std/crypto")
+const random := crypto.random
+const task := @import("std/task")
+const x509 := @import("x509.mete")
+
+const DAY := 86400
+
+/// How long a ticket is good, in seconds.
+pub const LIFETIME := DAY
+
+// The longest life of a ticket, whatever the server says (RFC 8446 §4.6.1).
+const MOST_LIFETIME := 7 * DAY
+
+// What a client keeps at most: tickets of one server, and servers.
+const MOST_OF_PLACE := 4
+const MOST_PLACES := 256
+
+/// What a server puts into a ticket.
+pub struct Sealed {
+	/// The cipher suite: its hash is the secret's too.
+	pub suite: i64
+	/// The secret both sides know.
+	pub psk: [..]u8
+	/// The name the client asked for, "" for none.
+	pub host: str
+	/// When it was made, seconds since 1970.
+	pub made: i64
+
+	/// What a `print` shows: no secret.
+	pub fn format(self) -> str {
+		"tls.Sealed({self.host})"
+	}
+}
+
+struct TicketKey {
+	id: [..]u8
+	secret: [..]u8
+	made: i64
+}
+
+/// The keys a server seals its tickets with: random, each used for a day and
+/// kept for another, while tickets under it are good.
+pub struct TicketKeys {
+	// The newest first.
+	keys: [..]TicketKey = []
+
+	/// No key yet: the first ticket makes one.
+	pub fn new() -> TicketKeys {
+		TicketKeys{}
+	}
+
+	/// The ticket that holds `t`: the key's id, a nonce, and the rest sealed.
+	pub fn seal(mut self, t: Sealed) -> [..]u8 {
+		if len(self.keys) == 0 or t.made - self.keys[0].made >= DAY {
+			self.keys.insert(0, TicketKey{id: random.bytes(8), secret: random.bytes(32), made: t.made})
+			while len(self.keys) > 1 and t.made - self.keys[len(self.keys) - 1].made >= DAY + LIFETIME {
+				let _ := self.keys.pop()
+			}
+		}
+		let k := self.keys[0].clone()
+		let mut plain: [..]u8 = [(t.suite >> 8) as u8, (t.suite & 0xff) as u8, len(t.psk) as u8]
+		plain.append_all(t.psk)
+		for i in 0..8 {
+			plain.append(((t.made >> (56 - 8 * i)) & 0xff) as u8)
+		}
+		plain.append_all(t.host.bytes())
+		let aead := crypto.XChaCha20Poly1305.new(k.secret) else panic("unreachable: a 32-byte key")
+		let nonce := random.bytes(24)
+		let sealed := aead.seal(nonce, plain, k.id) else panic("unreachable: a 24-byte nonce")
+		let mut out := k.id.clone()
+		out.append_all(nonce)
+		out.append_all(sealed)
+		out
+	}
+
+	/// What a ticket holds, none when it is too old, was changed, or its key
+	/// is gone or another server's.
+	pub fn open(self, ticket: []u8, now: i64) -> ?Sealed {
+		if len(ticket) < 8 + 24 + 16 + 11 {
+			return none
+		}
+		for k in self.keys {
+			if k.id != ticket[0..8] {
+				continue
+			}
+			let aead := crypto.XChaCha20Poly1305.new(k.secret) else return none
+			let plain := aead.open(ticket[8..32], ticket[32..], k.id) else return none
+			let n := plain[2] as i64
+			if len(plain) < 11 + n {
+				return none
+			}
+			let mut made := 0
+			for b in plain[3 + n..11 + n] {
+				made = made << 8 | b as i64
+			}
+			if now < made or now - made >= LIFETIME {
+				return none
+			}
+			return Sealed{suite: (plain[0] as i64) << 8 | plain[1] as i64, psk: plain[3..3 + n].clone(), host: str.from_utf8(plain[11 + n..]) else return none, made: made}
+		}
+		none
+	}
+
+	/// What a `print` shows: no key.
+	pub fn format(self) -> str {
+		"tls.TicketKeys({len(self.keys)})"
+	}
+}
+
+/// A ticket a client has got.
+pub struct Ticket {
+	/// The bytes to show the server.
+	pub identity: [..]u8
+	pub suite: i64
+	pub psk: [..]u8
+	/// Added to its age, so that who listens learns nothing from it.
+	pub age_add: i64
+	/// When it came, and until when it is good: milliseconds since 1970.
+	pub came: i64
+	pub until: i64
+	/// Who the server was: with a ticket it shows no certificate.
+	pub certificates: [..]x509.Certificate
+
+	/// What a `print` shows: no secret.
+	pub fn format(self) -> str {
+		"tls.Ticket"
+	}
+}
+
+struct Place {
+	name: str
+	// The newest last.
+	tickets: [..]Ticket
+}
+
+/// Where a client keeps the tickets servers gave it, for its next connections:
+/// a handle, its copies are the same store. Each ticket is used once, so that
+/// two connections cannot be told to be the same client's. It is bounded: the
+/// oldest go.
+pub struct Tickets {
+	// The place used last is last.
+	places: task.Mutex[[..]Place]
+
+	/// An empty store.
+	pub fn new() -> Tickets {
+		let none_yet: [..]Place = []
+		Tickets{places: task.Mutex[[..]Place].new(none_yet)}
+	}
+
+	/// How many tickets it holds.
+	pub fn count(self) -> i64 {
+		let places := self.places.lock()
+		let mut n := 0
+		for p in places.* {
+			n += len(p.tickets)
+		}
+		n
+	}
+
+	/// Keeps a ticket of `place` that is good for `lifetime` seconds.
+	pub fn keep(self, place: str, t: Ticket, lifetime: i64) {
+		let mut mine := t.clone()
+		mine.until = t.came + (if lifetime < MOST_LIFETIME { lifetime } else { MOST_LIFETIME }) * 1000
+		if mine.until <= t.came {
+			return
+		}
+		let mut places := self.places.lock()
+		let mut p := Place{name: place, tickets: []}
+		for i in 0..len(places.*) {
+			if places.*[i].name == place {
+				p = places.*[i].clone()
+				places.*.remove(i)
+				break
+			}
+		}
+		p.tickets.append(mine)
+		if len(p.tickets) > MOST_OF_PLACE {
+			p.tickets.remove(0)
+		}
+		places.*.append(p)
+		if len(places.*) > MOST_PLACES {
+			places.*.remove(0)
+		}
+	}
+
+	/// The newest good ticket of `place`, which is then gone from here; none
+	/// when there is none. `now` in milliseconds since 1970.
+	pub fn take(self, place: str, now: i64) -> ?Ticket {
+		let mut places := self.places.lock()
+		for i in 0..len(places.*) {
+			if places.*[i].name != place {
+				continue
+			}
+			while len(places.*[i].tickets) > 0 {
+				let t := places.*[i].tickets.pop()
+				// (A clock set back makes a ticket come from the future.)
+				if now >= t.came and now < t.until and now / 1000 <= t.certificates[0].not_after {
+					return t
+				}
+			}
+			places.*.remove(i)
+			return none
+		}
+		none
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"tls.Tickets({self.count()})"
+	}
+}

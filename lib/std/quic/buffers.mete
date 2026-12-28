@@ -1,0 +1,290 @@
+// The bytes of a stream on their way: `Incoming`
+// puts what came in order, `Outgoing` keeps what was sent until the other side
+// has it. TLS's messages go through the same two (RFC 9000 §19.6).
+
+const errors := @import("error.mete")
+const ranges := @import("ranges.mete")
+const QuicError := errors.QuicError
+const Ranges := ranges.Ranges
+
+// Holes there may be in what came. Loss makes some; thousands are made on
+// purpose, for each costs a search.
+const MOST_HOLES: i64 = 1000
+
+/// Bytes that come in pieces, in any order, some twice.
+pub struct Incoming {
+	// The stream's bytes from `base`; those before `at` are read.
+	data: [..]u8 = []
+	base: i64 = 0
+	at: i64 = 0
+	came: Ranges = Ranges.new()
+	/// One past the highest byte that came: what flow control counts.
+	pub highest: i64 = 0
+	/// The stream's length, once the other side has said it.
+	pub size: ?i64 = none
+
+	/// Nothing yet.
+	pub fn new() -> Incoming {
+		Incoming{}
+	}
+
+	/// A piece that came. Whether there was room for it is the caller's to
+	/// check, with `growth`, before.
+	pub fn add(mut self, offset: i64, piece: []u8, end: bool) -> QuicError! {
+		let to := offset + len(piece)
+		try self.check_size(to, end)
+		if to > self.highest {
+			self.highest = to
+		}
+		if end {
+			self.size = to
+		}
+		// (What was read already may come again.)
+		let from := if offset < self.read_to() { self.read_to() } else { offset }
+		if from >= to {
+			return
+		}
+		if self.came.count() >= MOST_HOLES {
+			return QuicError.Transport(errors.INTERNAL_ERROR, 0, "a stream of more than {MOST_HOLES} holes")
+		}
+		if self.came.insert(from, to - 1) {
+			if to - self.base > len(self.data) {
+				self.data.resize(to - self.base, 0)
+			}
+			self.data[from - self.base..to - self.base].copy_from(piece[from - offset..])
+		}
+	}
+
+	/// What bytes up to `to` would add to `highest`.
+	pub fn growth(self, to: i64) -> i64 {
+		if to > self.highest { to - self.highest } else { 0 }
+	}
+
+	/// The length told by a RESET_STREAM or an end, against what is known
+	/// (RFC 9000 §4.5).
+	pub fn check_size(self, to: i64, end: bool) -> QuicError! {
+		if let n := self.size {
+			if to > n or (end and to != n) {
+				return QuicError.Transport(errors.FINAL_SIZE_ERROR, 0, "a stream of {n} bytes that now has {to}")
+			}
+		} else if end and to < self.highest {
+			return QuicError.Transport(errors.FINAL_SIZE_ERROR, 0, "a stream that ends at {to}, after byte {self.highest} came")
+		}
+	}
+
+	/// How many bytes were read.
+	pub fn read_to(self) -> i64 {
+		self.base + self.at
+	}
+
+	/// How many can be read now.
+	pub fn ready(self) -> i64 {
+		if self.came.count() == 0 {
+			return 0
+		}
+		let first := self.came.at(0)
+		if first.low > self.read_to() { 0 } else { first.high + 1 - self.read_to() }
+	}
+
+	/// Whether all there will ever be was read.
+	pub fn is_read(self) -> bool {
+		if let n := self.size { self.read_to() == n } else { false }
+	}
+
+	/// Moves what is ready to `out`, as much as fits; the count.
+	pub fn read(mut self, out: []mut u8) -> i64 {
+		let ready := self.ready()
+		let n := if len(out) < ready { len(out) } else { ready }
+		if n == 0 {
+			return 0
+		}
+		out[..n].copy_from(self.data[self.at..self.at + n])
+		self.at += n
+		self.came.remove_below(self.read_to())
+		self.tidy()
+		n
+	}
+
+	/// All that is ready.
+	pub fn take(mut self) -> [..]u8 {
+		let n := self.ready()
+		let out := self.data[self.at..self.at + n].clone()
+		self.at += n
+		self.came.remove_below(self.read_to())
+		self.tidy()
+		out
+	}
+
+	// Lets go of what was read, once it is the larger part.
+	fn tidy(mut self) {
+		if self.at == len(self.data) {
+			self.data.clear()
+		} else if self.at > 4096 and self.at * 2 > len(self.data) {
+			self.data = self.data[self.at..].clone()
+		} else {
+			return
+		}
+		self.base += self.at
+		self.at = 0
+	}
+}
+
+/// A piece to send.
+pub struct Piece {
+	pub offset: i64
+	pub data: [..]u8
+	/// The stream ends with it.
+	pub end: bool
+}
+
+/// Bytes to send, kept until they are acknowledged.
+pub struct Outgoing {
+	// The stream's bytes from `base`: those before are acknowledged.
+	data: [..]u8 = []
+	base: i64 = 0
+	/// How many bytes were sent, not counting any twice.
+	pub sent: i64 = 0
+	acked: Ranges = Ranges.new()
+	lost: Ranges = Ranges.new()
+	// The end: asked for, on its way, acknowledged.
+	pub ended: bool = false
+	end_sent: bool = false
+	end_acked: bool = false
+
+	/// Nothing yet.
+	pub fn new() -> Outgoing {
+		Outgoing{}
+	}
+
+	/// More to send.
+	pub fn write(mut self, bytes: []u8) {
+		self.data.append_all(bytes)
+	}
+
+	/// Nothing more comes.
+	pub fn end(mut self) {
+		self.ended = true
+	}
+
+	/// How many bytes were written, in all.
+	pub fn written(self) -> i64 {
+		self.base + len(self.data)
+	}
+
+	/// How many are kept.
+	pub fn held(self) -> i64 {
+		len(self.data)
+	}
+
+	/// How many were never sent.
+	pub fn unsent(self) -> i64 {
+		self.written() - self.sent
+	}
+
+	/// Whether there is something to send, when the other side takes bytes up
+	/// to `limit`: lost ones go whatever it is, they were counted once.
+	pub fn has_work(self, limit: i64) -> bool {
+		self.lost.count() > 0 or (self.unsent() > 0 and self.sent < limit) or (self.ended and not self.end_sent and self.unsent() == 0)
+	}
+
+	/// The next piece, of `room` bytes at most: what was lost, then what is
+	/// new, up to `limit`. None when there is nothing.
+	pub fn next(mut self, room: i64, limit: i64) -> ?Piece {
+		let mut from := self.sent
+		let mut to := self.written()
+		if self.lost.count() > 0 {
+			let r := self.lost.at(0)
+			from = r.low
+			to = r.high + 1
+		} else if to > limit {
+			to = if limit > from { limit } else { from }
+		}
+		if to - from > room {
+			to = from + room
+		}
+		let end := self.ended and not self.end_sent and to == self.written()
+		if to == from and not end {
+			return none
+		}
+		self.lost.remove_below(to)
+		if to > self.sent {
+			self.sent = to
+		}
+		if end {
+			self.end_sent = true
+		}
+		Piece{offset: from, data: self.data[from - self.base..to - self.base].clone(), end: end}
+	}
+
+	/// The other side has the piece of `n` bytes at `offset`.
+	pub fn acknowledge(mut self, offset: i64, n: i64, end: bool) {
+		if end {
+			self.end_acked = true
+			self.end_sent = true
+		}
+		let from := if offset < self.base { self.base } else { offset }
+		if offset + n <= from {
+			return
+		}
+		let _ := self.acked.insert(from, offset + n - 1)
+		// A piece taken for lost that came all the same.
+		if self.lost.count() > 0 {
+			self.lost = without(self.lost, from, offset + n - 1)
+		}
+		let first := self.acked.at(0)
+		if first.low == self.base {
+			let gone := first.high + 1 - self.base
+			// (Moving the rest down costs as much as it has: not for little.)
+			if gone == len(self.data) {
+				self.data.clear()
+			} else if gone > 65536 or gone * 2 > len(self.data) {
+				self.data = self.data[gone..].clone()
+			} else {
+				return
+			}
+			self.base += gone
+			self.acked.remove_below(self.base)
+		}
+	}
+
+	/// The piece was lost: it goes again, but for what is acknowledged.
+	pub fn lose(mut self, offset: i64, n: i64, end: bool) {
+		if end and not self.end_acked {
+			self.end_sent = false
+		}
+		let mut from := if offset < self.base { self.base } else { offset }
+		let to := offset + n
+		for i in 0..self.acked.count() {
+			let r := self.acked.at(i)
+			if r.high < from {
+				continue
+			}
+			if r.low >= to {
+				break
+			}
+			let _ := self.lost.insert(from, r.low - 1)
+			from = r.high + 1
+		}
+		let _ := self.lost.insert(from, to - 1)
+	}
+
+	/// Whether the other side has everything, the end too.
+	pub fn is_done(self) -> bool {
+		let mut whole := self.base
+		if self.acked.count() > 0 and self.acked.at(0).low == self.base {
+			whole = self.acked.at(0).high + 1
+		}
+		self.end_acked and whole == self.written()
+	}
+}
+
+// `r` without the numbers from `low` through `high`.
+fn without(r: Ranges, low: i64, high: i64) -> Ranges {
+	let mut out := Ranges.new()
+	for i in 0..r.count() {
+		let one := r.at(i)
+		let _ := out.insert(one.low, if one.high < low { one.high } else { low - 1 })
+		let _ := out.insert(if one.low > high { one.low } else { high + 1 }, one.high)
+	}
+	out
+}

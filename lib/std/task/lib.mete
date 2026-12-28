@@ -1,0 +1,778 @@
+// Tasks.
+//
+// `task.spawn(f)` runs `f` on another task and gives a `Handle`; `join` waits
+// for it. In the `app` profile each task is an OS thread; green threads come
+// with the `server` profile. In a `web` module tasks run on the one thread
+// WebAssembly has, each on a stack the engine suspends while the task waits.
+// How `context` behaves in a task.
+
+const collections := @import("std/collections")
+const mem := @import("std/mem")
+
+/// Why a task ended without a result.
+pub error TaskError {
+	// The task panicked; `msg` is the panic's message.
+	Panicked(msg: str)
+}
+
+/// A task whose result is a `T`. It moves (it has a destructor): a task is
+/// joined once. Dropped without a join, the task is detached: it runs on,
+/// nothing waits for it, and its result is dropped when it ends.
+pub struct Handle[T] {
+	// The runtime's record of the task; 0 once `join` took it.
+	id: i64
+
+	/// Waits for the task to end. Its result, or `Panicked(msg)` when it
+	/// panicked; a panic ends only the task.
+	pub fn join(own self) -> TaskError!T {
+		let mut h := self
+		let id := h.id
+		// Joined: the record is the join's to free, not the `drop`'s.
+		h.id = 0
+		if let msg := @intrinsic("task_wait", id) {
+			return TaskError.Panicked(msg)
+		}
+		@intrinsic("task_result", T, id)
+	}
+
+	// The handle ends without a join: the task is detached.
+	fn drop(mut self) {
+		if self.id != 0 {
+			@intrinsic("task_detach", T, self.id)
+		}
+	}
+}
+
+/// Runs `f` on a new task. The values `f` uses move into it, so the
+/// two tasks never share mutable data. The task starts with the
+/// program's default allocator.
+pub fn spawn[T](f: own fn() -> T) -> Handle[T] {
+	Handle[T]{id: @intrinsic("task_spawn", f)}
+}
+
+/// Waits for every task of `handles` and gives their results in the order
+/// of the handles (a `for` over the handles cannot `join`
+/// them, the array keeps its items). When tasks panicked, all of them are
+/// still waited for, and the first one in that order is the error.
+pub fn join_all[T](handles: own [..]Handle[T]) -> TaskError![..]T {
+	let mut left := handles
+	let mut out: [..]T = []
+	let mut failed: ?TaskError = none
+	// Taken from the end (`pop`: a `Handle` has one owner), so the last
+	// panic seen is the first in the handles' order; the results are put
+	// in order afterwards.
+	while len(left) > 0 {
+		let h := left.pop()
+		match h.join() {
+			ok(v) => out.append(v)
+			Panicked(msg) => failed = TaskError.Panicked(msg)
+		}
+	}
+	if let e := failed {
+		return e
+	}
+	collections.array.reverse(out)
+	out
+}
+
+/// Runs `f` on a thread of its own in every profile: for a GUI
+/// loop, a blocking C library, audio. Joined like `spawn`.
+pub fn thread[T](f: own fn() -> T) -> Handle[T] {
+	Handle[T]{id: @intrinsic("thread_spawn", f)}
+}
+
+// The runtime's (rt/sched).
+extern fn mete_os_thread_stack(bytes: i64)
+
+/// Gives every OS thread started from now on a stack of `bytes`: called before the
+/// first task, as a thread that waits for work keeps the stack it has. The usual is
+/// 8 MB, and it is never less. Those are the threads of `thread`, and in `app`
+/// of every task. For work that calls itself deeply, a parser or a walk over a
+/// tree: `task.set_thread_stack(1 << 30)`, then the work in `task.thread(f).join()`.
+/// Only address space is taken: memory is used as the stack grows into it.
+pub fn set_thread_stack(bytes: i64) {
+	mete_os_thread_stack(bytes)
+}
+
+/// Calls `f`, which may block for long (a C library, a big file): in
+/// `server` on a thread of its own while the calling task waits, so the
+/// green tasks keep running; in `app` it is a plain call.
+pub fn blocking[T](f: fn() -> T) -> T {
+	@intrinsic("task_blocking", f)
+}
+
+/// Calls `f` in this task and gives its result, or `Panicked(msg)` when it
+/// panicked: the panic unwinds to here (`defer`s run,
+/// owned values are dropped), is reported like any panic, and this task
+/// goes on. A panic boundary without a task: a server answers a request
+/// that panicked with an error page. Not for control flow; errors are
+/// values. Under the `abort` and handler panic modes nothing unwinds
+/// and the program stops as before; a stack overflow ends the task.
+pub fn catch[T](f: fn() -> T) -> TaskError!T {
+	// A `fn()` has no result to carry (`task.catch(fn() { ... })` did not
+	// compile). The rest of the body is not checked for that instance.
+	if @typeInfo(T).kind == "nothing" {
+		if let msg := @intrinsic("task_catch", f) {
+			return TaskError.Panicked(msg)
+		}
+		return
+	}
+	// The result leaves the closure through a cell: closures only read what
+	// they capture. A `Mutex` and not a channel, because nothing here waits: in
+	// a `web` module a function that may wait is one that gives JavaScript a
+	// Promise, and a channel's `send` may.
+	let out := Mutex[?T].new(none)
+	if let msg := @intrinsic("task_catch", fn() {
+		let result := f()
+		let mut slot := out.lock()
+		slot.* = result
+	}) {
+		return TaskError.Panicked(msg)
+	}
+	let mut slot := out.lock()
+	mem.take(slot.*) else panic("task.catch: the result is missing")
+}
+
+/// A channel between tasks: values sent at one end come out at the
+/// other, in order. A `Channel` copies like `str`: every copy
+/// is an end of the same channel, and the channel goes away with the last.
+pub struct Channel[T] {
+	h: mem.Handle
+
+	/// A channel with room for `capacity` values. With 0 (the default) a
+	/// `send` waits until a `recv` takes its value (a rendezvous).
+	pub fn new(capacity: i64 = 0) -> Channel[T] {
+		Channel[T]{h: @intrinsic("chan_new", T, capacity)}
+	}
+
+	/// Moves `v` into the channel; waits while it is full. Sending on a
+	/// closed channel panics.
+	pub fn send(self, v: own T) {
+		@intrinsic("chan_send", self.h, v)
+	}
+
+	/// The next value, waiting for one. `none` once the channel is closed
+	/// and empty: values sent before `close` still come out first.
+	pub fn recv(self) -> ?T {
+		@intrinsic("chan_recv", T, self.h)
+	}
+
+	/// The next value if one is there now, without waiting:
+	/// `none` when the channel is empty, or closed and empty.
+	pub fn try_recv(self) -> ?T {
+		@intrinsic("chan_try_recv", T, self.h)
+	}
+
+	/// Sends `v` if it can go now, without waiting: true when
+	/// it went into the channel, or, for a channel without capacity, to a
+	/// `recv` that was waiting for it. False when there was no room: `v`,
+	/// which moved into the call, is dropped. Panics on a closed channel,
+	/// as `send` does.
+	pub fn try_send(self, v: own T) -> bool {
+		@intrinsic("chan_try_send", self.h, v, 0)
+	}
+
+	/// `send` that waits for room no longer than `timeout_ns` nanoseconds
+	/// (`d.as_nanos()` of a `time.Duration`): true when `v` went
+	/// into the channel, false when the time passed first, and `v` is
+	/// dropped. Negative waits as long as it takes, 0 is `try_send`.
+	/// Panics on a closed channel.
+	pub fn send_timeout(self, v: own T, timeout_ns: i64) -> bool {
+		@intrinsic("chan_try_send", self.h, v, timeout_ns)
+	}
+
+	/// `recv` that waits for a value no longer than `timeout_ns`
+	/// nanoseconds: `none` when the time passed first, or the
+	/// channel is closed and empty. Negative waits as long as it takes, 0
+	/// is `try_recv`.
+	pub fn recv_timeout(self, timeout_ns: i64) -> ?T {
+		let deadline := mete_time_now_ns() + timeout_ns
+		while true {
+			if let v := self.try_recv() {
+				return v
+			}
+			if mete_channel_closed(@intrinsic("handle_ptr", self.h)) != 0 {
+				return none
+			}
+			// A value that came and went to another receiver ends the
+			// wait early: the time that is left is waited again.
+			let left := if timeout_ns < 0 { -1 } else { deadline - mete_time_now_ns() }
+			if timeout_ns >= 0 and left <= 0 {
+				return none
+			}
+			if select([self.ready()], timeout_ns: left) < 0 {
+				return none
+			}
+		}
+		none
+	}
+
+	/// This channel as a case of `task.select`: ready when it
+	/// has a value or is closed.
+	pub fn ready(self) -> Ready {
+		Ready{h: self.h, sends: false}
+	}
+
+	/// This channel as a case of `task.select` for sending:
+	/// ready when a `try_send` would go through (a free slot; for a channel
+	/// without capacity, a `recv` waiting), or when it is closed.
+	pub fn room(self) -> Ready {
+		Ready{h: self.h, sends: true}
+	}
+
+	/// No more sends. Receivers get what was sent before; closing twice
+	/// panics.
+	pub fn close(self) {
+		@intrinsic("chan_close", self.h)
+	}
+
+	/// `for x in ch`: every value until the channel is closed and empty.
+	pub fn next(mut self) -> ?T {
+		self.recv()
+	}
+}
+
+/// A case of `task.select`: a channel waited for, for a value
+/// (`ch.ready()`) or for room to send (`ch.room()`). Holds the channel, so
+/// it stays alive while waited for.
+pub struct Ready {
+	h: mem.Handle
+	sends: bool
+}
+
+extern fn mete_channel_select(hs: *any, sends: *any, n: i64, timeout_ns: i64) -> i64
+extern fn mete_channel_closed(h: *any) -> i32
+extern fn mete_time_now_ns() -> i64
+
+/// Waits until one of the channels of `cases` has a value (a `ch.ready()`
+/// case), has room to send (a `ch.room()` case) or is closed, and gives
+/// its index: the first such case when several are, so
+/// `match` takes it directly. With `timeout_ns` 0 or more (nanoseconds,
+/// `d.as_nanos()` of a `time.Duration`: `std.time` imports this package for
+/// its locks, so this one cannot name its types), -1 when that passes
+/// first; 0 does not wait at all (a `default`). The value is then taken
+/// with `try_recv` (or `recv`): another receiver may have been faster, so
+/// `try_recv` can still give `none`; and sent with `try_send`, which can
+/// still give false when another sender was faster.
+pub fn select(cases: []Ready, timeout_ns: i64 = -1) -> i64 {
+	let mut handles: [..]*any
+	// Per case: 1 when it waits for room to send.
+	let mut sends: [..]u8
+	handles.reserve(len(cases))
+	sends.reserve(len(cases))
+	for c in cases {
+		handles.append(@intrinsic("handle_ptr", c.h))
+		sends.append(if c.sends { 1 } else { 0 })
+	}
+	if len(handles) == 0 {
+		return mete_channel_select(@ptr(0), @ptr(0), 0, timeout_ns)
+	}
+	mete_channel_select(&handles[0] as *any, &sends[0] as *any, len(handles), timeout_ns)
+}
+
+/// The tasks of one `task.scope`. `spawn` starts a task that
+/// may use the variables around the scope: the scope waits for it.
+pub struct Scope {
+	raw: i64
+
+	/// Runs `f` on a new task of this scope. Inside the `task.scope`
+	/// block, `f` may change a variable of the code around the scope that
+	/// nothing else in the block uses (the one-writer rule).
+	pub fn spawn(self, f: own fn()) {
+		@intrinsic("scope_spawn", self.raw, f)
+	}
+}
+
+/// Runs `f`, then waits for every task it started with `sc.spawn`. When
+/// one of them panicked, `scope` panics with its message after all have
+/// finished. When `f` itself panics, the tasks are waited for
+/// before the panic goes on: they may borrow what `f` sees.
+pub fn scope(f: fn(Scope)) {
+	let sc := Scope{raw: @intrinsic("scope_new")}
+	// Left by a panic of `f`: its tasks end first (their own panics are
+	// not reported; `f`'s goes on).
+	let mut ended := false
+	defer if not ended {
+		let _ := @intrinsic("scope_end", sc.raw)
+	}
+	f(sc)
+	ended = true
+	if let msg := @intrinsic("scope_end", sc.raw) {
+		panic("a task in this scope panicked: {msg}")
+	}
+}
+
+/// A counter shared by tasks: a handle, so a copy is another
+/// handle to the same cell. Integer types; the cell has 64 bits.
+/// Every operation is sequentially consistent; memory orders come with
+/// `std.atomic`.
+pub struct Atomic[T] {
+	h: mem.Handle
+
+	/// An atomic holding `v`.
+	pub fn new(v: T) -> Atomic[T] {
+		Atomic[T]{h: @intrinsic("atomic_new", v as i64)}
+	}
+
+	/// The current value.
+	pub fn load(self) -> T {
+		@intrinsic("atomic_load", self.h) as T
+	}
+
+	/// Sets the value to `v`.
+	pub fn store(self, v: T) {
+		@intrinsic("atomic_store", self.h, v as i64)
+	}
+
+	/// Adds `v`; the value before.
+	pub fn add(self, v: T) -> T {
+		@intrinsic("atomic_add", self.h, v as i64) as T
+	}
+
+	/// Subtracts `v`; the value before.
+	pub fn sub(self, v: T) -> T {
+		@intrinsic("atomic_add", self.h, 0 - (v as i64)) as T
+	}
+
+	/// Stores `v`; the value before.
+	pub fn swap(self, v: T) -> T {
+		@intrinsic("atomic_swap", self.h, v as i64) as T
+	}
+
+	/// Stores `new` if the value is `expected`; true when it did.
+	pub fn compare_exchange(self, expected: T, new: T) -> bool {
+		@intrinsic("atomic_cas", self.h, expected as i64, new as i64)
+	}
+}
+
+/// A value behind a lock: a handle, so a copy is another
+/// handle to the same mutex. `lock` waits for it and gives a `Guard`, which
+/// reaches the value; the end of the guard's block unlocks.
+pub struct Mutex[T] {
+	h: mem.Handle
+
+	/// A mutex guarding `v`.
+	pub fn new(v: own T) -> Mutex[T] {
+		Mutex[T]{h: @intrinsic("mutex_new", v)}
+	}
+
+	/// Waits for the lock; the guard unlocks when dropped.
+	pub fn lock(self) -> Guard[T] {
+		@intrinsic("mutex_lock", T, self.h)
+	}
+}
+
+// --- More ways to wait ------------------------------------------
+//
+// Go's `sync` and Rust's `std::sync` beyond the mutex. Each one is a
+// handle like `Mutex`: a copy is the same lock, and tasks share it by
+// taking a copy. A wait parks the task in `server` and blocks the thread
+// in `app`, as a channel's does.
+
+extern fn mete_rwlock_init(h: *any)
+extern fn mete_mutex_relock(item: *any)
+
+/// A value behind a readers-writer lock: many tasks read it at
+/// once, or one changes it. `read` gives a `ReadGuard`, through which the
+/// value cannot change; `write` gives a `Guard` as `Mutex.lock` does. The
+/// end of a guard's block unlocks. Neither side starves: a reader that
+/// comes while a writer waits goes after it, and the readers that waited
+/// behind a writer go before the next one.
+pub struct RwLock[T] {
+	h: mem.Handle
+
+	/// A readers-writer lock guarding `v`.
+	pub fn new(v: own T) -> RwLock[T] {
+		// A mutex of the runtime with its readers' side switched on: both
+		// kinds of guard are the address of the value in it.
+		let h: mem.Handle = @intrinsic("mutex_new", v)
+		mete_rwlock_init(@intrinsic("handle_ptr", h))
+		RwLock[T]{h: h}
+	}
+
+	/// Waits until no writer holds the lock; other readers may be in.
+	pub fn read(self) -> ReadGuard[T] {
+		@intrinsic("rwlock_read", T, self.h)
+	}
+
+	/// Waits until nobody holds the lock.
+	pub fn write(self) -> Guard[T] {
+		@intrinsic("mutex_lock", T, self.h)
+	}
+}
+
+// One task waiting in a `Condvar`, a `Semaphore` or a `WaitGroup`: woken
+// by a value on `wake`, which has room for it, so the waker never waits.
+// `id` finds the waiter again when its wait runs out of time; `n` is what
+// it asked for (a semaphore's permits).
+struct Waiter {
+	id: i64
+	n: i64
+	wake: Channel[bool]
+}
+
+// The tasks waiting for something, first come first served.
+struct WaitList {
+	next_id: i64
+	queue: collections.Deque[Waiter]
+
+	fn new() -> WaitList {
+		WaitList{next_id: 0, queue: collections.Deque[Waiter].new()}
+	}
+
+	// A new waiter at the end of the list.
+	fn add(mut self, n: i64) -> Waiter {
+		let w := Waiter{id: self.next_id, n: n, wake: Channel[bool].new(capacity: 1)}
+		self.next_id += 1
+		self.queue.push_back(w)
+		w
+	}
+
+	// Takes the waiter `id` off the list; false when a waker took it
+	// first (its wake-up is then in the waiter's channel).
+	fn cancel(mut self, id: i64) -> bool {
+		let before := self.queue.len()
+		self.queue.retain(fn(w: Waiter) -> bool { w.id != id })
+		self.queue.len() < before
+	}
+}
+
+// Waits for `w`'s wake-up, at most `timeout_ns` (negative: without end).
+// False when the time passed first.
+fn wait_for(w: Waiter, timeout_ns: i64) -> bool {
+	if timeout_ns < 0 {
+		let _ := w.wake.recv()
+		return true
+	}
+	select([w.wake.ready()], timeout_ns: timeout_ns) == 0
+}
+
+/// A condition tasks wait for (Go's `sync.Cond`, Rust's `Condvar`): a task
+/// holding a mutex's guard waits here for another task to change the value
+/// and `notify`. `wait` lets go of the mutex while it waits and holds it
+/// again when it returns, so the condition is checked under the lock; it is
+/// checked in a loop, as another task may have changed the value between
+/// the wake-up and the lock.
+pub struct Condvar {
+	waiters: Mutex[WaitList]
+
+	/// A condition variable with no waiters.
+	pub fn new() -> Condvar {
+		Condvar{waiters: Mutex[WaitList].new(WaitList.new())}
+	}
+
+	/// Unlocks `g`'s mutex, waits for a `notify`, locks it again.
+	pub fn wait[T](self, g: Guard[T]) {
+		let _ := self.wait_timeout(g, -1)
+	}
+
+	/// As `wait`, for at most `timeout_ns` nanoseconds (`d.as_nanos()` of a
+	/// `time.Duration`; `std.time` imports this package, so its types cannot
+	/// be named here). False when the time passed without a `notify`. The
+	/// mutex is held again either way.
+	pub fn wait_timeout[T](self, g: Guard[T], timeout_ns: i64) -> bool {
+		// On the list before the mutex is let go: a task that changes the
+		// value after this one checked it takes the mutex first, so its
+		// `notify` finds this waiter (no lost wake-up).
+		let w := self.enlist()
+		@intrinsic("mutex_unlock", g)
+		let mut notified := wait_for(w, timeout_ns)
+		if not notified {
+			let mut list := self.waiters.lock()
+			// Not on the list any more: a `notify` chose this task just
+			// as the time ran out. That wake-up must not be lost.
+			notified = not list.cancel(w.id)
+		}
+		mete_mutex_relock(&g.* as *any)
+		notified
+	}
+
+	fn enlist(self) -> Waiter {
+		let mut list := self.waiters.lock()
+		list.add(1)
+	}
+
+	/// Wakes the task that has waited longest, if any.
+	pub fn notify_one(self) {
+		let mut list := self.waiters.lock()
+		if let w := list.queue.pop_front() {
+			w.wake.send(true)
+		}
+	}
+
+	/// Wakes every waiting task.
+	pub fn notify_all(self) {
+		let mut list := self.waiters.lock()
+		while true {
+			let w := list.queue.pop_front() else break
+			w.wake.send(true)
+		}
+	}
+}
+
+struct SemState {
+	permits: i64
+	list: WaitList
+}
+
+/// A counting semaphore (Go's `semaphore.Weighted`, tokio's `Semaphore`):
+/// `permits` things may be in use at once; `acquire` waits for one (or
+/// `n`), `release` gives it back. First come, first served: a task waiting
+/// for many permits is not overtaken by tasks that ask for few.
+pub struct Semaphore {
+	capacity: i64
+	state: Mutex[SemState]
+
+	/// A semaphore with `permits` free permits; panics if negative.
+	pub fn new(permits: i64) -> Semaphore {
+		if permits < 0 {
+			panic("task.Semaphore.new: {permits} permits")
+		}
+		Semaphore{
+			capacity: permits,
+			state: Mutex[SemState].new(SemState{permits: permits, list: WaitList.new()}),
+		}
+	}
+
+	/// Takes `n` permits, waiting until they are free.
+	pub fn acquire(self, n: i64 = 1) {
+		let _ := self.acquire_timeout(n, -1)
+	}
+
+	/// As `acquire`, for at most `timeout_ns` nanoseconds; false (and no
+	/// permit taken) when the time passed first.
+	pub fn acquire_timeout(self, n: i64, timeout_ns: i64) -> bool {
+		self.check(n, "acquire")
+		let w := self.take_or_wait(n) else return true
+		if wait_for(w, timeout_ns) {
+			return true
+		}
+		let mut s := self.state.lock()
+		// Off the list already: `release` handed the permits over just as
+		// the time ran out. They are this task's.
+		not s.list.cancel(w.id)
+	}
+
+	/// Takes `n` permits if they are free now and nobody waits; no wait.
+	pub fn try_acquire(self, n: i64 = 1) -> bool {
+		self.check(n, "try_acquire")
+		let mut s := self.state.lock()
+		if s.list.queue.is_empty() and s.permits >= n {
+			s.permits -= n
+			return true
+		}
+		false
+	}
+
+	/// Gives `n` permits back and hands them to the tasks that wait, in
+	/// their order. More permits than the semaphore was made with: a panic
+	/// (a `release` without its `acquire`).
+	pub fn release(self, n: i64 = 1) {
+		self.check(n, "release")
+		let mut s := self.state.lock()
+		if s.permits + n > self.capacity {
+			panic("task.Semaphore.release: more permits than the {self.capacity} it has")
+		}
+		s.permits += n
+		while true {
+			let first := s.list.queue.front() else break
+			// The first in line does not fit yet: the ones behind wait
+			// too, or it would never get its turn.
+			if first.n > s.permits {
+				break
+			}
+			s.permits -= first.n
+			let _ := s.list.queue.pop_front()
+			first.wake.send(true)
+		}
+	}
+
+	/// The permits free now.
+	pub fn available(self) -> i64 {
+		let s := self.state.lock()
+		s.permits
+	}
+
+	// The permits now, or a waiter to wait on for them.
+	fn take_or_wait(self, n: i64) -> ?Waiter {
+		let mut s := self.state.lock()
+		if s.list.queue.is_empty() and s.permits >= n {
+			s.permits -= n
+			return none
+		}
+		s.list.add(n)
+	}
+
+	fn check(self, n: i64, what: str) {
+		if n < 1 or n > self.capacity {
+			panic("task.Semaphore.{what}: {n} permits of {self.capacity}")
+		}
+	}
+}
+
+struct GroupState {
+	count: i64
+	list: WaitList
+}
+
+// Waits for a number of tasks to finish (Go's `sync.WaitGroup`): `add`
+// before a task starts, `done` when it ends, `wait` until the count is
+// back at zero. `spawn` does the first two around a function.
+//
+//     let wg := task.WaitGroup.new()
+//     for url in urls {
+//         wg.spawn(fn() { fetch(url) })
+//     }
+//     wg.wait()
+//
+/// Inside one function `task.scope` does the same and lets the tasks use
+/// its variables; a `WaitGroup` is for tasks started in different places.
+pub struct WaitGroup {
+	state: Mutex[GroupState]
+
+	/// A wait group with a count of 0.
+	pub fn new() -> WaitGroup {
+		WaitGroup{state: Mutex[GroupState].new(GroupState{count: 0, list: WaitList.new()})}
+	}
+
+	/// `n` more tasks to wait for (negative: fewer). A count below zero is
+	/// a panic: a `done` without its `add`.
+	pub fn add(self, n: i64) {
+		let mut s := self.state.lock()
+		if s.count + n < 0 {
+			panic("task.WaitGroup: the count went below zero")
+		}
+		s.count += n
+		if s.count == 0 {
+			while true {
+				let w := s.list.queue.pop_front() else break
+				w.wake.send(true)
+			}
+		}
+	}
+
+	/// One task finished.
+	pub fn done(self) {
+		self.add(-1)
+	}
+
+	/// Runs `f` on a new task that the group waits for; a panic in `f`
+	/// still counts the task as finished.
+	pub fn spawn(self, f: own fn()) {
+		self.add(1)
+		let group := self
+		let _ := spawn(fn() {
+			defer group.done()
+			f()
+		})
+	}
+
+	/// Waits until the count is zero.
+	pub fn wait(self) {
+		let _ := self.wait_timeout(-1)
+	}
+
+	/// As `wait`, for at most `timeout_ns` nanoseconds; false when tasks
+	/// were still running then.
+	pub fn wait_timeout(self, timeout_ns: i64) -> bool {
+		let w := self.waiter() else return true
+		if wait_for(w, timeout_ns) {
+			return true
+		}
+		let mut s := self.state.lock()
+		not s.list.cancel(w.id)
+	}
+
+	/// The tasks not finished yet.
+	pub fn count(self) -> i64 {
+		let s := self.state.lock()
+		s.count
+	}
+
+	// A waiter to wait on, or `none` when nothing is running.
+	fn waiter(self) -> ?Waiter {
+		let mut s := self.state.lock()
+		if s.count == 0 {
+			return none
+		}
+		s.list.add(1)
+	}
+}
+
+/// Runs a function once, whichever task and copy asks (Go's `sync.Once`):
+/// set-up that must not happen twice. Every `call` returns after the one
+/// run has finished. A run that panics still counts (as in Go): the others
+/// do not run it again.
+pub struct Once {
+	// 1 once the run has finished: later calls take no lock.
+	finished: Atomic[i64]
+	// True from the start of the run; held locked during it.
+	started: Mutex[bool]
+
+	/// A `Once` that has not run yet.
+	pub fn new() -> Once {
+		Once{finished: Atomic[i64].new(0), started: Mutex[bool].new(false)}
+	}
+
+	/// Runs `f` the first time only; callers during that run wait for it to end.
+	pub fn call(self, f: fn()) {
+		if self.finished.load() == 1 {
+			return
+		}
+		// Callers that come during the run wait here for it to end.
+		let mut started := self.started.lock()
+		if started.* {
+			return
+		}
+		started.* = true
+		f()
+		self.finished.store(1)
+	}
+
+	/// True once the run has finished.
+	pub fn is_done(self) -> bool {
+		self.finished.load() == 1
+	}
+}
+
+/// A value computed once, by the first task that asks (Rust's `OnceLock`,
+/// Go's `sync.OnceValue`): a table, a connection, a parsed configuration
+/// shared by tasks. Every `get_or_init` gives a copy of the same value.
+pub struct OnceCell[T] {
+	slot: Mutex[?T]
+
+	/// An empty cell.
+	pub fn new() -> OnceCell[T] {
+		let empty: ?T = none
+		OnceCell[T]{slot: Mutex[?T].new(empty)}
+	}
+
+	/// The value; `init` computes it when this is the first call. Callers
+	/// that come meanwhile wait for it. When `init` panics the cell stays
+	/// empty and the next caller computes it.
+	pub fn get_or_init(self, init: fn() -> T) -> T {
+		let mut slot := self.slot.lock()
+		if let v := slot.* {
+			return v.clone()
+		}
+		let v := init()
+		slot.* = v.clone()
+		v
+	}
+
+	/// The value, or `none` when nothing computed it yet.
+	pub fn get(self) -> ?T {
+		let slot := self.slot.lock()
+		slot.*.clone()
+	}
+
+	/// Stores `v` when the cell is empty; false (and `v` dropped) otherwise.
+	pub fn set(self, v: own T) -> bool {
+		let mut slot := self.slot.lock()
+		if let _ := slot.* {
+			return false
+		}
+		slot.* = v
+		true
+	}
+}

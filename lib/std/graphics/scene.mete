@@ -1,0 +1,1060 @@
+// A vector scene: filled and stroked outlines and text, independent of where it
+// is shown (the shared "buffer" between std.plot and PDF, SVG, PNG).
+//
+// Input: items added in drawing order. Output: the items themselves (for a
+// PDF writer to draw natively), the scene as SVG text, and the helpers a
+// rasterizer needs: curves flattened into polylines, and strokes turned
+// into outlines to fill. Coordinates are points (or pixels) with the origin
+// at the top left and y going down, as in SVG and on screens.
+//
+// What any drawing needs beyond plots: groups (a transform, a clip, one opacity
+// for the whole group), gradient fills, pictures, text in any std.font face
+// with letter spacing, links, and the box the ink covers. Every backend (PNG in
+// std.image.raster, SVG here, PDF in std.pdf) draws every item.
+
+const font := @import("std/font")
+const paths := font.path
+const compress := @import("std/compress")
+const encoding := @import("std/encoding")
+const math := @import("std/math")
+
+/// A colour: red, green, blue, and opacity from 0 to 1.
+pub struct Color {
+	pub r: u8
+	pub g: u8
+	pub b: u8
+	pub a: f64 = 1.0
+
+	/// `#rrggbb`, as SVG and CSS write it.
+	pub fn hex(self) -> str {
+		let digits := "0123456789abcdef".bytes()
+		let mut out: [..]u8 = ['#']
+		for v in [self.r, self.g, self.b] {
+			out.append(digits[(v >> 4) as i64])
+			out.append(digits[(v & 15) as i64])
+		}
+		str.from_utf8(out) else "#000000"
+	}
+}
+
+/// Black.
+/// A paragraph's direction (`Text.direction`).
+pub const Direction := font.line.Direction
+
+pub const BLACK := Color{r: 0, g: 0, b: 0}
+/// White.
+pub const WHITE := Color{r: 255, g: 255, b: 255}
+
+/// How the ends of an open line are drawn.
+pub enum Cap { Butt, Round, Square }
+
+/// How two segments of a line meet.
+pub enum Join { Miter, Round, Bevel }
+
+/// How a line is drawn.
+pub struct Stroke {
+	pub color: Color = BLACK
+	pub width: f64 = 1.0
+	/// Dash and gap lengths in turn; empty for a solid line.
+	pub dash: [..]f64 = []
+	pub cap: Cap = Cap.Butt
+	pub join: Join = Join.Miter
+}
+
+/// Which built-in face a text uses (Noto Sans, std.font).
+pub enum Weight { Regular, Bold }
+
+/// Which point of the text is at its (x, y): its start, middle or end
+/// along the baseline.
+pub enum Anchor { Start, Middle, End }
+
+/// An affine transform: (x, y) → (a·x + c·y + e, b·x + d·y + f).
+pub struct Matrix {
+	pub a: f64 = 1.0
+	pub b: f64 = 0.0
+	pub c: f64 = 0.0
+	pub d: f64 = 1.0
+	pub e: f64 = 0.0
+	pub f: f64 = 0.0
+
+	/// A move by (x, y).
+	pub fn translate(x: f64, y: f64) -> Matrix {
+		Matrix{e: x, f: y}
+	}
+
+	/// A scale by sx across and sy down.
+	pub fn scale(sx: f64, sy: f64) -> Matrix {
+		Matrix{a: sx, d: sy}
+	}
+
+	/// A turn by `degrees` about the origin, counter-clockwise as seen on
+	/// the canvas (whose y goes down), like a turned `Text`.
+	pub fn rotate(degrees: f64) -> Matrix {
+		let r := degrees * 3.141592653589793 / 180.0
+		let cs := math.cos(r)
+		let sn := math.sin(r)
+		Matrix{a: cs, b: -sn, c: sn, d: cs}
+	}
+
+	/// A skew: x moved by tan(ax)·y, y by tan(ay)·x (degrees).
+	pub fn skew(ax: f64, ay: f64) -> Matrix {
+		Matrix{c: math.tan(ax * 3.141592653589793 / 180.0), b: math.tan(ay * 3.141592653589793 / 180.0)}
+	}
+
+	/// This transform, then `after`.
+	pub fn then(self, after: Matrix) -> Matrix {
+		Matrix{a: self.a * after.a + self.b * after.c, b: self.a * after.b + self.b * after.d, c: self.c * after.a + self.d * after.c, d: self.c * after.b + self.d * after.d, e: self.e * after.a + self.f * after.c + after.e, f: self.e * after.b + self.f * after.d + after.f}
+	}
+
+	/// Where (x, y) goes.
+	pub fn apply(self, x: f64, y: f64) -> (f64, f64) {
+		(self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
+	}
+
+	/// The transform that undoes this one; none when it flattens the plane.
+	pub fn invert(self) -> ?Matrix {
+		let det := self.a * self.d - self.b * self.c
+		if det == 0.0 or not (det == det) {
+			return none
+		}
+		let ia := self.d / det
+		let ib := -self.b / det
+		let ic := -self.c / det
+		let id := self.a / det
+		Matrix{a: ia, b: ib, c: ic, d: id, e: -(self.e * ia + self.f * ic), f: -(self.e * ib + self.f * id)}
+	}
+
+	/// How much lengths grow on average: the square root of the area's.
+	pub fn length_scale(self) -> f64 {
+		let det := self.a * self.d - self.b * self.c
+		math.sqrt(if det < 0.0 { -det } else { det })
+	}
+}
+
+/// One colour of a gradient at `at` (0 at its start, 1 at its end).
+pub struct Stop {
+	pub at: f64
+	pub color: Color
+}
+
+/// Linear along a line, or radial between two circles.
+pub enum GradientKind { Linear, Radial }
+
+/// A gradient: linear from (x0, y0) to (x1, y1), or radial from the circle
+/// (x0, y0, r0) to (x1, y1, r1); its colours at the stops; past the ends
+/// the end colours carry on (`extend`), else nothing is painted there.
+pub struct Gradient {
+	pub kind: GradientKind = GradientKind.Linear
+	pub x0: f64
+	pub y0: f64
+	pub r0: f64 = 0.0
+	pub x1: f64
+	pub y1: f64
+	pub r1: f64 = 0.0
+	pub stops: [..]Stop = []
+	pub extend: bool = true
+
+	/// Where (x, y) falls along the gradient (0 ..= 1 inside it), none
+	/// where it paints nothing.
+	pub fn t_at(self, x: f64, y: f64) -> ?f64 {
+		let mut t := 0.0
+		match self.kind {
+			Linear => {
+				let dx := self.x1 - self.x0
+				let dy := self.y1 - self.y0
+				let len2 := dx * dx + dy * dy
+				t = if len2 > 0.0 { ((x - self.x0) * dx + (y - self.y0) * dy) / len2 } else { 0.0 }
+			}
+			Radial => {
+				// The largest t whose circle (centre and radius moving from
+				// the first to the second) passes through the point: the
+				// root of a quadratic (§8.7.4.5.4 of PDF, as SVG and canvas).
+				let cdx := self.x1 - self.x0
+				let cdy := self.y1 - self.y0
+				let dr := self.r1 - self.r0
+				let px := x - self.x0
+				let py := y - self.y0
+				let qa := cdx * cdx + cdy * cdy - dr * dr
+				let qb := px * cdx + py * cdy + self.r0 * dr
+				let qc := px * px + py * py - self.r0 * self.r0
+				if qa == 0.0 {
+					if qb == 0.0 {
+						return none
+					}
+					t = qc / (2.0 * qb)
+				} else {
+					let disc := qb * qb - qa * qc
+					if disc < 0.0 {
+						return none
+					}
+					let root := math.sqrt(disc)
+					let t1 := (qb + root) / qa
+					let t2 := (qb - root) / qa
+					t = if self.r0 + t1 * dr >= 0.0 { t1 } else { t2 }
+					if self.r0 + t * dr < 0.0 {
+						return none
+					}
+				}
+			}
+		}
+		if t < 0.0 or t > 1.0 {
+			if not self.extend {
+				return none
+			}
+			t = if t < 0.0 { 0.0 } else { 1.0 }
+		}
+		t
+	}
+
+	/// The colour at `t`: mixed between the stops either side.
+	pub fn color_at(self, t: f64) -> Color {
+		let n := len(self.stops)
+		if n == 0 {
+			return BLACK
+		}
+		if t <= self.stops[0].at {
+			return self.stops[0].color
+		}
+		for i in 1..n {
+			let s := self.stops[i]
+			if t <= s.at {
+				let p := self.stops[i - 1]
+				let k := if s.at > p.at { (t - p.at) / (s.at - p.at) } else { 1.0 }
+				let mix := fn(a: u8, b: u8) -> u8 { ((a as f64) * (1.0 - k) + (b as f64) * k + 0.5) as u8 }
+				return Color{r: mix(p.color.r, s.color.r), g: mix(p.color.g, s.color.g), b: mix(p.color.b, s.color.b), a: p.color.a * (1.0 - k) + s.color.a * k}
+			}
+		}
+		self.stops[n - 1].color
+	}
+}
+
+/// A picture: `w` × `h` pixels of `channels` (1 grey, 2 grey and alpha, 3
+/// RGB, 4 RGBA) in rows from the top, or a JPEG file's bytes kept as they
+/// are (`jpeg`, its size and channels still given) so PDF and SVG embed
+/// it unchanged; std.image decodes it for PNG.
+pub struct Pixels {
+	pub w: i64
+	pub h: i64
+	pub channels: i64
+	pub data: [..]u8 = []
+	pub jpeg: [..]u8 = []
+	/// Smoothed when enlarged (photos); off: each pixel a sharp square
+	/// (pixel art, small icons).
+	pub smooth: bool = true
+	/// A name these pixels always have (a file's path, a URL): a renderer
+	/// that keeps pictures (a GPU's textures) knows them by it without
+	/// reading their bytes. Empty: known by their bytes.
+	pub key: str = ""
+
+	/// Whether `self` and `o` are the same picture: by their keys when
+	/// both have one, else by everything they hold.
+	pub fn same(self, o: Pixels) -> bool {
+		if self.key != "" and o.key != "" {
+			return self.key == o.key and self.w == o.w and self.h == o.h and self.smooth == o.smooth
+		}
+		self == o
+	}
+}
+
+/// A text: one line, its baseline's anchor point at (x, y), turned by
+/// `angle` degrees (counter-clockwise, as people read a turned label).
+pub struct Text {
+	pub text: str
+	pub x: f64
+	pub y: f64
+	pub size: f64 = 10.0
+	pub color: Color = BLACK
+	pub weight: Weight = Weight.Regular
+	pub anchor: Anchor = Anchor.Start
+	pub angle: f64 = 0.0
+	/// A face of the scene (`Scene.add_font`); -1: built-in Noto Sans in
+	/// `weight`.
+	pub font: i64 = -1
+	/// Extra space after each character, in the text's units.
+	pub spacing: f64 = 0.0
+	/// The direction of its paragraph: from its first strong
+	/// character (`Auto`), or given. A text of left-to-right characters
+	/// only is drawn the same either way.
+	pub direction: font.line.Direction = font.line.Direction.Auto
+}
+
+/// One thing drawn.
+pub enum Item {
+	/// An outline filled (non-zero, or even-odd).
+	Fill(path: paths.Path, color: Color, even_odd: bool)
+	/// An outline stroked.
+	Line(path: paths.Path, style: Stroke)
+	/// A line of text.
+	Label(text: Text)
+	/// An outline filled with a gradient.
+	Shade(path: paths.Path, gradient: Gradient, even_odd: bool)
+	/// A scene drawn through a transform, inside a clip (in the group's
+	/// own units), at one opacity as a whole (overlaps inside it do not
+	/// show through each other). A group's scene with no faces of its
+	/// own uses those of the scene around it.
+	Group(scene: Scene, transform: Matrix, clip: ?paths.Path, opacity: f64)
+	/// A picture stretched over the rectangle with its top left corner at
+	/// (x, y).
+	Picture(pixels: Pixels, x: f64, y: f64, w: f64, h: f64)
+	/// A rectangle that opens `target` when clicked: a URL, or "#name" for
+	/// a place in the same document. Not drawn.
+	Link(x: f64, y: f64, w: f64, h: f64, target: str)
+}
+
+/// Items in drawing order on a canvas of `width` × `height`.
+pub struct Scene {
+	pub width: f64
+	pub height: f64
+	pub items: [..]Item = []
+	/// The faces its texts use (`Text.font`).
+	pub fonts: [..]font.Font = []
+	/// The face (by its number in `fonts`) a text's characters its own
+	/// face lacks are drawn in: symbols, another script; -1 for none.
+	pub fallback: i64 = -1
+	/// The faces tried after `fallback`, in order (the system's,
+	/// found for the characters a program shows).
+	pub fallbacks: [..]i64 = []
+
+	/// The faces a text's missing characters are looked for in, in order:
+	/// `fallback`, then `fallbacks`.
+	pub fn chain(self) -> [..]i64 {
+		let mut out: [..]i64
+		if self.fallback >= 0 {
+			out.append(self.fallback)
+		}
+		for f in self.fallbacks {
+			out.append(f)
+		}
+		out
+	}
+
+	/// An empty scene of this size.
+	pub fn new(width: f64, height: f64) -> Scene {
+		Scene{width: width, height: height}
+	}
+
+	/// Fills `path` with `color` (non-zero rule).
+	pub fn fill(mut self, path: own paths.Path, color: Color) {
+		self.items.append(Item.Fill(path, color, false))
+	}
+
+	/// Strokes `path` in `style`.
+	pub fn stroke(mut self, path: own paths.Path, style: own Stroke) {
+		self.items.append(Item.Line(path, style))
+	}
+
+	/// Adds a line of text.
+	pub fn text(mut self, t: own Text) {
+		self.items.append(Item.Label(t))
+	}
+
+	/// Adds a face for texts; gives its number for `Text.font`.
+	pub fn add_font(mut self, f: own font.Font) -> i64 {
+		self.fonts.append(f)
+		len(self.fonts) - 1
+	}
+
+	/// Fills `path` with a gradient (non-zero rule).
+	pub fn shade(mut self, path: own paths.Path, g: own Gradient) {
+		self.items.append(Item.Shade(path, g, false))
+	}
+
+	/// Draws `inner` through `transform`, inside `clip`, at `opacity`.
+	pub fn group(mut self, inner: own Scene, transform: Matrix = Matrix{}, clip: ?paths.Path = none, opacity: f64 = 1.0) {
+		self.items.append(Item.Group(inner, transform, clip.clone(), opacity))
+	}
+
+	/// A picture over the rectangle with its top left corner at (x, y).
+	pub fn picture(mut self, p: own Pixels, x: f64, y: f64, w: f64, h: f64) {
+		self.items.append(Item.Picture(p, x, y, w, h))
+	}
+
+	/// A link over the rectangle with its top left corner at (x, y).
+	pub fn link(mut self, x: f64, y: f64, w: f64, h: f64, target: str) {
+		self.items.append(Item.Link(x, y, w, h, target))
+	}
+
+	/// The box the ink covers (x0, y0, x1, y1), none for a scene that
+	/// draws nothing: paths by their points (curves by their control
+	/// points, so the box may be a little large), strokes widened by half
+	/// their width, texts by their advance and the face's height, groups
+	/// through their transform and inside their clip. Links are not ink.
+	pub fn bounds(self) -> ?[4]f64 {
+		let mut b := Bounds{}
+		self.bounds_into(b, Matrix{})
+		b.box()
+	}
+
+	fn bounds_into(self, b: mut Bounds, m: Matrix) {
+		for item in self.items {
+			match item {
+				Fill(path, _, _) => b.path(path, m, 0.0)
+				Shade(path, _, _) => b.path(path, m, 0.0)
+				Line(path, style) => b.path(path, m, style.width / 2.0)
+				Label(t) => {
+					let f := if t.font >= 0 and t.font < len(self.fonts) { self.fonts[t.font].clone() } else if t.weight == Weight.Bold { font.bold() } else { font.regular() }
+					let k := t.size / f.units_per_em as f64
+					let w := font.measure(f, t.text, t.size) + t.spacing * t.text.char_count() as f64
+					let shift := match t.anchor {
+						Start => 0.0
+						Middle => -w / 2.0
+						End => -w
+					}
+					// The text's box in its own frame (y up from the
+					// baseline), turned and moved into the scene.
+					let turn := Matrix.scale(1.0, -1.0).then(Matrix.rotate(t.angle)).then(Matrix.translate(t.x, t.y)).then(m)
+					let top := f.ascender as f64 * k
+					let bottom := f.descender as f64 * k
+					for corner in [(shift, bottom), (shift + w, bottom), (shift, top), (shift + w, top)] {
+						let cx, cy := corner
+						let px, py := turn.apply(cx, cy)
+						b.add(px, py)
+					}
+				}
+				Picture(_, x, y, w, h) => {
+					for corner in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+						let cx, cy := corner
+						let px, py := m.apply(cx, cy)
+						b.add(px, py)
+					}
+				}
+				Group(inner, tr, clip, _) => {
+					let gm := tr.then(m)
+					let mut ib := Bounds{}
+					inner.bounds_into(ib, gm)
+					if let c := clip.clone() {
+						let mut cb := Bounds{}
+						cb.path(c, gm, 0.0)
+						ib.intersect(cb)
+					}
+					b.merge(ib)
+				}
+				Link(_, _, _, _, _) => {}
+			}
+		}
+	}
+
+	/// Fills the rectangle with its top left corner at (x, y).
+	pub fn rect(mut self, x: f64, y: f64, w: f64, h: f64, color: Color) {
+		self.fill(rectangle(x, y, w, h), color)
+	}
+
+	/// A straight line from (x0, y0) to (x1, y1).
+	pub fn line(mut self, x0: f64, y0: f64, x1: f64, y1: f64, style: own Stroke) {
+		let mut p := paths.Path.new()
+		p.move_to(x0, y0)
+		p.line_to(x1, y1)
+		self.stroke(p, style)
+	}
+
+	/// Draws every item of `other` into this scene, moved by (dx, dy): how
+	/// a grid of small plots or a figure inside a page is put together.
+	/// Its faces join this scene's (texts renumbered to them).
+	pub fn place(mut self, other: Scene, dx: f64, dy: f64) {
+		let base := len(self.fonts)
+		for f in other.fonts {
+			self.fonts.append(f.clone())
+		}
+		let mv := Matrix.translate(dx, dy)
+		for item in other.items {
+			let moved := match item {
+				Fill(path, color, even_odd) => Item.Fill(path.scaled(1.0, 1.0, dx, dy), color, even_odd)
+				Line(path, style) => Item.Line(path.scaled(1.0, 1.0, dx, dy), style)
+				Label(t) => {
+					let mut u := t.clone()
+					u.x += dx
+					u.y += dy
+					if u.font >= 0 {
+						u.font += base
+					}
+					Item.Label(u)
+				}
+				Shade(path, g, even_odd) => {
+					let mut h := g.clone()
+					h.x0 += dx
+					h.y0 += dy
+					h.x1 += dx
+					h.y1 += dy
+					Item.Shade(path.scaled(1.0, 1.0, dx, dy), h, even_odd)
+				}
+				Group(inner, tr, clip, op) => Item.Group(inner, tr.then(mv), clip, op)
+				Picture(p, x, y, w, h) => Item.Picture(p, x + dx, y + dy, w, h)
+				Link(x, y, w, h, target) => Item.Link(x + dx, y + dy, w, h, target)
+			}
+			self.items.append(moved)
+		}
+	}
+
+	/// The scene as an SVG document. Text names Noto Sans first (or its
+	/// own face's family), then any sans-serif face, so the SVG reads the
+	/// same where the face is absent.
+	pub fn svg(self) -> str {
+		let mut ids := 0
+		let body := self.svg_items(ids)
+		// The xlink namespace only where pictures or links use it, so
+		// other scenes' SVG stays as it was.
+		let xlink := if self.uses_xlink() { " xmlns:xlink=\"http://www.w3.org/1999/xlink\"" } else { "" }
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"{xlink} width=\"{num(self.width)}\" height=\"{num(self.height)}\" viewBox=\"0 0 {num(self.width)} {num(self.height)}\">{body}\n</svg>\n"
+	}
+
+	// Whether a picture or a link is anywhere in the scene.
+	fn uses_xlink(self) -> bool {
+		for item in self.items {
+			match item {
+				Picture(_, _, _, _, _) => return true
+				Link(_, _, _, _, _) => return true
+				Group(inner, _, _, _) => {
+					if inner.uses_xlink() {
+						return true
+					}
+				}
+				_ => {}
+			}
+		}
+		false
+	}
+
+	// The items as SVG elements; gradients and clips get ids from `ids`,
+	// defined just before their use.
+	fn svg_items(self, ids: mut i64) -> str {
+		let mut out := ""
+		for item in self.items {
+			let part := match item {
+				Fill(path, color, even_odd) => {
+					let rule := if even_odd { " fill-rule=\"evenodd\"" } else { "" }
+					"<path d=\"{path.svg()}\" fill=\"{color.hex()}\"{opacity("fill", color)}{rule}/>"
+				}
+				Line(path, style) => "<path d=\"{path.svg()}\" fill=\"none\"{stroke_attrs(style)}/>"
+				Label(t) => {
+					if t.font >= 0 and t.font < len(self.fonts) {
+						// The face's family first, its style as weight and slant.
+						let f := self.fonts[t.font].clone()
+						let mut u := t.clone()
+						u.weight = if f.style.contains("Bold") or f.style.contains("Black") or f.style.contains("Heavy") { Weight.Bold } else { Weight.Regular }
+						let slant := if f.style.contains("Italic") or f.style.contains("Oblique") { " font-style=\"italic\"" } else { "" }
+						text_svg(u, "{xml(f.family)}, ").replace("<text ", "<text{slant} ")
+					} else {
+						text_svg(t, "")
+					}
+				}
+				Shade(path, g, even_odd) => {
+					ids += 1
+					let rule := if even_odd { " fill-rule=\"evenodd\"" } else { "" }
+					"{gradient_svg(g, ids)}<path d=\"{path.svg()}\" fill=\"url(#g{ids})\"{rule}/>"
+				}
+				Group(inner, tr, clip, op) => {
+					let mut head := "<g"
+					let mut defs := ""
+					if not (tr.a == 1.0 and tr.b == 0.0 and tr.c == 0.0 and tr.d == 1.0 and tr.e == 0.0 and tr.f == 0.0) {
+						head = "{head} transform=\"matrix({num(tr.a)} {num(tr.b)} {num(tr.c)} {num(tr.d)} {num(tr.e)} {num(tr.f)})\""
+					}
+					if op < 1.0 {
+						head = "{head} opacity=\"{num(op)}\""
+					}
+					let mut tail := ""
+					if let c := clip.clone() {
+						// The clip lives in the group's own units: an inner
+						// group carries it, inside the transform.
+						ids += 1
+						defs = "<clipPath id=\"c{ids}\"><path d=\"{c.svg()}\"/></clipPath>"
+						tail = "<g clip-path=\"url(#c{ids})\">"
+					}
+					let inside := inner.svg_items(ids)
+					let close := if tail != "" { "</g></g>" } else { "</g>" }
+					"{head}>{defs}{tail}{inside}\n{close}"
+				}
+				Picture(p, x, y, w, h) => {
+					let sharp := if p.smooth { "" } else { " image-rendering=\"pixelated\"" }
+					"<image x=\"{num(x)}\" y=\"{num(y)}\" width=\"{num(w)}\" height=\"{num(h)}\" preserveAspectRatio=\"none\"{sharp} xlink:href=\"{data_uri(p)}\"/>"
+				}
+				Link(x, y, w, h, target) => "<a xlink:href=\"{xml(target)}\"><rect x=\"{num(x)}\" y=\"{num(y)}\" width=\"{num(w)}\" height=\"{num(h)}\" fill=\"transparent\"/></a>"
+			}
+			out = "{out}\n{part}"
+		}
+		out
+	}
+}
+
+// The ink box being gathered by `Scene.bounds`.
+struct Bounds {
+	any: bool = false
+	x0: f64 = 0.0
+	y0: f64 = 0.0
+	x1: f64 = 0.0
+	y1: f64 = 0.0
+
+	fn add(mut self, x: f64, y: f64) {
+		if not self.any {
+			self.any = true
+			self.x0 = x
+			self.y0 = y
+			self.x1 = x
+			self.y1 = y
+			return
+		}
+		self.x0 = if x < self.x0 { x } else { self.x0 }
+		self.y0 = if y < self.y0 { y } else { self.y0 }
+		self.x1 = if x > self.x1 { x } else { self.x1 }
+		self.y1 = if y > self.y1 { y } else { self.y1 }
+	}
+
+	// Every point of a path through `m`, each widened by `pad` (in the
+	// path's units, so grown by the transform's scale).
+	fn path(mut self, p: paths.Path, m: Matrix, pad: f64) {
+		let grow := pad * m.length_scale()
+		for seg in p.segments {
+			let pts: [..]f64 = match seg {
+				Move(x, y) => [x, y]
+				Line(x, y) => [x, y]
+				Quad(cx, cy, x, y) => [cx, cy, x, y]
+				Cubic(ax, ay, bx, by, x, y) => [ax, ay, bx, by, x, y]
+				Close => []
+			}
+			let mut i := 0
+			while i + 1 < len(pts) {
+				let px, py := m.apply(pts[i], pts[i + 1])
+				self.add(px - grow, py - grow)
+				self.add(px + grow, py + grow)
+				i += 2
+			}
+		}
+	}
+
+	fn merge(mut self, o: Bounds) {
+		if o.any {
+			self.add(o.x0, o.y0)
+			self.add(o.x1, o.y1)
+		}
+	}
+
+	fn intersect(mut self, o: Bounds) {
+		if not o.any or not self.any {
+			self.any = false
+			return
+		}
+		self.x0 = if o.x0 > self.x0 { o.x0 } else { self.x0 }
+		self.y0 = if o.y0 > self.y0 { o.y0 } else { self.y0 }
+		self.x1 = if o.x1 < self.x1 { o.x1 } else { self.x1 }
+		self.y1 = if o.y1 < self.y1 { o.y1 } else { self.y1 }
+		if self.x0 > self.x1 or self.y0 > self.y1 {
+			self.any = false
+		}
+	}
+
+	fn box(self) -> ?[4]f64 {
+		if self.any { [self.x0, self.y0, self.x1, self.y1] } else { none }
+	}
+}
+
+// A gradient as an SVG definition with id g{id}, in the user's units.
+fn gradient_svg(g: Gradient, id: i64) -> str {
+	let mut stops := ""
+	for st in g.stops {
+		let op := if st.color.a < 1.0 { " stop-opacity=\"{num(st.color.a)}\"" } else { "" }
+		stops = "{stops}<stop offset=\"{num(st.at)}\" stop-color=\"{st.color.hex()}\"{op}/>"
+	}
+	match g.kind {
+		Linear => "<defs><linearGradient id=\"g{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{num(g.x0)}\" y1=\"{num(g.y0)}\" x2=\"{num(g.x1)}\" y2=\"{num(g.y1)}\">{stops}</linearGradient></defs>"
+		Radial => "<defs><radialGradient id=\"g{id}\" gradientUnits=\"userSpaceOnUse\" fx=\"{num(g.x0)}\" fy=\"{num(g.y0)}\" fr=\"{num(g.r0)}\" cx=\"{num(g.x1)}\" cy=\"{num(g.y1)}\" r=\"{num(g.r1)}\">{stops}</radialGradient></defs>"
+	}
+}
+
+// A picture as a data URI: the JPEG as it is, else a PNG made here.
+fn data_uri(p: Pixels) -> str {
+	if len(p.jpeg) > 0 {
+		return "data:image/jpeg;base64,{encoding.base64.encode(p.jpeg)}"
+	}
+	"data:image/png;base64,{encoding.base64.encode(png(p))}"
+}
+
+/// `p` as a PNG file: one IDAT of zlib-compressed rows, each with filter
+/// 0 (none); colour types 0, 4, 2, 6 for 1 to 4 channels.
+pub fn png(p: Pixels) -> [..]u8 {
+	let mut out: [..]u8 = [0x89, 'P', 'N', 'G', 13, 10, 26, 10]
+	let kind := match p.channels {
+		1 => 0
+		2 => 4
+		3 => 2
+		_ => 6
+	}
+	let mut ihdr: [..]u8
+	be32(ihdr, p.w)
+	be32(ihdr, p.h)
+	ihdr.append_all([8, kind as u8, 0, 0, 0])
+	chunk(out, "IHDR", ihdr)
+	let row := p.w * p.channels
+	let mut raw: [..]u8
+	for y in 0..p.h {
+		raw.append(0)
+		let start := y * row
+		if start + row <= len(p.data) {
+			raw.append_all(p.data[start..start + row])
+		} else {
+			for _ in 0..row {
+				raw.append(0)
+			}
+		}
+	}
+	chunk(out, "IDAT", compress.zlib_compress(raw, 6))
+	chunk(out, "IEND", [])
+	out
+}
+
+fn be32(out: mut [..]u8, v: i64) {
+	for shift in [24, 16, 8, 0] {
+		out.append(((v >> shift) & 0xFF) as u8)
+	}
+}
+
+// A PNG chunk: length, type, data, and the CRC-32 of type and data.
+fn chunk(out: mut [..]u8, kind: str, data: []u8) {
+	be32(out, len(data))
+	let mut body: [..]u8
+	body.append_all(kind.bytes())
+	body.append_all(data)
+	out.append_all(body)
+	be32(out, compress.crc32(body, 0) as i64)
+}
+
+/// A rectangle as a closed path, its top left corner at (x, y).
+pub fn rectangle(x: f64, y: f64, w: f64, h: f64) -> paths.Path {
+	let mut p := paths.Path.new()
+	p.move_to(x, y)
+	p.line_to(x + w, y)
+	p.line_to(x + w, y + h)
+	p.line_to(x, y + h)
+	p.close()
+	p
+}
+
+/// A circle as four cubic curves (the 0.5523 rule), centre (x, y).
+pub fn circle(x: f64, y: f64, r: f64) -> paths.Path {
+	let k := 0.5522847 * r
+	let mut p := paths.Path.new()
+	p.move_to(x + r, y)
+	p.cubic_to(x + r, y + k, x + k, y + r, x, y + r)
+	p.cubic_to(x - k, y + r, x - r, y + k, x - r, y)
+	p.cubic_to(x - r, y - k, x - k, y - r, x, y - r)
+	p.cubic_to(x + k, y - r, x + r, y - k, x + r, y)
+	p.close()
+	p
+}
+
+fn opacity(what: str, c: Color) -> str {
+	if c.a >= 1.0 { "" } else { " {what}-opacity=\"{num(c.a)}\"" }
+}
+
+fn stroke_attrs(s: Stroke) -> str {
+	let mut out := " stroke=\"{s.color.hex()}\" stroke-width=\"{num(s.width)}\"{opacity("stroke", s.color)}"
+	let cap := match s.cap {
+		Butt => ""
+		Round => " stroke-linecap=\"round\""
+		Square => " stroke-linecap=\"square\""
+	}
+	let join := match s.join {
+		Miter => ""
+		Round => " stroke-linejoin=\"round\""
+		Bevel => " stroke-linejoin=\"bevel\""
+	}
+	out = "{out}{cap}{join}"
+	if len(s.dash) > 0 {
+		let mut d := ""
+		for v in s.dash {
+			d = if d == "" { num(v) } else { "{d} {num(v)}" }
+		}
+		out = "{out} stroke-dasharray=\"{d}\""
+	}
+	out
+}
+
+// A text; `family` names its own face first ("Name, ") or is empty.
+fn text_svg(t: Text, family: str) -> str {
+	let anchor := match t.anchor {
+		Start => ""
+		Middle => " text-anchor=\"middle\""
+		End => " text-anchor=\"end\""
+	}
+	let weight := match t.weight {
+		Regular => ""
+		Bold => " font-weight=\"bold\""
+	}
+	// SVG turns clockwise with y down: a counter-clockwise angle is negative.
+	let turn := if t.angle == 0.0 { "" } else { " transform=\"rotate({num(-t.angle)} {num(t.x)} {num(t.y)})\"" }
+	let spacing := if t.spacing != 0.0 { " letter-spacing=\"{num(t.spacing)}\"" } else { "" }
+	"<text x=\"{num(t.x)}\" y=\"{num(t.y)}\" font-family=\"{family}Noto Sans, sans-serif\" font-size=\"{num(t.size)}\"{weight}{anchor}{turn}{spacing} fill=\"{t.color.hex()}\"{opacity("fill", t.color)}>{xml(t.text)}</text>"
+}
+
+fn xml(text: str) -> str {
+	let mut b: [..]u8
+	for c in text.bytes() {
+		match c {
+			'&' => b.append_all("&amp;".bytes())
+			'<' => b.append_all("&lt;".bytes())
+			'>' => b.append_all("&gt;".bytes())
+			'"' => b.append_all("&quot;".bytes())
+			_ => b.append(c)
+		}
+	}
+	str.from_utf8(b) else ""
+}
+
+// A number for SVG: whole numbers without ".0", others to 3 decimals.
+fn num(x: f64) -> str {
+	let r := if x < 0.0 { -((-x * 1000.0 + 0.5) as i64) } else { (x * 1000.0 + 0.5) as i64 }
+	if r % 1000 == 0 {
+		return "{r / 1000}"
+	}
+	let text := "{r as f64 / 1000.0:.3}"
+	let b := text.bytes()
+	let mut end := len(b)
+	while b[end - 1] == '0' {
+		end -= 1
+	}
+	text[0..end]
+}
+
+// --- Flattening and stroking (for rasterizers) ---------------------------------
+
+/// A polyline: its points (x, y in turn) and whether it closes on itself.
+pub struct Polyline {
+	pub points: [..]f64
+	pub closed: bool
+}
+
+/// `path` as polylines, curves cut into straight pieces that stray less
+/// than `tolerance` from the curve.
+pub fn flatten(path: paths.Path, tolerance: f64) -> [..]Polyline {
+	let mut out: [..]Polyline
+	let mut cur := Polyline{points: [], closed: false}
+	let mut x := 0.0
+	let mut y := 0.0
+	for seg in path.segments {
+		match seg {
+			Move(px, py) => {
+				if len(cur.points) >= 4 {
+					out.append(cur)
+				}
+				cur = Polyline{points: [px, py], closed: false}
+				x = px
+				y = py
+			}
+			Line(px, py) => {
+				cur.points.append(px)
+				cur.points.append(py)
+				x = px
+				y = py
+			}
+			Quad(cx, cy, px, py) => {
+				// B'' = 2 (P0 − 2 P1 + P2); a chord strays B'' / (8 n²).
+				let bound := 2.0 * (abs(x - 2.0 * cx + px) + abs(y - 2.0 * cy + py))
+				let n := pieces(bound, tolerance)
+				for i in 1..n + 1 {
+					let t := i as f64 / n as f64
+					let u := 1.0 - t
+					cur.points.append(u * u * x + 2.0 * u * t * cx + t * t * px)
+					cur.points.append(u * u * y + 2.0 * u * t * cy + t * t * py)
+				}
+				x = px
+				y = py
+			}
+			Cubic(ax, ay, bx, by, px, py) => {
+				let d1 := abs(x - 2.0 * ax + bx) + abs(y - 2.0 * ay + by)
+				let d2 := abs(ax - 2.0 * bx + px) + abs(ay - 2.0 * by + py)
+				let n := pieces(6.0 * (if d1 > d2 { d1 } else { d2 }), tolerance)
+				for i in 1..n + 1 {
+					let t := i as f64 / n as f64
+					let u := 1.0 - t
+					cur.points.append(u * u * u * x + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * px)
+					cur.points.append(u * u * u * y + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * py)
+				}
+				x = px
+				y = py
+			}
+			Close => {
+				cur.closed = true
+			}
+		}
+	}
+	if len(cur.points) >= 4 {
+		out.append(cur)
+	}
+	out
+}
+
+fn pieces(bound: f64, tolerance: f64) -> i64 {
+	let mut n := 1
+	while bound / (8.0 * (n * n) as f64) > tolerance and n < 1024 {
+		n += 1
+	}
+	n
+}
+
+fn abs(v: f64) -> f64 {
+	if v < 0.0 { -v } else { v }
+}
+
+/// The outline of `path` stroked in `style`, as a path to fill with the
+/// non-zero rule: each straight piece a rectangle (all wound the same way,
+/// so overlaps fill once), round joins and caps as circles, square caps as
+/// longer ends. Dashes cut the polylines first. Miter and bevel joins are
+/// drawn round: at plot line widths (a few points) the difference is below
+/// a pixel.
+pub fn stroke_outline(path: paths.Path, style: Stroke, tolerance: f64) -> paths.Path {
+	let mut out := paths.Path.new()
+	let h := style.width / 2.0
+	if h <= 0.0 {
+		return out
+	}
+	for line in flatten(path, tolerance) {
+		for piece in dashes(line, style.dash) {
+			stroke_polyline(out, piece, h, style.cap)
+		}
+	}
+	out
+}
+
+// A circle wound the same way as the stroke's rectangles (clockwise on a
+// y-down canvas), so that under the non-zero rule a join adds to the
+// pieces it overlaps instead of cancelling them.
+fn dot(x: f64, y: f64, r: f64) -> paths.Path {
+	let k := 0.5522847 * r
+	let mut p := paths.Path.new()
+	p.move_to(x + r, y)
+	p.cubic_to(x + r, y - k, x + k, y - r, x, y - r)
+	p.cubic_to(x - k, y - r, x - r, y - k, x - r, y)
+	p.cubic_to(x - r, y + k, x - k, y + r, x, y + r)
+	p.cubic_to(x + k, y + r, x + r, y + k, x + r, y)
+	p.close()
+	p
+}
+
+fn stroke_polyline(out: mut paths.Path, line: Polyline, h: f64, cap: Cap) {
+	let p := line.points.clone()
+	let n := len(p) / 2
+	if line.closed and n >= 2 {
+		let mut q := p.clone()
+		q.append(p[0])
+		q.append(p[1])
+		segments(out, q, h, Cap.Butt, Cap.Butt)
+		for i in 0..n {
+			out.append_transformed(dot(p[2 * i], p[2 * i + 1], h), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+		}
+		return
+	}
+	segments(out, p, h, cap, cap)
+	// Joins between pieces.
+	for i in 1..n - 1 {
+		out.append_transformed(dot(p[2 * i], p[2 * i + 1], h), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+	}
+	if cap == Cap.Round and n >= 1 {
+		out.append_transformed(dot(p[0], p[1], h), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+		out.append_transformed(dot(p[2 * n - 2], p[2 * n - 1], h), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+	}
+}
+
+// One rectangle per piece of the polyline, square caps extending the first
+// and last by half the width.
+fn segments(out: mut paths.Path, p: []f64, h: f64, start: Cap, end: Cap) {
+	let n := len(p) / 2
+	for i in 0..n - 1 {
+		let mut x0 := p[2 * i]
+		let mut y0 := p[2 * i + 1]
+		let mut x1 := p[2 * i + 2]
+		let mut y1 := p[2 * i + 3]
+		let dx := x1 - x0
+		let dy := y1 - y0
+		let len := sqrt(dx * dx + dy * dy)
+		if len == 0.0 {
+			continue
+		}
+		let ux := dx / len
+		let uy := dy / len
+		if i == 0 and start == Cap.Square {
+			x0 -= ux * h
+			y0 -= uy * h
+		}
+		if i == n - 2 and end == Cap.Square {
+			x1 += ux * h
+			y1 += uy * h
+		}
+		// The normal, to one side; the rectangle goes round in one sense.
+		let nx := -uy * h
+		let ny := ux * h
+		// Wound the same way whatever the direction, so that overlapping
+		// pieces never cancel under the non-zero rule.
+		out.move_to(x0 + nx, y0 + ny)
+		out.line_to(x1 + nx, y1 + ny)
+		out.line_to(x1 - nx, y1 - ny)
+		out.line_to(x0 - nx, y0 - ny)
+		out.close()
+	}
+}
+
+fn sqrt(v: f64) -> f64 {
+	if v <= 0.0 {
+		return 0.0
+	}
+	// Newton's method from a good start: enough for lengths.
+	let mut x := if v > 1.0 { v / 2.0 } else { 1.0 }
+	for _ in 0..40 {
+		x = 0.5 * (x + v / x)
+	}
+	x
+}
+
+// The polyline cut by a dash pattern: the "on" pieces.
+fn dashes(line: Polyline, pattern: []f64) -> [..]Polyline {
+	let mut out: [..]Polyline
+	let mut total := 0.0
+	for v in pattern {
+		total += v
+	}
+	if len(pattern) == 0 or total <= 0.0 {
+		out.append(line.clone())
+		return out
+	}
+	let mut p := line.points.clone()
+	if line.closed {
+		p.append(line.points[0])
+		p.append(line.points[1])
+	}
+	let mut k := 0
+	let mut left := pattern[0]
+	let mut on := true
+	let mut cur := Polyline{points: [p[0], p[1]], closed: false}
+	let n := len(p) / 2
+	for i in 0..n - 1 {
+		let mut x0 := p[2 * i]
+		let mut y0 := p[2 * i + 1]
+		let x1 := p[2 * i + 2]
+		let y1 := p[2 * i + 3]
+		let mut seg := sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+		while seg > 0.0 {
+			let step := if left < seg { left } else { seg }
+			let t := step / seg
+			let x := x0 + (x1 - x0) * t
+			let y := y0 + (y1 - y0) * t
+			if on {
+				cur.points.append(x)
+				cur.points.append(y)
+			}
+			seg -= step
+			left -= step
+			x0 = x
+			y0 = y
+			if left <= 0.0 {
+				if on and len(cur.points) >= 4 {
+					out.append(cur)
+				}
+				on = not on
+				k = (k + 1) % len(pattern)
+				left = pattern[k]
+				cur = Polyline{points: [x, y], closed: false}
+			}
+		}
+	}
+	if on and len(cur.points) >= 4 {
+		out.append(cur)
+	}
+	out
+}

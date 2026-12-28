@@ -1,0 +1,827 @@
+// Pattern text to syntax tree. The syntax is
+// RE2's (Go's `regexp/syntax`): no backreferences, no lookaround, which is
+// what keeps matching linear. Errors carry the byte offset in the pattern.
+
+const unicode := @import("std/unicode")
+const utf8 := unicode.utf8
+const ast := @import("ast.mete")
+const class := @import("class.mete")
+
+/// What can be wrong with a pattern.
+pub error RegexError {
+	// The pattern is malformed at byte `pos`: `message` says how.
+	Syntax(pos: i64, message: str)
+	// A construct RE2 leaves out on purpose (backreferences, lookaround).
+	Unsupported(pos: i64, what: str)
+	// The compiled program would be larger than `limit` instructions.
+	TooBig(limit: i64)
+}
+
+// The flags of `(?imsU)`; `u` makes `\d`, `\w`, `\s`, `\b` Unicode-aware.
+struct Flags {
+	i: bool
+	m: bool
+	s: bool
+	ungreedy: bool
+	u: bool
+}
+
+// Groups may be nested this deep, as in Rust's regex. The parser and the
+// compiler call themselves for each, and running out of stack ends the whole
+// program, a server with it. A task's stack holds 768 in the worst build (not
+// optimized).
+const MAX_NESTING := 250
+
+struct Parser {
+	bytes: [..]u8
+	pos: i64
+	flags: Flags
+	tree: ast.Ast
+	// The groups open at `pos`.
+	nesting: i64 = 0
+
+	fn at_end(self) -> bool {
+		self.pos >= len(self.bytes)
+	}
+
+	// The byte at `pos` (0 past the end).
+	fn peek(self) -> u8 {
+		if self.pos >= len(self.bytes) { 0 } else { self.bytes[self.pos] }
+	}
+
+	fn peek_at(self, off: i64) -> u8 {
+		let at := self.pos + off
+		if at >= len(self.bytes) { 0 } else { self.bytes[at] }
+	}
+
+	fn has(self, text: str) -> bool {
+		let t := text.bytes()
+		if self.pos + len(t) > len(self.bytes) {
+			return false
+		}
+		for i in 0..len(t) {
+			if self.bytes[self.pos + i] != t[i] {
+				return false
+			}
+		}
+		true
+	}
+
+	// The character at `pos`, taken.
+	fn next_char(mut self) -> char {
+		let d := utf8.decode(self.bytes[self.pos..len(self.bytes)])
+		self.pos += d.width
+		d.ch
+	}
+
+	fn fail(self, message: str) -> RegexError {
+		RegexError.Syntax(self.pos, message)
+	}
+
+	// alt := concat ('|' concat)*
+	fn parse_alternate(mut self) -> RegexError!i64 {
+		let mut branches: [..]i64
+		branches.append(try self.parse_concat())
+		while self.peek() == '|' {
+			self.pos += 1
+			branches.append(try self.parse_concat())
+		}
+		if len(branches) == 1 {
+			return branches[0]
+		}
+		let n := self.tree.add(ast.ALTERNATE)
+		self.tree.nodes[n].kids = branches
+		n
+	}
+
+	// concat := (atom quantifier?)*
+	fn parse_concat(mut self) -> RegexError!i64 {
+		let mut items: [..]i64
+		while not self.at_end() and self.peek() != '|' and self.peek() != ')' {
+			let atom := try self.parse_repeat()
+			items.append(atom)
+		}
+		if len(items) == 1 {
+			return items[0]
+		}
+		if len(items) == 0 {
+			return self.tree.add(ast.EMPTY)
+		}
+		let n := self.tree.add(ast.CONCAT)
+		self.tree.nodes[n].kids = items
+		n
+	}
+
+	fn parse_repeat(mut self) -> RegexError!i64 {
+		let start := self.pos
+		let b := self.peek()
+		if b == '*' or b == '+' or b == '?' {
+			return RegexError.Syntax(start, "missing argument to repetition operator")
+		}
+		if b == '{' and self.looks_like_count() {
+			return RegexError.Syntax(start, "missing argument to repetition operator")
+		}
+		let mut atom := try self.parse_atom()
+		while true {
+			let q := self.peek()
+			let mut min := 0
+			let mut max := -1
+			if q == '*' {
+				self.pos += 1
+			} else if q == '+' {
+				self.pos += 1
+				min = 1
+			} else if q == '?' {
+				self.pos += 1
+				max = 1
+			} else if q == '{' and self.looks_like_count() {
+				let at := self.pos
+				self.pos += 1
+				min = try self.parse_int()
+				max = min
+				if self.peek() == ',' {
+					self.pos += 1
+					if self.peek() == '}' {
+						max = -1
+					} else {
+						max = try self.parse_int()
+					}
+				}
+				if self.peek() != '}' {
+					return RegexError.Syntax(at, "bad repetition count")
+				}
+				self.pos += 1
+				if max != -1 and max < min {
+					return RegexError.Syntax(at, "bad repetition count: the maximum is below the minimum")
+				}
+				if min > 1000 or max > 1000 {
+					return RegexError.Syntax(at, "repetition count above 1000")
+				}
+			} else {
+				break
+			}
+			let mut greedy := not self.flags.ungreedy
+			if self.peek() == '?' {
+				self.pos += 1
+				greedy = not greedy
+			}
+			let kind := self.tree.nodes[atom].kind
+			if kind == ast.EMPTY or kind == ast.ASSERT {
+				// `^*` is allowed by Go but means nothing: keep it simple.
+			}
+			if kind == ast.REPEAT {
+				return RegexError.Syntax(start, "bad repetition operator: a repetition of a repetition (write `(?:x*)*`)")
+			}
+			let n := self.tree.add(ast.REPEAT)
+			self.tree.nodes[n].kids = [atom]
+			self.tree.nodes[n].a = min
+			self.tree.nodes[n].b = max
+			self.tree.nodes[n].flag = greedy
+			atom = n
+		}
+		atom
+	}
+
+	// `{` followed by digits: a count, not a literal brace (Go's rule).
+	fn looks_like_count(self) -> bool {
+		let mut i := 1
+		let mut digits := 0
+		while self.peek_at(i) >= '0' and self.peek_at(i) <= '9' {
+			i += 1
+			digits += 1
+		}
+		if digits == 0 {
+			return false
+		}
+		if self.peek_at(i) == '}' {
+			return true
+		}
+		if self.peek_at(i) != ',' {
+			return false
+		}
+		i += 1
+		while self.peek_at(i) >= '0' and self.peek_at(i) <= '9' {
+			i += 1
+		}
+		self.peek_at(i) == '}'
+	}
+
+	fn parse_int(mut self) -> RegexError!i64 {
+		let at := self.pos
+		let mut v := 0
+		let mut digits := 0
+		while self.peek() >= '0' and self.peek() <= '9' {
+			v = v * 10 + ((self.peek() - '0') as i64)
+			if v > 100000 {
+				return RegexError.Syntax(at, "repetition count above 1000")
+			}
+			self.pos += 1
+			digits += 1
+		}
+		if digits == 0 {
+			return RegexError.Syntax(at, "expected a number")
+		}
+		v
+	}
+
+	fn parse_atom(mut self) -> RegexError!i64 {
+		let b := self.peek()
+		if b == '(' {
+			return self.parse_group()
+		}
+		if b == '[' {
+			return self.parse_class()
+		}
+		if b == '.' {
+			self.pos += 1
+			let n := self.tree.add(ast.ANY)
+			self.tree.nodes[n].flag = self.flags.s
+			return n
+		}
+		if b == '^' {
+			self.pos += 1
+			return self.assertion(if self.flags.m { ast.LINE_START } else { ast.TEXT_START })
+		}
+		if b == '$' {
+			self.pos += 1
+			return self.assertion(if self.flags.m { ast.LINE_END } else { ast.TEXT_END })
+		}
+		if b == '\\' {
+			return self.parse_escape()
+		}
+		if b == ')' {
+			return self.fail("unexpected `)`")
+		}
+		let c := self.next_char()
+		self.literal(c)
+	}
+
+	fn assertion(mut self, kind: i64) -> i64 {
+		let n := self.tree.add(ast.ASSERT)
+		self.tree.nodes[n].a = kind
+		n
+	}
+
+	// A literal character; with `(?i)` a class of its case forms.
+	fn literal(mut self, c: char) -> i64 {
+		if self.flags.i and unicode.simple_fold(c) != c {
+			let mut set := class.ClassSet.new()
+			set.add_char(c)
+			set.fold_cases()
+			return self.tree.add_class(set)
+		}
+		let n := self.tree.add(ast.LITERAL)
+		self.tree.nodes[n].c = c
+		n
+	}
+
+	// `(...)`, `(?:...)`, `(?P<name>...)`, `(?<name>...)`, `(?flags)`,
+	// `(?flags:...)`, `(?flags-flags:...)`.
+	fn parse_group(mut self) -> RegexError!i64 {
+		let open := self.pos
+		self.pos += 1
+		let saved := self.flags
+		let mut index := 0
+		if self.peek() == '?' {
+			self.pos += 1
+			let b := self.peek()
+			if b == 'P' or b == '<' {
+				if b == 'P' {
+					self.pos += 1
+					if self.peek() != '<' {
+						return RegexError.Syntax(open, "bad group: `(?P` must be `(?P<name>`")
+					}
+				}
+				if self.peek_at(1) == '=' or self.peek_at(1) == '!' {
+					return RegexError.Unsupported(open, "lookbehind `(?<=` / `(?<!`")
+				}
+				self.pos += 1
+				let name_start := self.pos
+				while self.peek() != '>' and not self.at_end() {
+					self.pos += 1
+				}
+				if self.at_end() {
+					return RegexError.Syntax(open, "bad group name: missing `>`")
+				}
+				let name := utf8.from_bytes_lossy(self.bytes[name_start..self.pos])
+				if not valid_name(name) {
+					return RegexError.Syntax(name_start, "bad group name `{name}`: letters, digits and `_` only, not starting with a digit")
+				}
+				for existing in self.tree.names {
+					if existing == name {
+						return RegexError.Syntax(name_start, "duplicate group name `{name}`")
+					}
+				}
+				self.pos += 1
+				self.tree.groups += 1
+				index = self.tree.groups
+				self.tree.names.append(name)
+			} else if b == '=' or b == '!' {
+				return RegexError.Unsupported(open, "lookahead `(?=` / `(?!`")
+			} else if b == ':' {
+				self.pos += 1
+			} else {
+				// Flags, then `)` (the rest of the enclosing group) or `:`.
+				let mut negate := false
+				let mut any := false
+				while true {
+					let f := self.peek()
+					if f == 'i' {
+						self.flags.i = not negate
+					} else if f == 'm' {
+						self.flags.m = not negate
+					} else if f == 's' {
+						self.flags.s = not negate
+					} else if f == 'U' {
+						self.flags.ungreedy = not negate
+					} else if f == 'u' {
+						self.flags.u = not negate
+						self.tree.unicode_words = self.flags.u
+					} else if f == '-' {
+						if negate {
+							return RegexError.Syntax(self.pos, "bad flags: `-` twice")
+						}
+						negate = true
+					} else {
+						break
+					}
+					any = true
+					self.pos += 1
+				}
+				if not any or (negate and self.peek_at(-1) == '-') {
+					return RegexError.Syntax(open, "bad flags: expected `i`, `m`, `s`, `U`, `u` or `-` after `(?`")
+				}
+				if self.peek() == ')' {
+					// `(?i)`: the flags hold to the end of the enclosing group.
+					self.pos += 1
+					return self.tree.add(ast.EMPTY)
+				}
+				if self.peek() != ':' {
+					return RegexError.Syntax(self.pos, "bad flags: expected `)` or `:`")
+				}
+				self.pos += 1
+			}
+		} else {
+			self.tree.groups += 1
+			index = self.tree.groups
+			self.tree.names.append("")
+		}
+		self.nesting += 1
+		if self.nesting > MAX_NESTING {
+			return RegexError.Syntax(open, "groups nested deeper than {MAX_NESTING}")
+		}
+		let inner := try self.parse_alternate()
+		self.nesting -= 1
+		if self.peek() != ')' {
+			return RegexError.Syntax(open, "missing closing `)`")
+		}
+		self.pos += 1
+		self.flags = saved
+		let n := self.tree.add(ast.GROUP)
+		self.tree.nodes[n].kids = [inner]
+		self.tree.nodes[n].a = index
+		n
+	}
+
+	// `\` outside a class.
+	fn parse_escape(mut self) -> RegexError!i64 {
+		let at := self.pos
+		self.pos += 1
+		if self.at_end() {
+			return RegexError.Syntax(at, "trailing backslash")
+		}
+		let b := self.peek()
+		if b == 'A' {
+			self.pos += 1
+			return self.assertion(ast.TEXT_START)
+		}
+		if b == 'z' {
+			self.pos += 1
+			return self.assertion(ast.TEXT_END)
+		}
+		if b == 'b' {
+			self.pos += 1
+			return self.assertion(ast.WORD_BOUNDARY)
+		}
+		if b == 'B' {
+			self.pos += 1
+			return self.assertion(ast.NOT_WORD_BOUNDARY)
+		}
+		if b == 'Q' {
+			// `\Q...\E`: everything literal.
+			self.pos += 1
+			let mut items: [..]i64
+			while not self.at_end() and not self.has("\\E") {
+				let c := self.next_char()
+				items.append(self.literal(c))
+			}
+			if self.has("\\E") {
+				self.pos += 2
+			}
+			if len(items) == 1 {
+				return items[0]
+			}
+			let n := self.tree.add(if len(items) == 0 { ast.EMPTY } else { ast.CONCAT })
+			self.tree.nodes[n].kids = items
+			return n
+		}
+		if b >= '1' and b <= '9' {
+			return RegexError.Unsupported(at, "backreference `\\{b as char}`")
+		}
+		if is_class_escape(b) {
+			let mut set := class.ClassSet.new()
+			try self.class_escape(set)
+			if self.flags.i {
+				set.fold_cases()
+			}
+			return self.tree.add_class(set)
+		}
+		let c := try self.escaped_char()
+		self.literal(c)
+	}
+
+	// A `\x` that stands for one character (inside or outside a class):
+	// `\n`, `\x41`, `\x{1F600}`, `\.`, ...
+	fn escaped_char(mut self) -> RegexError!char {
+		let at := self.pos - 1
+		let b := self.peek()
+		self.pos += 1
+		if b == 'n' { return '\n' }
+		if b == 't' { return '\t' }
+		if b == 'r' { return '\r' }
+		if b == 'f' { return '\u{C}' }
+		if b == 'v' { return '\u{B}' }
+		if b == 'a' { return '\u{7}' }
+		if b == '0' { return '\u{0}' }
+		if b == 'x' {
+			if self.peek() == '{' {
+				self.pos += 1
+				let v := try self.hex_digits(at, 8)
+				if self.peek() != '}' {
+					return RegexError.Syntax(at, "bad escape `\\x\{`: missing `\}`")
+				}
+				self.pos += 1
+				return try self.code_point(at, v)
+			}
+			let v := try self.hex_digits(at, 2)
+			return try self.code_point(at, v)
+		}
+		if b == 'u' and self.peek() == '{' {
+			self.pos += 1
+			let v := try self.hex_digits(at, 8)
+			if self.peek() != '}' {
+				return RegexError.Syntax(at, "bad escape `\\u\{`: missing `\}`")
+			}
+			self.pos += 1
+			return try self.code_point(at, v)
+		}
+		if b < 0x80 and not is_ascii_word_byte(b) {
+			// Punctuation escaped: the character itself.
+			return b as char
+		}
+		RegexError.Syntax(at, "bad escape `\\{b as char}`")
+	}
+
+	fn hex_digits(mut self, at: i64, most: i64) -> RegexError!i64 {
+		let mut v := 0
+		let mut n := 0
+		while n < most {
+			let b := self.peek()
+			let d := if b >= '0' and b <= '9' {
+				(b - '0') as i64
+			} else if b >= 'a' and b <= 'f' {
+				(b - 'a') as i64 + 10
+			} else if b >= 'A' and b <= 'F' {
+				(b - 'A') as i64 + 10
+			} else {
+				break
+			}
+			v = v * 16 + d
+			self.pos += 1
+			n += 1
+		}
+		if n == 0 {
+			return RegexError.Syntax(at, "bad escape: expected hexadecimal digits")
+		}
+		v
+	}
+
+	fn code_point(self, at: i64, v: i64) -> RegexError!char {
+		if v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF) {
+			return RegexError.Syntax(at, "bad escape: not a code point")
+		}
+		v as char
+	}
+
+	// `\d \D \s \S \w \W \pX \p{Name} \PX \P{Name}` into `set` (the byte
+	// after `\` is at `pos`).
+	fn class_escape(mut self, set: mut class.ClassSet) -> RegexError! {
+		let at := self.pos - 1
+		let b := self.peek()
+		self.pos += 1
+		if b == 'd' or b == 'D' {
+			set.add_pred(class.Pred.Perl(0, b == 'D', self.flags.u))
+			return
+		}
+		if b == 's' or b == 'S' {
+			set.add_pred(class.Pred.Perl(1, b == 'S', self.flags.u))
+			return
+		}
+		if b == 'w' or b == 'W' {
+			set.add_pred(class.Pred.Perl(2, b == 'W', self.flags.u))
+			return
+		}
+		// `\p`.
+		let negated := b == 'P'
+		let mut name := ""
+		if self.peek() == '{' {
+			self.pos += 1
+			let start := self.pos
+			while self.peek() != '}' and not self.at_end() {
+				self.pos += 1
+			}
+			if self.at_end() {
+				return RegexError.Syntax(at, "bad escape `\\p\{`: missing `\}`")
+			}
+			name = utf8.from_bytes_lossy(self.bytes[start..self.pos])
+			self.pos += 1
+		} else {
+			if self.at_end() {
+				return RegexError.Syntax(at, "bad escape `\\p`: missing the name")
+			}
+			name = "{self.next_char()}"
+		}
+		let mut flip := negated
+		if name.starts_with("^") {
+			flip = not flip
+			name = name[1..len(name)]
+		}
+		let p := property_named(name, flip) else {
+			return RegexError.Syntax(at, "unknown Unicode class `{name}`")
+		}
+		set.add_pred(p)
+	}
+
+	// `[...]`.
+	fn parse_class(mut self) -> RegexError!i64 {
+		let open := self.pos
+		self.pos += 1
+		let mut set := class.ClassSet.new()
+		if self.peek() == '^' {
+			set.negated = true
+			self.pos += 1
+		}
+		let mut first := true
+		while true {
+			if self.at_end() {
+				return RegexError.Syntax(open, "missing closing `]`")
+			}
+			let b := self.peek()
+			if b == ']' and not first {
+				self.pos += 1
+				break
+			}
+			first = false
+			// `[:alpha:]`.
+			if b == '[' and self.peek_at(1) == ':' {
+				let start := self.pos + 2
+				let mut end := start
+				while end + 1 < len(self.bytes) and not (self.bytes[end] == ':' and self.bytes[end + 1] == ']') {
+					end += 1
+				}
+				if end + 1 < len(self.bytes) {
+					let name := utf8.from_bytes_lossy(self.bytes[start..end])
+					if try posix_class(set, name) {
+						self.pos = end + 2
+						continue
+					}
+				}
+			}
+			let at := self.pos
+			let mut lo := '\u{0}'
+			if b == '\\' {
+				self.pos += 1
+				if self.at_end() {
+					return RegexError.Syntax(at, "trailing backslash")
+				}
+				let e := self.peek()
+				if is_class_escape(e) {
+					try self.class_escape(set)
+					continue
+				}
+				lo = try self.escaped_char()
+			} else {
+				lo = self.next_char()
+			}
+			// A range `a-z`; `-` last or first is a literal.
+			if self.peek() == '-' and self.peek_at(1) != ']' and self.peek_at(1) != 0 {
+				self.pos += 1
+				let mut hi := '\u{0}'
+				if self.peek() == '\\' {
+					self.pos += 1
+					if self.at_end() {
+						return RegexError.Syntax(at, "trailing backslash")
+					}
+					if is_class_escape(self.peek()) {
+						return RegexError.Syntax(at, "bad character range: a class cannot end a range")
+					}
+					hi = try self.escaped_char()
+				} else if self.peek() == '[' and self.peek_at(1) == ':' {
+					return RegexError.Syntax(at, "bad character range: a class cannot end a range")
+				} else {
+					hi = self.next_char()
+				}
+				if (hi as u32) < (lo as u32) {
+					return RegexError.Syntax(at, "bad character range: `{lo}-{hi}` goes backwards")
+				}
+				set.add_range(lo, hi)
+			} else {
+				set.add_char(lo)
+			}
+		}
+		if self.flags.i {
+			set.fold_cases()
+		}
+		self.tree.add_class(set)
+	}
+}
+
+fn is_class_escape(b: u8) -> bool {
+	b == 'd' or b == 'D' or b == 's' or b == 'S' or b == 'w' or b == 'W' or b == 'p' or b == 'P'
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+	(b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+}
+
+fn valid_name(name: str) -> bool {
+	if name == "" {
+		return false
+	}
+	let b := name.bytes()
+	if b[0] >= '0' and b[0] <= '9' {
+		return false
+	}
+	for c in b {
+		if not is_ascii_word_byte(c) {
+			return false
+		}
+	}
+	true
+}
+
+// `[:name:]` added to `set` as ASCII ranges: true when the name is known.
+fn posix_class(set: mut class.ClassSet, name: str) -> RegexError!bool {
+	let mut flip := false
+	let mut n := name
+	if n.starts_with("^") {
+		flip = true
+		n = n[1..len(n)]
+	}
+	let mut inner := class.ClassSet.new()
+	if n == "alpha" {
+		inner.add_range('a', 'z')
+		inner.add_range('A', 'Z')
+	} else if n == "digit" {
+		inner.add_range('0', '9')
+	} else if n == "alnum" {
+		inner.add_range('a', 'z')
+		inner.add_range('A', 'Z')
+		inner.add_range('0', '9')
+	} else if n == "upper" {
+		inner.add_range('A', 'Z')
+	} else if n == "lower" {
+		inner.add_range('a', 'z')
+	} else if n == "space" {
+		inner.add_range('\t', '\r')
+		inner.add_char(' ')
+	} else if n == "blank" {
+		inner.add_char(' ')
+		inner.add_char('\t')
+	} else if n == "punct" {
+		inner.add_range('!', '/')
+		inner.add_range(':', '@')
+		inner.add_range('[', '`')
+		inner.add_range('{', '~')
+	} else if n == "xdigit" {
+		inner.add_range('0', '9')
+		inner.add_range('a', 'f')
+		inner.add_range('A', 'F')
+	} else if n == "word" {
+		inner.add_range('a', 'z')
+		inner.add_range('A', 'Z')
+		inner.add_range('0', '9')
+		inner.add_char('_')
+	} else if n == "cntrl" {
+		inner.add_range('\u{0}', '\u{1F}')
+		inner.add_char('\u{7F}')
+	} else if n == "graph" {
+		inner.add_range('!', '~')
+	} else if n == "print" {
+		inner.add_range(' ', '~')
+	} else if n == "ascii" {
+		inner.add_range('\u{0}', '\u{7F}')
+	} else {
+		return false
+	}
+	if flip {
+		// The complement of ASCII ranges, as ranges: walk the gaps.
+		let mut marks: [..]bool
+		for _ in 0..128 { marks.append(false) }
+		let mut i := 0
+		while i < len(inner.ranges) {
+			for v in inner.ranges[i]..inner.ranges[i + 1] + 1 { marks[v] = true }
+			i += 2
+		}
+		let mut v := 0
+		while v < 128 {
+			if not marks[v] {
+				let start := v
+				while v < 128 and not marks[v] { v += 1 }
+				set.add_range(start as char, (v - 1) as char)
+			} else {
+				v += 1
+			}
+		}
+		// Everything beyond ASCII is in the negated POSIX class too.
+		set.add_range('\u{80}', '\u{10FFFF}')
+	} else {
+		set.add_set(inner)
+	}
+	true
+}
+
+// The test behind `\p{name}`: a category (`L`, `Lu`), a script
+// (`Greek`), a property (`White_Space`), or `Any`.
+fn property_named(name: str, negated: bool) -> ?class.Pred {
+	if name == "Any" {
+		return class.Pred.Any(negated)
+	}
+	if len(name) == 1 {
+		let b := name.bytes()[0]
+		let first, last := if b == 'L' {
+			(unicode.Category.Lu, unicode.Category.Lo)
+		} else if b == 'M' {
+			(unicode.Category.Mn, unicode.Category.Me)
+		} else if b == 'N' {
+			(unicode.Category.Nd, unicode.Category.No)
+		} else if b == 'P' {
+			(unicode.Category.Pc, unicode.Category.Po)
+		} else if b == 'S' {
+			(unicode.Category.Sm, unicode.Category.So)
+		} else if b == 'Z' {
+			(unicode.Category.Zs, unicode.Category.Zp)
+		} else if b == 'C' {
+			(unicode.Category.Cc, unicode.Category.Cn)
+		} else {
+			return none
+		}
+		return class.Pred.Category(first, last, negated)
+	}
+	if len(name) == 2 {
+		for i in 0..30 {
+			if let cat := unicode.Category.from(i) {
+				if cat.name() == name {
+					return class.Pred.Category(cat, cat, negated)
+				}
+			}
+		}
+	}
+	for i in 0..200 {
+		if let s := unicode.Script.from(i) {
+			if s.name() == name {
+				return class.Pred.Script(s, negated)
+			}
+		}
+	}
+	for i in 0..60 {
+		if let p := unicode.Property.from(i) {
+			if p.name() == name {
+				return class.Pred.Property(p, negated)
+			}
+		}
+	}
+	none
+}
+
+/// The syntax tree of `pattern`.
+pub fn parse(pattern: str) -> RegexError!ast.Ast {
+	let mut p := Parser{
+		bytes: [],
+		pos: 0,
+		flags: Flags{i: false, m: false, s: false, ungreedy: false, u: false},
+		tree: ast.Ast{nodes: [], classes: [], root: 0, groups: 0, names: [], unicode_words: false},
+	}
+	for b in pattern.bytes() {
+		p.bytes.append(b)
+	}
+	let root := try p.parse_alternate()
+	if not p.at_end() {
+		if p.peek() == ')' {
+			return RegexError.Syntax(p.pos, "unexpected `)`")
+		}
+		return RegexError.Syntax(p.pos, "unexpected character")
+	}
+	p.tree.root = root
+	p.tree
+}

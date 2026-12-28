@@ -1,0 +1,674 @@
+// The TLS 1.3 server (RFC 8446) as a machine of
+// bytes, the other side of handshake.mete's `Client`. `conn.mete` drives it
+// over a TCP connection.
+//
+//     ClientHello                     ──►
+//                                     ◄──  (HelloRetryRequest, when the client
+//     (ClientHello again)             ──►  guessed no group we have)
+//                                     ◄──  ServerHello
+//                    handshake keys from the shared secret
+//                                     ◄──  {EncryptedExtensions}
+//                                     ◄──  {Certificate}
+//                                     ◄──  {CertificateVerify}
+//                                     ◄──  {Finished}
+//     {Finished}                      ──►
+//                    application keys
+//
+// Of what the client offers the server chooses: the suite, the group, the
+// signature, the protocol (ALPN). Nothing is sent as data before the client's
+// Finished has been checked. A client that shows a ticket of ours
+// (tickets.mete) is sent no certificate. No early data, no client
+// certificates.
+
+const crypto := @import("std/crypto")
+const random := crypto.random
+const weierstrass := crypto.weierstrass
+const x25519 := crypto.x25519
+const handshake := @import("handshake.mete")
+const identity := @import("identity.mete")
+const session := @import("session.mete")
+const time := @import("std/time")
+const tickets := @import("tickets.mete")
+const Identities := identity.Identities
+const Identity := identity.Identity
+const Keys := session.Keys
+const Level := session.Level
+const Reader := session.Reader
+const Schedule := session.Schedule
+const Sealed := tickets.Sealed
+const LIFETIME := tickets.LIFETIME
+const Session := session.Session
+const Suite := session.Suite
+const TlsError := session.TlsError
+const extension := session.extension
+const key_share_entry := handshake.key_share_entry
+const message := session.message
+const vec16 := session.vec16
+const P256_GROUP := session.P256_GROUP
+const P384_GROUP := session.P384_GROUP
+const X25519_GROUP := session.X25519_GROUP
+
+// The groups, ours in the order we like them.
+const GROUPS := [X25519_GROUP, P256_GROUP, P384_GROUP]
+
+const CHACHA20 := 0x1303
+
+// A ClientHello longer than this is nobody's.
+const MOST_HELLO := 65536
+
+// What a client with another server's ticket may send as early data before we
+// hang up on it.
+const MOST_EARLY := 65536
+
+/// How a server answers its clients.
+pub struct ServerConfig {
+	/// Its certificates and keys. Every connection is given the same handle,
+	/// for the tickets are in it.
+	pub identities: Identities
+	/// The protocols it speaks, the best first (`["h2", "http/1.1"]`). A client
+	/// that names protocols and none of these is refused; one that names none
+	/// is not. Empty: the client's are not looked at.
+	pub alpn: [..]str = []
+}
+
+// What a ClientHello says, as far as we ask.
+struct Hello {
+	random: [..]u8
+	session_id: [..]u8
+	suites: [..]i64
+	groups: [..]i64 = []
+	schemes: [..]i64 = []
+	// Its key shares by their groups.
+	shares: [..](i64, [..]u8) = []
+	alpn: [..]str = []
+	early_data: bool = false
+	// QUIC's transport parameters.
+	quic: ?[..]u8 = none
+	// The name it asks for, "" for none.
+	host: str = ""
+	// Its tickets and the proofs that it has their secrets; how much of the
+	// message the list of proofs is. `with_exchange`: it takes a ticket with a
+	// new key exchange, the only way we do it.
+	tickets: [..][..]u8 = []
+	proofs: [..][..]u8 = []
+	proofs_len: i64 = 0
+	with_exchange: bool = false
+}
+
+// Tickets a client gets: one for each of the connections it may open next,
+// one for the one it used.
+const NEW_TICKETS := 2
+
+// Tickets of a client that are looked at.
+const MOST_SHOWN := 4
+
+/// The server's handshake and, after it, the connection's records.
+pub struct Server {
+	config: ServerConfig
+	/// The records: what was received, what is to be sent, whether the
+	/// handshake is done.
+	pub session: Session
+	/// The protocol agreed on, "" for none.
+	pub alpn: str = ""
+	/// The name the client asked for, in small letters, "" for none.
+	pub host: str = ""
+	/// Whether the client came back with a ticket, and saw no certificate.
+	pub resumed: bool = false
+	// Whether it can use tickets.
+	gives_tickets: bool = false
+	// The time, for tests; 0 for now.
+	now: i64 = 0
+	// Every handshake message so far, in order.
+	transcript: [..]u8 = []
+	// Between a HelloRetryRequest and its answer: the first hello, and the
+	// suite and group we asked for.
+	first: ?Hello = none
+	asked_suite: i64 = 0
+	asked_group: i64 = 0
+	// Set once our Finished is out: then the client's is due.
+	schedule: ?Schedule = none
+	client_ap: [..]u8 = []
+
+	/// A server that waits for a ClientHello.
+	pub fn new(config: ServerConfig) -> Server {
+		Server{config: config.clone(), session: Session.server_side(MOST_HELLO)}
+	}
+
+	/// A server whose handshake QUIC carries: `params` are its transport
+	/// parameters, `config.alpn` must name its protocols. In place of `feed` and
+	/// `take_outbox` it has `feed_quic`, and `session.take_said` and
+	/// `session.take_secrets`.
+	pub fn over_quic(config: ServerConfig, params: []u8) -> Server {
+		if len(config.alpn) == 0 {
+			panic("a QUIC server must name its protocols (ServerConfig.alpn)")
+		}
+		let mut s := Server.new(config)
+		s.session.quic = session.Quic{on: true, params: params.clone()}
+		s
+	}
+
+	/// The outbox emptied: what must be sent.
+	pub fn take_outbox(mut self) -> [..]u8 {
+		self.session.take_outbox()
+	}
+
+	/// Bytes from the client: every whole record in them handled. After an
+	/// error the outbox has the alert that tells the client why.
+	pub fn feed(mut self, data: []u8) -> TlsError! {
+		self.session.put(data)
+		return self.go_on()
+	}
+
+	/// Handshake messages that QUIC brought at `level`, in part or whole. After
+	/// an error `session.quic` has the alert.
+	pub fn feed_quic(mut self, level: Level, data: []u8) -> TlsError! {
+		self.session.put_messages(level, data) else |e| return self.session.fail(e)
+		return self.go_on()
+	}
+
+	fn go_on(mut self) -> TlsError! {
+		while true {
+			let next := self.session.next() else |e| return self.session.fail(e)
+			let msg := next else return
+			match self.on_handshake(msg) {
+				ok => {}
+				err(e) => return self.session.fail(e)
+			}
+		}
+	}
+
+	/// Application data, protected, into the outbox.
+	pub fn send(mut self, data: []u8) -> TlsError! {
+		self.session.send(data)
+	}
+
+	/// close_notify into the outbox.
+	pub fn close(mut self) {
+		self.session.close()
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"tls.server_handshake.Server({self.config.identities})"
+	}
+
+	fn on_handshake(mut self, msg: []u8) -> TlsError! {
+		let t := msg[0] as i64
+		let want := if self.schedule == none { session.CLIENT_HELLO } else { session.FINISHED }
+		if t != want {
+			return TlsError.Protocol("handshake message {t} where {want} was due (unexpected_message)", 10)
+		}
+		if t == session.CLIENT_HELLO {
+			return self.client_hello(msg)
+		}
+		self.finished(msg[4..])
+	}
+
+	fn client_hello(mut self, msg: []u8) -> TlsError! {
+		self.session.ccs_allowed = true
+		let hello := try read_hello(msg[4..])
+		if self.session.quic.on {
+			if len(hello.session_id) > 0 {
+				return illegal("a session id, which QUIC has no use for")
+			}
+			if let p := hello.quic {
+				self.session.take_params(p)
+			}
+			try self.session.check_params()
+		}
+		if let first := self.first {
+			return self.second_hello(msg, first, hello)
+		}
+		let suite := try self.choose_suite(hello)
+		let group, share := try self.choose_group(hello)
+		// Chosen before the retry, so that a client we have nothing for is told
+		// at once.
+		let me := try self.choose_identity(hello)
+		let alpn := try self.choose_alpn(hello)
+		self.host = hello.host
+		self.gives_tickets = hello.with_exchange
+		self.alpn = alpn
+		if hello.early_data and not self.session.quic.on {
+			self.session.skip_early = MOST_EARLY
+		}
+		if len(share) == 0 {
+			self.retry(msg, hello, suite, group)
+			return
+		}
+		self.answer(msg, hello, suite, group, share, me)
+	}
+
+	// The answer to our HelloRetryRequest: the first hello again, with the
+	// share we asked for (RFC 8446 §4.1.2). What was chosen then stays.
+	fn second_hello(mut self, msg: []u8, first: Hello, hello: Hello) -> TlsError! {
+		let mut share: [..]u8
+		for s in hello.shares {
+			if s.0 == self.asked_group {
+				share = s.1.clone()
+			}
+		}
+		if hello.random != first.random or hello.session_id != first.session_id or hello.early_data or hello.host != first.host or not hello.suites.contains(self.asked_suite) or len(share) == 0 {
+			return TlsError.Protocol("a second ClientHello that does not answer our request (illegal_parameter)", 47)
+		}
+		let suite := session.suite_of(self.asked_suite) else return TlsError.Protocol("no suite", 80)
+		let me := try self.choose_identity(hello)
+		self.answer(msg, hello, suite, self.asked_group, share, me)
+	}
+
+	// Which suite: the client's hardware knows best whether ChaCha20 comes
+	// first; otherwise AES where our CPU has instructions for it, as without
+	// them it is slower and shows its key to who can watch the cache.
+	fn choose_suite(self, hello: Hello) -> TlsError!Suite {
+		let mut ours: [..]i64
+		for id in hello.suites {
+			if let _ := session.suite_of(id) {
+				ours.append(id)
+			}
+		}
+		if len(ours) == 0 {
+			return TlsError.Protocol("the client has none of our cipher suites (handshake_failure)", 40)
+		}
+		let mut id := 0x1301
+		if ours.contains(CHACHA20) and (ours[0] == CHACHA20 or not crypto.aes.in_hardware()) {
+			id = CHACHA20
+		} else if not ours.contains(id) {
+			id = ours[0]
+		}
+		session.suite_of(id) else return TlsError.Protocol("no suite", 80)
+	}
+
+	// Which group, and the client's share of it: empty when it must be asked
+	// for. One the client has guessed is better than one it has not, as it
+	// saves a round trip.
+	fn choose_group(self, hello: Hello) -> TlsError!(i64, [..]u8) {
+		for g in GROUPS {
+			for s in hello.shares {
+				if s.0 == g {
+					return (g, s.1.clone())
+				}
+			}
+		}
+		for g in GROUPS {
+			if hello.groups.contains(g) {
+				return (g, [])
+			}
+		}
+		TlsError.Protocol("the client has none of our groups (handshake_failure)", 40)
+	}
+
+	// The certificate, and how its key signs.
+	fn choose_identity(self, hello: Hello) -> TlsError!(Identity, i64) {
+		let me := self.config.identities.choose(hello.host, hello.schemes) else {
+			if hello.host == "" {
+				return TlsError.Protocol("the server has no certificate (internal_error)", 80)
+			}
+			return TlsError.Protocol("the client asks for {hello.host}, which none of our certificates is for (unrecognized_name)", 112)
+		}
+		for s in me.schemes() {
+			if hello.schemes.contains(s) {
+				return (me, s)
+			}
+		}
+		TlsError.Protocol("the client takes no signature of our certificate's kind of key (handshake_failure)", 40)
+	}
+
+	fn choose_alpn(self, hello: Hello) -> TlsError!str {
+		if len(self.config.alpn) == 0 or len(hello.alpn) == 0 {
+			if self.session.quic.on {
+				return TlsError.Protocol("the client names no protocol (no_application_protocol)", 120)
+			}
+			return ""
+		}
+		for p in self.config.alpn {
+			if hello.alpn.contains(p) {
+				return p
+			}
+		}
+		TlsError.Protocol("the client speaks {hello.alpn.join(", ")}, and we {self.config.alpn.join(", ")} (no_application_protocol)", 120)
+	}
+
+	// A HelloRetryRequest: a ServerHello of a fixed random that names a group.
+	fn retry(mut self, msg: []u8, hello: Hello, suite: Suite, group: i64) {
+		let out := server_hello(session.hrr_random(), hello.session_id, suite, [(group >> 8) as u8, (group & 0xff) as u8])
+		self.transcript = session.retried_transcript(suite.hash, msg, out)
+		self.session.send_message(out)
+		self.change_cipher_spec(hello)
+		self.first = hello.clone()
+		self.asked_suite = suite.id
+		self.asked_group = group
+	}
+
+	// The first ticket of ours that is good: its place among the client's, and
+	// its secret. One that is not is passed over: then the handshake is a full
+	// one. A good one whose proof is wrong is an attack, or a broken client.
+	fn choose_ticket(self, msg: []u8, hello: Hello, suite: Suite) -> TlsError!?(i64, [..]u8) {
+		if not hello.with_exchange {
+			return none
+		}
+		for i in 0..if len(hello.tickets) < MOST_SHOWN { len(hello.tickets) } else { MOST_SHOWN } {
+			let t := self.config.identities.open(hello.tickets[i], self.time()) else continue
+			let its := session.suite_of(t.suite) else continue
+			// It is for the name it was given for, whose certificate the client
+			// has seen, and for the hash it was made with.
+			if t.host != hello.host or its.hash_len() != suite.hash_len() {
+				continue
+			}
+			let mut said := self.transcript.clone()
+			said.append_all(msg[..len(msg) - hello.proofs_len])
+			if not crypto.constant_time_eq(session.binder(suite, t.psk, said), hello.proofs[i]) {
+				return TlsError.Protocol("a ticket whose proof does not verify (decrypt_error)", 51)
+			}
+			return (i, t.psk.clone())
+		}
+		none
+	}
+
+	fn time(self) -> i64 {
+		if self.now != 0 { self.now } else { time.Time.now().unix() }
+	}
+
+	// The ServerHello and all that follows it, through our Finished.
+	fn answer(mut self, msg: []u8, hello: Hello, suite: Suite, group: i64, share: []u8, me: (Identity, i64)) -> TlsError! {
+		let ticket := try self.choose_ticket(msg, hello, suite)
+		self.transcript.append_all(msg)
+		let public, shared := try exchange(group, share)
+		let mut psk: ?[..]u8 = none
+		let mut chosen := -1
+		if let t := ticket {
+			chosen = t.0
+			psk = t.1.clone()
+			self.resumed = true
+		}
+		let out := server_hello(random.bytes(32), hello.session_id, suite, key_share_entry(group, public), ticket: chosen)
+		self.transcript.append_all(out)
+		self.session.send_message(out)
+		if self.first == none {
+			self.change_cipher_spec(hello)
+		}
+		let k := Schedule.of(suite, shared, self.transcript, psk: psk)
+		self.session.change_write(Keys.of(suite, k.server_hs), Level.Handshake)
+		try self.session.change_read(Keys.of(suite, k.client_hs), level: Level.Handshake)
+
+		let mut exts: [..]u8
+		if len(self.alpn) > 0 {
+			let mut name: [..]u8 = [len(self.alpn) as u8]
+			name.append_all(self.alpn.bytes())
+			exts = extension(16, vec16(name))
+		}
+		exts.append_all(self.session.params_extension())
+		self.say(session.ENCRYPTED_EXTENSIONS, vec16(exts))
+
+		if not self.resumed {
+			try self.show_certificate(suite, me.0, me.1)
+		}
+		self.say(session.FINISHED, k.finished(k.server_hs, self.transcript))
+		let client_ap, server_ap := k.application(self.transcript)
+		self.session.change_write(Keys.of(suite, server_ap), Level.Application)
+		self.client_ap = client_ap
+		self.schedule = k
+	}
+
+	fn show_certificate(mut self, suite: Suite, me: Identity, scheme: i64) -> TlsError! {
+		// No request context, then each certificate with no extensions.
+		let mut list: [..]u8
+		for c in me.chain {
+			list.append_all(vec24(c.raw))
+			list.append_all([0, 0])
+		}
+		let mut certificate: [..]u8 = [0]
+		certificate.append_all(vec24(list))
+		self.say(session.CERTIFICATE, certificate)
+
+		let signature := me.sign(scheme, session.signed_content(suite.hash, self.transcript)) else {
+			return TlsError.Protocol("our key does not sign (internal_error)", 80)
+		}
+		let mut verify: [..]u8 = [(scheme >> 8) as u8, (scheme & 0xff) as u8]
+		verify.append_all(vec16(signature))
+		self.say(session.CERTIFICATE_VERIFY, verify)
+	}
+
+	// Tickets for the client's next connections, one for each; they go with
+	// our first data.
+	fn give_tickets(mut self, k: Schedule) {
+		let secret := k.resumption(self.transcript)
+		for i in 0..if self.resumed { 1 } else { NEW_TICKETS } {
+			let nonce: [..]u8 = [i as u8]
+			let t := self.config.identities.seal(Sealed{suite: k.suite.id, psk: session.ticket_secret(k.suite, secret, nonce), host: self.host, made: self.time()})
+			let mut body: [..]u8 = [0, (LIFETIME >> 16) as u8, (LIFETIME >> 8 & 0xff) as u8, (LIFETIME & 0xff) as u8]
+			// (What the client adds to the ticket's age. It matters for early
+			// data alone, so we do not keep it.)
+			body.append_all(random.bytes(4))
+			body.append(1)
+			body.append_all(nonce)
+			body.append_all(vec16(t))
+			body.append_all([0, 0])
+			let msg := message(session.NEW_SESSION_TICKET, body)
+			if self.session.quic.on {
+				self.session.send_message(msg)
+			} else {
+				self.session.before_data.append(msg)
+			}
+		}
+	}
+
+	// The client's Finished: it has the same secrets and saw the same messages.
+	fn finished(mut self, body: []u8) -> TlsError! {
+		let k := self.schedule.clone() else return TlsError.Protocol("no secrets", 80)
+		if not crypto.constant_time_eq(k.finished(k.client_hs, self.transcript), body) {
+			return TlsError.Protocol("the client's Finished does not verify (decrypt_error)", 51)
+		}
+		try self.session.change_read(Keys.of(k.suite, self.client_ap))
+		if self.gives_tickets {
+			self.transcript.append_all(message(session.FINISHED, body))
+			self.give_tickets(k)
+		}
+		self.session.connected = true
+	}
+
+	fn say(mut self, t: i64, body: []u8) {
+		let msg := message(t, body)
+		self.transcript.append_all(msg)
+		self.session.send_message(msg)
+	}
+
+	// For middleboxes that expect TLS 1.2, when the client plays along
+	// (RFC 8446, appendix D.4).
+	fn change_cipher_spec(mut self, hello: Hello) {
+		if len(hello.session_id) > 0 {
+			self.session.change_cipher_spec()
+		}
+	}
+}
+
+// Our key for `group` and the secret shared with the client's `share`.
+fn exchange(group: i64, share: []u8) -> TlsError!([..]u8, [..]u8) {
+	if group == X25519_GROUP {
+		let k := x25519.PrivateKey.generate()
+		let shared := k.shared(share) else return TlsError.Protocol("a bad X25519 share (illegal_parameter)", 47)
+		return (k.public(), shared)
+	}
+	let c := if group == P256_GROUP { weierstrass.p256() } else { weierstrass.p384() }
+	let k := c.generate_key()
+	let shared := c.ecdh(k, share) else return TlsError.Protocol("a bad EC share (illegal_parameter)", 47)
+	(c.public_key(k) else return TlsError.Protocol("a key", 80), shared)
+}
+
+// A ServerHello; `share` is what its key_share extension holds, `ticket` the
+// place of the client's ticket we take, -1 for none.
+fn server_hello(random: []u8, session_id: []u8, suite: Suite, share: []u8, ticket: i64 = -1) -> [..]u8 {
+	let mut b: [..]u8 = [3, 3]
+	b.append_all(random)
+	b.append(len(session_id) as u8)
+	b.append_all(session_id)
+	b.append_all([(suite.id >> 8) as u8, (suite.id & 0xff) as u8, 0])
+	let mut exts := extension(43, [3, 4])
+	exts.append_all(extension(51, share))
+	if ticket >= 0 {
+		exts.append_all(extension(41, [(ticket >> 8) as u8, (ticket & 0xff) as u8]))
+	}
+	b.append_all(vec16(exts))
+	message(session.SERVER_HELLO, b)
+}
+
+fn vec24(b: []u8) -> [..]u8 {
+	let mut out: [..]u8 = [(len(b) >> 16) as u8, (len(b) >> 8) as u8, (len(b) & 0xff) as u8]
+	out.append_all(b)
+	out
+}
+
+fn malformed() -> TlsError {
+	TlsError.Protocol("a malformed ClientHello (decode_error)", 50)
+}
+
+fn illegal(why: str) -> TlsError {
+	TlsError.Protocol("a ClientHello with {why} (illegal_parameter)", 47)
+}
+
+// A list of 16-bit numbers.
+fn numbers(b: []u8) -> TlsError![..]i64 {
+	if len(b) == 0 or len(b) % 2 != 0 {
+		return malformed()
+	}
+	let mut out: [..]i64
+	let mut r := Reader{b: b.clone()}
+	while not r.done() {
+		out.append(r.u16())
+	}
+	out
+}
+
+// A ClientHello's body (RFC 8446 §4.1.2). What we do not know is passed over,
+// as it must be.
+fn read_hello(body: []u8) -> TlsError!Hello {
+	let mut r := Reader{b: body.clone()}
+	let legacy := r.u16()
+	let hello_random := r.take(32)
+	let session_id := r.vec8()
+	let suites := r.vec16()
+	let compression := r.vec8()
+	// (A client older than TLS 1.2 may have no extensions at all.)
+	let mut exts: [..]u8
+	if not r.done() {
+		exts = r.vec16()
+	}
+	if r.bad or not r.done() or len(session_id) > 32 {
+		return malformed()
+	}
+	let mut h := Hello{random: hello_random, session_id: session_id, suites: try numbers(suites)}
+	let mut versions: [..]i64
+	let mut seen: [..]i64
+	let mut er := Reader{b: exts}
+	while not er.done() {
+		let t := er.u16()
+		let ev := er.vec16()
+		if er.bad {
+			return malformed()
+		}
+		if seen.contains(41) {
+			return illegal("an extension after the tickets")
+		}
+		if seen.contains(t) {
+			return illegal("the extension {t} twice")
+		}
+		seen.append(t)
+		let mut v := Reader{b: ev}
+		match t {
+			0 => {
+				let mut list := Reader{b: v.vec16()}
+				while not list.done() {
+					let kind := list.u8()
+					let name := list.vec16()
+					if list.bad or len(name) == 0 {
+						return malformed()
+					}
+					// (0: a host name, the only kind there is.)
+					if kind == 0 {
+						h.host = (str.from_utf8(name) else return illegal("a name that is no text")).lower()
+					}
+				}
+			}
+			10 => h.groups = try numbers(v.vec16())
+			13 => h.schemes = try numbers(v.vec16())
+			16 => {
+				let mut list := Reader{b: v.vec16()}
+				while not list.done() {
+					let name := list.vec8()
+					if list.bad or len(name) == 0 {
+						return malformed()
+					}
+					// (A name that is no text is none of ours.)
+					h.alpn.append(str.from_utf8(name) else "?")
+				}
+				if len(h.alpn) == 0 {
+					return malformed()
+				}
+			}
+			41 => {
+				let mut list := Reader{b: v.vec16()}
+				while not list.done() {
+					h.tickets.append(list.vec16())
+					let _ := list.take(4)
+				}
+				h.proofs_len = len(v.b) - v.at
+				let mut proofs := Reader{b: v.vec16()}
+				while not proofs.done() {
+					h.proofs.append(proofs.vec8())
+				}
+				if v.bad or list.bad or proofs.bad or len(h.tickets) == 0 {
+					return malformed()
+				}
+				if len(h.proofs) != len(h.tickets) {
+					return illegal("a ticket without its proof")
+				}
+			}
+			42 => h.early_data = true
+			43 => versions = try numbers(v.vec8())
+			45 => h.with_exchange = v.vec8().contains(1)
+			57 => h.quic = v.take(len(v.b))
+			51 => {
+				let mut list := Reader{b: v.vec16()}
+				while not list.done() {
+					let group := list.u16()
+					let share := list.vec16()
+					if list.bad or len(share) == 0 {
+						return malformed()
+					}
+					for s in h.shares {
+						if s.0 == group {
+							return illegal("two shares for the group {group}")
+						}
+					}
+					h.shares.append((group, share))
+				}
+			}
+			_ => v.at = len(v.b)
+		}
+		if v.bad or not v.done() {
+			return malformed()
+		}
+	}
+	// The version first: what a client of another one leaves out is no fault.
+	if not versions.contains(0x0304) {
+		let newest := if legacy == 0x0303 { "TLS 1.2" } else { "older" }
+		return TlsError.Version("the client does not speak TLS 1.3 (its newest is {newest})")
+	}
+	if compression != [0] {
+		return illegal("compression")
+	}
+	if len(h.tickets) > 0 and not seen.contains(45) {
+		return TlsError.Protocol("a ClientHello with tickets and without the extension 45 (missing_extension)", 109)
+	}
+	for t in [10, 13, 51] {
+		if not seen.contains(t) {
+			return TlsError.Protocol("a ClientHello without the extension {t} (missing_extension)", 109)
+		}
+	}
+	for s in h.shares {
+		if not h.groups.contains(s.0) {
+			return illegal("a share for the group {s.0}, which it does not offer")
+		}
+	}
+	h
+}
+
+// --- over QUIC ---

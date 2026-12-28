@@ -1,0 +1,766 @@
+// `std.gpu`'s backend on macOS: Metal (its calls are `metal_macos.mete`'s). A
+// program built with `METE_GPU=vulkan` has `backend_linux.mete`, Vulkan, in its
+// place (through MoltenVK): the compiler chooses, so a program holds one.
+//
+// The interface (the same in every `backend_*.mete`): GPU objects are
+// `Handle`s, lent to these functions; values have WebGPU's spelling
+// (texture formats `"rgba8unorm"`, usage bits, `"linear"`, `"triangle-list"`),
+// and each backend turns them into its own. Ordering is the backend's
+// business: a read sees the work submitted before it.
+
+const wgsl := @import("./wgsl")
+const metal := @import("metal_macos.mete")
+const shapes := @import("shapes.mete")
+
+/// A device and its queue.
+pub const Context := metal.Context
+/// One GPU object.
+pub const Handle := metal.Handle
+
+/// What the backend refused, with its message.
+pub error BackendError {
+	Refused(message: str)
+}
+
+/// A shader for the backend: WGSL and its translation for Metal.
+pub struct Code {
+	pub wgsl: str
+	pub msl: str
+	pub constants: map[str]f64
+	/// The SPIR-V words and the resources' layout (Vulkan's; not used).
+	pub spirv: [..]u32 = []
+	pub resources: [..]shapes.Binding = []
+}
+
+/// The system's default device.
+pub fn open() -> ?Context {
+	metal.open()
+}
+
+/// `f` is called for each error outside a call (kind, message).
+pub fn set_error_handler(c: Context, f: own fn(str, str)) {
+	metal.set_error_handler(c, f)
+}
+
+/// `f` is called when the device is lost (message).
+pub fn set_lost_handler(c: Context, f: own fn(str)) {
+	metal.set_lost_handler(c, f)
+}
+
+/// Whether there is a Metal device (the one opened to see is released
+/// when its context goes).
+pub fn probe() -> bool {
+	open() != none
+}
+
+/// The entry points of a shader (their reflection, which the checks need)
+/// and its translation for this backend: the text of a Metal library.
+pub fn translate(checked: wgsl.Checked, options: wgsl.MslOptions) -> (wgsl.Msl, [..]u32) {
+	let no_words: [..]u32 = []
+	(wgsl.to_msl(checked, options), no_words)
+}
+
+/// Whether a new texture is zeros already (here: no, a Metal texture
+/// starts with whatever was in its memory).
+pub const ZEROES_TEXTURES: bool = false
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+/// A shared-storage Metal buffer of `size` bytes (Metal needs no usage flags).
+pub fn new_buffer(c: Context, size: u64, _usage: u32) -> ?Handle {
+	metal.new_buffer(c, size)
+}
+
+/// A buffer the CPU writes while the GPU reads it: every Metal buffer here
+/// is one.
+pub fn new_buffer_shared(c: Context, size: u64, usage: u32) -> ?Handle {
+	new_buffer(c, size, usage)
+}
+
+/// A buffer of `size` bytes with unset contents (for a kernel to fill).
+pub fn new_buffer_uninit(c: Context, size: u64, _usage: u32) -> ?Handle {
+	metal.new_buffer_uninit(c, size)
+}
+
+/// Gives such a buffer back when nothing holds it any more.
+pub fn recycle_buffer(c: Context, b: own Handle, size: u64) {
+	metal.recycle(c, b, size)
+}
+
+/// A buffer of `size` bytes that starts with the `n` bytes at `from`.
+pub fn new_buffer_with(c: Context, size: u64, _usage: u32, from: *any, n: u64) -> ?Handle {
+	metal.new_buffer_from(c, size, from, n)
+}
+
+/// `n` bytes into the buffer at `offset`, after the work submitted so
+/// far: the bytes go into a staging buffer now and a copy from it is
+/// queued (WebGPU's `writeBuffer`), so the caller does not wait for the
+/// GPU. (Waiting here made every `dev.run` wait twice.)
+pub fn write_buffer(c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	let staging := metal.new_buffer_from(c, n, from, n) else {
+		// No memory for the staging copy: wait, then write in place.
+		metal.wait_idle(c)
+		metal.write(c, b.raw(), offset, from, n)
+		return
+	}
+	let cb := metal.new_command_buffer(c)
+	metal.copy_buffer(c, cb.raw(), staging.raw(), 0, b.raw(), offset, n)
+	// The command buffer keeps the staging buffer until it has run.
+	metal.commit(c, cb.raw())
+}
+
+/// Waits until everything submitted so far is done.
+pub fn wait(c: Context) {
+	metal.wait_idle(c)
+}
+
+/// `n` bytes into the buffer at `offset` right now: for a part of a
+/// buffer no work on the GPU reads or writes yet (a new arena slot).
+pub fn write_now(c: Context, b: Handle, offset: u64, from: *any, n: u64) {
+	metal.write(c, b.raw(), offset, from, n)
+}
+
+/// `n` bytes of the buffer at `offset` as they are now, without waiting:
+/// for a second read right after a `read_buffer` waited.
+pub fn peek_buffer(c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	metal.read(c, b.raw(), offset, into, n)
+}
+
+/// `n` bytes of the buffer at `offset`, once the work submitted so far is
+/// done (the task waits).
+pub fn read_buffer(c: Context, b: Handle, offset: u64, into: *any, n: u64) {
+	metal.wait_idle(c)
+	metal.read(c, b.raw(), offset, into, n)
+}
+
+/// Records a copy of `n` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
+pub fn copy_buffer(c: Context, enc: Handle, src: Handle, src_offset: u64, dst: Handle, dst_offset: u64, n: u64) {
+	metal.copy_buffer(c, enc.raw(), src.raw(), src_offset, dst.raw(), dst_offset, n)
+}
+
+// The rows of a copy's or a write's data: the texels' rows, or, of a
+// compressed format, the rows of blocks.
+fn block_rows(h: u64, block_h: u64) -> u64 {
+	(h + block_h - 1) / block_h
+}
+
+/// Whether the device has what a feature of WebGPU's names
+/// (`"texture-compression-bc"`, `-etc2`, `-astc`).
+pub fn has_feature(c: Context, name: str) -> bool {
+	match name {
+		"texture-compression-bc" => metal.supports_bc(c)
+		// MTLGPUFamilyApple2: Apple's own GPUs.
+		"texture-compression-etc2", "texture-compression-astc" => metal.supports_family(c, 1002)
+		_ => false
+	}
+}
+
+// A region's Metal slice, origin and size. Metal copies one slice of an
+// array at a time (`layer_at`: which of the region's `d` layers); a 3D
+// texture's depth range is in the origin and the size.
+fn origin_of(r: shapes.Region) -> metal.Origin {
+	metal.Origin{x: r.x, y: r.y, z: if r.volume { r.z } else { 0 }}
+}
+
+fn size_of(r: shapes.Region) -> metal.Size {
+	metal.Size{w: r.w, h: r.h, d: if r.volume { r.d } else { 1 }}
+}
+
+// How many slices a region's copy takes, one Metal call each.
+fn slices_of(r: shapes.Region) -> u64 {
+	if r.volume { 1 } else { r.d }
+}
+
+/// Copies `from` of `src` to the corner `to` of `dst`.
+pub fn copy_texture(c: Context, enc: Handle, src: Handle, from: shapes.Region, dst: Handle, to: shapes.Region) {
+	for k in 0..slices_of(from) as i64 {
+		metal.copy_texture(c, enc.raw(), src.raw(), from.layer + k as u64, from.mip, origin_of(from), size_of(from), dst.raw(), to.layer + k as u64, to.mip, origin_of(to))
+	}
+}
+
+/// Copies rows of `bytes_per_row` bytes from `offset` of `buffer` into
+/// `to` of `texture` (several layers follow each other in the buffer).
+pub fn copy_buffer_to_texture(c: Context, enc: Handle, buffer: Handle, offset: u64, bytes_per_row: u64, texture: Handle, to: shapes.Region) {
+	let rows := block_rows(to.h, to.block_h)
+	let image := bytes_per_row * rows
+	for k in 0..slices_of(to) as i64 {
+		metal.copy_buffer_to_texture(c, enc.raw(), buffer.raw(), offset + image * k as u64, bytes_per_row, rows, size_of(to), texture.raw(), to.layer + k as u64, to.mip, origin_of(to))
+	}
+}
+
+/// Copies `from` of `texture` into `buffer` from `offset`, in rows of
+/// `bytes_per_row` bytes.
+pub fn copy_texture_to_buffer(c: Context, enc: Handle, texture: Handle, from: shapes.Region, buffer: Handle, offset: u64, bytes_per_row: u64) {
+	let rows := block_rows(from.h, from.block_h)
+	let image := bytes_per_row * rows
+	for k in 0..slices_of(from) as i64 {
+		metal.copy_texture_to_buffer(c, enc.raw(), texture.raw(), from.layer + k as u64, from.mip, origin_of(from), size_of(from), buffer.raw(), offset + image * k as u64, bytes_per_row, rows)
+	}
+}
+
+// --- Textures and samplers -------------------------------------------------------------------
+
+fn pixel_format(f: str) -> u64 {
+	match f {
+		"r8unorm" => 10
+		"r32float" => 55
+		"rgba8unorm" => 70
+		"rgba8unorm-srgb" => 71
+		"bgra8unorm" => 80
+		"bgra8unorm-srgb" => 81
+		"rgba16float" => 115
+		"rgba32float" => 125
+		"depth16unorm" => 250
+		// WebGPU's "at least 24 bits" is Metal's 32-bit float depth, as in
+		// other implementations (24-bit depth is not on every Mac).
+		"depth24plus", "depth32float" => 252
+		"stencil8" => 253
+		"depth24plus-stencil8", "depth32float-stencil8" => 260
+		// The compressed formats: BC, ETC2 / EAC, ASTC.
+		"bc1-rgba-unorm" => 130
+		"bc1-rgba-unorm-srgb" => 131
+		"bc2-rgba-unorm" => 132
+		"bc2-rgba-unorm-srgb" => 133
+		"bc3-rgba-unorm" => 134
+		"bc3-rgba-unorm-srgb" => 135
+		"bc4-r-unorm" => 140
+		"bc4-r-snorm" => 141
+		"bc5-rg-unorm" => 142
+		"bc5-rg-snorm" => 143
+		"bc6h-rgb-ufloat" => 151
+		"bc6h-rgb-float" => 150
+		"bc7-rgba-unorm" => 152
+		"bc7-rgba-unorm-srgb" => 153
+		"etc2-rgb8unorm" => 180
+		"etc2-rgb8unorm-srgb" => 181
+		"etc2-rgb8a1unorm" => 182
+		"etc2-rgb8a1unorm-srgb" => 183
+		"etc2-rgba8unorm" => 178
+		"etc2-rgba8unorm-srgb" => 179
+		"eac-r11unorm" => 170
+		"eac-r11snorm" => 172
+		"eac-rg11unorm" => 174
+		"eac-rg11snorm" => 176
+		"astc-4x4-unorm" => 204
+		"astc-4x4-unorm-srgb" => 186
+		"astc-5x4-unorm" => 205
+		"astc-5x4-unorm-srgb" => 187
+		"astc-5x5-unorm" => 206
+		"astc-5x5-unorm-srgb" => 188
+		"astc-6x5-unorm" => 207
+		"astc-6x5-unorm-srgb" => 189
+		"astc-6x6-unorm" => 208
+		"astc-6x6-unorm-srgb" => 190
+		"astc-8x5-unorm" => 210
+		"astc-8x5-unorm-srgb" => 192
+		"astc-8x6-unorm" => 211
+		"astc-8x6-unorm-srgb" => 193
+		"astc-8x8-unorm" => 212
+		"astc-8x8-unorm-srgb" => 194
+		"astc-10x5-unorm" => 213
+		"astc-10x5-unorm-srgb" => 195
+		"astc-10x6-unorm" => 214
+		"astc-10x6-unorm-srgb" => 196
+		"astc-10x8-unorm" => 215
+		"astc-10x8-unorm-srgb" => 197
+		"astc-10x10-unorm" => 216
+		"astc-10x10-unorm-srgb" => 198
+		"astc-12x10-unorm" => 217
+		"astc-12x10-unorm-srgb" => 199
+		"astc-12x12-unorm" => 218
+		"astc-12x12-unorm-srgb" => 200
+		_ => panic("std.gpu: no Metal pixel format for {f}")
+	}
+}
+
+// MTLTextureUsage from WebGPU's texture bits: shader read (sampled or
+// copied out), shader write (storage), render target.
+fn texture_usage(usage: u32) -> u64 {
+	let mut m: u64 = 0
+	if usage & (0x4 | 0x1) != 0 {
+		m = m | 1
+	}
+	if usage & 0x8 != 0 {
+		m = m | 2
+	}
+	if usage & 0x10 != 0 {
+		m = m | 4
+	}
+	m
+}
+
+fn is_depth_stencil(format: str) -> bool {
+	format.starts_with("depth") or format == "stencil8"
+}
+
+fn has_stencil(format: str) -> bool {
+	format.ends_with("stencil8")
+}
+
+/// A texture: 2D with its layers, or 3D.
+pub fn new_texture(c: Context, t: shapes.TextureShape) -> ?Handle {
+	// Depth, stencil and multisampled textures: private storage (the CPU
+	// does not reach them).
+	let storage: u64 = if is_depth_stencil(t.format) or t.samples > 1 { 2 } else { 0 }
+	metal.new_texture(c, pixel_format(t.format), t.w, t.h, texture_usage(t.usage), storage, t.mips, t.samples, t.layers, t.volume, t.line)
+}
+
+/// A view of some levels and layers of `t`, of a dimension: a texture of
+/// its own to Metal, bound and drawn into like one.
+pub fn new_view(c: Context, t: Handle, v: shapes.ViewShape) -> ?Handle {
+	// MTLTextureType of WebGPU's view dimension.
+	let kind: u64 = match v.dim {
+		"1d" => 0
+		"2d-array" => 3
+		"cube" => 5
+		"cube-array" => 6
+		"3d" => 7
+		_ => 2
+	}
+	// A 3D texture has one slice; its depth is not a range of a view.
+	let slices := if v.dim == "3d" { metal.Range{location: 0, length: 1} } else { metal.Range{location: v.base_layer, length: v.layers} }
+	metal.new_texture_view(c, t.raw(), pixel_format(v.format), kind, metal.Range{location: v.base_mip, length: v.mips}, slices)
+}
+
+// One layer, or one depth slice of a 3D texture, as Metal's region and
+// slice.
+fn slice_region(s: shapes.Slice) -> (metal.Region, u64) {
+	if s.volume {
+		return (metal.Region{x: 0, y: 0, z: s.layer, w: s.w, h: s.h, d: 1}, 0)
+	}
+	(metal.Region{x: 0, y: 0, z: 0, w: s.w, h: s.h, d: 1}, s.layer)
+}
+
+/// The texels of `s` (one level of one layer or depth slice), written.
+pub fn write_texture(c: Context, t: Handle, s: shapes.Slice, data: *any, bytes_per_row: u64) {
+	metal.wait_idle(c)
+	let region, slice := slice_region(s)
+	metal.write_texture(c, t.raw(), region, data, bytes_per_row, block_rows(s.h, s.block_h), s.mip, slice)
+}
+
+/// The texels of `s`, read.
+pub fn read_texture(c: Context, t: Handle, s: shapes.Slice, into: *any, bytes_per_row: u64) {
+	metal.wait_idle(c)
+	let region, slice := slice_region(s)
+	metal.read_texture(c, t.raw(), into, bytes_per_row, block_rows(s.h, s.block_h), region, s.mip, slice)
+}
+
+/// The texture's width and height in texels.
+pub fn texture_size(c: Context, t: Handle) -> (u64, u64) {
+	metal.texture_size(c, t.raw())
+}
+
+fn filter(f: str) -> u64 {
+	if f == "linear" { 1 } else { 0 }
+}
+
+fn address(a: str) -> u64 {
+	match a {
+		"repeat" => 2
+		"mirror-repeat" => 3
+		_ => 0
+	}
+}
+
+/// A Metal sampler state of the filters, address modes and compare function of `s`.
+pub fn new_sampler(c: Context, s: shapes.SamplerShape) -> ?Handle {
+	let f: ?u64 = if s.compare == "" { none } else { compare_function(s.compare) }
+	// MTLSamplerMipFilter: 1 nearest, 2 linear (0 would not use the levels).
+	let mip: u64 = if s.mipmap == "linear" { 2 } else { 1 }
+	metal.new_sampler(c, filter(s.min), filter(s.mag), mip, address(s.address_u), address(s.address_v), address(s.address_w), f, s.lod_min as f32, s.lod_max as f32, s.anisotropy)
+}
+
+// MTLCompareFunction of WebGPU's compare function.
+fn compare_function(f: str) -> u64 {
+	match f {
+		"never" => 0
+		"less" => 1
+		"equal" => 2
+		"less-equal" => 3
+		"greater" => 4
+		"not-equal" => 5
+		"greater-equal" => 6
+		"always" => 7
+		_ => panic("std.gpu: no Metal compare function for {f}")
+	}
+}
+
+// MTLStencilOperation of WebGPU's stencil operation.
+fn stencil_op(op: str) -> u64 {
+	match op {
+		"keep" => 0
+		"zero" => 1
+		"replace" => 2
+		"increment-clamp" => 3
+		"decrement-clamp" => 4
+		"invert" => 5
+		"increment-wrap" => 6
+		"decrement-wrap" => 7
+		_ => panic("std.gpu: no Metal stencil operation for {op}")
+	}
+}
+
+fn stencil_face(f: shapes.StencilFaceShape) -> metal.StencilFace {
+	metal.StencilFace{compare: compare_function(f.compare), fail: stencil_op(f.fail), depth_fail: stencil_op(f.depth_fail), pass: stencil_op(f.pass)}
+}
+
+/// The depth and stencil tests of a pipeline as an object of their own
+/// (Metal sets them on the pass, beside the pipeline); `none` where the
+/// pipeline itself holds them.
+pub fn new_depth_state(c: Context, d: shapes.DepthShape) -> ?Handle {
+	let stencil: ?(metal.StencilFace, metal.StencilFace, u32, u32) = if let st := d.stencil {
+		(stencil_face(st.front), stencil_face(st.back), st.read_mask, st.write_mask)
+	} else {
+		none
+	}
+	metal.new_depth_state(c, compare_function(d.compare), d.write, stencil)
+}
+
+/// The tests and the depth bias of the draws that follow.
+pub fn set_depth_state(c: Context, pass: Handle, state: Handle, bias: i64, slope: f64, clamp: f64) {
+	metal.set_depth_state(c, pass.raw(), state.raw(), bias as f32, slope as f32, clamp as f32)
+}
+
+/// The stencil reference value of the draws that follow.
+pub fn set_stencil_reference(c: Context, pass: Handle, value: u32) {
+	metal.set_stencil_reference(c, pass.raw(), value)
+}
+
+/// A pipeline's front face (`"ccw"`, `"cw"`) and culled side (`"none"`,
+/// `"front"`, `"back"`): Metal keeps them on the pass, so they are set
+/// with every pipeline.
+pub fn set_raster(c: Context, pass: Handle, front: str, cull: str) {
+	let winding: u64 = if front == "cw" { 0 } else { 1 }
+	let side: u64 = match cull {
+		"front" => 1
+		"back" => 2
+		_ => 0
+	}
+	metal.set_raster(c, pass.raw(), winding, side)
+}
+
+// --- Pipelines -------------------------------------------------------------------------------
+
+fn refused(e: metal.MetalError) -> BackendError {
+	match e {
+		Refused(m) => BackendError.Refused(m)
+	}
+}
+
+/// A compute pipeline of the MSL function `msl_entry`; `Refused` with
+/// Metal's message when the MSL does not build.
+pub fn new_compute_pipeline(c: Context, code: Code, _entry: str, msl_entry: str) -> BackendError!Handle {
+	metal.new_compute_pipeline(c, code.msl, msl_entry) else |e| { return refused(e) }
+}
+
+fn vertex_format(f: str) -> u64 {
+	match f {
+		"float32" => 28
+		"float32x2" => 29
+		"float32x3" => 30
+		"float32x4" => 31
+		"uint32" => 36
+		"sint32" => 32
+		_ => panic("std.gpu: no Metal vertex format for {f}")
+	}
+}
+
+// One color target for Metal.
+fn color_state(t: shapes.Target) -> metal.ColorState {
+	// MTLColorWriteMask has the bits the other way round: red 8, green
+	// 4, blue 2, alpha 1.
+	let w := t.write_mask
+	let mask := ((w & 1) << 3 | (w & 2) << 1 | (w & 4) >> 1 | (w & 8) >> 3) as u64
+	let b := t.blend else {
+		return metal.ColorState{format: pixel_format(t.format), write_mask: mask}
+	}
+	metal.ColorState{
+		format: pixel_format(t.format),
+		blend: true,
+		src_rgb: blend_factor(b.color.src),
+		dst_rgb: blend_factor(b.color.dst),
+		op_rgb: blend_op(b.color.op),
+		src_alpha: blend_factor(b.alpha.src),
+		dst_alpha: blend_factor(b.alpha.dst),
+		op_alpha: blend_op(b.alpha.op),
+		write_mask: mask,
+	}
+}
+
+// MTLBlendFactor of WebGPU's factor. `constant` is Metal's blend color in
+// both halves (in the alpha's half Metal takes the color's alpha).
+fn blend_factor(f: str) -> u64 {
+	match f {
+		"zero" => 0
+		"one" => 1
+		"src" => 2
+		"one-minus-src" => 3
+		"src-alpha" => 4
+		"one-minus-src-alpha" => 5
+		"dst" => 6
+		"one-minus-dst" => 7
+		"dst-alpha" => 8
+		"one-minus-dst-alpha" => 9
+		"src-alpha-saturated" => 10
+		"constant" => 11
+		"one-minus-constant" => 12
+		_ => panic("std.gpu: no Metal blend factor for {f}")
+	}
+}
+
+// MTLBlendOperation of WebGPU's operation.
+fn blend_op(op: str) -> u64 {
+	match op {
+		"add" => 0
+		"subtract" => 1
+		"reverse-subtract" => 2
+		"min" => 3
+		"max" => 4
+		_ => panic("std.gpu: no Metal blend operation for {op}")
+	}
+}
+
+/// A render pipeline. Metal has no strip index format to set: a strip
+/// drawn with indices always starts again at the largest index.
+pub fn new_render_pipeline(c: Context, code: Code, shape: shapes.RenderShape) -> BackendError!Handle {
+	// Vertex buffer i is Metal buffer slot 30 - i (the resources count up
+	// from 0; Metal has 31).
+	let mut attributes: [..]metal.Attribute
+	let mut layouts: [..]metal.Layout
+	for i, b in shape.buffers {
+		let slot := (30 - i) as u64
+		layouts.append(metal.Layout{slot: slot, stride: b.stride, step: if b.instance { 2 } else { 1 }})
+		for (location, format, offset) in b.attributes {
+			attributes.append(metal.Attribute{location: location, format: vertex_format(format), offset: offset, slot: slot})
+		}
+	}
+	let mut colors: [..]metal.ColorState
+	for t in shape.targets {
+		colors.append(color_state(t))
+	}
+	// The attachment formats: a format with both parts is both.
+	let mut depth_format: u64 = 0
+	let mut stencil_format: u64 = 0
+	if let d := shape.depth {
+		if d.format != "stencil8" {
+			depth_format = pixel_format(d.format)
+		}
+		if has_stencil(d.format) {
+			stencil_format = pixel_format(d.format)
+		}
+	}
+	let fs := if shape.fs == "" { "" } else { shape.fs_msl }
+	metal.new_render_pipeline(c, code.msl, shape.vs_msl, fs, colors, depth_format, stencil_format, attributes, layouts, shape.samples, shape.alpha_to_coverage) else |e| { return refused(e) }
+}
+
+// --- Encoders and passes ---------------------------------------------------------------------
+
+/// A command encoder (a Metal command buffer).
+pub fn new_encoder(c: Context) -> Handle {
+	metal.new_command_buffer(c)
+}
+
+/// A compute encoder on the command buffer `enc`.
+pub fn begin_compute(c: Context, enc: Handle) -> Handle {
+	metal.new_compute_encoder(c, enc.raw())
+}
+
+/// A render pass into `targets` (each started as `loads` says, and
+/// resolved into `resolves[loads[i].resolve]` when it names one) and the
+/// depth attachment `depth` (started as `depth_load` says).
+/// `queries`: the query set its occlusion queries write.
+pub fn begin_render(c: Context, enc: Handle, targets: []Handle, loads: []shapes.ColorLoad, resolves: []Handle, depth: own ?Handle, depth_load: shapes.DepthLoad, queries: own ?Handle) -> Handle {
+	let mut visibility: ?*any = none
+	if let q := queries {
+		visibility = q.raw()
+	}
+	let mut colors: [..](*any, u64, metal.ClearColor, ?*any)
+	for i, t in targets {
+		let l := loads[i]
+		let load: u64 = if l.clear { 2 } else { 1 }
+		let resolve: ?*any = if l.resolve >= 0 { resolves[l.resolve].raw() } else { none }
+		colors.append((t.raw(), load, metal.ClearColor{r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3]}, resolve))
+	}
+	let d := depth else {
+		return metal.new_render_encoder(c, enc.raw(), colors, none, visibility)
+	}
+	let target := metal.DepthTarget{
+		texture: d.raw(),
+		depth: depth_load.has_depth,
+		depth_load: if depth_load.clear != none { 2 } else { 1 },
+		depth_clear: depth_load.clear else 1.0,
+		stencil: depth_load.has_stencil,
+		stencil_load: if depth_load.stencil_clear != none { 2 } else { 1 },
+		stencil_clear: depth_load.stencil_clear else 0,
+	}
+	metal.new_render_encoder(c, enc.raw(), colors, target, visibility)
+}
+
+/// The compute pipeline of the dispatches that follow in the pass.
+pub fn set_compute_pipeline(c: Context, pass: Handle, p: Handle) {
+	metal.set_pipeline(c, pass.raw(), p.raw())
+}
+
+/// The render pipeline of the draws that follow in the pass.
+pub fn set_render_pipeline(c: Context, pass: Handle, p: Handle) {
+	metal.set_render_pipeline(c, pass.raw(), p.raw())
+}
+
+/// The resource `h` (`kind` "buffer", "texture" or "sampler") at
+/// `@group(group) @binding(binding)`, Metal slot `slot` of `stage`; of a
+/// buffer the bytes from `offset` (`size` of them: Metal binds to the
+/// buffer's end, the shader's clamped indices keep it inside).
+pub fn bind(c: Context, pass: Handle, stage: str, _group: i64, _binding: i64, slot: i64, kind: str, h: Handle, offset: u64, _size: u64) {
+	let s := slot as u64
+	if stage == "compute" {
+		match kind {
+			"buffer" => metal.set_buffer(c, pass.raw(), h.raw(), offset, s)
+			"texture" => metal.set_texture(c, pass.raw(), h.raw(), s)
+			_ => metal.set_sampler(c, pass.raw(), h.raw(), s)
+		}
+	} else {
+		match kind {
+			"buffer" => metal.set_stage_buffer(c, pass.raw(), stage, h.raw(), offset, s)
+			"texture" => metal.set_stage_texture(c, pass.raw(), stage, h.raw(), s)
+			_ => metal.set_stage_sampler(c, pass.raw(), stage, h.raw(), s)
+		}
+	}
+}
+
+/// The byte sizes of the runtime-sized arrays, for the MSL's clamped
+/// indices, at `slot` of `stage`.
+pub fn set_sizes(c: Context, pass: Handle, stage: str, slot: i64, sizes: []u32) {
+	let n := (len(sizes) * 4) as u64
+	if stage == "compute" {
+		metal.set_bytes(c, pass.raw(), &sizes[0], n, slot as u64)
+	} else {
+		metal.set_stage_bytes(c, pass.raw(), stage, &sizes[0], n, slot as u64)
+	}
+}
+
+/// Vertex buffer `index` of the pipeline.
+pub fn set_vertex_buffer(c: Context, pass: Handle, index: u64, b: Handle) {
+	metal.set_stage_buffer(c, pass.raw(), "vertex", b.raw(), 0, 30 - index)
+}
+
+/// Runs `x` by `y` by `z` workgroups of `workgroup` threads each.
+pub fn dispatch(c: Context, pass: Handle, x: u32, y: u32, z: u32, workgroup: [3]i64) {
+	metal.dispatch(
+		c,
+		pass.raw(),
+		metal.Size{w: x as u64, h: y as u64, d: z as u64},
+		metal.Size{w: workgroup[0] as u64, h: workgroup[1] as u64, d: workgroup[2] as u64},
+	)
+}
+
+fn primitive(t: str) -> u64 {
+	match t {
+		"point-list" => 0
+		"line-list" => 1
+		"line-strip" => 2
+		"triangle-strip" => 4
+		_ => 3
+	}
+}
+
+/// Draws `count` vertices from `first` as `topology`, `instances` times
+/// from `first_instance`.
+pub fn draw(c: Context, pass: Handle, topology: str, first: u64, count: u64, instances: u64, first_instance: u64) {
+	metal.draw(c, pass.raw(), primitive(topology), first, count, instances, first_instance)
+}
+
+/// `count` indices of `index_buffer` from byte `offset` (`format`
+/// `"uint16"` or `"uint32"`), each plus `base_vertex` a vertex.
+pub fn draw_indexed(c: Context, pass: Handle, topology: str, index_buffer: Handle, format: str, offset: u64, count: u64, instances: u64, base_vertex: i64, first_instance: u64) {
+	// MTLIndexType: 0 UInt16, 1 UInt32.
+	let index_type: u64 = if format == "uint16" { 0 } else { 1 }
+	metal.draw_indexed(c, pass.raw(), primitive(topology), count, index_type, index_buffer.raw(), offset, instances, base_vertex, first_instance)
+}
+
+/// The color of the `constant` blend factors, from the next draw on.
+pub fn set_blend_constant(c: Context, pass: Handle, color: [4]f64) {
+	metal.set_blend_color(c, pass.raw(), color[0] as f32, color[1] as f32, color[2] as f32, color[3] as f32)
+}
+
+/// A draw whose numbers the GPU reads from `args` at `offset`.
+pub fn draw_indirect(c: Context, pass: Handle, topology: str, args: Handle, offset: u64) {
+	metal.draw_indirect(c, pass.raw(), primitive(topology), args.raw(), offset)
+}
+
+/// The same with the indices of `index_buffer` from byte `ib_offset`.
+pub fn draw_indexed_indirect(c: Context, pass: Handle, topology: str, index_buffer: Handle, format: str, ib_offset: u64, args: Handle, offset: u64) {
+	let index_type: u64 = if format == "uint16" { 0 } else { 1 }
+	metal.draw_indexed_indirect(c, pass.raw(), primitive(topology), index_type, index_buffer.raw(), ib_offset, args.raw(), offset)
+}
+
+/// A dispatch whose workgroup counts the GPU reads from `args`.
+pub fn dispatch_indirect(c: Context, pass: Handle, args: Handle, offset: u64, workgroup: [3]i64) {
+	metal.dispatch_indirect(c, pass.raw(), args.raw(), offset, metal.Size{w: workgroup[0] as u64, h: workgroup[1] as u64, d: workgroup[2] as u64})
+}
+
+/// A set of `count` occlusion queries: on Metal a buffer of eight bytes
+/// each, which a pass writes as its visibility results.
+pub fn new_query_set(c: Context, count: u64) -> ?Handle {
+	metal.new_buffer(c, count * 8)
+}
+
+/// What is drawn until `end_query` is counted for query `index`.
+pub fn begin_query(c: Context, pass: Handle, index: u64) {
+	metal.set_visibility(c, pass.raw(), 1, index * 8)
+}
+
+/// Stops counting: visibility results go nowhere again.
+pub fn end_query(c: Context, pass: Handle, index: u64) {
+	metal.set_visibility(c, pass.raw(), 0, index * 8)
+}
+
+/// `count` results from query `first`, eight bytes each, into `dst`.
+pub fn resolve_queries(c: Context, enc: Handle, set: Handle, first: u64, count: u64, dst: Handle, offset: u64) {
+	metal.copy_buffer(c, enc.raw(), set.raw(), first * 8, dst.raw(), offset, count * 8)
+}
+
+/// Ends the pass's encoding.
+pub fn end_pass(c: Context, pass: Handle) {
+	metal.end_encoding(c, pass.raw())
+}
+
+/// The recorded commands (on Metal the command buffer itself).
+pub fn finish(_c: Context, enc: Handle) -> Handle {
+	enc.retain()
+}
+
+/// Commits the command buffer to the queue.
+pub fn submit(c: Context, cb: Handle) {
+	metal.submit(c, cb.retain())
+}
+
+// --- Surfaces --------------------------------------------------------------------------------
+
+/// A surface: a CAMetalLayer, on the NSView `view` when there is one.
+pub fn new_surface(c: Context, view: ?*any) -> ?Handle {
+	let layer := metal.new_metal_layer(c) else { return none }
+	if let v := view {
+		metal.attach_layer(c, v, layer.raw())
+	}
+	layer
+}
+
+/// Sets the layer's pixel `format` and its drawable size `w` by `h`.
+pub fn configure_surface(c: Context, s: Handle, format: str, w: u64, h: u64) {
+	metal.configure_layer(c, s.raw(), pixel_format(format), w, h)
+}
+
+/// The next frame: (what presents it, its texture).
+pub fn next_frame(c: Context, s: Handle) -> ?(Handle, Handle) {
+	metal.next_drawable(c, s.raw())
+}
+
+/// Presents the drawable and commits it.
+pub fn present(c: Context, frame: Handle) {
+	metal.present(c, frame.raw())
+}
+
+/// A number that tells GPU objects apart (one buffer bound twice).
+pub fn key(h: Handle) -> usize {
+	@intFromPtr(h.raw())
+}

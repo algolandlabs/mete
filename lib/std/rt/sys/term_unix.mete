@@ -1,0 +1,481 @@
+// The terminal's modes for `std.term` on macOS and Linux. The last step into
+// the system (the modes' layout and flags, the size, `poll`) is `tty.mete`'s.
+//
+// `std.term` puts the terminal into raw or cbreak mode and turns screen
+// modes on with escapes (alternate screen, mouse reports, ...). When the
+// program ends some other way than through `Tty.restore`, the user's
+// shell would be left like that: no echo, no line editing, mouse reports
+// typed into the prompt. So the runtime keeps what puts the terminal back
+// and does it on every way out it sees: a normal exit, `os.exit` and
+// `os.abort`, a panic that ends the program, and the signals whose
+// default ends or stops it (SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP)
+// when the program does not take them itself. SIGCONT enters the
+// session's mode again after a stop; SIGWINCH and SIGCONT wake a waiting
+// `mete_term_wait`, so a resize becomes an event.
+//
+// One session per process (there is one controlling terminal). The
+// program's thread writes the state before it publishes `on`; the signal
+// handler and the ways out only read it.
+
+const counts := @import("../counts.mete")
+const sigsys := @import("sigsys.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys.mete")
+const tty := @import("tty.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+// stdio.mete's: what `print` left in its buffer goes out first.
+extern fn mete_stdout_flush()
+// time.mete's.
+extern fn mete_time_now_ns() -> i64
+// The signals' (signal_unix.mete): the handler goes onto, or off, the
+// signals a session guards; whether `os.ignore` turned one off; the
+// handler back on one; a signal to this process.
+extern fn mete_signal_guards_changed()
+extern fn mete_signal_ignored(idx: i32) -> i32
+extern fn mete_signal_handle_again(idx: i32)
+extern fn mete_os_kill(pid: i64, idx: i32) -> i32
+extern fn mete_os_pid() -> i64
+// The list of what runs when the process ends: puts the terminal's restore on
+// it.
+extern fn mete_term_at_exit()
+// For the tests: the ways out a child of the test takes.
+extern fn mete_os_exit(code: i32) -> never
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+
+// `std.os.Signal`'s indexes of the signals a session guards.
+const SIG_INT: i32 = 0
+const SIG_TERM: i32 = 1
+const SIG_HUP: i32 = 2
+const SIG_QUIT: i32 = 3
+const SIG_WINCH: i32 = 9
+const SIG_CONT: i32 = 10
+const SIG_TSTP: i32 = 11
+
+const ENXIO: i64 = 6
+const EBUSY: i64 = 16
+const ENOTTY: i64 = 25
+
+// The longest escapes kept (the longest real one is under 100 bytes).
+const ESC_MAX: i64 = 512
+
+const POLLIN: u64 = 0x1
+const POLLOUT: u64 = 0x4
+const POLLERR: u64 = 0x8
+const POLLHUP: u64 = 0x10
+
+extern struct State {
+	// The modes before the session, and the ones it set.
+	original: [10]u64
+	current: [10]u64
+	// The terminal the mode was set on, and where the undo / redo escapes
+	// go.
+	fd: i32
+	out_fd: i32
+	at_exit_done: i32
+	// Which of the two copies below is in use (atomic).
+	esc_copy: i32
+	// The escapes that turn the program's screen modes off (`undo`) and on
+	// again after a stop (`redo`). Two copies of each, 512 bytes a copy:
+	// the writer fills the one not in use and then publishes its number,
+	// so a handler does not read a copy half written.
+	undo: [1024]u8
+	redo: [1024]u8
+	undo_len: [2]i64
+	redo_len: [2]i64
+	// The pipe the handler writes to so that `mete_term_wait` wakes up:
+	// 'w' after SIGWINCH, 'c' after SIGCONT, 'm' from `mete_term_wake`.
+	wake_read: i32
+	wake_write: i32
+}
+
+// A session is active; and its state, made at the first one (a global
+// cannot hold it).
+let on := atomic.Atomic[i32].new(0)
+let state_at := atomic.Atomic[usize].new(0)
+
+fn is_on() -> bool {
+	counts.load_i32(&on, atomic.Order.Acquire) != 0
+}
+
+// The state, or null before the first session.
+fn state() -> *State {
+	@ptr(counts.load_usize(&state_at, atomic.Order.Acquire))
+}
+
+// The state, made when there is none yet; null when memory ran out.
+fn state_made() -> *State {
+	let s := state()
+	if @intFromPtr(s) != 0 {
+		return s
+	}
+	let fresh := mete_heap_zero(@sizeOf(State) as usize) as *State
+	if @intFromPtr(fresh) == 0 {
+		return fresh
+	}
+	fresh.*.fd = -1
+	fresh.*.out_fd = -1
+	fresh.*.wake_read = -1
+	fresh.*.wake_write = -1
+	// One session, set up by one thread: no other maker to lose to.
+	counts.store_usize(&state_at, @intFromPtr(fresh), atomic.Order.Release)
+	fresh
+}
+
+// Writes all of `p`, giving up on an error (only what a handler may do).
+fn write_raw(fd: i32, p: *u8, n: i64) {
+	let mut done: i64 = 0
+	while done < n and fd >= 0 {
+		let r := sys.sys_write(fd, p.offset(done), (n - done) as usize)
+		if r > 0 {
+			done += r
+		} else if r != -sys.EINTR {
+			return
+		}
+	}
+}
+
+// Undoes the screen modes and sets the original modes back. Only what a
+// handler may do: `write` and the system call that sets modes.
+fn put_back(s: *State) {
+	let copy: i32 = @intrinsic("atomic_load_at", &s.*.esc_copy, atomic.Order.Acquire)
+	write_raw(s.*.out_fd, &s.*.undo[copy as i64 * ESC_MAX], s.*.undo_len[copy as i64])
+	tty.set(s.*.fd, &s.*.original[0])
+}
+
+/// What every way out of the program calls: puts the terminal back once,
+/// when a session is active; nothing otherwise.
+extern fn mete_term_emergency_restore() {
+	let cell := &on as *any as *i32
+	let was: i32 = @intrinsic("atomic_load_at", cell, atomic.Order.Acquire)
+	if was != 0 and @intrinsic("atomic_cas_at", cell, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		mete_stdout_flush()
+		put_back(state())
+	}
+}
+
+// --- Signals ------------------------------------------------------------------
+
+/// Is the signal with index `idx` one the active session needs a handler
+/// for? (Read by the signals' code under its lock.)
+extern fn mete_term_guards(idx: i32) -> i32 {
+	if not is_on() {
+		return 0
+	}
+	if idx == SIG_INT or idx == SIG_TERM or idx == SIG_HUP or idx == SIG_QUIT or idx == SIG_WINCH or idx == SIG_CONT or idx == SIG_TSTP { 1 } else { 0 }
+}
+
+fn wake_up(s: *State, why: u8) {
+	if s.*.wake_write >= 0 {
+		// A full pipe already holds a wake-up: dropping this one is fine.
+		let mut b: [1]u8 = [why]
+		sys.sys_write(s.*.wake_write, &b[0], 1)
+	}
+}
+
+/// Called by the signal handler for every signal; `delivered` says
+/// whether a subscriber (`os.notify`) took it, in which case the program
+/// decides what happens and the terminal is left alone.
+extern fn mete_term_on_signal(number: i32, idx: i32, delivered: i32) {
+	if not is_on() {
+		return
+	}
+	let s := state()
+	if idx == SIG_WINCH {
+		wake_up(s, 'w')
+		return
+	}
+	if idx == SIG_CONT {
+		// Back from a stop: the session's mode and screen modes again, the
+		// stop handler again (it was set to the default to let the stop
+		// happen), and a wake-up so the program redraws its screen.
+		tty.set(s.*.fd, &s.*.current[0])
+		let copy: i32 = @intrinsic("atomic_load_at", &s.*.esc_copy, atomic.Order.Acquire)
+		write_raw(s.*.out_fd, &s.*.redo[copy as i64 * ESC_MAX], s.*.redo_len[copy as i64])
+		if mete_signal_ignored(SIG_TSTP) == 0 {
+			mete_signal_handle_again(SIG_TSTP)
+		}
+		wake_up(s, 'c')
+		return
+	}
+	if delivered != 0 or mete_signal_ignored(idx) != 0 {
+		return
+	}
+	// The signal's default ends (or, for SIGTSTP, stops) the program: put
+	// the terminal back first, then let the default happen. The signal is
+	// blocked while its handler runs, so the one sent here is delivered
+	// when this handler returns. After a stop, `on` stays set: SIGCONT
+	// enters the mode again.
+	put_back(s)
+	sigsys.set_action(number, 0, false)
+	mete_os_kill(mete_os_pid(), idx)
+}
+
+// --- The session --------------------------------------------------------------
+
+/// Opens the controlling terminal (`/dev/tty`): input and output when
+/// stdin or stdout is redirected (`ls | fzf`). The descriptor, or `-errno`
+/// (ENXIO when the process has no terminal).
+extern fn mete_term_open() -> i32 {
+	tty.open_tty() as i32
+}
+
+extern fn mete_term_close(fd: i32) -> i32 {
+	sys.sys_close(fd) as i32
+}
+
+/// Is a session active (a mode set and not yet restored)? 0 after a
+/// restore by the runtime itself, so `Tty.restore` does not undo twice.
+extern fn mete_term_active() -> i32 {
+	if is_on() { 1 } else { 0 }
+}
+
+/// Sets the mode of the terminal `fd`: 1 raw, 2 cbreak, 0 the mode from
+/// before the session (the session ends). `out_fd` is where the undo
+/// escapes are written on an emergency restore. -ENOTTY when `fd` is not
+/// a terminal, -EBUSY for a second terminal while a session is active.
+extern fn mete_term_set_mode(fd: i32, out_fd: i32, mode: i32) -> i32 {
+	if mode == 0 {
+		if not is_on() {
+			return 0
+		}
+		let s := state()
+		let r := tty.set(s.*.fd, &s.*.original[0])
+		counts.store_i32(&on, 0, atomic.Order.Release)
+		mete_signal_guards_changed()
+		return r as i32
+	}
+	if mode != 1 and mode != 2 {
+		return -(sys.EINVAL as i32)
+	}
+	if not sys.sys_is_terminal(fd) {
+		return -(ENOTTY as i32)
+	}
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return -(sys.ENOMEM as i32)
+	}
+	let active := is_on()
+	if active and fd != s.*.fd {
+		return -(EBUSY as i32)
+	}
+	if not active {
+		let got := tty.get(fd, &s.*.original[0])
+		if got != 0 {
+			return got as i32
+		}
+		if s.*.wake_read < 0 {
+			let mut ends: [2]i32 = [-1, -1]
+			let p := sigsys.pipe_pair(&ends[0])
+			if p != 0 {
+				return p as i32
+			}
+			s.*.wake_read = ends[0]
+			s.*.wake_write = ends[1]
+		}
+		if s.*.at_exit_done == 0 {
+			s.*.at_exit_done = 1
+			mete_term_at_exit()
+		}
+	}
+	// Both modes start from the original, so raw -> cbreak does not keep
+	// raw's flags.
+	let mut t: [10]u64 = s.*.original
+	if mode == 1 {
+		tty.make_raw(&t[0])
+	} else {
+		tty.make_cbreak(&t[0])
+	}
+	let r := tty.set(fd, &t[0])
+	if r != 0 {
+		return r as i32
+	}
+	s.*.fd = fd
+	s.*.out_fd = out_fd
+	s.*.current = t
+	counts.store_i32(&on, 1, atomic.Order.Release)
+	mete_signal_guards_changed()
+	0
+}
+
+/// The escapes an emergency restore writes (`undo`) and the ones a
+/// SIGCONT writes to enter the screen modes again (`redo`). Longer ones
+/// are cut at 512 bytes.
+extern fn mete_term_set_undo(undo: *u8, undo_len: u64, redo: *u8, redo_len: u64) {
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return
+	}
+	let now: i32 = @intrinsic("atomic_load_at", &s.*.esc_copy, atomic.Order.Acquire)
+	let next: i64 = 1 - now as i64
+	let u: i64 = if (undo_len as i64) < ESC_MAX { undo_len as i64 } else { ESC_MAX }
+	let r: i64 = if (redo_len as i64) < ESC_MAX { redo_len as i64 } else { ESC_MAX }
+	if u > 0 {
+		memcpy(&s.*.undo[next * ESC_MAX] as *any, undo as *any, u as usize)
+	}
+	if r > 0 {
+		memcpy(&s.*.redo[next * ESC_MAX] as *any, redo as *any, r as usize)
+	}
+	s.*.undo_len[next] = u
+	s.*.redo_len[next] = r
+	@intrinsic("atomic_store_at", &s.*.esc_copy, next as i32, atomic.Order.Release)
+}
+
+/// The terminal's size: `out[0..4]` = columns, rows, width and height in
+/// pixels (0 when the terminal does not say).
+extern fn mete_term_size(fd: i32, out: *i64) -> i32 {
+	tty.size(fd, out) as i32
+}
+
+// --- Waiting, reading, writing ------------------------------------------------
+
+// One `pollfd` as a word: the descriptor, the events asked for above it.
+fn poll_entry(fd: i32, events: u64) -> u64 {
+	((fd as u32) as u64) | (events << 32)
+}
+
+// The events that came, of an entry after `poll`.
+fn poll_came(entry: u64) -> u64 {
+	(entry >> 48) & 0xffff
+}
+
+/// Waits until `fd` has input or `timeout_ms` passed (-1: no limit): 1 input, 0
+/// timeout, 2 the terminal was resized, 3 the program continued after a stop
+/// (redraw), or `-errno`. A blocking wait: under `server` it holds the worker
+/// (parking on `context.io` is a follow-up).
+// Ends a `mete_term_wait` of another thread, or the next one (its result is
+// 4). Nothing without a session.
+extern fn mete_term_wake() {
+	let s := state()
+	if @intFromPtr(s) != 0 and s.*.wake_write >= 0 {
+		let mut b: [1]u8 = ['m']
+		sys.sys_write(s.*.wake_write, &b[0], 1)
+	}
+}
+
+extern fn mete_term_wait(fd: i32, timeout_ms: i64) -> i32 {
+	let s := state()
+	let wake: i32 = if @intFromPtr(s) != 0 { s.*.wake_read } else { -1 }
+	let deadline: i64 = if timeout_ms >= 0 { mete_time_now_ns() / 1000000 + timeout_ms } else { -1 }
+	while true {
+		let mut fds: [2]u64 = [poll_entry(fd, POLLIN), poll_entry(wake, POLLIN)]
+		let n: i64 = if wake >= 0 { 2 } else { 1 }
+		let mut wait_ms: i64 = -1
+		if deadline >= 0 {
+			let left := deadline - mete_time_now_ns() / 1000000
+			wait_ms = if left > 0 { left } else { 0 }
+		}
+		let r := tty.poll_fds(&fds[0], n, wait_ms)
+		if r == -sys.EINTR {
+			continue
+		}
+		if r < 0 {
+			return r as i32
+		}
+		if r == 0 {
+			return 0
+		}
+		if n == 2 and poll_came(fds[1]) & POLLIN != 0 {
+			// Every wake-up waiting is taken; a continue wins over a
+			// resize (both mean "redraw", a continue also "whatever the
+			// size").
+			let mut buf: [64]u8 = [0; 64]
+			let mut continued := false
+			let mut resized := false
+			let mut got := sys.sys_read(wake, &buf[0], 64)
+			while got > 0 {
+				let mut i: i64 = 0
+				while i < got {
+					continued = continued or buf[i] == 'c'
+					resized = resized or buf[i] == 'w'
+					i += 1
+				}
+				got = sys.sys_read(wake, &buf[0], 64)
+			}
+			return if continued { 3 } else if resized { 2 } else { 4 }
+		}
+		if poll_came(fds[0]) & (POLLIN | POLLHUP | POLLERR) != 0 {
+			return 1
+		}
+	}
+	0
+}
+
+// Waits, with no limit, until `fd` can be read (or written).
+fn wait_for(fd: i32, events: u64) {
+	let mut one: [1]u64 = [poll_entry(fd, events)]
+	tty.poll_fds(&one[0], 1, -1)
+}
+
+/// Reads what the terminal has (at least one byte; waits for it when
+/// there is none): the count, 0 at the end of input, or `-errno`.
+extern fn mete_term_read(fd: i32, buf: *u8, n: u64) -> i64 {
+	while true {
+		let r := sys.sys_read(fd, buf, n as usize)
+		if r >= 0 {
+			return r
+		}
+		if r == -sys.EAGAIN {
+			wait_for(fd, POLLIN)
+		} else if r != -sys.EINTR {
+			return r
+		}
+	}
+	0
+}
+
+/// Writes all of `buf` to the terminal: `n`, or `-errno`. Output that
+/// `print` left in its buffer goes first, so the two keep their order.
+extern fn mete_term_write(fd: i32, buf: *u8, n: u64) -> i64 {
+	mete_stdout_flush()
+	let mut done: i64 = 0
+	while done < n as i64 {
+		let r := sys.sys_write(fd, buf.offset(done), (n as i64 - done) as usize)
+		if r > 0 {
+			done += r
+		} else if r == -sys.EAGAIN {
+			wait_for(fd, POLLOUT)
+		} else if r < 0 and r != -sys.EINTR {
+			return r
+		}
+	}
+	n as i64
+}
+
+// The bytes a pseudo-terminal's controlling side `m` got within `ms`
+// milliseconds (then 50 after each read), into `buf`: how many.
+fn drain(m: i32, buf: *u8, cap: i64, ms: i64) -> i64 {
+	let mut n: i64 = 0
+	let mut wait := ms
+	while n < cap {
+		// `pollfd`: the descriptor, then POLLIN asked for.
+		let mut p: [1]u64 = [poll_entry(m, POLLIN)]
+		if tty.poll_fds(&p[0], 1, wait) <= 0 {
+			break
+		}
+		let r := sys.sys_read(m, buf.offset(n), (cap - n) as usize)
+		if r <= 0 {
+			break
+		}
+		n += r
+		wait = 50
+	}
+	n
+}
+
+// Did the controlling side get exactly `text` within `ms`?
+fn got(m: i32, text: str, ms: i64) -> bool {
+	let mut buf: [64]u8 = [0; 64]
+	let n := drain(m, &buf[0], 64, ms)
+	let want := text.bytes()
+	if n != len(want) {
+		return false
+	}
+	for i in 0..n {
+		if buf[i] != want[i] {
+			return false
+		}
+	}
+	true
+}

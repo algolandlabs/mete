@@ -1,0 +1,349 @@
+// What turns records into lines. A handler is
+// a function value (`fn(Record)`), so writing one of one's own is writing
+// a closure; the ones here write text (slog's `key=value`), JSON (one
+// object per line) or a coloured line for a terminal, to any `io.Writer`
+// behind a `Mutex`, so records from many tasks never interleave inside a
+// line.
+
+const fmt := @import("std/fmt")
+const io := @import("std/io")
+const task := @import("std/task")
+const time := @import("std/time")
+const json := @import("std/encoding").json
+const record := @import("record.mete")
+const Record := record.Record
+const Attr := record.Attr
+const Value := record.Value
+const Level := record.Level
+
+pub type Handler = fn(Record)
+
+// --- Text ---------------------------------------------------------------------------
+
+/// A value as slog's text handler writes it: bare when it is a plain word,
+/// else quoted with Go-style escapes.
+pub fn quote_if_needed(s: str) -> str {
+	if is_plain(s) {
+		return s
+	}
+	quote(s)
+}
+
+/// `s` in double quotes with quotes, backslashes and control characters escaped.
+pub fn quote(s: str) -> str {
+	let mut out := fmt.Builder.new()
+	quote_into(out, s)
+	out.done()
+}
+
+// Whether `s` is written bare: not empty, and no space, control
+// character, `"`, `=` or `\\` in it.
+fn is_plain(s: str) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for b in s.bytes() {
+		if b <= ' ' or b == '"' or b == '=' or b == '\\' or b == 0x7F {
+			return false
+		}
+	}
+	true
+}
+
+// `s` as `quote_if_needed` writes it, straight into `out`.
+fn bare_or_quoted(out: mut fmt.Builder, s: str) {
+	if is_plain(s) {
+		out.write(s)
+	} else {
+		quote_into(out, s)
+	}
+}
+
+// `s` in quotes with Go-style escapes, into `out`: runs that need no
+// escape go in as one piece.
+fn quote_into(out: mut fmt.Builder, s: str) {
+	out.write_byte('"')
+	let b := s.bytes()
+	let mut seg := 0
+	for i in 0..len(b) {
+		let c := b[i]
+		if c >= 0x20 and c != '"' and c != '\\' and c != 0x7F {
+			continue
+		}
+		out.write(s[seg..i])
+		seg = i + 1
+		out.write_byte('\\')
+		if c == '"' or c == '\\' {
+			out.write_byte(c)
+		} else if c == '\n' {
+			out.write_byte('n')
+		} else if c == '\t' {
+			out.write_byte('t')
+		} else if c == '\r' {
+			out.write_byte('r')
+		} else {
+			let hex := "0123456789abcdef".bytes()
+			out.write_byte('x')
+			out.write_byte(hex[(c >> 4) as i64])
+			out.write_byte(hex[(c & 15) as i64])
+		}
+	}
+	out.write(s[seg..len(b)])
+	out.write_byte('"')
+}
+
+fn text_attrs(prefix: str, attrs: []Attr, out: mut [..]str) {
+	for a in attrs {
+		let key := if prefix == "" { a.key } else { "{prefix}.{a.key}" }
+		match a.value {
+			Group(inner) => text_attrs(key, inner, out)
+			Str(s) => out.append("{quote_if_needed(key)}={quote_if_needed(s)}")
+			Error(s) => out.append("{quote_if_needed(key)}={quote_if_needed(s)}")
+			_ => out.append("{quote_if_needed(key)}={quote_if_needed(a.value.text())}")
+		}
+	}
+}
+
+/// `time=... level=INFO msg="..." k=v` (no newline).
+pub fn text_line(r: Record) -> str {
+	let mut out := fmt.Builder.new()
+	text_into(out, r)
+	out.done()
+}
+
+// `text_line(r)` written into `out`: every piece straight into the one buffer,
+// no string per piece and no join.
+fn text_into(out: mut fmt.Builder, r: Record) {
+	if let t := r.time {
+		out.write("time=")
+		out.write(t.rfc3339())
+		out.write_byte(' ')
+	}
+	out.write("level=")
+	out.write(r.level.name())
+	out.write(" msg=")
+	bare_or_quoted(out, r.message)
+	attrs_into(out, "", r.attrs)
+}
+
+// ` key=value` for each of `attrs` into `out`, a group's attributes
+// under `prefix.` its key.
+fn attrs_into(out: mut fmt.Builder, prefix: str, attrs: []Attr) {
+	for a in attrs {
+		match a.value {
+			Group(inner) => {
+				let key := if prefix == "" { a.key } else { "{prefix}.{a.key}" }
+				attrs_into(out, key, inner)
+			}
+			_ => {
+				out.write_byte(' ')
+				if prefix == "" {
+					bare_or_quoted(out, a.key)
+				} else {
+					bare_or_quoted(out, "{prefix}.{a.key}")
+				}
+				out.write_byte('=')
+				value_into(out, a.value)
+			}
+		}
+	}
+}
+
+// A value as the text handler writes it into `out`.
+fn value_into(out: mut fmt.Builder, v: Value) {
+	match v {
+		Str(s) => bare_or_quoted(out, s)
+		Error(s) => bare_or_quoted(out, s)
+		// A number is always a plain word.
+		Int(n) => out.write_int(n)
+		_ => bare_or_quoted(out, v.text())
+	}
+}
+
+// --- JSON -----------------------------------------------------------------------------
+
+fn json_value(v: Value) -> json.Value {
+	match v {
+		Str(s) => json.Value.Str(s)
+		Int(n) => json.Value.Int(n)
+		Float(x) => json.Value.Float(x)
+		Bool(b) => json.Value.Bool(b)
+		// Go's slog writes durations as nanoseconds in JSON.
+		Duration(d) => json.Value.Int(d.ns)
+		Time(t) => json.Value.Str(t.rfc3339())
+		Error(s) => json.Value.Str(s)
+		Group(attrs) => json.Value.Object(json_fields(attrs))
+	}
+}
+
+fn json_fields(attrs: []Attr) -> map[str]json.Value {
+	let mut fields: map[str]json.Value
+	for a in attrs {
+		fields[a.key] = json_value(a.value)
+	}
+	fields
+}
+
+/// `{"time":"...","level":"INFO","msg":"...","k":v}`.
+pub fn json_line(r: Record) -> str {
+	let mut fields: map[str]json.Value
+	if let t := r.time {
+		fields["time"] = json.Value.Str(t.rfc3339())
+	}
+	fields["level"] = json.Value.Str(r.level.name())
+	fields["msg"] = json.Value.Str(r.message)
+	for a in r.attrs {
+		fields[a.key] = json_value(a.value)
+	}
+	json.encode(json.Value.Object(fields))
+}
+
+// --- Pretty -----------------------------------------------------------------------------
+
+fn color_of(level: Level) -> str {
+	match level {
+		Debug => "\u{1b}[90m"
+		Info => "\u{1b}[32m"
+		Warn => "\u{1b}[33m"
+		Error => "\u{1b}[31m"
+	}
+}
+
+/// `15:04:05 INFO  message  k=v`, the level coloured when `color`.
+pub fn pretty_line(r: Record, color: bool) -> str {
+	let mut s := ""
+	if let t := r.time {
+		s = "{t.strftime("%H:%M:%S")} "
+	}
+	let name := r.level.name()
+	let padded := "{name:<5}"
+	if color {
+		s = "{s}{color_of(r.level)}{padded}\u{1b}[0m {r.message}"
+	} else {
+		s = "{s}{padded} {r.message}"
+	}
+	let mut parts: [..]str
+	text_attrs("", r.attrs, parts)
+	if len(parts) > 0 {
+		let joined := parts.join(" ")
+		s = if color { "{s}  \u{1b}[2m{joined}\u{1b}[0m" } else { "{s}  {joined}" }
+	}
+	s
+}
+
+// --- Handlers over writers ---------------------------------------------------------
+
+/// Writes each record's line and a newline to `w`, one task at a time.
+pub fn lines_to[W: io.Writer](w: own W, render: own fn(Record) -> str) -> Handler {
+	let shared := task.Mutex[W].new(w)
+	fn(r: Record) {
+		let line := "{render(r)}\n"
+		let mut g := shared.lock()
+		let _ := io.write_all(g.*, line.bytes())
+	}
+}
+
+// A writer and the line buffer that is used again for every record.
+struct LineSink[W: io.Writer] {
+	w: W
+	line: fmt.Builder
+}
+
+/// slog's text form to `w`. Each record is rendered into one buffer that is
+/// kept and reused, and written with one call (a string per piece,
+/// a join and a copy with the newline made a record 18 allocations). The
+/// rendering happens under the lock that keeps lines whole.
+pub fn text[W: io.Writer](w: own W) -> Handler {
+	let shared := task.Mutex[LineSink[W]].new(LineSink{w: w, line: fmt.Builder.new()})
+	fn(r: Record) {
+		let mut g := shared.lock()
+		g.*.line.clear()
+		text_into(g.*.line, r)
+		g.*.line.write_byte('\n')
+		let _ := io.write_all(g.*.w, g.*.line.view())
+	}
+}
+
+/// One JSON object per line to `w` (JSON Lines).
+pub fn json_lines[W: io.Writer](w: own W) -> Handler {
+	lines_to(w, fn(r: Record) -> str { json_line(r) })
+}
+
+/// A line for people at a terminal: short time, coloured level when
+/// `color`.
+pub fn pretty[W: io.Writer](w: own W, color: bool) -> Handler {
+	lines_to(w, fn(r: Record) -> str { pretty_line(r, color) })
+}
+
+/// Every record to each of `handlers`, in order.
+pub fn multi(handlers: own [..]Handler) -> Handler {
+	fn(r: Record) {
+		for h in handlers {
+			h(r)
+		}
+	}
+}
+
+/// Only the records at `level` or above go on to `h`.
+pub fn filter(level: Level, h: own Handler) -> Handler {
+	fn(r: Record) {
+		if r.level.rank() >= level.rank() {
+			h(r)
+		}
+	}
+}
+
+/// The first record and then every `every`-th goes on (counted over all
+/// levels but errors);
+/// errors always do. For hot paths that would flood the log.
+pub fn sampled(every: i64, h: own Handler) -> Handler {
+	let counter := task.Atomic[i64].new(0)
+	fn(r: Record) {
+		if r.level == Level.Error {
+			h(r)
+			return
+		}
+		let n := counter.add(1)
+		if every <= 1 or n % every == 0 {
+			h(r)
+		}
+	}
+}
+
+/// Drops every record.
+pub fn discard() -> Handler {
+	fn(_r: Record) {}
+}
+
+/// The lines in memory, for tests: every record's text line is appended.
+pub struct Captured {
+	store: task.Mutex[[..]str]
+
+	/// An empty capture.
+	pub fn new() -> Captured {
+		Captured{store: task.Mutex[[..]str].new([])}
+	}
+
+	/// A handler that appends `render(r)` (the text line when `json` is
+	/// false, the JSON line when true).
+	pub fn handler(self, as_json: bool) -> Handler {
+		let lines := self.store
+		fn(r: Record) {
+			let line := if as_json { json_line(r) } else { text_line(r) }
+			let mut g := lines.lock()
+			g.*.append(line)
+		}
+	}
+
+	/// A copy of the lines captured so far.
+	pub fn lines(self) -> [..]str {
+		let g := self.store.lock()
+		g.*.clone()
+	}
+
+	/// Forgets the lines captured so far.
+	pub fn clear(self) {
+		let mut g := self.store.lock()
+		g.*.clear()
+	}
+}

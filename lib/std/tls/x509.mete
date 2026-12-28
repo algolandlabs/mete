@@ -1,0 +1,865 @@
+// X.509 certificates (RFC 5280): read, their signatures checked, a chain built
+// from a server's certificate to a trusted root, the host name and the dates
+// checked.
+//
+//     let certs := try x509.parse_pem(text)          // [..]Certificate
+//     let pool := try x509.system_roots()
+//     try x509.verify_chain(leaf, intermediates, pool, "example.com", now)
+//
+// What is checked, as browsers and Go's crypto/x509 do:
+//
+//   * every signature in the chain, with RSA PKCS#1 v1.5 or PSS (SHA-256,
+//     -384, -512), ECDSA P-256 / P-384, or Ed25519; SHA-1 is refused;
+//   * every certificate's validity period against the time given;
+//   * a CA certificate must say it is one (basic constraints), may sign
+//     certificates (key usage, when present) and allows as many CAs under
+//     it as its path length;
+//   * the server's certificate must be for TLS servers (extended key
+//     usage, when present) and name the host in its subjectAltName (DNS
+//     names, `*.` wildcards for one label, IP addresses); the old common
+//     name is not used;
+//   * an unknown extension marked critical rejects the certificate; DNS
+//     name constraints are applied, other kinds of constraints (marked
+//     critical) reject.
+//
+// Names (issuer, subject) are compared as their DER bytes, as Go does.
+
+const crypto := @import("std/crypto")
+const der := crypto.der
+const keys := crypto.keys
+const rsa := crypto.rsa
+const ed25519 := crypto.ed25519
+const Algorithm := crypto.Algorithm
+const pem := @import("std/encoding").pem
+const roots_ := @import("roots.mete")
+const fs := @import("std/fs")
+const os := @import("std/os")
+const time := @import("std/time")
+
+/// What is wrong with a certificate or a chain.
+pub error CertError {
+	/// Not a well-formed certificate.
+	Malformed(why: str)
+	/// A signature or key of a kind not supported here.
+	Unsupported(what: str)
+	/// A signature that does not verify.
+	BadSignature(subject: str)
+	/// Outside its validity period at the time given.
+	Expired(subject: str, not_after: str)
+	NotYetValid(subject: str, not_before: str)
+	/// The certificate does not name the host.
+	WrongHost(host: str, names: str)
+	/// No chain to a trusted root.
+	UnknownIssuer(subject: str)
+	/// A certificate used for what it does not allow (a non-CA signing, a
+	/// server certificate not for servers, a path too long, a constraint).
+	NotAllowed(subject: str, why: str)
+}
+
+/// A certificate's fields that verification needs.
+pub struct Certificate {
+	/// The whole DER encoding.
+	pub raw: [..]u8
+	/// The signed part (what the issuer's signature covers).
+	pub tbs: [..]u8
+	pub serial: [..]u8
+	pub issuer: [..]u8
+	pub subject: [..]u8
+	/// The subject's common name (for messages), "" when none.
+	pub common_name: str
+	/// Seconds since 1970 (UTC).
+	pub not_before: i64
+	pub not_after: i64
+	pub public_key: keys.PublicKey
+	/// The SubjectPublicKeyInfo DER (TLS's CertificateVerify uses the key).
+	pub spki: [..]u8
+	/// The signature algorithm's OID and parameters, and the signature.
+	sig_oid: str
+	sig_params: [..]u8
+	signature: [..]u8
+	/// Basic constraints: a CA, and its path length (-1: no limit).
+	pub is_ca: bool = false
+	pub path_len: i64 = -1
+	/// Key usage bits (bit 0 = digitalSignature … bit 5 = keyCertSign);
+	/// -1 when the extension is absent.
+	pub key_usage: i64 = -1
+	/// Extended key usages (OIDs); empty when absent.
+	pub ext_key_usage: [..]str = []
+	/// subjectAltName's DNS names and IP addresses (4 or 16 bytes).
+	pub dns_names: [..]str = []
+	pub ips: [..][..]u8 = []
+	/// DNS name constraints: permitted and excluded subtrees.
+	pub permitted_dns: [..]str = []
+	pub excluded_dns: [..]str = []
+
+	/// Whose it is, for messages: its common name, else its first DNS name,
+	/// else its serial number.
+	pub fn name(self) -> str {
+		name_of(self)
+	}
+}
+
+// Key usage bits (RFC 5280 §4.2.1.3), counted from the first bit.
+const DIGITAL_SIGNATURE := 0
+const KEY_CERT_SIGN := 5
+
+const SERVER_AUTH := "1.3.6.1.5.5.7.3.1"
+const ANY_EKU := "2.5.29.37.0"
+
+/// A certificate for `names` (host names and IP addresses), signed by its own
+/// `key`, good from `not_before` to `not_after` (seconds since 1970): its DER.
+/// It is a server's, not an authority: with it nobody can sign others.
+pub fn self_signed(names: []str, key: keys.PrivateKey, not_before: i64, not_after: i64) -> CertError![..]u8 {
+	if len(names) == 0 {
+		return CertError.Malformed("a certificate for no name")
+	}
+	let public := keys.public_of(key) else |e| return CertError.Unsupported("the key: {e}")
+	let mut general: [..][..]u8
+	for n in names {
+		// (implicit tags: [7] iPAddress, [2] dNSName)
+		if let ip := parse_ip(n) {
+			general.append(der.tlv(0x87, ip))
+		} else {
+			general.append(der.tlv(0x82, n.bytes()))
+		}
+	}
+	let alg := match key {
+		// sha256WithRSAEncryption, ecdsa-with-SHA256 and -SHA384, Ed25519.
+		Rsa(_) => der.sequence([der.oid("1.2.840.113549.1.1.11"), der.null()])
+		Ec(curve, _) => der.sequence([der.oid(if curve == "P-384" { "1.2.840.10045.4.3.3" } else { "1.2.840.10045.4.3.2" })])
+		Ed25519(_) => der.sequence([der.oid("1.3.101.112")])
+		X25519(_) => return CertError.Unsupported("an X25519 key, which cannot sign")
+	}
+	// The one common name, for people: clients look at subjectAltName. It
+	// holds 64 characters at most (RFC 5280, ub-common-name).
+	let common := if len(names[0]) <= 64 { names[0] } else { "server" }
+	let name := der.sequence([der.tlv(der.SET, der.sequence([der.oid("2.5.4.3"), der.tlv(der.UTF8_STRING, common.bytes())]))])
+	let extensions := der.sequence([
+		// basicConstraints: no authority; keyUsage: digitalSignature.
+		extension("2.5.29.19", der.sequence([]), critical: true),
+		extension("2.5.29.15", der.tlv(der.BIT_STRING, [7, 0x80]), critical: true),
+		extension("2.5.29.37", der.sequence([der.oid(SERVER_AUTH)])),
+		extension("2.5.29.17", der.sequence(general)),
+	])
+	// A positive serial number of 16 random bytes.
+	let mut serial := crypto.random.bytes(16)
+	serial[0] = serial[0] & 0x7f | 0x40
+	let tbs := der.sequence([
+		der.explicit(0, der.small(2)),
+		der.integer(serial),
+		alg.clone(),
+		name.clone(),
+		der.sequence([write_time(not_before), write_time(not_after)]),
+		name.clone(),
+		keys.marshal_public_der(public),
+		der.explicit(3, extensions),
+	])
+	let signature := match key {
+		Rsa(k) => k.sign_pkcs1v15(Algorithm.Sha256, Algorithm.Sha256.sum(tbs)) else |e| return CertError.Unsupported("the key: {e}")
+		Ed25519(seed) => {
+			let k := ed25519.PrivateKey.from_seed(seed) else |e| return CertError.Unsupported("the key: {e}")
+			k.sign(tbs)
+		}
+		_ => sign_ecdsa(key, tbs) else return CertError.Unsupported("the key")
+	}
+	der.sequence([tbs, alg, der.bits(signature)])
+}
+
+fn extension(oid: str, value: []u8, critical: bool = false) -> [..]u8 {
+	let mut items: [..][..]u8 = [der.oid(oid)]
+	if critical {
+		items.append(der.tlv(der.BOOLEAN, [0xff]))
+	}
+	items.append(der.octets(value))
+	der.sequence(items)
+}
+
+// A time: UTCTime through 2049, GeneralizedTime after (RFC 5280 §4.1.2.5).
+fn write_time(t: i64) -> [..]u8 {
+	let tm := time.Time.from_unix(t)
+	let two := fn(n: i64) -> str { if n < 10 { "0{n}" } else { "{n}" } }
+	let rest := "{two(tm.month())}{two(tm.day())}{two(tm.hour())}{two(tm.minute())}{two(tm.second())}Z"
+	if tm.year() < 2050 {
+		return der.tlv(der.UTC_TIME, "{two(tm.year() % 100)}{rest}".bytes())
+	}
+	der.tlv(der.GENERALIZED_TIME, "{tm.year()}{rest}".bytes())
+}
+
+/// The ECDSA signature of `data` by a key on P-256 (with SHA-256) or P-384
+/// (with SHA-384), as X.509 and TLS write it; none for another key.
+pub fn sign_ecdsa(key: keys.PrivateKey, data: []u8) -> ?[..]u8 {
+	match key {
+		Ec(curve, d) => {
+			let c := keys.curve_of(curve) else return none
+			let h := if curve == "P-384" { Algorithm.Sha384 } else { Algorithm.Sha256 }
+			let r, s := c.sign(d, h.sum(data), h) else return none
+			der.sequence([der.integer(r), der.integer(s)])
+		}
+		_ => none
+	}
+}
+
+/// A certificate's DER read.
+pub fn parse(b: []u8) -> CertError!Certificate {
+	let mut top := der.Reader.new(b)
+	let mut cert := top.sequence() else |e| return bad(e)
+	let tbs_tlv := cert.expect(der.SEQUENCE) else |e| return bad(e)
+	let mut sig_alg := cert.sequence() else |e| return bad(e)
+	let sig_oid := sig_alg.oid() else |e| return bad(e)
+	let sig_params := rest(sig_alg)
+	let sig_bits, unused := cert.bit_string() else |e| return bad(e)
+	if unused != 0 {
+		return CertError.Malformed("a signature that is not whole bytes")
+	}
+	cert.finish() else |e| return bad(e)
+	top.finish() else |e| return bad(e)
+
+	let mut t := der.Reader.new(tbs_tlv.value)
+	// version [0] EXPLICIT INTEGER DEFAULT v1.
+	let mut version := 0
+	let version_tag := t.explicit(0) else |e| return bad(e)
+	if let v0 := version_tag {
+		let mut v := v0
+		version = v.small() else |e| return bad(e)
+	}
+	if version > 2 {
+		return CertError.Malformed("version {version + 1}")
+	}
+	let serial := t.integer_bytes() else |e| return bad(e)
+	let mut inner_alg := t.sequence() else |e| return bad(e)
+	let inner_oid := inner_alg.oid() else |e| return bad(e)
+	if inner_oid != sig_oid {
+		return CertError.Malformed("the two signature algorithms differ")
+	}
+	let issuer := t.expect(der.SEQUENCE) else |e| return bad(e)
+	let mut validity := t.sequence() else |e| return bad(e)
+	let not_before := try read_time(validity)
+	let not_after := try read_time(validity)
+	let subject := t.expect(der.SEQUENCE) else |e| return bad(e)
+	let spki := t.expect(der.SEQUENCE) else |e| return bad(e)
+	let public_key := keys.parse_public_der(spki.raw) else |e| return CertError.Unsupported("the public key: {e}")
+	let mut c := Certificate{raw: b.clone(), tbs: tbs_tlv.raw.clone(), serial: serial, issuer: issuer.raw.clone(), subject: subject.raw.clone(), common_name: common_name(subject.value), not_before: not_before, not_after: not_after, public_key: public_key, spki: spki.raw.clone(), sig_oid: sig_oid, sig_params: sig_params, signature: sig_bits}
+	// issuerUniqueID [1], subjectUniqueID [2] (implicit, skipped).
+	while t.peek() == 0x81 or t.peek() == 0x82 {
+		let _ := t.any() else |e| return bad(e)
+	}
+	let ext_tag := t.explicit(3) else |e| return bad(e)
+	if let exts0 := ext_tag {
+		let mut exts := exts0
+		let mut list := exts.sequence() else |e| return bad(e)
+		while not list.done() {
+			try read_extension(c, list)
+		}
+	}
+	t.finish() else |e| return bad(e)
+	c
+}
+
+/// Every CERTIFICATE block of PEM text.
+pub fn parse_pem(text: str) -> CertError![..]Certificate {
+	let blocks := pem.decode(text) else |e| return CertError.Malformed("{e}")
+	let mut out: [..]Certificate
+	for b in blocks {
+		if b.label == "CERTIFICATE" {
+			out.append(try parse(b.bytes))
+		}
+	}
+	out
+}
+
+// One extension (RFC 5280 §4.2) into the certificate.
+fn read_extension(c: mut Certificate, list: mut der.Reader) -> CertError! {
+	let mut e := list.sequence() else |er| return bad(er)
+	let oid := e.oid() else |er| return bad(er)
+	let mut critical := false
+	if e.peek() == der.BOOLEAN {
+		critical = e.boolean() else |er| return bad(er)
+	}
+	let value := e.octets() else |er| return bad(er)
+	e.finish() else |er| return bad(er)
+	let mut v := der.Reader.new(value)
+	match oid {
+		"2.5.29.19" => {
+			// basicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLen }.
+			let mut s := v.sequence() else |er| return bad(er)
+			if s.peek() == der.BOOLEAN {
+				c.is_ca = s.boolean() else |er| return bad(er)
+			}
+			if s.peek() == der.INTEGER {
+				c.path_len = s.small() else |er| return bad(er)
+			}
+		}
+		"2.5.29.15" => {
+			// keyUsage: a BIT STRING, bit 0 first.
+			let bytes, _ := v.bit_string() else |er| return bad(er)
+			let mut usage := 0
+			for i in 0..len(bytes) * 8 {
+				if i < 9 and (bytes[i / 8] >> (7 - i % 8) as u8) & 1 == 1 {
+					usage |= 1 << i
+				}
+			}
+			c.key_usage = usage
+		}
+		"2.5.29.37" => {
+			let mut s := v.sequence() else |er| return bad(er)
+			while not s.done() {
+				c.ext_key_usage.append(s.oid() else |er| return bad(er))
+			}
+		}
+		"2.5.29.17" => {
+			// subjectAltName: [2] dNSName, [7] iPAddress (implicit tags).
+			let mut s := v.sequence() else |er| return bad(er)
+			while not s.done() {
+				let g := s.any() else |er| return bad(er)
+				if g.tag == 0x82 {
+					c.dns_names.append(str.from_utf8(g.value) else "")
+				} else if g.tag == 0x87 {
+					c.ips.append(g.value)
+				}
+			}
+		}
+		"2.5.29.30" => try read_name_constraints(c, v, critical)
+		// Key identifiers, policies, CRL points, authority info, SCTs: not
+		// needed to verify; never critical in practice (policies may be,
+		// and are accepted as Go does).
+		"2.5.29.14", "2.5.29.35", "2.5.29.32", "2.5.29.31", "1.3.6.1.5.5.7.1.1", "1.3.6.1.4.1.11129.2.4.2" => {}
+		_ => {
+			if critical {
+				return CertError.Unsupported("the critical extension {oid}")
+			}
+		}
+	}
+}
+
+// nameConstraints: [0] permitted, [1] excluded subtrees; DNS names kept,
+// other kinds refused when the extension is critical.
+fn read_name_constraints(c: mut Certificate, v0: der.Reader, critical: bool) -> CertError! {
+	let mut v := v0.clone()
+	let mut s := v.sequence() else |er| return bad(er)
+	while not s.done() {
+		let part := s.any() else |er| return bad(er)
+		let permitted := part.tag == 0xa0
+		let mut trees := der.Reader.new(part.value)
+		while not trees.done() {
+			let mut tree := trees.sequence() else |er| return bad(er)
+			let g := tree.any() else |er| return bad(er)
+			if g.tag == 0x82 {
+				let name := (str.from_utf8(g.value) else "").lower()
+				if permitted { c.permitted_dns.append(name) } else { c.excluded_dns.append(name) }
+			} else if critical {
+				return CertError.Unsupported("a name constraint of kind {g.tag & 0x1f}")
+			}
+		}
+	}
+}
+
+// The common name (2.5.4.3) of a Name's contents.
+fn common_name(name: []u8) -> str {
+	let mut r := der.Reader.new(name)
+	while not r.done() {
+		let set := r.expect(der.SET) else return ""
+		let mut s := der.Reader.new(set.value)
+		while not s.done() {
+			let mut atv := s.sequence() else return ""
+			let oid := atv.oid() else return ""
+			let v := atv.any() else return ""
+			if oid == "2.5.4.3" {
+				return str.from_utf8(v.value) else ""
+			}
+		}
+	}
+	""
+}
+
+// UTCTime (YYMMDDHHMMSSZ, 1950-2049) or GeneralizedTime (YYYYMMDDHHMMSSZ)
+// as seconds since 1970.
+fn read_time(r: mut der.Reader) -> CertError!i64 {
+	let t := r.any() else |e| return bad(e)
+	let s := str.from_utf8(t.value) else ""
+	let digits := if t.tag == der.UTC_TIME { 12 } else if t.tag == der.GENERALIZED_TIME { 14 } else { 0 }
+	if digits == 0 or len(s) != digits + 1 or not s.ends_with("Z") {
+		return CertError.Malformed("a time `{s}`")
+	}
+	let mut n: [..]i64
+	for c in s.bytes()[0..digits] {
+		if c < 48 or c > 57 {
+			return CertError.Malformed("a time `{s}`")
+		}
+		n.append((c - 48) as i64)
+	}
+	let two := fn(i: i64) -> i64 { n[i] * 10 + n[i + 1] }
+	let mut at := 0
+	let mut year := 0
+	if digits == 12 {
+		year = two(0)
+		year += if year < 50 { 2000 } else { 1900 }
+		at = 2
+	} else {
+		year = two(0) * 100 + two(2)
+		at = 4
+	}
+	let month := two(at)
+	let day := two(at + 2)
+	let hour := two(at + 4)
+	let minute := two(at + 6)
+	let second := two(at + 8)
+	if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 59 {
+		return CertError.Malformed("a time `{s}`")
+	}
+	time.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+// --- signatures ---
+
+/// Checks that `issuer`'s key signed `c`.
+pub fn check_signature(c: Certificate, issuer: Certificate) -> CertError! {
+	if not verify_signature(issuer.public_key, c.sig_oid, c.sig_params, c.tbs, c.signature) {
+		return CertError.BadSignature(name_of(c))
+	}
+}
+
+/// True when `signature` over `data` verifies with `key` under the X.509
+/// algorithm `oid` (with `params`, for PSS).
+pub fn verify_signature(key: keys.PublicKey, oid: str, params: []u8, data: []u8, signature: []u8) -> bool {
+	match oid {
+		"1.2.840.113549.1.1.11", "1.2.840.113549.1.1.12", "1.2.840.113549.1.1.13" => {
+			let h := if oid.ends_with(".11") { Algorithm.Sha256 } else if oid.ends_with(".12") { Algorithm.Sha384 } else { Algorithm.Sha512 }
+			match key {
+				Rsa(k) => match k.verify_pkcs1v15(h, h.sum(data), signature) {
+					ok => true
+					err(_) => false
+				}
+				_ => false
+			}
+		}
+		"1.2.840.113549.1.1.10" => {
+			let h := pss_hash(params) else {
+				return false
+			}
+			match key {
+				Rsa(k) => match k.verify_pss(h, h.sum(data), signature, salt: len(h.sum([]))) {
+					ok => true
+					err(_) => false
+				}
+				_ => false
+			}
+		}
+		"1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "1.2.840.10045.4.3.4" => {
+			let h := if oid.ends_with(".2") { Algorithm.Sha256 } else if oid.ends_with(".3") { Algorithm.Sha384 } else { Algorithm.Sha512 }
+			verify_ecdsa(key, h, h.sum(data), signature)
+		}
+		"1.3.101.112" => match key {
+			Ed25519(k) => ed25519.verify(k, data, signature)
+			_ => false
+		}
+		_ => false
+	}
+}
+
+/// An ECDSA signature (DER SEQUENCE of r and s) of `digest` by an EC key.
+pub fn verify_ecdsa(key: keys.PublicKey, h: Algorithm, digest: []u8, signature: []u8) -> bool {
+	match key {
+		Ec(curve, point) => {
+			let c := keys.curve_of(curve) else {
+				return false
+			}
+			let mut r := der.Reader.new(signature)
+			let mut s := r.sequence() else return false
+			let rr := s.integer() else return false
+			let ss := s.integer() else return false
+			if not s.done() or not r.done() {
+				return false
+			}
+			c.verify(point, digest, rr, ss)
+		}
+		_ => false
+	}
+}
+
+// The hash of RSASSA-PSS parameters (RFC 4055): SEQUENCE { [0] hash
+// AlgorithmIdentifier, [1] MGF1 with the same hash, [2] salt length }.
+// Only SHA-256/384/512 with MGF1 of the same hash.
+fn pss_hash(params: []u8) -> ?Algorithm {
+	let mut r := der.Reader.new(params)
+	let mut s := r.sequence() else return none
+	let mut h0 := s.explicit(0) else return none
+	let mut h := h0 else return none
+	let mut alg := h.sequence() else return none
+	let oid := alg.oid() else return none
+	match oid {
+		"2.16.840.1.101.3.4.2.1" => Algorithm.Sha256
+		"2.16.840.1.101.3.4.2.2" => Algorithm.Sha384
+		"2.16.840.1.101.3.4.2.3" => Algorithm.Sha512
+		_ => none
+	}
+}
+
+// --- chains ---
+
+/// A set of trusted root certificates.
+pub struct Pool {
+	pub certs: [..]Certificate = []
+
+	/// Adds the certificates of PEM text (blocks that do not parse are
+	/// skipped and counted); how many were skipped.
+	pub fn add_pem(mut self, text: str) -> i64 {
+		let blocks := pem.decode(text) else {
+			return 0
+		}
+		let mut skipped := 0
+		for b in blocks {
+			if b.label != "CERTIFICATE" {
+				continue
+			}
+			match parse(b.bytes) {
+				ok(c) => self.certs.append(c)
+				err(_) => skipped += 1
+			}
+		}
+		skipped
+	}
+}
+
+/// The system's trusted roots: `SSL_CERT_FILE` / `SSL_CERT_DIR` when set,
+/// else macOS's own with what was trusted or distrusted in Keychain Access,
+/// else the first bundle found of Debian / Ubuntu / Alpine, Fedora / RHEL,
+/// openSUSE, and the files of `/etc/ssl/certs/`.
+pub fn system_roots() -> CertError!Pool {
+	let mut pool := Pool{}
+	if os.env("SSL_CERT_FILE") == none and os.env("SSL_CERT_DIR") == none {
+		for der_ in roots_.anchors() {
+			// One not understood here is left out, as in a bundle.
+			if let c := parse(der_) {
+				pool.certs.append(c)
+			}
+		}
+		if len(pool.certs) > 0 {
+			return pool
+		}
+	}
+	let files: [..]str = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"]
+	let mut wanted := files.clone()
+	if let f := os.env("SSL_CERT_FILE") {
+		wanted = [f]
+	}
+	for f in wanted {
+		if let bytes := fs.read_file(f) {
+			pool.add_pem(str.from_utf8(bytes) else "")
+			if len(pool.certs) > 0 {
+				return pool
+			}
+		}
+	}
+	let dir := os.env("SSL_CERT_DIR") else "/etc/ssl/certs"
+	if let entries := fs.read_dir(dir) {
+		for e in entries {
+			if e.name.ends_with(".pem") or e.name.ends_with(".crt") {
+				if let bytes := fs.read_file(e.path) {
+					pool.add_pem(str.from_utf8(bytes) else "")
+				}
+			}
+		}
+	}
+	if len(pool.certs) == 0 {
+		return CertError.UnknownIssuer("(no trusted root certificates found on this system)")
+	}
+	pool
+}
+
+/// Verifies a server's chain: `leaf` for `host` at `now` (seconds since
+/// 1970), through some of `intermediates`, to a root of `roots`.
+pub fn verify_chain(leaf: Certificate, intermediates: []Certificate, roots: Pool, host: str, now: i64) -> CertError! {
+	try check_time(leaf, now)
+	try check_host(leaf, host)
+	try check_for_server(leaf)
+	// The certificate itself is trusted (a self-signed one, added to the
+	// pool): nobody above it is asked.
+	for r in roots.certs {
+		if r.raw == leaf.raw {
+			return
+		}
+	}
+	let mut path: [..]Certificate = [leaf.clone()]
+	build(leaf, intermediates, roots, host, now, path, 0)
+}
+
+/// Checks that a server may show the certificate: its key usages allow it.
+pub fn check_for_server(leaf: Certificate) -> CertError! {
+	if len(leaf.ext_key_usage) > 0 and not leaf.ext_key_usage.contains(SERVER_AUTH) and not leaf.ext_key_usage.contains(ANY_EKU) {
+		return CertError.NotAllowed(name_of(leaf), "not a TLS server certificate (extended key usage)")
+	}
+	if leaf.key_usage >= 0 and leaf.key_usage & (1 << DIGITAL_SIGNATURE) == 0 {
+		return CertError.NotAllowed(name_of(leaf), "its key may not sign (key usage)")
+	}
+}
+
+// Depth-first: an issuer of `c` among the roots (done) or the
+// intermediates (then on up), each candidate checked; the first chain that
+// works wins.
+fn build(c: Certificate, inters: []Certificate, roots: Pool, host: str, now: i64, path: mut [..]Certificate, depth: i64) -> CertError! {
+	if depth > 8 {
+		return CertError.UnknownIssuer(name_of(c))
+	}
+	let mut last: ?CertError = none
+	for r in roots.certs {
+		if r.subject == c.issuer {
+			match issued_by(c, r, now, path) {
+				ok => return
+				err(e) => last = e
+			}
+		}
+	}
+	for i in inters {
+		if i.subject == c.issuer and not on_path(path, i) {
+			match issued_by(c, i, now, path) {
+				ok => {
+					path.append(i.clone())
+					match build(i, inters, roots, host, now, path, depth + 1) {
+						ok => return
+						err(e) => last = e
+					}
+					let _ := path.pop()
+				}
+				err(e) => last = e
+			}
+		}
+	}
+	if let e := last {
+		return e
+	}
+	CertError.UnknownIssuer(name_of(c))
+}
+
+// `ca` may have issued `c`: a CA, allowed to sign, in its time, its path
+// length and name constraints kept, its signature on `c` good.
+fn issued_by(c: Certificate, ca: Certificate, now: i64, path: []Certificate) -> CertError! {
+	try check_time(ca, now)
+	if not ca.is_ca {
+		return CertError.NotAllowed(name_of(ca), "not a CA (basic constraints)")
+	}
+	if ca.key_usage >= 0 and ca.key_usage & (1 << KEY_CERT_SIGN) == 0 {
+		return CertError.NotAllowed(name_of(ca), "may not sign certificates (key usage)")
+	}
+	// CAs below it on the path (the leaf not counted).
+	let below := len(path) - 1
+	if ca.path_len >= 0 and below > ca.path_len {
+		return CertError.NotAllowed(name_of(ca), "path length {ca.path_len} exceeded")
+	}
+	for p in path {
+		for name in p.dns_names {
+			if not dns_allowed(ca, name) {
+				return CertError.NotAllowed(name_of(ca), "the name {name} breaks its name constraints")
+			}
+		}
+	}
+	try check_signature(c, ca)
+}
+
+fn on_path(path: []Certificate, c: Certificate) -> bool {
+	for p in path {
+		if p.raw == c.raw {
+			return true
+		}
+	}
+	false
+}
+
+/// Checks that `now` (seconds since 1970) is in the certificate's time.
+pub fn check_time(c: Certificate, now: i64) -> CertError! {
+	if now < c.not_before {
+		return CertError.NotYetValid(name_of(c), date_text(c.not_before))
+	}
+	if now > c.not_after {
+		return CertError.Expired(name_of(c), date_text(c.not_after))
+	}
+}
+
+/// Checks that the certificate names `host` (a DNS name or an IP address).
+pub fn check_host(c: Certificate, host: str) -> CertError! {
+	let h := host.lower().trim_end_chars(".")
+	if let ip := parse_ip(h) {
+		for a in c.ips {
+			if a == ip {
+				return
+			}
+		}
+	} else {
+		for name in c.dns_names {
+			if name_matches(name.lower(), h) {
+				return
+			}
+		}
+	}
+	let mut names := c.dns_names.clone()
+	for a in c.ips {
+		names.append(ip_text(a))
+	}
+	CertError.WrongHost(host, if len(names) == 0 { "(no subjectAltName)" } else { names.join(", ") })
+}
+
+// A pattern of a certificate against a host: equal, or `*.rest` with the
+// host's first label (one, not empty) in place of the star.
+fn name_matches(pattern: str, host: str) -> bool {
+	if pattern == host {
+		return true
+	}
+	if not pattern.starts_with("*.") {
+		return false
+	}
+	let dot := host.find(".") else {
+		return false
+	}
+	dot > 0 and host[dot..len(host)] == pattern[1..len(pattern)]
+}
+
+// DNS name constraints (RFC 5280 §4.2.1.10): a name must be within a
+// permitted subtree (when there are any) and in no excluded one.
+fn dns_allowed(ca: Certificate, name: str) -> bool {
+	let n := name.lower()
+	for x in ca.excluded_dns {
+		if within(n, x) {
+			return false
+		}
+	}
+	if len(ca.permitted_dns) == 0 {
+		return true
+	}
+	for p in ca.permitted_dns {
+		if within(n, p) {
+			return true
+		}
+	}
+	false
+}
+
+// `name` is `tree` or under it (`.example.com` and `example.com` both
+// mean the domain and its subdomains for DNS constraints).
+fn within(name: str, tree: str) -> bool {
+	let t := tree.trim_start_chars(".")
+	name == t or name.ends_with(".{t}")
+}
+
+// An IPv4 or IPv6 address's bytes, or none for a name.
+fn parse_ip(h: str) -> ?[..]u8 {
+	let parts := h.split(".")
+	if len(parts) == 4 {
+		let mut out: [..]u8
+		for p in parts {
+			let v := p.parse_int() else return none
+			if v < 0 or v > 255 {
+				return none
+			}
+			out.append(v as u8)
+		}
+		return out
+	}
+	if h.contains(":") {
+		return parse_ipv6(h.trim_start_chars("[").trim_end_chars("]"))
+	}
+	none
+}
+
+fn parse_ipv6(h: str) -> ?[..]u8 {
+	let halves := h.split("::")
+	if len(halves) > 2 {
+		return none
+	}
+	let mut head: [..]u16
+	let mut tail: [..]u16
+	for i in 0..len(halves) {
+		if len(halves[i]) == 0 {
+			continue
+		}
+		for g in halves[i].split(":") {
+			let v := parse_hex16(g) else return none
+			if i == 0 { head.append(v) } else { tail.append(v) }
+		}
+	}
+	let missing := 8 - len(head) - len(tail)
+	if missing < 0 or (len(halves) == 1 and missing != 0) {
+		return none
+	}
+	let mut out: [..]u8
+	let mut groups := head.clone()
+	for _ in 0..missing {
+		groups.append(0)
+	}
+	groups.append_all(tail)
+	for g in groups {
+		out.append((g >> 8) as u8)
+		out.append((g & 0xff) as u8)
+	}
+	out
+}
+
+fn parse_hex16(g: str) -> ?u16 {
+	if len(g) == 0 or len(g) > 4 {
+		return none
+	}
+	let mut v: u16 = 0
+	for c in g.lower().bytes() {
+		let d := if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else { return none }
+		v = v * 16 + d as u16
+	}
+	v
+}
+
+fn ip_text(a: []u8) -> str {
+	if len(a) == 4 {
+		return "{a[0]}.{a[1]}.{a[2]}.{a[3]}"
+	}
+	let mut groups: [..]str
+	let mut i := 0
+	while i + 1 < len(a) {
+		groups.append(fmt_hex((a[i] as i64) << 8 | a[i + 1] as i64))
+		i += 2
+	}
+	groups.join(":")
+}
+
+fn fmt_hex(v: i64) -> str {
+	let digits := "0123456789abcdef".bytes()
+	if v == 0 {
+		return "0"
+	}
+	let mut out: [..]u8
+	let mut x := v
+	while x > 0 {
+		out.insert(0, digits[x % 16])
+		x /= 16
+	}
+	str.from_utf8(out) else "?"
+}
+
+// A certificate as messages name it: its common name, else its first DNS
+// name, else its serial number.
+fn name_of(c: Certificate) -> str {
+	if len(c.common_name) > 0 {
+		return c.common_name
+	}
+	if len(c.dns_names) > 0 {
+		return c.dns_names[0]
+	}
+	"serial {c.serial}"
+}
+
+// Seconds since 1970 as `YYYY-MM-DD HH:MM:SS UTC`.
+fn date_text(t: i64) -> str {
+	let tm := time.Time.from_unix(t)
+	"{tm}"
+}
+
+// What remains of a reader, as raw DER (an algorithm's parameters).
+fn rest(r: der.Reader) -> [..]u8 {
+	let mut x := r.clone()
+	let mut out: [..]u8
+	while not x.done() {
+		let t := x.any() else return out
+		out.append_all(t.raw)
+	}
+	out
+}
+
+fn bad(e: der.Asn1Error) -> CertError {
+	CertError.Malformed("{e}")
+}

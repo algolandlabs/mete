@@ -1,0 +1,516 @@
+// `task.Channel[T]`, the runtime's in Mete.
+//
+// A channel is a ring of `slots` items of `item_size` bytes behind a handle.
+// With capacity 0 (a rendezvous) there is one slot, and `send` waits until its
+// value has been received: handed to a waiting receiver at once, or put in the
+// slot until one comes.
+//
+// Waiting is the scheduler's (`mete_waitq`): a green task parks, an OS thread
+// sleeps. `task.select` waits on several channels at once; its waiting is the
+// scheduler's too (`mete_channel_select` in sched/core_unix.mete), and it asks
+// a channel three things here: whether it is ready, to be told of changes (a
+// watch), and to be forgotten.
+
+const handle := @import("handle.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn mete_count_buffer(delta: i64)
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn mete_time_now_ns() -> i64
+// For the tests: task.mete's tasks.
+extern fn mete_task_spawn(run: extern fn(*any, *any), closure: *any, closure_size: i64, result_size: i64) -> i64
+extern fn mete_task_wait(h: i64, msg: *any) -> i32
+extern fn mete_task_take(h: i64, out: *any, size: i64)
+
+// The system's lock, in eight words (see mutex.mete).
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_destroy(m: *u64) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+// The scheduler's wait queue (see mutex.mete).
+extern fn mete_waitq_wait(q: *[2]usize, lock: *u64)
+extern fn mete_waitq_wake_all(q: *[2]usize)
+// The select's: wakes the select `s` unless something already did; waits on `n`
+// channels (below).
+extern fn mete_select_wake(s: *any)
+extern fn mete_channel_select(hs: **handle.Handle, sends: *u8, n: i64, timeout_ns: i64) -> i64
+
+// A receiver waiting on an empty rendezvous channel: a sender that finds one
+// gives it the value directly, into `out`, and does not wait at all — the value
+// is received the moment it is handed over, which is what a rendezvous asks. It
+// lives in the receiver's frame, linked into the channel's `rhead` .. `rtail`
+// (oldest first) under the channel's lock.
+extern struct RecvWait {
+	out: *any
+	// A sender filled `out`.
+	got: i64
+	next: *RecvWait
+}
+
+/// A select's watch on one channel (the scheduler makes them,
+/// sched/core_unix.mete): the select, the channel's next watch, and whether it waits for
+/// room (`ch.room()`) and not for a value.
+pub extern struct Watch {
+	select: *any
+	next: *Watch
+	sends: i32
+}
+
+extern struct Channel {
+	base: handle.Handle
+	lock: [8]u64
+	// A value arrived, or the channel closed.
+	not_empty: [2]usize
+	// A slot freed, a value was taken, or closed.
+	not_full: [2]usize
+	capacity: i64
+	slots: i64
+	item_size: i64
+	// Generated per item type; none: nothing to drop.
+	drop_item: ?extern fn(*any)
+	items: *u8
+	// The oldest value.
+	head: i64
+	len: i64
+	// Values ever sent and received: a rendezvous sender waits until
+	// `received` reaches its own ticket of `sent`.
+	sent: i64
+	received: i64
+	closed: i64
+	// Receivers waiting for a hand-off (rendezvous).
+	rhead: *RecvWait
+	rtail: *RecvWait
+	// `task.select`s waiting for a value, room or the close.
+	watchers: *Watch
+}
+
+fn chan(h: *handle.Handle) -> *Channel {
+	@inline(true)
+	h as *any as *Channel
+}
+
+fn slot(c: *Channel, i: i64) -> *any {
+	c.*.items.offset(i * c.*.item_size) as *any
+}
+
+fn panic_at(msg: str, at: str) -> never {
+	@inline(false)
+	let m := msg.bytes()
+	let a := at.bytes()
+	mete_panic(&m[0] as *u8, len(m), &a[0] as *u8, len(a))
+}
+
+// `c` got a value, got room or closed: its selects look again. The lock
+// is held, so a watch cannot go away meanwhile.
+fn notify(c: *Channel) {
+	let mut w := c.*.watchers
+	while @intFromPtr(w) != 0 {
+		mete_select_wake(w.*.select)
+		w = w.*.next
+	}
+}
+
+// Takes `r` out of `c`'s list of waiting receivers (it gave up: the
+// channel closed, or a value came through the slot). The lock is held.
+fn recv_unlink(c: *Channel, r: *RecvWait) {
+	let mut prev: *RecvWait = @ptr(0)
+	let mut at := c.*.rhead
+	while @intFromPtr(at) != 0 and @intFromPtr(at) != @intFromPtr(r) {
+		prev = at
+		at = at.*.next
+	}
+	if @intFromPtr(at) == 0 {
+		return
+	}
+	if @intFromPtr(prev) == 0 {
+		c.*.rhead = r.*.next
+	} else {
+		prev.*.next = r.*.next
+	}
+	if @intFromPtr(c.*.rtail) == @intFromPtr(r) {
+		c.*.rtail = prev
+	}
+}
+
+extern fn channel_free(h: *handle.Handle) {
+	let c := chan(h)
+	// Values sent but never received are dropped with the channel.
+	if let drop := c.*.drop_item {
+		let mut i: i64 = 0
+		while i < c.*.len {
+			drop(slot(c, (c.*.head + i) % c.*.slots))
+			i += 1
+		}
+	}
+	pthread_mutex_destroy(&c.*.lock[0])
+	mete_heap_put(c.*.items as *any)
+	mete_heap_put(c as *any)
+	mete_count_buffer(-1)
+}
+
+extern fn mete_channel_new(capacity: i64, item_size: i64, drop_item: ?extern fn(*any)) -> *handle.Handle {
+	if capacity < 0 {
+		panic_at("a channel's capacity cannot be negative", "Channel.new")
+	}
+	let c := mete_heap_zero(@sizeOf(Channel) as usize) as *Channel
+	if @intFromPtr(c) == 0 {
+		panic_at("out of memory", "runtime")
+	}
+	// Counted with the heap buffers: a channel left after `main` is a
+	// missing release, which the --dev leak check reports.
+	mete_count_buffer(1)
+	handle.init(&c.*.base, channel_free)
+	c.*.capacity = capacity
+	c.*.slots = if capacity > 0 { capacity } else { 1 }
+	c.*.item_size = item_size
+	c.*.drop_item = drop_item
+	c.*.items = mete_heap_get((c.*.slots * (if item_size > 0 { item_size } else { 1 })) as usize) as *u8
+	if @intFromPtr(c.*.items) == 0 {
+		panic_at("out of memory", "runtime")
+	}
+	let no_attr: *any = @ptr(0)
+	pthread_mutex_init(&c.*.lock[0], no_attr)
+	&c.*.base
+}
+
+fn closed_panic(c: *Channel, what: str) -> never {
+	pthread_mutex_unlock(&c.*.lock[0])
+	panic_at(what, "Channel")
+}
+
+// Gives `item` to the receiver that has waited longest in line (there is
+// one): the value is in its `out` and it is woken. The lock is held.
+fn hand_over(c: *Channel, item: *any) {
+	let r := c.*.rhead
+	c.*.rhead = r.*.next
+	if @intFromPtr(c.*.rhead) == 0 {
+		c.*.rtail = @ptr(0)
+	}
+	if c.*.item_size > 0 {
+		memcpy(r.*.out, item, c.*.item_size as usize)
+	}
+	r.*.got = 1
+	mete_waitq_wake_all(&c.*.not_empty)
+}
+
+// Puts `item` into the slot after the last value (there is room): the
+// ticket of this value. The lock is held.
+fn put(c: *Channel, item: *any) -> i64 {
+	let tail := (c.*.head + c.*.len) % c.*.slots
+	if c.*.item_size > 0 {
+		memcpy(slot(c, tail), item, c.*.item_size as usize)
+	}
+	c.*.len += 1
+	c.*.sent += 1
+	mete_waitq_wake_all(&c.*.not_empty)
+	notify(c)
+	c.*.sent
+}
+
+/// `send(v)`: copies the value's bytes in (the value moved into the
+/// channel).
+extern fn mete_channel_send(h: *handle.Handle, item: *any) {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	while c.*.len == c.*.slots and c.*.closed == 0 {
+		mete_waitq_wait(&c.*.not_full, &c.*.lock[0])
+	}
+	if c.*.closed != 0 {
+		closed_panic(c, "send on a closed channel")
+	}
+	// A rendezvous with a receiver waiting: the value goes straight to it and
+	// this send is done (Go's direct send). Without it, the sender put the
+	// value in the slot, parked, and had to be woken again when it was taken:
+	// two more task switches per value (a ring of channels: a ring of tasks).
+	// Receivers wait only while the slot is empty, so no value sent earlier is
+	// overtaken; `sent` / `received` count the slot's tickets only.
+	if c.*.capacity == 0 and @intFromPtr(c.*.rhead) != 0 {
+		hand_over(c, item)
+		pthread_mutex_unlock(&c.*.lock[0])
+		return
+	}
+	let ticket := put(c, item)
+	// A rendezvous: wait until this value has been taken. A `close`
+	// meanwhile does not lose it: it is still received (or dropped with
+	// the channel).
+	if c.*.capacity == 0 {
+		while c.*.received < ticket and c.*.closed == 0 {
+			mete_waitq_wait(&c.*.not_full, &c.*.lock[0])
+		}
+	}
+	pthread_mutex_unlock(&c.*.lock[0])
+}
+
+// Takes the oldest value of `c` (which has one) into `out`. The lock is
+// held.
+fn take(c: *Channel, out: *any) {
+	if c.*.item_size > 0 {
+		memcpy(out, slot(c, c.*.head), c.*.item_size as usize)
+	}
+	c.*.head = (c.*.head + 1) % c.*.slots
+	c.*.len -= 1
+	c.*.received += 1
+	// Wakes senders waiting for room, and a rendezvous sender for its
+	// value.
+	mete_waitq_wake_all(&c.*.not_full)
+	// And the selects that wait for room (`ch.room()`).
+	notify(c)
+}
+
+/// `recv()`: 1 and the value's bytes in `out`; 0 when the channel is closed and
+/// empty (values sent before `close` come out first).
+extern fn mete_channel_recv(h: *handle.Handle, out: *any) -> i32 {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	// An empty rendezvous: wait in line for a sender to hand the value
+	// over (see `mete_channel_send`). A close ends the wait; `len` cannot
+	// grow while a receiver waits, but is checked like a spurious wake.
+	if c.*.capacity == 0 and c.*.len == 0 and c.*.closed == 0 {
+		let mut me: RecvWait = RecvWait{out: out, got: 0, next: @ptr(0)}
+		if @intFromPtr(c.*.rtail) != 0 {
+			c.*.rtail.*.next = &me
+		} else {
+			c.*.rhead = &me
+		}
+		c.*.rtail = &me
+		// A receiver in line is room to send for a `task.select` that
+		// waits for it (`ch.room()`).
+		notify(c)
+		while me.got == 0 and c.*.len == 0 and c.*.closed == 0 {
+			mete_waitq_wait(&c.*.not_empty, &c.*.lock[0])
+		}
+		if me.got != 0 {
+			pthread_mutex_unlock(&c.*.lock[0])
+			return 1
+		}
+		recv_unlink(c, &me)
+	}
+	while c.*.len == 0 and c.*.closed == 0 {
+		mete_waitq_wait(&c.*.not_empty, &c.*.lock[0])
+	}
+	if c.*.len == 0 {
+		pthread_mutex_unlock(&c.*.lock[0])
+		return 0
+	}
+	take(c, out)
+	pthread_mutex_unlock(&c.*.lock[0])
+	1
+}
+
+/// `try_recv()`: the oldest value without waiting, 1 and its bytes in `out`; 0
+/// when there is none now (empty, or closed and empty).
+extern fn mete_channel_try_recv(h: *handle.Handle, out: *any) -> i32 {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	let has := c.*.len > 0
+	if has {
+		take(c, out)
+	}
+	pthread_mutex_unlock(&c.*.lock[0])
+	if has { 1 } else { 0 }
+}
+
+// Whether a select waits for a value of `c`. The lock is held.
+fn has_recv_watch(c: *Channel) -> bool {
+	let mut w := c.*.watchers
+	while @intFromPtr(w) != 0 {
+		if w.*.sends == 0 {
+			return true
+		}
+		w = w.*.next
+	}
+	false
+}
+
+// Whether a `try_send` would put its value somewhere now: a free slot,
+// or, for a rendezvous, a receiver that waits: in line in `recv`, or in a
+// `task.select` / `recv_timeout` for a value of this channel (it takes
+// the value from the slot when it is woken; two tasks that both only
+// wait, one for room and one for a value, would never meet otherwise).
+// The lock is held.
+fn has_room(c: *Channel) -> bool {
+	if c.*.capacity > 0 {
+		return c.*.len < c.*.slots
+	}
+	@intFromPtr(c.*.rhead) != 0 or (c.*.len == 0 and has_recv_watch(c))
+}
+
+/// `try_send(v)` and `send_timeout(v, ns)`: sends when there is room, waiting
+/// for it no longer than `timeout_ns` (0: not at all; negative: as long as it
+/// takes). 1 when the value went into the channel (or straight to a waiting
+/// receiver); 0 when there was no room in time, and the value, which was handed
+/// over, is dropped here. Sending on a closed channel panics, as `send` does.
+///
+/// The value goes in under the channel's lock in the same step that finds
+/// the room, so another sender cannot take the room in between; a wait
+/// that ends because of room another sender then took goes on waiting.
+extern fn mete_channel_send_within(h: *handle.Handle, item: *any, timeout_ns: i64) -> i32 {
+	let c := chan(h)
+	let deadline: i64 = if timeout_ns > 0 { mete_time_now_ns() + timeout_ns } else { 0 }
+	while true {
+		pthread_mutex_lock(&c.*.lock[0])
+		if c.*.closed != 0 {
+			closed_panic(c, "send on a closed channel")
+		}
+		if has_room(c) {
+			// Into a free slot, or, for a rendezvous, straight to the
+			// receiver in line (the hand-off of `mete_channel_send`: the
+			// receiver has its value and nobody waits for the slot's
+			// ticket). A rendezvous whose receiver waits in a select gets
+			// the value in its slot, and the select is woken; should that
+			// receiver give up at this very moment, the value stays for
+			// the next `recv`.
+			if c.*.capacity == 0 and @intFromPtr(c.*.rhead) != 0 {
+				hand_over(c, item)
+			} else {
+				put(c, item)
+			}
+			pthread_mutex_unlock(&c.*.lock[0])
+			return 1
+		}
+		pthread_mutex_unlock(&c.*.lock[0])
+		let mut left: i64 = -1
+		if timeout_ns >= 0 {
+			left = if timeout_ns == 0 { 0 } else { deadline - mete_time_now_ns() }
+			if left <= 0 {
+				break
+			}
+		}
+		let mut one: [1]*handle.Handle = [h]
+		let mut sends: [1]u8 = [1]
+		if mete_channel_select(&one[0], &sends[0], 1, left) < 0 {
+			break
+		}
+	}
+	if let drop := c.*.drop_item {
+		if @intFromPtr(item) != 0 {
+			drop(item)
+		}
+	}
+	0
+}
+
+/// Whether the channel is closed: `recv_timeout` tells "closed and empty"
+/// from "another receiver was faster" with it.
+extern fn mete_channel_closed(h: *handle.Handle) -> i32 {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	let closed := c.*.closed
+	pthread_mutex_unlock(&c.*.lock[0])
+	closed as i32
+}
+
+/// `close()`: no more sends; receivers finish the values already sent.
+/// Closing twice panics, like sending on a closed channel.
+extern fn mete_channel_close(h: *handle.Handle) {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	if c.*.closed != 0 {
+		closed_panic(c, "close of a closed channel")
+	}
+	c.*.closed = 1
+	mete_waitq_wake_all(&c.*.not_empty)
+	mete_waitq_wake_all(&c.*.not_full)
+	notify(c)
+	pthread_mutex_unlock(&c.*.lock[0])
+}
+
+/// A look inside for the scheduler's tests (tests/ui/m16/server_handoff),
+/// which wait until a receiver they started is in line and check that
+/// the line is left whole. `what` 0: how many receivers wait in the
+/// hand-off line of a rendezvous; 1: how many values are in the ring; 2:
+/// whether the line has a last receiver (1) or none.
+extern fn mete_channel_inspect(h: *handle.Handle, what: i32) -> i64 {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	let mut n: i64 = 0
+	if what == 0 {
+		let mut r := c.*.rhead
+		while @intFromPtr(r) != 0 {
+			n += 1
+			r = r.*.next
+		}
+	} else if what == 1 {
+		n = c.*.len
+	} else if @intFromPtr(c.*.rtail) != 0 {
+		n = 1
+	}
+	pthread_mutex_unlock(&c.*.lock[0])
+	n
+}
+
+// --- What `task.select` asks of a channel -------------------------------------
+
+/// Whether the channel is ready for a select's case: closed, or with a
+/// value, or, for a case of `ch.room()` (`sends` not 0), with room to
+/// send.
+extern fn mete_channel_ready(h: *handle.Handle, sends: i32) -> i32 {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	let ready := c.*.closed != 0 or (if sends != 0 { has_room(c) } else { c.*.len > 0 })
+	pthread_mutex_unlock(&c.*.lock[0])
+	if ready { 1 } else { 0 }
+}
+
+/// Puts the watch `w` (its select and `sends` set by the caller) on the
+/// channel: its select is woken at every change from now on.
+extern fn mete_channel_watch(h: *handle.Handle, w: *Watch) {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	w.*.next = c.*.watchers
+	c.*.watchers = w
+	// A receiver that waits is room to send on a rendezvous: the selects
+	// that wait for room look again.
+	if w.*.sends == 0 and c.*.capacity == 0 {
+		notify(c)
+	}
+	pthread_mutex_unlock(&c.*.lock[0])
+}
+
+/// Takes the watch `w` off the channel.
+extern fn mete_channel_unwatch(h: *handle.Handle, w: *Watch) {
+	let c := chan(h)
+	pthread_mutex_lock(&c.*.lock[0])
+	let mut prev: *Watch = @ptr(0)
+	let mut at := c.*.watchers
+	while @intFromPtr(at) != 0 and @intFromPtr(at) != @intFromPtr(w) {
+		prev = at
+		at = at.*.next
+	}
+	if @intFromPtr(at) != 0 {
+		if @intFromPtr(prev) == 0 {
+			c.*.watchers = w.*.next
+		} else {
+			prev.*.next = w.*.next
+		}
+	}
+	pthread_mutex_unlock(&c.*.lock[0])
+}
+
+extern fn mete_handle_release(h: *handle.Handle)
+
+// The value is the address of a counter: dropping it adds one there.
+extern fn count_drop(item: *any) {
+	let at := item as *usize
+	let n: *i64 = @ptr(at.*)
+	n.* += 1
+}
+
+// What a producer task gets: the channel and the first of its 1000
+// values.
+extern struct Producer {
+	channel: *handle.Handle
+	base: i64
+}
+
+extern fn run_producer(closure: *any, out: *any) {
+	let p := closure as *Producer
+	for i in 0..1000 {
+		let mut v: i64 = p.*.base + i
+		mete_channel_send(p.*.channel, &v as *any)
+	}
+}

@@ -1,0 +1,917 @@
+// Zip archives (PKWARE APPNOTE 6.3): read from
+// the central directory (random access), or entry by entry from the local
+// headers (`Reader.streaming`, for a stream that cannot seek or a
+// damaged directory); written with Store or Deflate, ZIP64 when sizes,
+// offsets or the entry count need it.
+//
+//     let z := try zip.Reader.new(try fs.read_file("app.zip"))
+//     for e in z.entries {
+//         print("{e.name} {e.size}")
+//     }
+//     let text := try z.read_name("README.md", 1 << 20)
+//
+//     let mut w := zip.writer(io.Buffer.new())
+//     try w.create("hello.txt")
+//     try io.write_all(w, "hello\n".bytes())
+//     try w.close()
+//
+// The archive is held in memory, as `std.compress` decompresses whole
+// buffers; reading takes the largest size an entry may open to (a few
+// bytes of Deflate can claim gigabytes). Every entry's CRC-32 is checked.
+// Encrypted entries (PKWARE or WinZip AES) are refused, never guessed at.
+
+const compress := @import("std/compress")
+const io := @import("std/io")
+const utf8 := @import("std/unicode").utf8
+
+/// What can be wrong with a zip, or with what is written into one.
+pub error ZipError {
+	// No end-of-central-directory record: not a zip (or cut short).
+	NotZip
+	// A record that does not parse, or points outside the archive.
+	Corrupt(what: str)
+	// The entry is encrypted; this library does not decrypt.
+	Encrypted(name: str)
+	// A compression method other than Store (0) and Deflate (8).
+	UnsupportedMethod(name: str, method: i64)
+	// The data's CRC-32 or length is not what the headers say.
+	Checksum(name: str)
+	// The entry opens to more than the limit given.
+	TooLarge(name: str, limit: i64)
+	// No entry of that name.
+	NotFound(name: str)
+	// The Deflate data is damaged.
+	Inflate(name: str, err: compress.Error)
+	// Writing to the stream failed.
+	Io(err: io.IoError)
+	// A name, comment or extra field longer than its 16-bit length.
+	TooLong(field: str, len: i64)
+	// The writer was given the same name twice.
+	Duplicate(name: str)
+	// The writer is closed.
+	Closed
+}
+
+/// How an entry's data is stored.
+pub enum Method {
+	Store
+	Deflate
+	// Another method (`Entry.method_code` has its number): it cannot be read.
+	Other
+}
+
+/// What an entry is (from its name and its Unix mode).
+pub enum Kind {
+	File
+	Dir
+	// The data is the link's target.
+	Symlink
+}
+
+/// One entry, as the central directory (or its local header) says.
+pub struct Entry {
+	pub name: str
+	pub kind: Kind
+	pub method: Method
+	pub method_code: i64
+	/// Its length opened, and stored.
+	pub size: i64
+	pub compressed_size: i64
+	pub crc32: u32
+	/// Nanoseconds since 1970-01-01 UTC: from the extended timestamp when
+	/// there is one, else the DOS date and time (no zone: read as UTC).
+	pub modified: i64
+	/// Unix permission bits, 0 when the archive was not made on Unix.
+	pub mode: i64
+	pub comment: str
+	pub encrypted: bool
+	/// The name was marked UTF-8 (else it is read as code page 437, as
+	/// the format says).
+	pub utf8: bool
+	pub zip64: bool
+	/// Where the local header is, and the general-purpose flags.
+	pub header_offset: i64
+	pub flags: i64
+}
+
+// --- Bytes -------------------------------------------------------------------------------
+
+fn u16_at(b: []u8, i: i64) -> i64 {
+	(b[i] as i64) | ((b[i + 1] as i64) << 8)
+}
+
+fn u32_at(b: []u8, i: i64) -> i64 {
+	u16_at(b, i) | (u16_at(b, i + 2) << 16)
+}
+
+fn u64_at(b: []u8, i: i64) -> i64 {
+	// The top bit would make it negative: no real archive is 2^63 bytes.
+	u32_at(b, i) | (u32_at(b, i + 4) << 32)
+}
+
+fn put16(out: mut [..]u8, v: i64) {
+	out.append((v & 0xFF) as u8)
+	out.append(((v >> 8) & 0xFF) as u8)
+}
+
+fn put32(out: mut [..]u8, v: i64) {
+	put16(out, v & 0xFFFF)
+	put16(out, (v >> 16) & 0xFFFF)
+}
+
+fn put64(out: mut [..]u8, v: i64) {
+	put32(out, v & 0xFFFFFFFF)
+	put32(out, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn put_bytes(out: mut [..]u8, data: []u8) {
+	for c in data {
+		out.append(c)
+	}
+}
+
+const LOCAL_SIG := 0x04034b50
+const CENTRAL_SIG := 0x02014b50
+const END_SIG := 0x06054b50
+const END64_SIG := 0x06064b50
+const LOCATOR_SIG := 0x07064b50
+const DESCRIPTOR_SIG := 0x08074b50
+const MAX16 := 0xFFFF
+const MAX32 := 0xFFFFFFFF
+
+// General-purpose flags (APPNOTE 4.4.4).
+const FLAG_ENCRYPTED := 1
+const FLAG_DESCRIPTOR := 8
+const FLAG_STRONG := 64
+const FLAG_UTF8 := 2048
+
+// Unix file types in the high bits of the mode.
+const S_IFMT := 0o170000
+const S_IFREG := 0o100000
+const S_IFDIR := 0o040000
+const S_IFLNK := 0o120000
+
+// --- Names and times ----------------------------------------------------------------------
+
+const CP437: [128]i64 = [
+	0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7,
+	0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5,
+	0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9,
+	0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192,
+	0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba,
+	0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb,
+	0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+	0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510,
+	0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f,
+	0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567,
+	0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b,
+	0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580,
+	0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4,
+	0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229,
+	0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248,
+	0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0,
+]
+
+fn append_code_point(out: mut [..]u8, c: i64) {
+	if c < 0x80 {
+		out.append(c as u8)
+	} else if c < 0x800 {
+		out.append((0xC0 | (c >> 6)) as u8)
+		out.append((0x80 | (c & 0x3F)) as u8)
+	} else {
+		out.append((0xE0 | (c >> 12)) as u8)
+		out.append((0x80 | ((c >> 6) & 0x3F)) as u8)
+		out.append((0x80 | (c & 0x3F)) as u8)
+	}
+}
+
+// A name: UTF-8 when flagged. Unflagged, the format says code page 437,
+// but Info-ZIP on Unix and many tools write UTF-8 without the flag, so a
+// name that is valid UTF-8 is taken as such (as Go and libarchive do);
+// only other bytes are read as CP437.
+fn decode_name(raw: []u8, is_utf8: bool) -> str {
+	if is_utf8 {
+		return utf8.from_bytes_lossy(raw)
+	}
+	if let text := str.from_utf8(raw) {
+		return text
+	}
+	let mut out: [..]u8
+	for c in raw {
+		if c < 128 {
+			out.append(c)
+		} else {
+			append_code_point(out, CP437[(c - 128) as i64])
+		}
+	}
+	str.from_utf8(out) else { "" }
+}
+
+// Days since 1970-01-01 of a civil date (proleptic Gregorian).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+	let y := if month <= 2 { year - 1 } else { year }
+	let era := (if y >= 0 { y } else { y - 399 }) / 400
+	let yoe := y - era * 400
+	let mp := if month > 2 { month - 3 } else { month + 9 }
+	let doy := (153 * mp + 2) / 5 + day - 1
+	let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+	era * 146097 + doe - 719468
+}
+
+// The civil date of a day number (the inverse of `days_from_civil`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+	let z := days + 719468
+	let era := (if z >= 0 { z } else { z - 146096 }) / 146097
+	let doe := z - era * 146097
+	let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+	let mp := (5 * doy + 2) / 153
+	let day := doy - (153 * mp + 2) / 5 + 1
+	let month := if mp < 10 { mp + 3 } else { mp - 9 }
+	let year := yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+	(year, month, day)
+}
+
+const NS := 1000000000
+
+// A DOS date and time (2-second steps, from 1980) as nanoseconds.
+fn from_dos(date: i64, time: i64) -> i64 {
+	let year := 1980 + (date >> 9)
+	let month := (date >> 5) & 15
+	let day := date & 31
+	let days := days_from_civil(year, if month < 1 { 1 } else { month }, if day < 1 { 1 } else { day })
+	let secs := days * 86400 + (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2
+	secs * NS
+}
+
+// Nanoseconds as a DOS (date, time); before 1980 is 1980-01-01, after
+// 2107 is the last day DOS can say.
+fn to_dos(ns: i64) -> (i64, i64) {
+	let mut secs := ns / NS
+	if ns < 0 and ns % NS != 0 {
+		secs -= 1
+	}
+	let first := days_from_civil(1980, 1, 1) * 86400
+	let last := days_from_civil(2107, 12, 31) * 86400 + 86398
+	if secs < first {
+		secs = first
+	}
+	if secs > last {
+		secs = last
+	}
+	let days := secs / 86400
+	let rest := secs % 86400
+	let year, month, day := civil_from_days(days)
+	let date := ((year - 1980) << 9) | (month << 5) | day
+	let time := ((rest / 3600) << 11) | (((rest / 60) % 60) << 5) | ((rest % 60) / 2)
+	(date, time)
+}
+
+// --- Reading ------------------------------------------------------------------------------
+
+// What the extra fields of a header say.
+struct Extra {
+	// ZIP64 (0x0001): the values in order, for the fields set to 0xFFFFFFFF.
+	zip64: [..]i64
+	// The extended timestamp (0x5455), when there is one.
+	mtime: ?i64
+	// Info-ZIP's Unicode path (0x7075): a UTF-8 name for a CP437 one.
+	unicode_name: ?str
+}
+
+fn parse_extra(b: []u8, at: i64, n: i64) -> ZipError!Extra {
+	let values: [..]i64 = []
+	let mut x := Extra{zip64: values, mtime: none, unicode_name: none}
+	let mut i := at
+	while i + 4 <= at + n {
+		let id := u16_at(b, i)
+		let size := u16_at(b, i + 2)
+		let body := i + 4
+		if body + size > at + n {
+			return ZipError.Corrupt("an extra field past its header")
+		}
+		if id == 1 {
+			let mut k := 0
+			while k + 8 <= size {
+				x.zip64.append(u64_at(b, body + k))
+				k += 8
+			}
+		} else if id == 0x5455 and size >= 5 and b[body] & 1 != 0 {
+			let t := u32_at(b, body + 1)
+			// A signed 32-bit time.
+			x.mtime = (if t >= 0x80000000 { t - 0x100000000 } else { t }) * NS
+		} else if id == 0x7075 and size > 5 and b[body] == 1 {
+			x.unicode_name = utf8.from_bytes_lossy(b[body + 5..body + size])
+		}
+		i = body + size
+	}
+	x
+}
+
+/// An archive in memory.
+pub struct Reader {
+	data: [..]u8
+	pub entries: [..]Entry
+	pub comment: str
+
+	/// Reads the central directory of `data`.
+	pub fn new(data: own [..]u8) -> ZipError!Reader {
+		let at := try find_end(data)
+		let mut count := u16_at(data, at + 10)
+		let mut cd_size := u32_at(data, at + 12)
+		let mut cd_offset := u32_at(data, at + 16)
+		let clen := u16_at(data, at + 20)
+		if at + 22 + clen > len(data) {
+			return ZipError.Corrupt("the archive comment runs past the end")
+		}
+		let comment := decode_name(data[at + 22..at + 22 + clen], true)
+		// ZIP64: a locator just before the end record points to the
+		// 64-bit end record, which has the real values.
+		if at >= 20 and u32_at(data, at - 20) == LOCATOR_SIG {
+			let e64 := u64_at(data, at - 12)
+			if e64 < 0 or e64 + 56 > len(data) or u32_at(data, e64) != END64_SIG {
+				return ZipError.Corrupt("the ZIP64 locator points to no ZIP64 end record")
+			}
+			count = u64_at(data, e64 + 32)
+			cd_size = u64_at(data, e64 + 40)
+			cd_offset = u64_at(data, e64 + 48)
+		}
+		if cd_offset < 0 or cd_size < 0 or cd_offset + cd_size > len(data) {
+			return ZipError.Corrupt("the central directory is outside the archive")
+		}
+		let mut entries: [..]Entry
+		let mut i := cd_offset
+		for _ in 0..count {
+			if i + 46 > len(data) or u32_at(data, i) != CENTRAL_SIG {
+				return ZipError.Corrupt("a central directory record at {i} is not one")
+			}
+			let e, next := try central_entry(data, i)
+			entries.append(e)
+			i = next
+		}
+		Reader{data: data, entries: entries, comment: comment}
+	}
+
+	/// Reads the entries from their local headers, front to back, without
+	/// the central directory: for an archive written to a pipe (sizes in
+	/// data descriptors) or whose end is damaged. Comments and Unix modes
+	/// live only in the central directory, so they are absent.
+	pub fn streaming(data: own [..]u8) -> ZipError!Reader {
+		let mut entries: [..]Entry
+		let mut i := 0
+		while i + 4 <= len(data) and u32_at(data, i) == LOCAL_SIG {
+			let e, next := try local_entry(data, i)
+			entries.append(e)
+			i = next
+		}
+		if len(entries) == 0 {
+			return ZipError.NotZip
+		}
+		Reader{data: data, entries: entries, comment: ""}
+	}
+
+	/// The entry called `name`.
+	pub fn find(self, name: str) -> ?Entry {
+		for e in self.entries {
+			if e.name == name {
+				return e.clone()
+			}
+		}
+		none
+	}
+
+	/// An entry's data, opened and checked (CRC-32 and length); at most
+	/// `max_size` bytes.
+	pub fn read(self, e: Entry, max_size: i64) -> ZipError![..]u8 {
+		if e.encrypted {
+			return ZipError.Encrypted(e.name)
+		}
+		let start := try data_start(self.data, e)
+		let out := try open_data(self.data, e, start, max_size)
+		if len(out) != e.size or compress.crc32(out, 0) as i64 != e.crc32 as i64 {
+			return ZipError.Checksum(e.name)
+		}
+		out
+	}
+
+	/// The data of the entry called `name`.
+	pub fn read_name(self, name: str, max_size: i64) -> ZipError![..]u8 {
+		let e := self.find(name) else {
+			return ZipError.NotFound(name)
+		}
+		return self.read(e, max_size)
+	}
+
+	/// The entry called `name` as an `io.Reader`.
+	pub fn open(self, name: str, max_size: i64) -> ZipError!io.BytesReader {
+		io.BytesReader.new(try self.read_name(name, max_size))
+	}
+}
+
+// The end-of-central-directory record: searched from the end, as a
+// comment of up to 65535 bytes may follow it.
+fn find_end(data: []u8) -> ZipError!i64 {
+	if len(data) < 22 {
+		return ZipError.NotZip
+	}
+	let mut at := len(data) - 22
+	let lowest := if len(data) - 22 - MAX16 > 0 { len(data) - 22 - MAX16 } else { 0 }
+	while at >= lowest {
+		// The comment length must reach exactly to the end.
+		if u32_at(data, at) == END_SIG and at + 22 + u16_at(data, at + 20) == len(data) {
+			return at
+		}
+		at -= 1
+	}
+	ZipError.NotZip
+}
+
+fn kind_and_mode(name: str, made_by: i64, external: i64) -> (Kind, i64) {
+	// Made on Unix (3) or macOS: the mode is in the high 16 bits.
+	let host := made_by >> 8
+	let unix := external >> 16
+	let mode := if host == 3 or host == 19 { unix & 0o7777 } else { 0 }
+	let kind := if (host == 3 or host == 19) and unix & S_IFMT == S_IFLNK {
+		Kind.Symlink
+	} else if name.ends_with("/") or external & 0x10 != 0 or ((host == 3 or host == 19) and unix & S_IFMT == S_IFDIR) {
+		Kind.Dir
+	} else {
+		Kind.File
+	}
+	(kind, mode)
+}
+
+fn method_of(code: i64) -> Method {
+	if code == 0 { Method.Store } else if code == 8 { Method.Deflate } else { Method.Other }
+}
+
+// A central directory record at `i`, and where the next one starts.
+fn central_entry(data: []u8, i: i64) -> ZipError!(Entry, i64) {
+	let made_by := u16_at(data, i + 4)
+	let flags := u16_at(data, i + 8)
+	let code := u16_at(data, i + 10)
+	let time := u16_at(data, i + 12)
+	let date := u16_at(data, i + 14)
+	let crc := u32_at(data, i + 16) as u32
+	let mut csize := u32_at(data, i + 20)
+	let mut size := u32_at(data, i + 24)
+	let nlen := u16_at(data, i + 28)
+	let xlen := u16_at(data, i + 30)
+	let clen := u16_at(data, i + 32)
+	let external := u32_at(data, i + 38)
+	let mut offset := u32_at(data, i + 42)
+	let name_at := i + 46
+	if name_at + nlen + xlen + clen > len(data) {
+		return ZipError.Corrupt("a central directory record runs past the end")
+	}
+	let is_utf8 := flags & FLAG_UTF8 != 0
+	let x := try parse_extra(data, name_at + nlen, xlen)
+	// The ZIP64 values come in this order, for the fields that need them.
+	let mut k := 0
+	let mut zip64 := false
+	if size == MAX32 {
+		size = try zip64_value(x, k)
+		k += 1
+		zip64 = true
+	}
+	if csize == MAX32 {
+		csize = try zip64_value(x, k)
+		k += 1
+		zip64 = true
+	}
+	if offset == MAX32 {
+		offset = try zip64_value(x, k)
+		zip64 = true
+	}
+	let mut name := decode_name(data[name_at..name_at + nlen], is_utf8)
+	if let u := x.unicode_name {
+		name = u
+	}
+	let kind, mode := kind_and_mode(name, made_by, external)
+	let modified := if let t := x.mtime { t } else { from_dos(date, time) }
+	let e := Entry{name: name, kind: kind, method: method_of(code), method_code: code, size: size, compressed_size: csize, crc32: crc, modified: modified, mode: mode, comment: decode_name(data[name_at + nlen + xlen..name_at + nlen + xlen + clen], is_utf8), encrypted: flags & (FLAG_ENCRYPTED | FLAG_STRONG) != 0 or code == 99, utf8: is_utf8, zip64: zip64, header_offset: offset, flags: flags}
+	(e, name_at + nlen + xlen + clen)
+}
+
+fn zip64_value(x: Extra, k: i64) -> ZipError!i64 {
+	if k >= len(x.zip64) or x.zip64[k] < 0 {
+		return ZipError.Corrupt("a ZIP64 field is missing from the extra field")
+	}
+	x.zip64[k]
+}
+
+// Where an entry's data begins: after its local header, whose name and
+// extra lengths may differ from the central directory's.
+fn data_start(data: []u8, e: Entry) -> ZipError!i64 {
+	let at := e.header_offset
+	if at < 0 or at + 30 > len(data) or u32_at(data, at) != LOCAL_SIG {
+		return ZipError.Corrupt("{e.name}: no local header at {at}")
+	}
+	let start := at + 30 + u16_at(data, at + 26) + u16_at(data, at + 28)
+	if start + e.compressed_size > len(data) and e.method == Method.Store {
+		return ZipError.Corrupt("{e.name}: the data runs past the end")
+	}
+	start
+}
+
+fn open_data(data: []u8, e: Entry, start: i64, max_size: i64) -> ZipError![..]u8 {
+	match e.method {
+		Method.Store => {
+			if e.size > max_size {
+				return ZipError.TooLarge(e.name, max_size)
+			}
+			if start + e.compressed_size > len(data) {
+				return ZipError.Corrupt("{e.name}: the data runs past the end")
+			}
+			let mut out: [..]u8
+			put_bytes(out, data[start..start + e.compressed_size])
+			out
+		}
+		Method.Deflate => {
+			let r := compress.inflate_at(data, start, max_size)
+			match r {
+				ok(v) => v.data
+				err(x) => match x {
+					TooLarge => ZipError.TooLarge(e.name, max_size)
+					_ => ZipError.Inflate(e.name, x)
+				}
+			}
+		}
+		Method.Other => ZipError.UnsupportedMethod(e.name, e.method_code)
+	}
+}
+
+// A local header at `i` read as an entry (streaming), and where the next
+// record starts.
+fn local_entry(data: []u8, i: i64) -> ZipError!(Entry, i64) {
+	if i + 30 > len(data) {
+		return ZipError.Corrupt("a local header at {i} runs past the end")
+	}
+	let flags := u16_at(data, i + 6)
+	let code := u16_at(data, i + 8)
+	let time := u16_at(data, i + 10)
+	let date := u16_at(data, i + 12)
+	let mut crc := u32_at(data, i + 14)
+	let mut csize := u32_at(data, i + 18)
+	let mut size := u32_at(data, i + 22)
+	let nlen := u16_at(data, i + 26)
+	let xlen := u16_at(data, i + 28)
+	if i + 30 + nlen + xlen > len(data) {
+		return ZipError.Corrupt("a local header at {i} runs past the end")
+	}
+	let is_utf8 := flags & FLAG_UTF8 != 0
+	let x := try parse_extra(data, i + 30 + nlen, xlen)
+	let mut zip64 := false
+	if size == MAX32 or csize == MAX32 {
+		// In a local header the ZIP64 field has both sizes, size first.
+		if len(x.zip64) < 2 {
+			return ZipError.Corrupt("a ZIP64 local header without its sizes")
+		}
+		size = x.zip64[0]
+		csize = x.zip64[1]
+		zip64 = true
+	}
+	let mut name := decode_name(data[i + 30..i + 30 + nlen], is_utf8)
+	if let u := x.unicode_name {
+		name = u
+	}
+	let start := i + 30 + nlen + xlen
+	let encrypted := flags & (FLAG_ENCRYPTED | FLAG_STRONG) != 0 or code == 99
+	let mut end := start + csize
+	if flags & FLAG_DESCRIPTOR != 0 {
+		// The sizes follow the data. Deflate knows where it ends; stored
+		// data is found by the descriptor whose CRC and size fit.
+		let found_end, d_crc, d_csize, d_size := try descriptor(data, start, code, encrypted, zip64, name)
+		end = found_end
+		crc = d_crc
+		csize = d_csize
+		size = d_size
+	}
+	if end > len(data) {
+		return ZipError.Corrupt("{name}: the data runs past the end")
+	}
+	let kind := if name.ends_with("/") { Kind.Dir } else { Kind.File }
+	let modified := if let t := x.mtime { t } else { from_dos(date, time) }
+	let e := Entry{name: name, kind: kind, method: method_of(code), method_code: code, size: size, compressed_size: csize, crc32: crc as u32, modified: modified, mode: 0, comment: "", encrypted: encrypted, utf8: is_utf8, zip64: zip64, header_offset: i, flags: flags}
+	// After a descriptor: its optional signature, CRC and two sizes.
+	let mut next := end
+	if flags & FLAG_DESCRIPTOR != 0 {
+		if next + 4 <= len(data) and u32_at(data, next) == DESCRIPTOR_SIG {
+			next += 4
+		}
+		next += if zip64 { 20 } else { 12 }
+	}
+	(e, next)
+}
+
+// For an entry with a data descriptor: where its data ends, and the
+// descriptor's (crc, compressed size, size).
+fn descriptor(data: []u8, start: i64, code: i64, encrypted: bool, zip64: bool, name: str) -> ZipError!(i64, i64, i64, i64) {
+	let width := if zip64 { 8 } else { 4 }
+	if code == 8 and not encrypted {
+		let r := compress.inflate_at(data, start, 1 << 40)
+		let opened := match r {
+			ok(v) => v
+			err(x) => return ZipError.Inflate(name, x)
+		}
+		let end := opened.end
+		let at := if end + 4 <= len(data) and u32_at(data, end) == DESCRIPTOR_SIG { end + 4 } else { end }
+		if at + 4 + 2 * width > len(data) {
+			return ZipError.Corrupt("{name}: the data descriptor runs past the end")
+		}
+		let csize := if zip64 { u64_at(data, at + 4) } else { u32_at(data, at + 4) }
+		let size := if zip64 { u64_at(data, at + 4 + width) } else { u32_at(data, at + 4 + width) }
+		return (end, u32_at(data, at), csize, size)
+	}
+	// Stored (or encrypted): the first signature whose CRC and size fit.
+	let mut at := start
+	while at + 4 + 4 + 2 * width <= len(data) {
+		if u32_at(data, at) == DESCRIPTOR_SIG {
+			let csize := if zip64 { u64_at(data, at + 8) } else { u32_at(data, at + 8) }
+			if csize == at - start and (encrypted or compress.crc32(data[start..at], 0) as i64 == u32_at(data, at + 4)) {
+				let size := if zip64 { u64_at(data, at + 8 + width) } else { u32_at(data, at + 8 + width) }
+				return (at, u32_at(data, at + 4), csize, size)
+			}
+		}
+		at += 1
+	}
+	ZipError.Corrupt("{name}: no data descriptor fits the stored data")
+}
+
+// --- Writing ------------------------------------------------------------------------------
+
+/// What `Writer.create_with` makes.
+pub struct FileHeader {
+	pub name: str
+	pub kind: Kind = Kind.File
+	pub method: Method = Method.Deflate
+	/// 0 (store) .. 9; 6 is zlib's default.
+	pub level: i64 = 6
+	/// Nanoseconds since 1970 UTC; the default is 1980-01-01, the first
+	/// DOS time, so archives are the same on every run.
+	pub modified: i64 = 315532800000000000
+	/// Unix permission bits.
+	pub mode: i64 = 0o644
+	pub comment: str = ""
+}
+
+// What the central directory needs of a written entry.
+struct Written {
+	header: FileHeader
+	crc: i64
+	csize: i64
+	size: i64
+	offset: i64
+}
+
+/// Writes a zip archive to any `io.Writer`: `create`, the entry's data
+/// with `write` (an `io.Writer`), the next `create`, and `close`. An entry
+/// is held in memory until the next one starts (to compress it whole and
+/// write its sizes before it, so no data descriptor is needed).
+pub struct Writer[W: io.Writer] {
+	pub inner: W
+	offset: i64
+	written: [..]Written
+	names: map[str]bool
+	current: ?FileHeader
+	pending: [..]u8
+	comment: str
+	closed: bool
+
+	/// A writer of an empty archive into `inner`.
+	pub fn new(inner: own W) -> Writer[W] {
+		Writer{inner: inner, offset: 0, written: [], names: {}, current: none, pending: [], comment: "", closed: false}
+	}
+
+	/// The archive comment, written by `close`.
+	pub fn set_comment(mut self, comment: str) -> ZipError! {
+		if len(comment) > MAX16 {
+			return ZipError.TooLong("comment", len(comment))
+		}
+		self.comment = comment
+	}
+
+	/// Starts a Deflate entry called `name`.
+	pub fn create(mut self, name: str) -> ZipError! {
+		self.create_with(FileHeader{name: name})
+	}
+
+	/// Starts an entry as `h` says.
+	pub fn create_with(mut self, h: FileHeader) -> ZipError! {
+		if self.closed {
+			return ZipError.Closed
+		}
+		try self.finish()
+		if len(h.name) > MAX16 {
+			return ZipError.TooLong("name", len(h.name))
+		}
+		if len(h.comment) > MAX16 {
+			return ZipError.TooLong("comment", len(h.comment))
+		}
+		if h.name in self.names {
+			return ZipError.Duplicate(h.name)
+		}
+		self.names[h.name] = true
+		self.current = h
+		self.pending.clear()
+	}
+
+	/// A folder entry (`name` gets a `/` at the end).
+	pub fn add_dir(mut self, name: str, mode: i64) -> ZipError! {
+		let n := if name.ends_with("/") { name } else { "{name}/" }
+		return self.create_with(FileHeader{name: n, kind: Kind.Dir, method: Method.Store, mode: mode})
+	}
+
+	/// A symbolic link: its target is the data (stored), as Info-ZIP does.
+	pub fn add_symlink(mut self, name: str, target: str) -> ZipError! {
+		try self.create_with(FileHeader{name: name, kind: Kind.Symlink, method: Method.Store, mode: 0o777})
+		put_bytes(self.pending, target.bytes())
+	}
+
+	/// The current entry's data.
+	pub fn write(mut self, data: []u8) -> io.IoError!i64 {
+		if self.current == none {
+			return io.IoError.InvalidData("zip: no entry to write to (call `create` first)")
+		}
+		put_bytes(self.pending, data)
+		len(data)
+	}
+
+	/// Flushes the writer underneath.
+	pub fn flush(mut self) -> io.IoError! {
+		self.inner.flush()
+	}
+
+	fn put(mut self, data: []u8) -> ZipError! {
+		match io.write_all(self.inner, data) {
+			ok => {}
+			err(e) => return ZipError.Io(e)
+		}
+		self.offset += len(data)
+	}
+
+	// Writes the current entry: local header, then its data.
+	fn finish(mut self) -> ZipError! {
+		let h := self.current else {
+			return
+		}
+		self.current = none
+		let crc := compress.crc32(self.pending, 0) as i64
+		let size := len(self.pending)
+		let stored := h.method == Method.Store or h.kind != Kind.File
+		let body := if stored { self.pending.clone() } else { compress.deflate(self.pending, h.level) }
+		let mut head := h.clone()
+		if stored {
+			head.method = Method.Store
+		}
+		let w := Written{header: head, crc: crc, csize: len(body), size: size, offset: self.offset}
+		let local := local_header(w)
+		try self.put(local)
+		try self.put(body)
+		self.written.append(w)
+		self.pending.clear()
+	}
+
+	/// Ends the archive: the last entry, the central directory, the ZIP64
+	/// end records when needed, and the end record with the comment.
+	pub fn close(mut self) -> ZipError! {
+		if self.closed {
+			return
+		}
+		try self.finish()
+		self.closed = true
+		let cd_offset := self.offset
+		for i in 0..len(self.written) {
+			let record := central_header(self.written[i])
+			try self.put(record)
+		}
+		let cd_size := self.offset - cd_offset
+		let count := len(self.written)
+		let mut end: [..]u8
+		if count >= MAX16 or cd_offset >= MAX32 or cd_size >= MAX32 {
+			let e64 := self.offset
+			put32(end, END64_SIG)
+			put64(end, 44)
+			put16(end, 45 | (3 << 8))
+			put16(end, 45)
+			put32(end, 0)
+			put32(end, 0)
+			put64(end, count)
+			put64(end, count)
+			put64(end, cd_size)
+			put64(end, cd_offset)
+			put32(end, LOCATOR_SIG)
+			put32(end, 0)
+			put64(end, e64)
+			put32(end, 1)
+		}
+		put32(end, END_SIG)
+		put16(end, 0)
+		put16(end, 0)
+		put16(end, if count >= MAX16 { MAX16 } else { count })
+		put16(end, if count >= MAX16 { MAX16 } else { count })
+		put32(end, if cd_size >= MAX32 { MAX32 } else { cd_size })
+		put32(end, if cd_offset >= MAX32 { MAX32 } else { cd_offset })
+		put16(end, len(self.comment))
+		put_bytes(end, self.comment.bytes())
+		try self.put(end)
+		match self.inner.flush() {
+			ok => {}
+			err(e) => return ZipError.Io(e)
+		}
+	}
+}
+
+/// A zip writer to `inner`.
+pub fn writer[W: io.Writer](inner: own W) -> Writer[W] {
+	Writer[W].new(inner)
+}
+
+fn needs_zip64(w: Written) -> bool {
+	w.size >= MAX32 or w.csize >= MAX32 or w.offset >= MAX32
+}
+
+fn is_ascii(s: str) -> bool {
+	for c in s.bytes() {
+		if c >= 128 {
+			return false
+		}
+	}
+	true
+}
+
+// The fields both headers share, from `version needed` to the name and
+// extra lengths. `local` writes the local form of the ZIP64 field.
+fn common(out: mut [..]u8, w: Written, extra: []u8) {
+	let zip64 := needs_zip64(w)
+	put16(out, if zip64 { 45 } else { 20 })
+	put16(out, if is_ascii(w.header.name) and is_ascii(w.header.comment) { 0 } else { FLAG_UTF8 })
+	put16(out, if w.header.method == Method.Store { 0 } else { 8 })
+	let date, time := to_dos(w.header.modified)
+	put16(out, time)
+	put16(out, date)
+	put32(out, w.crc)
+	put32(out, if zip64 { MAX32 } else { w.csize })
+	put32(out, if zip64 { MAX32 } else { w.size })
+	put16(out, len(w.header.name))
+	put16(out, len(extra))
+}
+
+// The extended timestamp (0x5455), modification time only.
+fn time_extra(out: mut [..]u8, ns: i64) {
+	let secs := ns / NS
+	put16(out, 0x5455)
+	put16(out, 5)
+	out.append(1)
+	put32(out, secs & 0xFFFFFFFF)
+}
+
+fn local_header(w: Written) -> [..]u8 {
+	let mut extra: [..]u8
+	if needs_zip64(w) {
+		put16(extra, 1)
+		put16(extra, 16)
+		put64(extra, w.size)
+		put64(extra, w.csize)
+	}
+	time_extra(extra, w.header.modified)
+	let mut out: [..]u8
+	put32(out, LOCAL_SIG)
+	common(out, w, extra)
+	put_bytes(out, w.header.name.bytes())
+	put_bytes(out, extra)
+	out
+}
+
+fn central_header(w: Written) -> [..]u8 {
+	let zip64 := needs_zip64(w)
+	let mut extra: [..]u8
+	if zip64 {
+		put16(extra, 1)
+		put16(extra, 24)
+		put64(extra, w.size)
+		put64(extra, w.csize)
+		put64(extra, w.offset)
+	}
+	time_extra(extra, w.header.modified)
+	let mut out: [..]u8
+	put32(out, CENTRAL_SIG)
+	// Made by: Unix (3), so the mode in the external attributes counts.
+	put16(out, (3 << 8) | (if zip64 { 45 } else { 20 }))
+	common(out, w, extra)
+	put16(out, len(w.header.comment))
+	put16(out, 0)
+	put16(out, 0)
+	let kind_bits := match w.header.kind {
+		Kind.File => S_IFREG
+		Kind.Dir => S_IFDIR
+		Kind.Symlink => S_IFLNK
+	}
+	// The Unix mode above, and MS-DOS's folder bit for folders.
+	put32(out, ((kind_bits | (w.header.mode & 0o7777)) << 16) | (if w.header.kind == Kind.Dir { 0x10 } else { 0 }))
+	put32(out, if zip64 { MAX32 } else { w.offset })
+	put_bytes(out, w.header.name.bytes())
+	put_bytes(out, extra)
+	put_bytes(out, w.header.comment.bytes())
+	out
+}

@@ -1,0 +1,497 @@
+// Gzip (RFC 1952) read and written as a
+// stream: an `io.Reader` and an `io.Writer` over another one, for data that is
+// larger than memory. The blocks are `inflate.mete`'s and `deflate.mete`'s;
+// here is what goes in and out between them.
+
+const checksum := @import("checksum.mete")
+const deflate_lib := @import("deflate.mete")
+const inflate_lib := @import("inflate.mete")
+const io := @import("std/io")
+const tables := @import("tables.mete")
+
+const Error := inflate_lib.Error
+
+// Input is read this much at a time. A symbol, and all that stands before a
+// block's symbols, is far shorter than `AHEAD`, so with that much there (or
+// the input's end) neither can be cut in two.
+const INPUT: i64 = 65536
+const AHEAD: i64 = 1024
+// The output: the window behind, and room for what is made before it is given.
+const OUTPUT: i64 = 32768 + 131072
+
+// Where a stream is.
+enum Place {
+	// Before a member's header, or at the end.
+	Member
+	// Before a block's header.
+	Block
+	// In a stored block, with so many bytes to come.
+	Stored(left: i64)
+	// Among a block's symbols.
+	Symbols
+	// After the last block: the checksum and the length.
+	Trailer
+	Ended
+}
+
+/// The data of a gzip stream, opened as it is read. Several members joined, as
+/// `gzip` can make, are one stream. The checksum and the length of each are
+/// checked. Damaged data is `IoError.InvalidData` where it is met, after what
+/// was before it has been given; `problem` then has the `Error`.
+pub struct GzipReader[R: io.Reader] {
+	/// Where the packed bytes come from. It is read ahead of what was given.
+	pub inner: R
+	/// What was wrong with the data, after a read has failed.
+	pub problem: ?Error
+	// What `inner` failed with, given again as it was.
+	broken: ?io.IoError
+	place: Place
+	// The input that is here, and the bits in hand.
+	data: [..]u8
+	bits: inflate_lib.Bits
+	ended: bool
+	// The output: `out[..n]` is made, from `given` on not yet given.
+	out: [..]u8
+	n: i64
+	given: i64
+	last: bool
+	members: i64
+	crc: u32
+	total: i64
+	// The block's codes, and both in the quick loop's form.
+	lit: inflate_lib.Decoder
+	dist: inflate_lib.Decoder
+	lit_quick: [..]i64
+	dist_quick: [..]i64
+
+	/// The stream packed in `inner`.
+	pub fn new(inner: own R) -> GzipReader[R] {
+		let lit, dist := inflate_lib.fixed_codes()
+		let mut r := GzipReader[R]{
+			inner: inner
+			problem: none
+			broken: none
+			place: Place.Member
+			data: []
+			bits: inflate_lib.Bits{pos: 0, buf: 0, cnt: 0}
+			ended: false
+			out: []
+			n: 0
+			given: 0
+			last: false
+			members: 0
+			crc: 0
+			total: 0
+			lit: lit
+			dist: dist
+			lit_quick: []
+			dist_quick: []
+		}
+		r.out.resize(OUTPUT + inflate_lib.QUICK_ROOM, 0)
+		r
+	}
+
+	/// The next bytes; 0 at the stream's end.
+	pub fn read(mut self, buf: []mut u8) -> io.IoError!i64 {
+		if len(buf) == 0 {
+			return 0
+		}
+		while self.given == self.n {
+			if self.place == Place.Ended {
+				return 0
+			}
+			if self.problem == none and self.broken == none {
+				self.step() else |e| {
+					self.problem = e
+				}
+			}
+			// What was made before the damage is given first.
+			if self.given == self.n {
+				if let e := self.broken {
+					return e
+				}
+				if let e := self.problem {
+					return io.IoError.InvalidData(inflate_lib.describe(e))
+				}
+			}
+		}
+		let left := self.n - self.given
+		let count := if len(buf) < left { len(buf) } else { left }
+		buf[0..count].copy_from(self.out[self.given..self.given + count])
+		self.given += count
+		count
+	}
+
+	// Input for whatever comes next: `AHEAD` bytes, or all there is.
+	fn need(mut self) -> Error! {
+		if self.ended or len(self.data) - self.bits.pos >= AHEAD {
+			return
+		}
+		// Whole bytes in hand go back to the input; what is left of it goes
+		// to the start, and new input after it.
+		self.give_back()
+		let left := len(self.data) - self.bits.pos
+		for i in 0..left {
+			self.data[i] = self.data[self.bits.pos + i]
+		}
+		self.bits.pos = 0
+		self.data.resize(left + INPUT, 0)
+		let mut n := left
+		while n < AHEAD {
+			let got := self.inner.read(self.data[n..len(self.data)]) else |e| {
+				self.data.truncate(n)
+				self.broken = e
+				return Error.Truncated
+			}
+			if got == 0 {
+				self.ended = true
+				break
+			}
+			n += got
+		}
+		self.data.truncate(n)
+	}
+
+	fn give_back(mut self) {
+		self.bits.pos -= self.bits.cnt / 8
+		self.bits.cnt = self.bits.cnt % 8
+		self.bits.buf = self.bits.buf & ((1 << (self.bits.cnt as u64)) - 1)
+	}
+
+	// The next whole byte, once the bits in hand end at one.
+	fn byte(mut self) -> Error!i64 {
+		inflate_lib.getbits(self.data, self.bits, 8)
+	}
+
+	// One step on: a header, a trailer, or some output.
+	fn step(mut self) -> Error! {
+		try self.need()
+		match self.place {
+			Member => try self.member()
+			Block => try self.block()
+			Stored(left) => try self.stored(left)
+			Symbols => try self.symbols()
+			Trailer => try self.trailer()
+			Ended => {}
+		}
+	}
+
+	fn member(mut self) -> Error! {
+		if self.ended and self.bits.pos == len(self.data) and self.bits.cnt == 0 and self.members > 0 {
+			self.place = Place.Ended
+			return
+		}
+		if (try self.byte()) != 31 or (try self.byte()) != 139 {
+			return Error.BadWrapper("not gzip data (the first bytes are not 1f 8b)")
+		}
+		if (try self.byte()) != 8 {
+			return Error.BadWrapper("a compression method other than deflate")
+		}
+		let flags := try self.byte()
+		if flags & 0xe0 != 0 {
+			return Error.BadWrapper("reserved flags set")
+		}
+		// The time, the level and the system say nothing that is needed.
+		for _ in 0..6 {
+			let _ := try self.byte()
+		}
+		// The fields after them may be of any length.
+		if flags & 4 != 0 {
+			let size := (try self.byte()) | (try self.byte()) << 8
+			for _ in 0..size {
+				try self.need()
+				let _ := try self.byte()
+			}
+		}
+		for flag in [8, 16] {
+			while flags & flag != 0 {
+				try self.need()
+				if (try self.byte()) == 0 {
+					break
+				}
+			}
+		}
+		if flags & 2 != 0 {
+			let _ := (try self.byte()) | (try self.byte())
+		}
+		self.members += 1
+		// The window does not reach into the member before.
+		self.n = 0
+		self.given = 0
+		self.crc = 0
+		self.total = 0
+		self.place = Place.Block
+	}
+
+	fn block(mut self) -> Error! {
+		self.last = (try inflate_lib.getbits(self.data, self.bits, 1)) == 1
+		match try inflate_lib.getbits(self.data, self.bits, 2) {
+			0 => {
+				let _ := try inflate_lib.getbits(self.data, self.bits, self.bits.cnt % 8)
+				let size := try inflate_lib.getbits(self.data, self.bits, 16)
+				if size + (try inflate_lib.getbits(self.data, self.bits, 16)) != 65535 {
+					return Error.Corrupt("a stored block whose length does not match its complement")
+				}
+				self.place = Place.Stored(size)
+			}
+			1 => {
+				let lit, dist := inflate_lib.fixed_codes()
+				self.begin(lit, dist)
+			}
+			2 => {
+				let lit, dist := try inflate_lib.block_codes(self.data, self.bits)
+				self.begin(lit, dist)
+			}
+			_ => return Error.Corrupt("a block of type 3")
+		}
+	}
+
+	fn begin(mut self, lit: own inflate_lib.Decoder, dist: own inflate_lib.Decoder) {
+		self.lit_quick = inflate_lib.quick_table(lit.table, false)
+		self.dist_quick = inflate_lib.quick_table(dist.table, true)
+		self.lit = lit
+		self.dist = dist
+		self.place = Place.Symbols
+	}
+
+	// After a block.
+	fn next_block(mut self) {
+		self.place = if self.last { Place.Trailer } else { Place.Block }
+	}
+
+	// Room in the output, once all of it is given: the window goes to its
+	// start.
+	fn room(mut self) {
+		if self.n <= OUTPUT / 2 {
+			return
+		}
+		let from := self.n - tables.WINDOW
+		for i in 0..tables.WINDOW {
+			self.out[i] = self.out[from + i]
+		}
+		self.n = tables.WINDOW
+		self.given = self.n
+	}
+
+	// Takes what was made from `from` on into the checksum.
+	fn made(mut self, from: i64) {
+		self.crc = checksum.crc32(self.out[from..self.n], self.crc)
+		self.total += self.n - from
+	}
+
+	fn stored(mut self, left: i64) -> Error! {
+		if left == 0 {
+			self.next_block()
+			return
+		}
+		self.room()
+		self.give_back()
+		let mut count := if left < OUTPUT - self.n { left } else { OUTPUT - self.n }
+		let here := len(self.data) - self.bits.pos
+		count = if count < here { count } else { here }
+		if count == 0 {
+			return Error.Truncated
+		}
+		self.out[self.n..self.n + count].copy_from(self.data[self.bits.pos..self.bits.pos + count])
+		self.bits.pos += count
+		self.n += count
+		self.made(self.n - count)
+		self.place = Place.Stored(left - count)
+	}
+
+	// Symbols until the output is full or the block ends.
+	fn symbols(mut self) -> Error! {
+		self.room()
+		let from := self.n
+		let went := self.go()
+		self.made(from)
+		try went
+	}
+
+	fn go(mut self) -> Error! {
+		let quick := self.lit.bits > 0 and self.dist.bits > 0
+		while self.n < OUTPUT {
+			try self.need()
+			if quick {
+				let n, ended := inflate_lib.quick_symbols(
+					self.data,
+					self.bits,
+					self.out,
+					self.n,
+					len(self.out),
+					self.lit_quick,
+					self.lit.bits,
+					self.dist_quick,
+					self.dist.bits,
+				)
+				self.n = n
+				if ended {
+					self.next_block()
+					return
+				}
+				if n >= OUTPUT {
+					return
+				}
+				try self.need()
+			}
+			// One symbol with every check: the quick loop stopped before it,
+			// near the input's end or at what is wrong.
+			if try self.one() {
+				self.next_block()
+				return
+			}
+		}
+	}
+
+	// One symbol; true for the block's end.
+	fn one(mut self) -> Error!bool {
+		let sym := try inflate_lib.decode_in(self.data, self.bits, self.lit.table, self.lit.bits)
+		if sym < 256 {
+			self.out[self.n] = sym as u8
+			self.n += 1
+			return false
+		}
+		if sym == 256 {
+			return true
+		}
+		if sym > 285 {
+			return Error.Corrupt("a length code that is not one")
+		}
+		let length := tables.LEN_BASE[sym - 257] + (try inflate_lib.getbits(self.data, self.bits, tables.LEN_EXTRA[sym - 257]))
+		let ds := try inflate_lib.decode_in(self.data, self.bits, self.dist.table, self.dist.bits)
+		if ds > 29 {
+			return Error.Corrupt("a distance code that is not one")
+		}
+		let d := tables.DIST_BASE[ds] + (try inflate_lib.getbits(self.data, self.bits, tables.DIST_EXTRA[ds]))
+		if d > self.n {
+			return Error.Corrupt("a distance past the start of the data")
+		}
+		// `n < OUTPUT` and a match is at most 258 bytes: inside `QUICK_ROOM`.
+		for k in 0..length {
+			self.out[self.n + k] = self.out[self.n - d + k]
+		}
+		self.n += length
+		false
+	}
+
+	fn trailer(mut self) -> Error! {
+		let _ := try inflate_lib.getbits(self.data, self.bits, self.bits.cnt % 8)
+		let mut crc, size := 0, 0
+		for k in 0..4 {
+			crc = crc | (try self.byte()) << (8 * k)
+		}
+		for k in 0..4 {
+			size = size | (try self.byte()) << (8 * k)
+		}
+		if crc != self.crc as i64 {
+			return Error.BadWrapper("the CRC-32 does not match")
+		}
+		if size != self.total & 0xffffffff {
+			return Error.BadWrapper("the length does not match")
+		}
+		self.place = Place.Member
+	}
+}
+
+// The writer packs this much at a time.
+const PART: i64 = 262144
+
+/// A gzip stream packed as it is written: an `io.Writer` over another one.
+/// `finish` ends it.
+///
+/// The same data gives the same bytes, however it is cut into writes (`flush`
+/// aside).
+pub struct GzipWriter[W: io.Writer] {
+	/// Where the packed bytes go.
+	pub inner: W
+	level: i64
+	bits: deflate_lib.Writer
+	// What copies may come from, up to `from`, then what is not yet packed.
+	data: [..]u8
+	from: i64
+	crc: u32
+	total: i64
+	begun: bool
+	finished: bool
+
+	/// A stream at `level` 0-9, as `gzip`'s.
+	pub fn new(inner: own W, level: i64) -> GzipWriter[W] {
+		GzipWriter[W]{inner: inner, level: level, bits: deflate_lib.Writer.new(), data: [], from: 0, crc: 0, total: 0, begun: false, finished: false}
+	}
+
+	/// Takes all of `data`.
+	pub fn write(mut self, data: []u8) -> io.IoError!i64 {
+		if self.finished {
+			return io.codes.closed()
+		}
+		let mut at := 0
+		while at < len(data) {
+			let room := PART - (len(self.data) - self.from)
+			let count := if len(data) - at < room { len(data) - at } else { room }
+			self.data.append_all(data[at..at + count])
+			at += count
+			if count == room {
+				try self.pack(false)
+			}
+		}
+		len(data)
+	}
+
+	// Packs what waits, and keeps the window of it.
+	fn pack(mut self, last: bool) -> io.IoError! {
+		if not self.begun {
+			// As `gzip` of `wrappers.mete`: no name, no time.
+			let hint: u8 = if self.level >= 9 { 2 } else if self.level == 1 { 4 } else { 0 }
+			for b in [31, 139, 8, 0, 0, 0, 0, 0, hint, 255] {
+				self.bits.out.append(b)
+			}
+			self.begun = true
+		}
+		let fresh := self.data[self.from..]
+		self.crc = checksum.crc32(fresh, self.crc)
+		self.total += len(fresh)
+		deflate_lib.deflate_part(self.bits, self.data, self.from, self.level, last)
+		let n := len(self.data)
+		let keep := if n < tables.WINDOW { n } else { tables.WINDOW }
+		for i in 0..keep {
+			self.data[i] = self.data[n - keep + i]
+		}
+		self.data.truncate(keep)
+		self.from = keep
+		try self.send()
+	}
+
+	fn send(mut self) -> io.IoError! {
+		try io.write_all(self.inner, self.bits.out)
+		self.bits.out.clear()
+	}
+
+	/// Packs what waits and ends it with an empty stored block, so that all
+	/// that was written can be read.
+	pub fn flush(mut self) -> io.IoError! {
+		if not self.finished and (len(self.data) > self.from or not self.begun) {
+			try self.pack(false)
+			self.bits.sync()
+			try self.send()
+		}
+		try self.inner.flush()
+	}
+
+	/// Ends the stream. Nothing can be written after it.
+	pub fn finish(mut self) -> io.IoError! {
+		if self.finished {
+			return
+		}
+		self.finished = true
+		try self.pack(true)
+		self.bits.align()
+		for k in 0..4 {
+			self.bits.out.append((self.crc >> ((8 * k) as u32)) as u8)
+		}
+		for k in 0..4 {
+			self.bits.out.append((self.total >> (8 * k)) as u8)
+		}
+		try self.send()
+		try self.inner.flush()
+	}
+}

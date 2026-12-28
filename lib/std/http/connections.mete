@@ -1,0 +1,372 @@
+// The connections of the client: one that carries
+// requests (`Wire`, plain or TLS), and the idle ones a `Client` keeps for the
+// next request to the same place (`Connections`).
+//
+// A connection is in one of two places: with the request that uses it, or
+// here. It comes here only when its last reply was read to the end, so the
+// next bytes on it can only be the answer to the next request.
+//
+// An HTTP/2 connection is another matter: many requests share it, so it stays
+// here from the moment it is made. Whether a server speaks HTTP/2 is known
+// only when a connection is made: so one task makes the first one to a place
+// (`Dial`), and the others wait to see whether they can share it.
+
+const array := @import("std/collections").array
+const h2 := @import("h2/connection.mete")
+const io := @import("std/io")
+const net := @import("std/net")
+const task := @import("std/task")
+const time := @import("std/time")
+const tls := @import("std/tls")
+const sys := @import("sys.mete")
+
+// --- A connection -------------------------------------------------------------------------
+
+/// A TLS connection as an `io.Reader` for the reply parser.
+pub struct TlsReader {
+	pub conn: tls.Conn
+
+	/// Reads what came decrypted; a timeout is `TimedOut`, any other failure
+	/// `BrokenPipe`.
+	pub fn read(mut self, buf: []mut u8) -> io.IoError!i64 {
+		match self.conn.read(buf) {
+			ok(n) => n
+			err(e) => match e {
+				Io(why) => if why == "timed out" { io.codes.timed_out() } else { io.codes.broken_pipe() }
+				_ => io.codes.broken_pipe()
+			}
+		}
+	}
+}
+
+/// A connection that carries requests.
+pub enum Wire {
+	Plain(r: io.buffered.BufReader[sys.ConnReader])
+	Secure(r: io.buffered.BufReader[TlsReader])
+
+	/// How long each read and write may wait.
+	pub fn set_timeout(self, d: time.Duration) {
+		match self {
+			Plain(r) => r.inner.conn.set_timeout(d)
+			Secure(r) => r.inner.conn.set_timeout(d)
+		}
+	}
+
+	// Whether it can carry another request: open, and nothing on it. Bytes
+	// nobody asked for would be read as the next request's answer.
+	fn is_quiet(mut self) -> bool {
+		match self {
+			Plain(r) => len(r.buffered()) == 0 and not r.inner.conn.readable()
+			Secure(mut r) => len(r.buffered()) == 0 and r.inner.conn.is_quiet()
+		}
+	}
+
+	/// Ends it, with TLS's goodbye.
+	pub fn close(mut self) {
+		match self {
+			Plain(r) => r.inner.conn.close()
+			Secure(mut r) => r.inner.conn.close()
+		}
+	}
+}
+
+// --- The idle ones ------------------------------------------------------------------------
+
+// One of them: where it goes, and since when nobody uses it.
+struct Idle {
+	place: str
+	wire: Wire
+	since: time.Instant
+}
+
+/// How many connections are kept, and how long.
+pub struct Limits {
+	pub all: i64
+	pub per_place: i64
+	pub time: time.Duration
+}
+
+/// An HTTP/2 connection and the one who has to end it: it goes when this
+/// does, after the streams that are open. (The connection has a task of its
+/// own, so letting go of the handle would leave it open for ever.)
+pub struct Held {
+	pub conn: h2.Connection
+
+	fn drop(mut self) {
+		self.conn.drain()
+	}
+}
+
+// One that requests to `place` share.
+struct Many {
+	place: str
+	held: Held
+}
+
+/// A connection being made, by one task for all that wait for it.
+pub struct Dial {
+	// 0 while it is; 1 made, 2 failed.
+	state: task.Mutex[i64]
+	ended: task.Condvar
+
+	fn new() -> Dial {
+		Dial{state: task.Mutex[i64].new(0), ended: task.Condvar.new()}
+	}
+
+	// Whether it was made; false too when `limit` passed first.
+	fn wait(self, limit: time.Duration) -> bool {
+		let until := time.Instant.now().add(limit)
+		let mut st := self.state.lock()
+		while st.* == 0 {
+			let left := if limit.as_nanos() <= 0 { -1 } else { until.as_nanos() - time.Instant.now().as_nanos() }
+			if left == 0 or left < -1 {
+				return false
+			}
+			let _ := self.ended.wait_timeout(st, left)
+		}
+		st.* == 1
+	}
+
+	fn end(self, made: bool) {
+		let mut st := self.state.lock()
+		st.* = if made { 1 } else { 2 }
+		self.ended.notify_all()
+	}
+}
+
+/// What there is for a request.
+pub enum Found {
+	/// An HTTP/1.1 connection nobody uses.
+	One(wire: Wire)
+	/// An HTTP/2 connection to share.
+	Shared(conn: h2.Connection)
+	/// Nothing: make one, and tell the others (`dialed`).
+	Make(dial: Dial)
+	/// Nothing: make one for yourself.
+	Alone
+}
+
+// The lists, the one idle the longest first; the dials that go on; the places
+// whose servers do not speak HTTP/2, where nobody need wait for another.
+struct Waiting {
+	list: [..]Idle = []
+	many: [..]Many = []
+	dials: map[str]Dial = {}
+	old: map[str]bool = {}
+}
+
+// More places than this are forgotten: a crawler sees many.
+const MOST_OLD: i64 = 1000
+
+/// The connections a client keeps for its next requests: a handle, its
+/// copies are the same ones.
+pub struct Connections {
+	idle: task.Mutex[Waiting]
+	/// What TLS servers gave us to come back by without their certificate.
+	pub tickets: tls.Tickets
+
+	/// None yet.
+	pub fn new() -> Connections {
+		Connections{idle: task.Mutex[Waiting].new(Waiting{}), tickets: tls.Tickets.new()}
+	}
+
+	/// A connection to `place` that can carry a request, none when there is
+	/// no such. The one used last is tried first: it is the likeliest to be
+	/// open still, and the others may grow old and go.
+	pub fn take(self, place: str, limits: Limits) -> ?Wire {
+		self.drop_old(limits.time)
+		while true {
+			let mut found := self.last_of(place) else return none
+			// Asked outside the lock: TLS may have records to read.
+			if found.is_quiet() {
+				return found
+			}
+			found.close()
+		}
+		none
+	}
+
+	/// What there is for a request to `place` that may go by HTTP/1.1 (`one`)
+	/// and by HTTP/2 (`two`). `patience`: how long to wait for a connection
+	/// another task makes.
+	pub fn find(self, place: str, one: bool, two: bool, limits: Limits, patience: time.Duration) -> Found {
+		while true {
+			if two {
+				self.drop_old(limits.time)
+				if let c := self.shared_of(place) {
+					return Found.Shared(c)
+				}
+			}
+			if one {
+				if let w := self.take(place, limits) {
+					return Found.One(w)
+				}
+			}
+			if not two {
+				return Found.Alone
+			}
+			let mut other: ?Dial = none
+			{
+				let mut idle := self.idle.lock()
+				if one and place in idle.old {
+					return Found.Alone
+				}
+				if place in idle.dials {
+					other = idle.dials[place]
+				} else {
+					let mut here := 0
+					let mut last := -1
+					for i in 0..len(idle.many) {
+						if idle.many[i].place == place and idle.many[i].held.conn.is_open() {
+							here += 1
+							last = i
+							// (Made since the look above.)
+							if idle.many[i].held.conn.free() > 0 {
+								return Found.Shared(idle.many[i].held.conn)
+							}
+						}
+					}
+					// As many as may be, and all full: wait on one of them.
+					if here >= limits.per_place {
+						return Found.Shared(idle.many[last].held.conn)
+					}
+					let mine := Dial.new()
+					idle.dials[place] = mine
+					return Found.Make(mine)
+				}
+			}
+			if let d := other {
+				if not d.wait(patience) {
+					return Found.Alone
+				}
+			}
+		}
+		Found.Alone
+	}
+
+	/// The dial of `find` has ended: with an HTTP/2 connection, which is kept
+	/// here, with another (`made`), or with none.
+	pub fn dialed(self, place: str, dial: Dial, conn: ?h2.Connection, made: bool, limits: Limits) {
+		let mut out: [..]Many = []
+		{
+			let mut idle := self.idle.lock()
+			if let c := conn {
+				idle.old.remove(place)
+				idle.many.append(Many{place: place, held: Held{conn: c}})
+				if len(idle.many) > limits.all {
+					out.append(array.take(idle.many, 0))
+				}
+			} else if made {
+				if len(idle.old) >= MOST_OLD {
+					idle.old = {}
+				}
+				idle.old[place] = true
+			}
+			idle.dials.remove(place)
+		}
+		dial.end(made)
+		// (`out` goes here, outside the lock: a goodbye may wait.)
+	}
+
+	// The HTTP/2 connection to `place` with room for a stream.
+	fn shared_of(self, place: str) -> ?h2.Connection {
+		let idle := self.idle.lock()
+		for m in idle.many {
+			if m.place == place and m.held.conn.free() > 0 {
+				return m.held.conn
+			}
+		}
+		none
+	}
+
+	/// Keeps `wire`, whose last reply was read to its end, for the next
+	/// request to `place`. Past a limit the one idle the longest goes.
+	pub fn give(self, place: str, wire: own Wire, limits: Limits) {
+		if limits.all <= 0 or limits.per_place <= 0 {
+			let mut w := wire
+			w.close()
+			return
+		}
+		let mut out: [..]Idle = []
+		{
+			let mut idle := self.idle.lock()
+			idle.list.append(Idle{place: place, wire: wire, since: time.Instant.now()})
+			let mut here := 0
+			let mut first := -1
+			for i in 0..len(idle.list) {
+				if idle.list[i].place == place {
+					here += 1
+					if first < 0 {
+						first = i
+					}
+				}
+			}
+			// (In the order they came: the first is the oldest.)
+			if here > limits.per_place {
+				out.append(array.take(idle.list, first))
+			} else if len(idle.list) > limits.all {
+				out.append(array.take(idle.list, 0))
+			}
+		}
+		close_all(out)
+	}
+
+	/// Closes them all.
+	pub fn close(self) {
+		self.drop_old(time.Duration.zero())
+	}
+
+	/// How many there are.
+	pub fn count(self) -> i64 {
+		let idle := self.idle.lock()
+		len(idle.list) + len(idle.many)
+	}
+
+	// Takes the last one of `place` out.
+	fn last_of(self, place: str) -> ?Wire {
+		let mut idle := self.idle.lock()
+		let mut i := len(idle.list) - 1
+		while i >= 0 {
+			if idle.list[i].place == place {
+				return array.take(idle.list, i).wire
+			}
+			i -= 1
+		}
+		none
+	}
+
+	// Closes those that have been idle for `limit` or longer.
+	fn drop_old(self, limit: time.Duration) {
+		let mut out: [..]Idle = []
+		let mut gone: [..]Many = []
+		{
+			let mut idle := self.idle.lock()
+			let mut i := len(idle.many) - 1
+			while i >= 0 {
+				let c := idle.many[i].held.conn
+				let mut old := not c.is_open()
+				if let d := c.idle_for() {
+					old = old or d.as_nanos() >= limit.as_nanos()
+				}
+				if old {
+					gone.append(array.take(idle.many, i))
+				}
+				i -= 1
+			}
+			// (The first came first.)
+			while len(idle.list) > 0 and idle.list[0].since.elapsed().as_nanos() >= limit.as_nanos() {
+				out.append(array.take(idle.list, 0))
+			}
+		}
+		close_all(out)
+	}
+}
+
+// Closed outside the lock: TLS says goodbye, and a write may wait.
+fn close_all(gone: own [..]Idle) {
+	let mut all := gone
+	while len(all) > 0 {
+		let mut one := all.pop()
+		one.wire.close()
+	}
+}

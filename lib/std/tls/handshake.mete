@@ -1,0 +1,690 @@
+// The TLS 1.3 client (RFC 8446) as a machine of bytes: records in, records out,
+// no sockets. `conn.mete` drives it over a TCP connection; the tests drive it
+// with RFC 8448's recorded handshake.
+//
+// The handshake, client side:
+//
+//     ClientHello (key share X25519)  ──►
+//                                     ◄──  ServerHello (+ HelloRetryRequest
+//                                          for another group: P-256, P-384)
+//                    handshake keys from the shared secret
+//                                     ◄──  {EncryptedExtensions}
+//                                     ◄──  {CertificateRequest}*
+//                                     ◄──  {Certificate}
+//                                     ◄──  {CertificateVerify}
+//                                     ◄──  {Finished}
+//     {Certificate}* {Finished}       ──►
+//                    application keys
+//
+// Every step is checked as RFC 8446 says: the version (TLS 1.3 only, a
+// TLS 1.2 server is told so), the suite and group offered, the server's
+// certificate chain (x509.mete) and its CertificateVerify signature over
+// the transcript, the Finished MACs. Cipher suites: TLS_AES_128_GCM_SHA256,
+// TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256. With a store for
+// tickets (`Config.tickets`) a server that knows us sends no certificate.
+// No 0-RTT, no client certificates (a CertificateRequest is
+// answered with an empty Certificate, which the server may refuse).
+
+const crypto := @import("std/crypto")
+const Algorithm := crypto.Algorithm
+const x25519 := crypto.x25519
+const weierstrass := crypto.weierstrass
+const ed25519 := crypto.ed25519
+const keys := crypto.keys
+const random := crypto.random
+const session := @import("session.mete")
+const time := @import("std/time")
+const tickets := @import("tickets.mete")
+const x509 := @import("x509.mete")
+const Level := session.Level
+const Reader := session.Reader
+const Schedule := session.Schedule
+const Session := session.Session
+const extension := session.extension
+const key_curve := session.key_curve
+const message := session.message
+const plain_record := session.plain_record
+const vec16 := session.vec16
+const CERTIFICATE := session.CERTIFICATE
+const CERTIFICATE_REQUEST := session.CERTIFICATE_REQUEST
+const CERTIFICATE_VERIFY := session.CERTIFICATE_VERIFY
+const CLIENT_HELLO := session.CLIENT_HELLO
+const ENCRYPTED_EXTENSIONS := session.ENCRYPTED_EXTENSIONS
+const FINISHED := session.FINISHED
+const HANDSHAKE := session.HANDSHAKE
+const SERVER_HELLO := session.SERVER_HELLO
+const P256_GROUP := session.P256_GROUP
+const P384_GROUP := session.P384_GROUP
+const X25519_GROUP := session.X25519_GROUP
+
+pub const Keys := session.Keys
+pub const Suite := session.Suite
+pub const TlsError := session.TlsError
+pub const alert_name := session.alert_name
+pub const derive_secret := session.derive_secret
+pub const expand_label := session.expand_label
+pub const extract := session.extract
+
+/// How the client connects.
+pub struct Config {
+	/// The trusted roots; none for the system's.
+	pub roots: ?x509.Pool = none
+	/// ALPN protocols to offer (`["http/1.1"]`).
+	pub alpn: [..]str = []
+	/// Where to keep the tickets servers give, and to find those of the last
+	/// connections: a server that knows us again needs no certificate, which
+	/// is most of the work. Copies of the configuration share the store. None:
+	/// every handshake is a full one.
+	pub tickets: ?tickets.Tickets = none
+	/// Accept any certificate (tests and debugging only: the connection is
+	/// then open to any man in the middle).
+	pub insecure_skip_verify: bool = false
+	/// The time certificates are checked at, seconds since 1970; 0 for now.
+	pub now: i64 = 0
+	/// Tests only: a seed that makes the client's random values (hello
+	/// random, session id, key shares) repeat, so a recorded server answer
+	/// can be replayed. Empty: the operating system's randomness.
+	pub seed: [..]u8 = []
+}
+
+/// The client's handshake and, after it, the connection's records.
+pub struct Client {
+	/// The records: what was received, what is to be sent, whether the
+	/// handshake is done.
+	pub session: Session
+	config: Config
+	host: str
+	/// The ClientHello sent (for the transcript and, after a
+	/// HelloRetryRequest, the second one).
+	hello: [..]u8 = []
+	/// Every handshake message so far, in order (hashed when needed).
+	transcript: [..]u8 = []
+	// Our key shares' private keys.
+	x_private: [..]u8 = []
+	ec_private: [..]u8 = []
+	ec_group: i64 = 0
+	suite: ?Suite = none
+	// Whether we sent a legacy session id (then a ChangeCipherSpec too).
+	compat: bool = true
+	retried: bool = false
+	// The seeded randomness's counter (`Config.seed`).
+	drawn: i64 = 0
+	schedule: ?Schedule = none
+	// The handshake's state (see `on_handshake`).
+	state: i64 = 0
+	cert_requested: bool = false
+	/// The server's certificate chain, leaf first.
+	pub peer_certificates: [..]x509.Certificate = []
+	/// The ALPN protocol the server chose, "" for none.
+	pub alpn: str = ""
+	// The ticket we show, none when there is none or it is not accepted.
+	ticket: ?tickets.Ticket = none
+	/// Whether the server knew us by a ticket: no certificate was sent, and
+	/// `peer_certificates` are those of the connection it is from.
+	pub resumed: bool = false
+
+	/// A client for `host` (its name for SNI and the certificate check).
+	pub fn new(host: str, config: Config) -> Client {
+		Client{session: Session.client(), config: config.clone(), host: host}
+	}
+
+	/// A client whose handshake QUIC carries: `params` are its transport
+	/// parameters. In place of `feed` and `take_outbox` it has `feed_quic`, and
+	/// `session.take_said` and `session.take_secrets`.
+	pub fn over_quic(host: str, config: Config, params: []u8) -> Client {
+		if len(config.alpn) == 0 {
+			panic("a QUIC client must name its protocols (Config.alpn)")
+		}
+		let mut c := Client.new(host, config)
+		c.session.quic = session.Quic{on: true, params: params.clone()}
+		c.compat = false
+		c
+	}
+
+	/// Starts the handshake: the ClientHello record goes to the outbox.
+	pub fn start(mut self) {
+		self.x_private = self.bytes(32)
+		let shares := [key_share_entry(X25519_GROUP, x25519_public(self.x_private))]
+		let hello_random := self.bytes(32)
+		let session_id := if self.compat { self.bytes(32) } else { [] }
+		if let store := self.config.tickets {
+			self.ticket = store.take(self.ticket_place(), self.now_ms())
+		}
+		self.hello = self.write_hello(hello_random, session_id, shares, [], [])
+		self.transcript = self.hello.clone()
+		if self.session.quic.on {
+			self.session.send_message(self.hello)
+			return
+		}
+		self.session.outbox.append_all(plain_record(HANDSHAKE, self.hello, legacy: true))
+	}
+
+	// The ClientHello, with the ticket when there is one; `before` is the
+	// transcript before it.
+	fn write_hello(self, hello_random: []u8, session_id: []u8, shares: [][..]u8, cookie: []u8, before: []u8) -> [..]u8 {
+		let with := self.config.tickets != none
+		let t := self.ticket.clone() else {
+			return client_hello(self.host, self.config.alpn, hello_random, session_id, shares, cookie, tickets: with, last: self.session.params_extension())
+		}
+		let suite := session.suite_of(t.suite) else panic("unreachable: a suite of ours")
+		// Its age goes with it, veiled (RFC 8446 §4.2.11.1).
+		let age := (self.now_ms() - t.came + t.age_add) & 0xffffffff
+		let mut one := vec16(t.identity)
+		one.append_all([(age >> 24) as u8, (age >> 16 & 0xff) as u8, (age >> 8 & 0xff) as u8, (age & 0xff) as u8])
+		let n := suite.hash_len()
+		// The proof is last: over all that is before its list.
+		let mut proofs: [..]u8 = [n as u8]
+		proofs.append_all(session.zero_bytes(n))
+		let mut offer := vec16(one)
+		offer.append_all(vec16(proofs))
+		let mut last := self.session.params_extension()
+		last.append_all(extension(41, offer))
+		let mut msg := client_hello(self.host, self.config.alpn, hello_random, session_id, shares, cookie, tickets: with, last: last)
+		let mut said := before.clone()
+		said.append_all(msg[..len(msg) - n - 3])
+		let proof := session.binder(suite, t.psk, said)
+		msg.truncate(len(msg) - n)
+		msg.append_all(proof)
+		msg
+	}
+
+	/// Whose tickets are ours: the server's name, and whom we trust. One that
+	/// was let in with other roots, or with none asked, is not let in here.
+	pub fn ticket_place(self) -> str {
+		let mut trust := "system"
+		if self.config.insecure_skip_verify {
+			trust = "any"
+		} else if let pool := self.config.roots {
+			let mut all: [..]u8
+			for c in pool.certs {
+				all.append_all(Algorithm.Sha256.sum(c.raw))
+			}
+			trust = "{Algorithm.Sha256.sum(all)}"
+		}
+		// (What a server is over UDP need not be what it is over TCP.)
+		let way := if self.session.quic.on { "quic " } else { "" }
+		"{way}{self.host.lower()} {trust}"
+	}
+
+	fn now_ms(self) -> i64 {
+		if self.config.now != 0 { self.config.now * 1000 } else { time.Time.now().unix_millis() }
+	}
+
+	/// Starts with a given ClientHello and X25519 private key (RFC 8448's
+	/// trace, for tests).
+	pub fn start_with(mut self, hello: []u8, x_private: []u8) {
+		self.x_private = x_private.clone()
+		self.hello = hello.clone()
+		self.transcript = hello.clone()
+		// The legacy session id's length is at byte 38 of the message.
+		self.compat = len(hello) > 38 and hello[38] != 0
+		if self.session.quic.on {
+			self.session.send_message(hello)
+			return
+		}
+		self.session.outbox.append_all(plain_record(HANDSHAKE, hello, legacy: true))
+	}
+
+	/// The outbox emptied: what must be sent.
+	pub fn take_outbox(mut self) -> [..]u8 {
+		self.session.take_outbox()
+	}
+
+	/// Bytes from the server: every whole record in them handled. After an
+	/// error the outbox has the alert that tells the server why.
+	pub fn feed(mut self, data: []u8) -> TlsError! {
+		self.session.put(data)
+		return self.go_on()
+	}
+
+	/// Handshake messages that QUIC brought at `level`, in part or whole; after
+	/// the handshake too (tickets). After an error `session.quic` has the alert.
+	pub fn feed_quic(mut self, level: Level, data: []u8) -> TlsError! {
+		self.session.put_messages(level, data) else |e| return self.session.fail(e)
+		return self.go_on()
+	}
+
+	fn go_on(mut self) -> TlsError! {
+		while true {
+			let next := self.session.next() else |e| return self.session.fail(e)
+			let msg := next else return
+			match self.on_handshake(msg) {
+				ok => {}
+				err(e) => return self.session.fail(e)
+			}
+		}
+	}
+
+	/// Application data, protected, into the outbox.
+	pub fn send(mut self, data: []u8) -> TlsError! {
+		self.session.send(data)
+	}
+
+	/// close_notify into the outbox.
+	pub fn close(mut self) {
+		self.session.close()
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"tls.handshake.Client({self.host})"
+	}
+
+	// `n` random bytes: the system's, or SHA-256(seed ‖ counter) blocks with
+	// a seed (tests).
+	fn bytes(mut self, n: i64) -> [..]u8 {
+		if len(self.config.seed) == 0 {
+			return random.bytes(n)
+		}
+		let mut out: [..]u8
+		while len(out) < n {
+			let mut block := self.config.seed.clone()
+			block.append_all("{self.drawn}".bytes())
+			self.drawn += 1
+			out.append_all(Algorithm.Sha256.sum(block))
+		}
+		out[0..n].clone()
+	}
+
+	// One handshake message, in the order RFC 8446 §2 fixes: state 0 waits
+	// for the ServerHello, 1 EncryptedExtensions, 2 a CertificateRequest or
+	// the Certificate, 3 the Certificate, 4 CertificateVerify, 5 Finished.
+	fn on_handshake(mut self, msg: []u8) -> TlsError! {
+		let t := msg[0] as i64
+		let body := msg[4..len(msg)].clone()
+		let want := match self.state {
+			0 => SERVER_HELLO
+			1 => ENCRYPTED_EXTENSIONS
+			2 => if t == CERTIFICATE_REQUEST { CERTIFICATE_REQUEST } else { CERTIFICATE }
+			3 => CERTIFICATE
+			4 => CERTIFICATE_VERIFY
+			_ => FINISHED
+		}
+		if t != want {
+			return TlsError.Protocol("handshake message {t} where {want} was due (unexpected_message)", 10)
+		}
+		match t {
+			SERVER_HELLO => try self.server_hello(msg, body)
+			ENCRYPTED_EXTENSIONS => {
+				try self.encrypted_extensions(body)
+				self.transcript.append_all(msg)
+				// (Known by a ticket it sends no certificate.)
+				self.state = if self.resumed { 5 } else { 2 }
+			}
+			CERTIFICATE_REQUEST => {
+				self.cert_requested = true
+				self.transcript.append_all(msg)
+				self.state = 3
+			}
+			CERTIFICATE => {
+				try self.certificate(body)
+				self.transcript.append_all(msg)
+				self.state = 4
+			}
+			CERTIFICATE_VERIFY => {
+				try self.certificate_verify(body)
+				self.transcript.append_all(msg)
+				self.state = 5
+			}
+			_ => try self.finished(msg, body)
+		}
+	}
+
+	// The ServerHello, or a HelloRetryRequest (a ServerHello whose random is
+	// SHA-256 of "HelloRetryRequest").
+	fn server_hello(mut self, msg: []u8, body: []u8) -> TlsError! {
+		let mut r := Reader{b: body.clone()}
+		let legacy := r.u16()
+		let server_random := r.take(32)
+		let _ := r.vec8()
+		let suite_id := r.u16()
+		let compression := r.u8()
+		let exts := r.vec16()
+		if r.bad or not r.done() or compression != 0 {
+			return TlsError.Protocol("a malformed ServerHello (decode_error)", 50)
+		}
+		let mut version := legacy
+		let mut share_group := -1
+		let mut share_key: [..]u8 = []
+		let mut cookie: [..]u8 = []
+		let mut chosen := -1
+		let mut er := Reader{b: exts}
+		while not er.done() {
+			let et := er.u16()
+			let ev := er.vec16()
+			if er.bad {
+				return TlsError.Protocol("malformed ServerHello extensions", 50)
+			}
+			let mut v := Reader{b: ev}
+			match et {
+				43 => version = v.u16()
+				51 => {
+					share_group = v.u16()
+					if not v.done() {
+						share_key = v.vec16()
+					}
+				}
+				44 => cookie = v.vec16()
+				41 => chosen = v.u16()
+				_ => {}
+			}
+		}
+		if version != 0x0304 {
+			let what := match version {
+				0x0303 => "TLS 1.2"
+				0x0302 => "TLS 1.1"
+				0x0301 => "TLS 1.0"
+				_ => "version {version}"
+			}
+			return TlsError.Version("the server answered with {what}; only TLS 1.3 is supported")
+		}
+		let s := session.suite_of(suite_id) else {
+			return TlsError.Protocol("the server chose cipher suite {suite_id}, which was not offered (illegal_parameter)", 47)
+		}
+		if let earlier := self.suite {
+			if earlier.id != s.id {
+				return TlsError.Protocol("the suite changed after the retry (illegal_parameter)", 47)
+			}
+		}
+		self.suite = s
+		if server_random == session.hrr_random() {
+			return self.retry(msg, share_group, cookie)
+		}
+		// The shared secret of the group the server answered in.
+		let shared := try self.shared_secret(share_group, share_key)
+		self.transcript.append_all(msg)
+		let mut psk: ?[..]u8 = none
+		if chosen != -1 {
+			let t := self.ticket.clone() else {
+				return TlsError.Protocol("the server knows a ticket we did not show (illegal_parameter)", 47)
+			}
+			let its := session.suite_of(t.suite) else return TlsError.Protocol("no suite", 80)
+			if chosen != 0 or its.hash_len() != s.hash_len() {
+				return TlsError.Protocol("the server chose a ticket that does not fit (illegal_parameter)", 47)
+			}
+			psk = t.psk.clone()
+			self.resumed = true
+			self.peer_certificates = t.certificates.clone()
+		}
+		let k := Schedule.of(s, shared, self.transcript, psk: psk)
+		try self.session.change_read(Keys.of(s, k.server_hs), level: Level.Handshake)
+		// (From here on our messages are sealed too: an alert, if it comes to
+		// that, else what `finished` sends.)
+		self.session.change_write(Keys.of(s, k.client_hs), Level.Handshake)
+		self.schedule = k
+		self.state = 1
+	}
+
+	// A HelloRetryRequest (RFC 8446 §4.1.4): the transcript restarts with a
+	// hash of the first ClientHello; the second ClientHello offers the group
+	// asked for (and echoes the cookie).
+	fn retry(mut self, msg: []u8, group: i64, cookie: []u8) -> TlsError! {
+		if self.retried {
+			return TlsError.Protocol("a second HelloRetryRequest (unexpected_message)", 10)
+		}
+		self.retried = true
+		let s := self.suite else return TlsError.Protocol("no suite", 80)
+		if group != P256_GROUP and group != P384_GROUP {
+			return TlsError.Protocol("a retry asking for group {group}, which was not offered (illegal_parameter)", 47)
+		}
+		let c := if group == P256_GROUP { weierstrass.p256() } else { weierstrass.p384() }
+		// A scalar in 1 … n-1 by rejection (with a seed, the same each run).
+		self.ec_private = self.bytes(c.size)
+		while len((c.public_key(self.ec_private) else [])) == 0 {
+			self.ec_private = self.bytes(c.size)
+		}
+		self.ec_group = group
+		let public := c.public_key(self.ec_private) else return TlsError.Protocol("a key", 80)
+		let mut transcript := session.retried_transcript(s.hash, self.hello, msg)
+		// A ticket of another hash than the suite's is of no use now.
+		if let t := self.ticket {
+			let its := session.suite_of(t.suite) else return TlsError.Protocol("no suite", 80)
+			if its.hash_len() != s.hash_len() {
+				self.ticket = none
+			}
+		}
+		// The second hello: same random and session id, the new share.
+		let random := self.hello[6..38].clone()
+		let session_id := self.hello[39..39 + self.hello[38] as i64].clone()
+		self.hello = self.write_hello(random, session_id, [key_share_entry(group, public)], cookie, transcript)
+		transcript.append_all(self.hello)
+		self.transcript = transcript
+		if self.compat {
+			self.session.change_cipher_spec()
+		}
+		self.session.send_message(self.hello)
+	}
+
+	fn shared_secret(self, group: i64, key: []u8) -> TlsError![..]u8 {
+		if group == X25519_GROUP and len(self.x_private) == 32 and self.ec_group == 0 {
+			let k := x25519.PrivateKey.from_bytes(self.x_private) else return TlsError.Protocol("a key", 80)
+			return k.shared(key) else return TlsError.Protocol("a bad X25519 share (illegal_parameter)", 47)
+		}
+		if group == self.ec_group and self.ec_group != 0 {
+			let c := if group == P256_GROUP { weierstrass.p256() } else { weierstrass.p384() }
+			return c.ecdh(self.ec_private, key) else return TlsError.Protocol("a bad EC share (illegal_parameter)", 47)
+		}
+		TlsError.Protocol("a key share for group {group}, which was not offered (illegal_parameter)", 47)
+	}
+
+	fn encrypted_extensions(mut self, body: []u8) -> TlsError! {
+		let mut r := Reader{b: body.clone()}
+		let exts := r.vec16()
+		let mut er := Reader{b: exts}
+		while not er.done() {
+			let et := er.u16()
+			let ev := er.vec16()
+			if er.bad {
+				return TlsError.Protocol("malformed EncryptedExtensions (decode_error)", 50)
+			}
+			if et == 16 {
+				// ALPN: one protocol, one we offered.
+				let mut v := Reader{b: ev.clone()}
+				let mut list := Reader{b: v.vec16()}
+				let p := str.from_utf8(list.vec8()) else ""
+				if not self.config.alpn.contains(p) {
+					return TlsError.Protocol("the server chose ALPN protocol `{p}`, not offered (no_application_protocol)", 120)
+				}
+				self.alpn = p
+			}
+			if et == session.QUIC_PARAMS {
+				self.session.take_params(ev)
+			}
+		}
+		if r.bad or not r.done() {
+			return TlsError.Protocol("malformed EncryptedExtensions (decode_error)", 50)
+		}
+		try self.session.check_params()
+		// QUIC takes no connection whose protocol is not agreed on (RFC 9001 §8.1).
+		if self.session.quic.on and self.alpn == "" {
+			return TlsError.Protocol("the server chose no ALPN protocol (no_application_protocol)", 120)
+		}
+	}
+
+	// The server's chain (RFC 8446 §4.4.2), leaf first, checked against the
+	// roots unless told not to.
+	fn certificate(mut self, body: []u8) -> TlsError! {
+		let mut r := Reader{b: body.clone()}
+		let _ := r.vec8()
+		let mut list := Reader{b: r.vec24()}
+		let mut certs: [..]x509.Certificate
+		while not list.done() {
+			let data := list.vec24()
+			let _ := list.vec16()
+			if list.bad {
+				return TlsError.Protocol("a malformed Certificate message (decode_error)", 50)
+			}
+			let c := x509.parse(data) else |e| return TlsError.Certificate("the server's certificate: {e}")
+			certs.append(c)
+		}
+		if r.bad or not r.done() or len(certs) == 0 {
+			return TlsError.Protocol("a Certificate message without certificates (decode_error)", 50)
+		}
+		self.peer_certificates = certs.clone()
+		if self.config.insecure_skip_verify {
+			return
+		}
+		let roots := match self.config.roots {
+			some(p) => p
+			none => x509.system_roots() else |e| return TlsError.Certificate("{e}")
+		}
+		let now := if self.config.now != 0 { self.config.now } else { time.Time.now().unix() }
+		x509.verify_chain(certs[0], certs[1..len(certs)], roots, self.host, now) else |e| return TlsError.Certificate(describe_cert(e))
+	}
+
+	// The server's signature over the transcript (RFC 8446 §4.4.3) with its
+	// certificate's key.
+	fn certificate_verify(mut self, body: []u8) -> TlsError! {
+		let s := self.suite else return TlsError.Protocol("no suite", 80)
+		let mut r := Reader{b: body.clone()}
+		let scheme := r.u16()
+		let sig := r.vec16()
+		if r.bad or not r.done() {
+			return TlsError.Protocol("a malformed CertificateVerify (decode_error)", 50)
+		}
+		let content := session.signed_content(s.hash, self.transcript)
+		let key := self.peer_certificates[0].public_key.clone()
+		let ok := match scheme {
+			0x0403 => key_curve(key) == "P-256" and x509.verify_ecdsa(key, Algorithm.Sha256, Algorithm.Sha256.sum(content), sig)
+			0x0503 => key_curve(key) == "P-384" and x509.verify_ecdsa(key, Algorithm.Sha384, Algorithm.Sha384.sum(content), sig)
+			0x0804, 0x0805, 0x0806 => {
+				let h := if scheme == 0x0804 { Algorithm.Sha256 } else if scheme == 0x0805 { Algorithm.Sha384 } else { Algorithm.Sha512 }
+				match key {
+					Rsa(k) => match k.verify_pss(h, h.sum(content), sig, salt: len(h.sum([]))) {
+						ok => true
+						err(_) => false
+					}
+					_ => false
+				}
+			}
+			0x0807 => match key {
+				Ed25519(k) => ed25519.verify(k, content, sig)
+				_ => false
+			}
+			_ => false
+		}
+		if not ok {
+			return TlsError.Protocol("the server's CertificateVerify signature (scheme {scheme}) does not verify (decrypt_error)", 51)
+		}
+	}
+
+	// The server's Finished checked; ours sent; the application keys.
+	fn finished(mut self, msg: []u8, body: []u8) -> TlsError! {
+		let k := self.schedule.clone() else return TlsError.Protocol("no secrets", 80)
+		if not crypto.constant_time_eq(k.finished(k.server_hs, self.transcript), body) {
+			return TlsError.Protocol("the server's Finished does not verify (decrypt_error)", 51)
+		}
+		self.transcript.append_all(msg)
+		// The application secrets cover the transcript through the server's
+		// Finished.
+		let client_ap, server_ap := k.application(self.transcript)
+		if self.compat and not self.retried {
+			self.session.change_cipher_spec()
+		}
+		if self.cert_requested {
+			// An empty Certificate: no client certificate.
+			let cert := message(CERTIFICATE, [0, 0, 0, 0])
+			self.transcript.append_all(cert)
+			self.session.send_message(cert)
+		}
+		let fin := message(FINISHED, k.finished(k.client_hs, self.transcript))
+		self.transcript.append_all(fin)
+		self.session.send_message(fin)
+		try self.session.change_read(Keys.of(k.suite, server_ap))
+		self.session.change_write(Keys.of(k.suite, client_ap), Level.Application)
+		if let store := self.config.tickets {
+			self.session.keep = session.Keep{tickets: store.clone(), place: self.ticket_place(), suite: k.suite, secret: k.resumption(self.transcript), certificates: self.peer_certificates.clone()}
+		}
+		self.session.connected = true
+	}
+}
+
+// --- messages ---
+
+/// The ClientHello (RFC 8446 §4.1.2): TLS 1.2 in the legacy fields, the
+/// three suites, and the extensions: server_name (unless the host is an IP
+/// address), supported_groups, signature_algorithms, supported_versions
+/// (TLS 1.3 only), key_share, ALPN, and a cookie after a retry. `tickets`
+/// says that we take them, with a new key exchange each time; `last` is an
+/// extension that has to be the last.
+pub fn client_hello(host: str, alpn: []str, random: []u8, session: []u8, shares: [][..]u8, cookie: []u8, tickets: bool = false, last: []u8 = []) -> [..]u8 {
+	let mut b: [..]u8 = [3, 3]
+	b.append_all(random)
+	b.append(len(session) as u8)
+	b.append_all(session)
+	b.append_all(vec16([0x13, 0x01, 0x13, 0x02, 0x13, 0x03]))
+	b.append_all([1, 0])
+	let mut exts: [..]u8
+	if not is_ip(host) {
+		let name := host.bytes()
+		let mut entry: [..]u8 = [0]
+		entry.append_all(vec16(name))
+		exts.append_all(extension(0, vec16(entry)))
+	}
+	exts.append_all(extension(10, vec16([0x00, 0x1d, 0x00, 0x17, 0x00, 0x18])))
+	exts.append_all(extension(13, vec16([0x04, 0x03, 0x05, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x08, 0x07, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01])))
+	exts.append_all(extension(43, [2, 0x03, 0x04]))
+	let mut ks: [..]u8
+	for s in shares {
+		ks.append_all(s)
+	}
+	exts.append_all(extension(51, vec16(ks)))
+	if len(alpn) > 0 {
+		let mut list: [..]u8
+		for p in alpn {
+			list.append(len(p) as u8)
+			list.append_all(p.bytes())
+		}
+		exts.append_all(extension(16, vec16(list)))
+	}
+	if len(cookie) > 0 {
+		exts.append_all(extension(44, vec16(cookie)))
+	}
+	if tickets {
+		// psk_key_exchange_modes: psk_dhe_ke.
+		exts.append_all(extension(45, [1, 1]))
+	}
+	exts.append_all(last)
+	b.append_all(vec16(exts))
+	message(CLIENT_HELLO, b)
+}
+
+/// One entry of a key_share extension.
+pub fn key_share_entry(group: i64, public: []u8) -> [..]u8 {
+	let mut e: [..]u8 = [(group >> 8) as u8, (group & 0xff) as u8]
+	e.append_all(vec16(public))
+	e
+}
+
+/// The public key of an X25519 private one.
+pub fn x25519_public(private: []u8) -> [..]u8 {
+	let k := x25519.PrivateKey.from_bytes(private) else panic("unreachable: 32 bytes")
+	k.public()
+}
+
+fn describe_cert(e: x509.CertError) -> str {
+	match e {
+		Expired(s, t) => "{s} expired on {t}"
+		NotYetValid(s, t) => "{s} is not valid before {t}"
+		WrongHost(h, names) => "the certificate is not for {h} (it is for {names})"
+		UnknownIssuer(s) => "{s} is not signed by a trusted root"
+		BadSignature(s) => "{s} has a bad signature"
+		NotAllowed(s, why) => "{s}: {why}"
+		Malformed(why) => "a malformed certificate: {why}"
+		Unsupported(what) => "an unsupported certificate: {what}"
+	}
+}
+
+fn is_ip(host: str) -> bool {
+	if host.contains(":") {
+		return true
+	}
+	let parts := host.split(".")
+	if len(parts) != 4 {
+		return false
+	}
+	for p in parts {
+		let _ := p.parse_int() else return false
+	}
+	true
+}

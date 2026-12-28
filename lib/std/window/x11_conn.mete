@@ -1,0 +1,199 @@
+// A connection to an X server over its Unix socket: the setup, requests sent
+// and counted, replies waited for, events read with a time limit. The bytes are
+// `x11.mete`'s.
+//
+// Replies and events come in one stream: while a reply is waited for,
+// the events read meanwhile are kept for `event`. Errors the server
+// reports (a request it could not do) are counted, not raised: a window
+// goes on as far as it can.
+
+const net := @import("std/net")
+const time := @import("std/time")
+const x11 := @import("x11.mete")
+
+/// A connection to an X server.
+pub struct Conn {
+	sock: net.unix.UnixConn
+	/// The server's setup.
+	pub setup: x11.Setup
+	// Resource ids handed out.
+	ids: u32 = 0
+	// The last request's sequence number (the server counts them too).
+	seq: u16 = 0
+	// Bytes read and not yet taken.
+	inbox: [..]u8
+	// Events read while a reply was waited for.
+	queued: [..][..]u8
+	/// Errors the server reported.
+	pub errors: i64 = 0
+	/// XKB's first event code, once XKB is used (0: not): its map events
+	/// read as `Mapping`.
+	pub xkb_event: u8 = 0
+	/// Whether the connection was lost.
+	pub lost: bool = false
+	/// The bytes of the event `event` gave last (a client message's
+	/// data, a key forwarded to an input method).
+	pub raw: [..]u8
+
+	/// Connects to the server at `path`, with the cookie `name` /
+	/// `data` ("" for none).
+	pub fn open(path: str, name: str, data: []u8) -> x11.XError!Conn {
+		let sock := net.unix.UnixConn.connect(path) else |e| {
+			return x11.XError.Refused("cannot connect to {path}: {e}")
+		}
+		let mut c := Conn{sock: sock, setup: x11.Setup{id_base: 0, id_mask: 0, max_request: 0, min_keycode: 0, max_keycode: 0, root: 0, visual: 0, depth: 0, bits_per_pixel: 0}, inbox: [], queued: [], raw: []}
+		if not c.write(x11.setup_request(name, data)[..]) {
+			return x11.XError.Short
+		}
+		if not c.fill_to(8, 0) {
+			return x11.XError.Short
+		}
+		let n := x11.setup_length(c.inbox[..8])
+		if not c.fill_to(n, 0) {
+			return x11.XError.Short
+		}
+		let reply := c.take(n)
+		c.setup = try x11.read_setup(reply[..])
+		c
+	}
+
+	/// A new resource id (a window's, a graphics context's).
+	pub fn id(mut self) -> u32 {
+		self.ids += 1
+		self.setup.id_base | (self.ids & self.setup.id_mask)
+	}
+
+	/// Sends a request (its sequence number counted).
+	pub fn send(mut self, req: []u8) {
+		self.seq += 1
+		if not self.write(req) {
+			self.lost = true
+		}
+	}
+
+	/// The reply to the last request sent, waiting for it (the events
+	/// read meanwhile kept); `none` when the server answered with an
+	/// error or the connection is lost.
+	pub fn reply(mut self) -> ?[..]u8 {
+		while not self.lost {
+			let m := self.message(0) else { return none }
+			match x11.read_message(m[..]) {
+				Reply(seq, _) => {
+					if seq == self.seq {
+						return m
+					}
+				}
+				Error(_, seq, _) => {
+					self.errors += 1
+					if seq == self.seq {
+						return none
+					}
+				}
+				_ => self.queued.append(m)
+			}
+		}
+		none
+	}
+
+	/// The socket's descriptor, -1 once the connection is lost.
+	pub fn fd(self) -> i64 {
+		if self.lost { -1 } else { self.sock.raw_fd() }
+	}
+
+	/// The next event and its window (`x11.event_window`): one kept, or
+	/// one read within `ns` nanoseconds (below 0: waiting for ever);
+	/// `none` when none came.
+	pub fn event(mut self, ns: i64) -> ?(x11.Message, u32) {
+		if len(self.queued) > 0 {
+			let m := self.queued[0].clone()
+			self.queued.remove(0)
+			self.raw = m.clone()
+			return (x11.read_event(m[..], self.xkb_event), x11.event_window(m[..]))
+		}
+		while not self.lost {
+			// Zero is "for ever" to the socket: a wait of none is a nanosecond.
+			let m := self.message(if ns < 0 { 0 } else if ns == 0 { 1 } else { ns }) else { return none }
+			let msg := x11.read_event(m[..], self.xkb_event)
+			match msg {
+				Error(_, _, _) => self.errors += 1
+				Reply(_, _) => {}
+				_ => {
+					self.raw = m.clone()
+					return (msg, x11.event_window(m[..]))
+				}
+			}
+		}
+		none
+	}
+
+	/// Closes the connection.
+	pub fn close(mut self) {
+		self.sock.close()
+		self.lost = true
+	}
+
+	// The next message's bytes (32, a reply's more), reading within `ns`
+	// nanoseconds (0: for ever); `none` when none came in time.
+	fn message(mut self, ns: i64) -> ?[..]u8 {
+		if not self.fill_to(32, ns) {
+			return none
+		}
+		let n := if self.inbox[0] == 1 { 32 + x11.u32_at(self.inbox[..], 4) as i64 * 4 } else { 32 }
+		// A reply's rest is on its way: waited for in full.
+		if not self.fill_to(n, 0) {
+			return none
+		}
+		self.take(n)
+	}
+
+	// Reads until `n` bytes are in, each read waiting `ns` nanoseconds at
+	// most (0: for ever); false when they did not come.
+	fn fill_to(mut self, n: i64, ns: i64) -> bool {
+		self.sock.set_read_timeout(time.Duration.nanos(ns))
+		let mut buf: [4096]u8
+		while len(self.inbox) < n {
+			let got := self.sock.read(buf) else |e| {
+				if "{e}" != "NetError.TimedOut" {
+					self.lost = true
+				}
+				return false
+			}
+			if got <= 0 {
+				self.lost = true
+				return false
+			}
+			for i in 0..got {
+				self.inbox.append(buf[i])
+			}
+		}
+		true
+	}
+
+	// The first `n` bytes of the inbox, taken out.
+	fn take(mut self, n: i64) -> [..]u8 {
+		let mut out: [..]u8
+		let mut rest: [..]u8
+		for i in 0..len(self.inbox) {
+			if i < n {
+				out.append(self.inbox[i])
+			} else {
+				rest.append(self.inbox[i])
+			}
+		}
+		self.inbox = rest
+		out
+	}
+
+	// All of `data` written; false when the connection broke.
+	fn write(mut self, data: []u8) -> bool {
+		let mut at := 0
+		while at < len(data) {
+			let n := self.sock.write(data[at..]) else { return false }
+			if n <= 0 {
+				return false
+			}
+			at += n
+		}
+		true
+	}
+}

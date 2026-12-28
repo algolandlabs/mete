@@ -1,0 +1,1089 @@
+// FLAC files, decoded.
+//
+// The format of RFC 9639: `fLaC`, metadata blocks (STREAMINFO first; the
+// others skipped), then frames. A frame: a header (sync code, block size,
+// rate, channel assignment, sample size, the frame or sample number in a
+// UTF-8-like code, CRC-8), one subframe a channel, padding to a byte, and
+// a CRC-16 of the whole frame. A subframe is CONSTANT, VERBATIM, FIXED
+// (orders 0-4) or LPC (orders 1-32), with "wasted bits"; predictors leave
+// a residual coded in Rice partitions (4- or 5-bit parameters, escapes to
+// plain binary). Stereo may be stored left/side, side/right or mid/side.
+//
+// Everything is checked: both CRCs, the MD5 of the decoded samples when
+// STREAMINFO has one, every length and code against the format. A broken
+// or hostile file is a `Corrupt` error, never a panic: reads past the end
+// set a flag the frame checks, and predictions use wrapping arithmetic
+// (a valid stream never wraps; a hostile one gets garbage, then a CRC or
+// MD5 error).
+//
+// The samples become 24-bit values as the other formats do: fewer bits
+// scaled up exactly, 32-bit ones rounded and clamped.
+
+const snd := @import("sound.mete")
+const Sound := snd.Sound
+const AudioError := snd.AudioError
+const math := @import("std/math")
+const md5 := @import("std/crypto").md5
+
+/// True when the bytes start like a FLAC file (an ID3v2 tag before it
+/// allowed).
+pub fn is_flac(b: []u8) -> bool {
+	let at := skip_id3(b)
+	at + 4 <= len(b) and b[at] == 0x66 and b[at + 1] == 0x4c and b[at + 2] == 0x61 and b[at + 3] == 0x43
+}
+
+// Where the file's own bytes start: past an ID3v2 tag ("ID3", version,
+// flags, a 28-bit size in four 7-bit bytes, a footer when flagged).
+fn skip_id3(b: []u8) -> i64 {
+	if len(b) < 10 or b[0] != 0x49 or b[1] != 0x44 or b[2] != 0x33 {
+		return 0
+	}
+	let size := (b[6] as i64 & 0x7f) << 21 | (b[7] as i64 & 0x7f) << 14 | (b[8] as i64 & 0x7f) << 7 | (b[9] as i64 & 0x7f)
+	let footer := if b[5] & 0x10 != 0 { 10 } else { 0 }
+	10 + size + footer
+}
+
+/// What STREAMINFO says.
+pub struct Info {
+	pub min_block: i64
+	pub max_block: i64
+	pub rate: i64
+	pub channels: i64
+	pub bits: i64
+	/// Frames (samples a channel); 0 when unknown.
+	pub total: i64
+	/// The MD5 of the decoded samples; all zeros when not given.
+	pub md5: [..]u8
+}
+
+/// The sound in a FLAC file's bytes.
+pub fn decode(b: []u8) -> AudioError!Sound {
+	let info, first := try stream_info(b)
+	let mut r := Reader{data: b[first..len(b)].clone()}
+	let mut out: [..]i64
+	let mut hash := md5.Md5.new()
+	let mut chans: [..][..]i64
+	for _ in 0..info.channels {
+		chans.append([])
+	}
+	let mut count := 0
+	while r.pos / 8 + 2 <= len(r.data) {
+		// Frames follow one another; anything else after the last sample
+		// (a tag, junk) ends the stream, before it is a lost frame.
+		if not r.at_sync() {
+			if info.total == 0 or len(out) / info.channels >= info.total {
+				break
+			}
+			return AudioError.Corrupt("a FLAC frame lost after {len(out) / info.channels} samples")
+		}
+		let n := try frame(r, info, chans, count)
+		hash_frame(hash, chans, n, info.bits)
+		for i in 0..n {
+			for c in 0..info.channels {
+				out.append(chans[c][i])
+			}
+		}
+		count += 1
+	}
+	let frames := len(out) / info.channels
+	if info.total > 0 and frames != info.total {
+		return AudioError.Corrupt("a FLAC of {info.total} samples has {frames}")
+	}
+	if not all_zero(info.md5) and hash.sum() != info.md5 {
+		return AudioError.Corrupt("a FLAC whose decoded audio does not match its MD5")
+	}
+	let mut s := Sound.new(info.rate, info.channels, frames)
+	for i in 0..len(out) {
+		s.data[i] = to_24(out[i], info.bits) as i32
+	}
+	s
+}
+
+/// STREAMINFO and where the first frame starts.
+pub fn stream_info(b: []u8) -> AudioError!(Info, i64) {
+	if not is_flac(b) {
+		return AudioError.Corrupt("not a FLAC file")
+	}
+	let mut pos := skip_id3(b) + 4
+	let mut info: ?Info = none
+	while true {
+		if pos + 4 > len(b) {
+			return AudioError.Corrupt("a FLAC whose metadata runs past the end of the file")
+		}
+		let last := b[pos] & 0x80 != 0
+		let kind := b[pos] & 0x7f
+		let n := (b[pos + 1] as i64) << 16 | (b[pos + 2] as i64) << 8 | b[pos + 3] as i64
+		let body := pos + 4
+		if body + n > len(b) {
+			return AudioError.Corrupt("a FLAC metadata block runs past the end of the file")
+		}
+		if info == none and kind != 0 {
+			return AudioError.Corrupt("a FLAC whose first metadata block is not STREAMINFO")
+		}
+		if kind == 0 {
+			if info != none {
+				return AudioError.Corrupt("a FLAC with two STREAMINFO blocks")
+			}
+			info = try parse_info(b[body..body + n])
+		} else if kind == 127 {
+			return AudioError.Corrupt("a FLAC metadata block of the forbidden type 127")
+		}
+		pos = body + n
+		if last {
+			break
+		}
+	}
+	let i := info else {
+		return AudioError.Corrupt("a FLAC without STREAMINFO")
+	}
+	(i, pos)
+}
+
+fn parse_info(d: []u8) -> AudioError!Info {
+	if len(d) != 34 {
+		return AudioError.Corrupt("a FLAC STREAMINFO of {len(d)} bytes")
+	}
+	let min_block := (d[0] as i64) << 8 | d[1] as i64
+	let max_block := (d[2] as i64) << 8 | d[3] as i64
+	// Bytes 10-17: rate (20 bits), channels - 1 (3), bits - 1 (5), total
+	// samples (36).
+	let mut v: u64 = 0
+	for k in 10..18 {
+		v = v << 8 | d[k] as u64
+	}
+	let rate := (v >> 44) as i64
+	let channels := ((v >> 41) & 7) as i64 + 1
+	let bits := ((v >> 36) & 31) as i64 + 1
+	let total := (v & 0xF_FFFF_FFFF) as i64
+	if min_block < 16 or max_block < min_block {
+		return AudioError.Corrupt("a FLAC of block sizes {min_block} … {max_block}")
+	}
+	if rate < 1 {
+		return AudioError.Corrupt("a FLAC at {rate} Hz")
+	}
+	if bits < 4 {
+		return AudioError.Corrupt("a FLAC of {bits}-bit samples")
+	}
+	Info{min_block: min_block, max_block: max_block, rate: rate, channels: channels, bits: bits, total: total, md5: d[18..34].clone()}
+}
+
+// --- frames ---
+
+// The channel assignments with a side channel.
+const LEFT_SIDE := 8
+const SIDE_RIGHT := 9
+const MID_SIDE := 10
+
+// One frame into `chans` (each channel's samples, at the stream's bits);
+// its block size.
+fn frame(r: mut Reader, info: Info, chans: mut [..][..]i64, count: i64) -> AudioError!i64 {
+	let start := r.pos / 8
+	let block, assign := try header(r, info)
+	let channels := if assign < 8 { assign + 1 } else { 2 }
+	if channels != info.channels {
+		return AudioError.Corrupt("a FLAC frame of {channels} channels in a stream of {info.channels}")
+	}
+	for c in 0..channels {
+		// The side channel has one bit more.
+		let side := (assign == LEFT_SIDE and c == 1) or (assign == SIDE_RIGHT and c == 0) or (assign == MID_SIDE and c == 1)
+		let bits := info.bits + (if side { 1 } else { 0 })
+		try subframe(r, block, bits, chans[c])
+	}
+	decorrelate(chans, block, assign)
+	r.align()
+	if r.over or r.pos / 8 + 2 > len(r.data) {
+		return AudioError.Corrupt("FLAC frame {count} runs past the end of the file")
+	}
+	let end := r.pos / 8
+	let want := (r.data[end] as i64) << 8 | r.data[end + 1] as i64
+	if crc16(r.data[start..end]) != want {
+		return AudioError.Corrupt("FLAC frame {count}: its CRC-16 does not match")
+	}
+	r.pos += 16
+	block
+}
+
+// A frame header: the block size and the channel assignment.
+fn header(r: mut Reader, info: Info) -> AudioError!(i64, i64) {
+	let start := r.pos / 8
+	// The sync code (checked by `at_sync`), a reserved 0, and fixed or
+	// variable blocks (the same to us).
+	let _ := r.bits(16)
+	let size_code := r.bits(4) as i64
+	let rate_code := r.bits(4) as i64
+	let assign := r.bits(4) as i64
+	let bits_code := r.bits(3) as i64
+	let reserved := r.bits(1)
+	if assign > MID_SIDE or reserved != 0 or rate_code == 15 or size_code == 0 or bits_code == 3 {
+		return AudioError.Corrupt("a FLAC frame header with a reserved code")
+	}
+	try r.coded_number()
+	let block := match size_code {
+		1 => 192
+		2, 3, 4, 5 => 576 << (size_code - 2)
+		6 => r.bits(8) as i64 + 1
+		7 => r.bits(16) as i64 + 1
+		_ => 256 << (size_code - 8)
+	}
+	// The rate the header may carry is read past, not used: STREAMINFO's
+	// is the stream's.
+	if rate_code == 12 {
+		let _ := r.bits(8)
+	} else if rate_code == 13 or rate_code == 14 {
+		let _ := r.bits(16)
+	}
+	let bits := match bits_code {
+		0 => info.bits
+		1 => 8
+		2 => 12
+		4 => 16
+		5 => 20
+		6 => 24
+		_ => 32
+	}
+	if bits != info.bits {
+		return AudioError.Corrupt("a FLAC frame of {bits}-bit samples in a stream of {info.bits}")
+	}
+	if r.over {
+		return AudioError.Corrupt("a FLAC frame header past the end of the file")
+	}
+	let end := r.pos / 8
+	let want := r.bits(8) as i64
+	if crc8(r.data[start..end]) != want {
+		return AudioError.Corrupt("a FLAC frame header whose CRC-8 does not match")
+	}
+	if block > 65535 or block > info.max_block {
+		return AudioError.Corrupt("a FLAC frame of {block} samples, more than STREAMINFO's {info.max_block}")
+	}
+	(block, assign)
+}
+
+// One channel's subframe: `block` samples of `bits` bits into `out`.
+fn subframe(r: mut Reader, block: i64, bits: i64, out: mut [..]i64) -> AudioError! {
+	out.resize(block, 0)
+	if r.bits(1) != 0 {
+		return AudioError.Corrupt("a FLAC subframe whose padding bit is set")
+	}
+	let kind := r.bits(6) as i64
+	// Wasted bits: the samples' low zero bits, stored without them.
+	let mut wasted := 0
+	if r.bits(1) == 1 {
+		wasted = (try r.unary()) + 1
+	}
+	if wasted >= bits {
+		return AudioError.Corrupt("a FLAC subframe of {bits} bits with {wasted} wasted")
+	}
+	let n := bits - wasted
+	if kind == 0 {
+		let v := r.signed(n)
+		for i in 0..block {
+			out[i] = v
+		}
+	} else if kind == 1 {
+		for i in 0..block {
+			out[i] = r.signed(n)
+		}
+	} else if kind >= 8 and kind <= 12 {
+		try fixed(r, block, n, kind - 8, out)
+	} else if kind >= 32 {
+		try lpc(r, block, n, kind - 31, out)
+	} else {
+		return AudioError.Corrupt("a FLAC subframe of the reserved type {kind}")
+	}
+	if r.over {
+		return AudioError.Corrupt("a FLAC subframe past the end of the file")
+	}
+	if wasted > 0 {
+		for i in 0..block {
+			out[i] = math.wrapping_mul(out[i], 1 << wasted)
+		}
+	}
+}
+
+// A FIXED subframe: `order` warm-up samples, the residual, and the fixed
+// polynomial predictors of the format (order 0: 0; 1: s1; 2: 2s1 - s2;
+// 3: 3s1 - 3s2 + s3; 4: 4s1 - 6s2 + 4s3 - s4).
+fn fixed(r: mut Reader, block: i64, bits: i64, order: i64, out: mut [..]i64) -> AudioError! {
+	if order > block {
+		return AudioError.Corrupt("a FLAC FIXED subframe of order {order} in a block of {block}")
+	}
+	for i in 0..order {
+		out[i] = r.signed(bits)
+	}
+	try residual(r, block, order, out)
+	for i in order..block {
+		let p := match order {
+			0 => 0
+			1 => out[i - 1]
+			2 => w_sub(w_mul(2, out[i - 1]), out[i - 2])
+			3 => w_add(w_sub(w_mul(3, out[i - 1]), w_mul(3, out[i - 2])), out[i - 3])
+			_ => w_sub(w_add(w_sub(w_mul(4, out[i - 1]), w_mul(6, out[i - 2])), w_mul(4, out[i - 3])), out[i - 4])
+		}
+		out[i] = w_add(out[i], p)
+	}
+}
+
+// An LPC subframe: warm-up samples, the coefficients' precision and
+// shift, the coefficients, the residual; each sample is the residual plus
+// the coefficients' weighted sum of the samples before, shifted right.
+fn lpc(r: mut Reader, block: i64, bits: i64, order: i64, out: mut [..]i64) -> AudioError! {
+	if order > block {
+		return AudioError.Corrupt("a FLAC LPC subframe of order {order} in a block of {block}")
+	}
+	for i in 0..order {
+		out[i] = r.signed(bits)
+	}
+	let precision := r.bits(4) as i64 + 1
+	if precision == 16 {
+		return AudioError.Corrupt("a FLAC LPC subframe of the invalid precision code 15")
+	}
+	let shift := r.signed(5)
+	if shift < 0 {
+		return AudioError.Corrupt("a FLAC LPC subframe of the negative shift {shift}")
+	}
+	let mut coef: [..]i64
+	for _ in 0..order {
+		coef.append(r.signed(precision))
+	}
+	try residual(r, block, order, out)
+	for i in order..block {
+		let mut sum := 0
+		for j in 0..order {
+			sum = math.wrapping_add(sum, math.wrapping_mul(coef[j], out[i - 1 - j]))
+		}
+		out[i] = math.wrapping_add(out[i], sum >> shift)
+	}
+}
+
+// The residual after `order` warm-up samples, into `out[order..block]`:
+// 2^p partitions, the first `order` samples shorter, each with its own
+// Rice parameter or an escape to plain `n`-bit numbers.
+fn residual(r: mut Reader, block: i64, order: i64, out: mut [..]i64) -> AudioError! {
+	let method := r.bits(2) as i64
+	if method > 1 {
+		return AudioError.Corrupt("a FLAC residual of the reserved coding {method}")
+	}
+	let param_bits := if method == 0 { 4 } else { 5 }
+	let escape := (1 << param_bits) - 1
+	let parts := 1 << r.bits(4) as i64
+	let each := block / parts
+	if each * parts != block or each < order {
+		return AudioError.Corrupt("a FLAC residual of {parts} partitions in a block of {block}")
+	}
+	let mut at := order
+	for p in 0..parts {
+		let n := if p == 0 { each - order } else { each }
+		let k := r.bits(param_bits) as i64
+		if k == escape {
+			let raw := r.bits(5) as i64
+			for i in 0..n {
+				out[at + i] = r.signed(raw)
+			}
+		} else {
+			for i in 0..n {
+				let q := try r.unary()
+				let u := q << k | r.bits(k) as i64
+				// Zigzag: 0, -1, 1, -2, 2, ...
+				out[at + i] = (u >> 1) ^ -(u & 1)
+			}
+		}
+		if r.over {
+			return AudioError.Corrupt("a FLAC residual past the end of the file")
+		}
+		at += n
+	}
+}
+
+// Left/side, side/right and mid/side back to left and right.
+fn decorrelate(chans: mut [..][..]i64, block: i64, assign: i64) {
+	if assign < 8 {
+		return
+	}
+	for i in 0..block {
+		let a := chans[0][i]
+		let b := chans[1][i]
+		if assign == LEFT_SIDE {
+			chans[1][i] = math.wrapping_sub(a, b)
+		} else if assign == SIDE_RIGHT {
+			chans[0][i] = math.wrapping_add(a, b)
+		} else {
+			// The mid lost its lowest bit, which the side's lowest bit is.
+			let mid := math.wrapping_add(math.wrapping_mul(a, 2), b & 1)
+			chans[0][i] = math.wrapping_add(mid, b) >> 1
+			chans[1][i] = math.wrapping_sub(mid, b) >> 1
+		}
+	}
+}
+
+// The frame's samples into the MD5 as the format hashes them: each
+// sample little-endian in whole bytes, the channels interleaved.
+fn hash_frame(h: mut md5.Md5, chans: [][..]i64, n: i64, bits: i64) {
+	let width := (bits + 7) / 8
+	let mut bytes: [..]u8
+	for i in 0..n {
+		for c in 0..len(chans) {
+			let v := chans[c][i] as u64
+			for k in 0..width {
+				bytes.append((v >> (8 * k) as u64) as u8)
+			}
+		}
+	}
+	h.write(bytes)
+}
+
+// A sample of `bits` bits as a 24-bit value.
+fn to_24(v0: i64, bits: i64) -> i64 {
+	// In the range of `bits` (a valid stream always is; a hostile one
+	// would overflow the shift).
+	let top := (1 << (bits - 1)) - 1
+	let v := if v0 > top { top } else if v0 < -top - 1 { -top - 1 } else { v0 }
+	let x := if bits <= 24 { v << (24 - bits) } else { (v + (1 << (bits - 25))) >> (bits - 24) }
+	if x > snd.FULL { snd.FULL } else if x < -snd.FULL - 1 { -snd.FULL - 1 } else { x }
+}
+
+fn w_add(a: i64, b: i64) -> i64 {
+	math.wrapping_add(a, b)
+}
+
+fn w_sub(a: i64, b: i64) -> i64 {
+	math.wrapping_sub(a, b)
+}
+
+fn w_mul(a: i64, b: i64) -> i64 {
+	math.wrapping_mul(a, b)
+}
+
+fn all_zero(b: []u8) -> bool {
+	for x in b {
+		if x != 0 {
+			return false
+		}
+	}
+	true
+}
+
+/// CRC-8 of a frame header: polynomial x^8 + x^2 + x + 1, from 0.
+pub fn crc8(b: []u8) -> i64 {
+	let mut c := 0
+	for x in b {
+		c ^= x as i64
+		for _ in 0..8 {
+			c = if c & 0x80 != 0 { ((c << 1) ^ 0x07) & 0xff } else { (c << 1) & 0xff }
+		}
+	}
+	c
+}
+
+/// CRC-16 of a frame: polynomial x^16 + x^15 + x^2 + 1, from 0.
+pub fn crc16(b: []u8) -> i64 {
+	let mut c := 0
+	for x in b {
+		c ^= (x as i64) << 8
+		for _ in 0..8 {
+			c = if c & 0x8000 != 0 { ((c << 1) ^ 0x8005) & 0xffff } else { (c << 1) & 0xffff }
+		}
+	}
+	c
+}
+
+// --- reading bits ---
+
+// Bits from the most significant down, as FLAC writes them. A read past
+// the end gives zeros and sets `over`, which the frame then reports.
+struct Reader {
+	data: [..]u8
+	pos: i64 = 0
+	over: bool = false
+
+	fn bits(mut self, n: i64) -> u64 {
+		let mut v: u64 = 0
+		let mut left := n
+		while left > 0 {
+			let at := self.pos >> 3
+			if at >= len(self.data) {
+				self.over = true
+				return 0
+			}
+			let free := 8 - (self.pos & 7)
+			let take := if free < left { free } else { left }
+			let byte := self.data[at] as u64
+			let part := (byte >> (free - take) as u64) & ((1 << take as u64) - 1)
+			v = v << take as u64 | part
+			left -= take
+			self.pos += take
+		}
+		v
+	}
+
+	// A two's-complement number of `n` bits (0 bits: 0).
+	fn signed(mut self, n: i64) -> i64 {
+		if n == 0 {
+			return 0
+		}
+		let v := self.bits(n) as i64
+		if n < 64 and v >= 1 << (n - 1) { v - (1 << n) } else { v }
+	}
+
+	// Zeros before a one: the unary code of Rice quotients and wasted
+	// bits. More than 2^32 of them is no valid stream.
+	fn unary(mut self) -> AudioError!i64 {
+		let mut n := 0
+		while n <= 1 << 32 {
+			let at := self.pos >> 3
+			if at >= len(self.data) {
+				self.over = true
+				return n
+			}
+			// The rest of this byte at once when it is all zeros.
+			let off := self.pos & 7
+			let rest := (self.data[at] << off as u8) as i64
+			if rest == 0 {
+				n += 8 - off
+				self.pos += 8 - off
+			} else {
+				// Leading zeros of the rest, then the one.
+				let mut z := 0
+				while rest & (0x80 >> z) == 0 {
+					z += 1
+				}
+				self.pos += z + 1
+				return n + z
+			}
+		}
+		AudioError.Corrupt("a FLAC unary code of more than 2^32 zeros")
+	}
+
+	fn align(mut self) {
+		self.pos = (self.pos + 7) / 8 * 8
+	}
+
+	// At a byte boundary with a frame's sync code (14 ones and a zero)
+	// next.
+	fn at_sync(self) -> bool {
+		let at := self.pos / 8
+		at + 1 < len(self.data) and self.data[at] == 0xff and (self.data[at + 1] & 0xfe) == 0xf8
+	}
+
+	// The frame or sample number: a UTF-8-like code of 1 … 7 bytes, read
+	// past (its value is not needed: frames are read in order).
+	fn coded_number(mut self) -> AudioError! {
+		let first := self.bits(8) as i64
+		let more := if first < 0x80 { 0 } else if first < 0xc0 { -1 } else if first < 0xe0 { 1 } else if first < 0xf0 { 2 } else if first < 0xf8 { 3 } else if first < 0xfc { 4 } else if first < 0xfe { 5 } else if first == 0xfe { 6 } else { -1 }
+		if more < 0 {
+			return AudioError.Corrupt("a FLAC frame number with the bad first byte {first}")
+		}
+		for _ in 0..more {
+			if self.bits(8) & 0xc0 != 0x80 {
+				return AudioError.Corrupt("a FLAC frame number with a bad continuation byte")
+			}
+		}
+	}
+}
+
+// --- encoding ---
+//
+// `encode(sound, bits, level)` writes what `decode` reads (RFC 9639):
+// STREAMINFO with the samples' MD5, then frames of 4096 samples a channel
+// (the last shorter). Each frame tries, per channel, CONSTANT, the FIXED
+// predictors of orders 0 … 4 and LPC predictors (Levinson-Durbin on the
+// block's autocorrelation under a Welch window, coefficients quantized to
+// 14 bits), each residual Rice-coded with the best partition order and
+// parameters, and keeps the cheapest (VERBATIM when nothing beats it). A
+// stereo frame also tries left/side, side/right and mid/side, and keeps
+// the cheapest pair. `level` 0 … 8 sets how far the search goes: up to
+// 12 LPC orders and 8 partition orders at 8; fixed predictors only at 0.
+
+/// A FLAC file of the sound, its samples at `bits` (16 or 24: the Sound's
+/// 24 bits rounded for 16), at `level` (0 fastest … 8 smallest).
+pub fn encode(s: Sound, bits: i64 = 16, level: i64 = 5) -> [..]u8 {
+	let depth := if bits == 24 { 24 } else { 16 }
+	let ch := s.channels
+	let n := s.frames()
+	// The samples at the file's depth, one list a channel.
+	let mut chans: [..][..]i64
+	for c in 0..ch {
+		let mut xs: [..]i64
+		xs.resize(n, 0)
+		for i in 0..n {
+			let v := s.at(i, c)
+			xs[i] = if depth == 24 { v } else { clamp_i((v + 128) >> 8, -32768, 32767) }
+		}
+		chans.append(xs)
+	}
+	let max_order := if level <= 0 { 0 } else if level < 3 { 4 } else if level < 6 { 8 } else { 12 }
+	let max_po := if level <= 2 { 4 } else if level < 6 { 6 } else { 8 }
+	let block := 4096
+	let mut frames: [..]u8
+	let mut min_frame := 0xffffff
+	let mut max_frame := 0
+	let mut hash := md5.Md5.new()
+	let mut at := 0
+	let mut index := 0
+	while at < n {
+		let len_b := if at + block <= n { block } else { n - at }
+		let mut part: [..][..]i64
+		for c in 0..ch {
+			part.append(chans[c][at..at + len_b].clone())
+		}
+		hash_frame(hash, part, len_b, depth)
+		let f := encode_frame(part, len_b, depth, s.rate, index, max_order, max_po)
+		min_frame = min_i(min_frame, len(f))
+		max_frame = max_i(max_frame, len(f))
+		frames.append_all(f)
+		at += len_b
+		index += 1
+	}
+	let mut out: [..]u8 = [0x66, 0x4c, 0x61, 0x43]
+	// STREAMINFO, the last metadata block (type 0 with the last-flag).
+	out.append_all([0x80, 0, 0, 34])
+	let min_block := if n < block { max_i(n, 16) } else { block }
+	out.append_all([(min_block >> 8) as u8, (min_block & 0xff) as u8, (block >> 8) as u8, (block & 0xff) as u8])
+	let mf := if min_frame == 0xffffff { 0 } else { min_frame }
+	out.append_all([(mf >> 16) as u8, ((mf >> 8) & 0xff) as u8, (mf & 0xff) as u8])
+	out.append_all([(max_frame >> 16) as u8, ((max_frame >> 8) & 0xff) as u8, (max_frame & 0xff) as u8])
+	// rate (20) | channels - 1 (3) | bits - 1 (5) | total samples (36).
+	let packed: u64 = (s.rate as u64) << 44 | ((ch - 1) as u64) << 41 | ((depth - 1) as u64) << 36 | (n as u64)
+	for k in 0..8 {
+		out.append(((packed >> ((7 - k) * 8) as u64) & 0xff) as u8)
+	}
+	out.append_all(hash.sum())
+	out.append_all(frames)
+	out
+}
+
+// One frame: header, a subframe a channel (the stereo pair the cheapest
+// of the four assignments), padding, CRC-16.
+fn encode_frame(chans: [][..]i64, n: i64, bits: i64, rate: i64, index: i64, max_order: i64, max_po: i64) -> [..]u8 {
+	let mut assign := len(chans) - 1
+	let mut subs: [..](i64, [..]i64) = []
+	if len(chans) == 2 {
+		let l := chans[0].clone()
+		let r := chans[1].clone()
+		let mut side: [..]i64
+		let mut mid: [..]i64
+		side.resize(n, 0)
+		mid.resize(n, 0)
+		for i in 0..n {
+			side[i] = l[i] - r[i]
+			mid[i] = (l[i] + r[i]) >> 1
+		}
+		let cl := best_cost(l, bits, max_order, max_po)
+		let cr := best_cost(r, bits, max_order, max_po)
+		let cs := best_cost(side, bits + 1, max_order, max_po)
+		let cm := best_cost(mid, bits, max_order, max_po)
+		let options: [4](i64, i64) = [(1, cl + cr), (8, cl + cs), (9, cs + cr), (10, cm + cs)]
+		let mut best := options[0]
+		for o in options {
+			if o.1 < best.1 {
+				best = o
+			}
+		}
+		assign = best.0
+		subs = match assign {
+			8 => [(bits, l), (bits + 1, side)]
+			9 => [(bits + 1, side), (bits, r)]
+			10 => [(bits, mid), (bits + 1, side)]
+			_ => [(bits, l), (bits, r)]
+		}
+	} else {
+		for c in chans {
+			subs.append((bits, c.clone()))
+		}
+	}
+	let mut w := BitWriter{}
+	w.put(0x3ffe, 14)
+	w.put(0, 1)
+	w.put(0, 1)
+	let size_code := if n == 4096 { 12 } else if n <= 256 { 6 } else { 7 }
+	w.put(size_code, 4)
+	let rate_code := match rate {
+		88200 => 1
+		176400 => 2
+		192000 => 3
+		8000 => 4
+		16000 => 5
+		22050 => 6
+		24000 => 7
+		32000 => 8
+		44100 => 9
+		48000 => 10
+		96000 => 11
+		_ => 0
+	}
+	w.put(rate_code, 4)
+	w.put(assign, 4)
+	w.put(if bits == 24 { 6 } else { 4 }, 3)
+	w.put(0, 1)
+	w.put_utf8(index)
+	if size_code == 6 {
+		w.put(n - 1, 8)
+	} else if size_code == 7 {
+		w.put(n - 1, 16)
+	}
+	let head := w.bytes.clone()
+	w.put(crc8(head), 8)
+	for sub in subs {
+		encode_subframe(w, sub.1, sub.0, max_order, max_po)
+	}
+	w.align()
+	let body := w.bytes.clone()
+	w.put(crc16(body), 16)
+	w.bytes
+}
+
+// The bits a channel would cost at its best (a count, for choosing the
+// stereo assignment).
+fn best_cost(xs: []i64, bits: i64, max_order: i64, max_po: i64) -> i64 {
+	let mut w := BitWriter{}
+	encode_subframe(w, xs, bits, max_order, max_po)
+	w.count()
+}
+
+// A channel's cheapest subframe.
+fn encode_subframe(w: mut BitWriter, xs: []i64, bits: i64, max_order: i64, max_po: i64) {
+	let n := len(xs)
+	let mut constant := true
+	for x in xs {
+		constant = constant and x == xs[0]
+	}
+	if constant {
+		w.put(0, 1)
+		w.put(0, 6)
+		w.put(0, 1)
+		w.put_signed(xs[0], bits)
+		return
+	}
+	// The candidates written into scratch writers; the cheapest copied.
+	let mut best := verbatim(xs, bits)
+	for order in 0..5 {
+		if order >= n {
+			break
+		}
+		let c := fixed_sub(xs, bits, order, max_po)
+		if c.count() < best.count() {
+			best = c
+		}
+	}
+	if max_order > 0 and n > 32 {
+		let ac := autocorrelation(xs, max_order)
+		if ac[0] > 0.0 {
+			let lpcs := levinson(ac, max_order)
+			// Orders tried: 1, 2, 4, 6, 8, … up to the level's.
+			let mut order := 1
+			while order <= max_order and order < n {
+				if let c := lpc_sub(xs, bits, lpcs[order - 1], max_po) {
+					if c.count() < best.count() {
+						best = c
+					}
+				}
+				order = if order < 2 { order + 1 } else { order + 2 }
+			}
+		}
+	}
+	w.append(best)
+}
+
+fn verbatim(xs: []i64, bits: i64) -> BitWriter {
+	let mut w := BitWriter{}
+	w.put(0, 1)
+	w.put(1, 6)
+	w.put(0, 1)
+	for x in xs {
+		w.put_signed(x, bits)
+	}
+	w
+}
+
+// A FIXED subframe of `order`: warm-up samples, the residual of the
+// fixed polynomial predictor.
+fn fixed_sub(xs: []i64, bits: i64, order: i64, max_po: i64) -> BitWriter {
+	let mut w := BitWriter{}
+	w.put(0, 1)
+	w.put(8 + order, 6)
+	w.put(0, 1)
+	for i in 0..order {
+		w.put_signed(xs[i], bits)
+	}
+	let mut res: [..]i64
+	for i in order..len(xs) {
+		let p := match order {
+			0 => 0
+			1 => xs[i - 1]
+			2 => 2 * xs[i - 1] - xs[i - 2]
+			3 => 3 * xs[i - 1] - 3 * xs[i - 2] + xs[i - 3]
+			_ => 4 * xs[i - 1] - 6 * xs[i - 2] + 4 * xs[i - 3] - xs[i - 4]
+		}
+		res.append(xs[i] - p)
+	}
+	write_residual(w, res, order, len(xs), max_po)
+	w
+}
+
+// An LPC subframe from float coefficients: quantized to 14-bit
+// precision with a shift, the residual from the quantized ones (what the
+// decoder computes). None when the coefficients do not fit.
+fn lpc_sub(xs: []i64, bits: i64, coef: []f64, max_po: i64) -> ?BitWriter {
+	let order := len(coef)
+	let precision := 14
+	let mut cmax := 0.0
+	for c in coef {
+		cmax = if math.abs(c) > cmax { math.abs(c) } else { cmax }
+	}
+	if cmax <= 0.0 {
+		return none
+	}
+	// The shift that puts the largest coefficient just under 2^(p-1).
+	let mut shift := 0
+	while shift < 15 and cmax * (1 << (shift + 1)) as f64 < ((1 << (precision - 1)) - 1) as f64 {
+		shift += 1
+	}
+	let mut q: [..]i64
+	let mut err := 0.0
+	for c in coef {
+		// Error feedback keeps the rounding from adding up.
+		let v := c * (1 << shift) as f64 + err
+		let r := clamp_i(math.round(v) as i64, -(1 << (precision - 1)), (1 << (precision - 1)) - 1)
+		err = v - r as f64
+		q.append(r)
+	}
+	let mut res: [..]i64
+	for i in order..len(xs) {
+		let mut sum := 0
+		for j in 0..order {
+			sum += q[j] * xs[i - 1 - j]
+		}
+		let r := xs[i] - (sum >> shift)
+		// A residual past 32 bits cannot be coded here.
+		if r > 2147483647 or r < -2147483647 {
+			return none
+		}
+		res.append(r)
+	}
+	let mut w := BitWriter{}
+	w.put(0, 1)
+	w.put(32 + order - 1, 6)
+	w.put(0, 1)
+	for i in 0..order {
+		w.put_signed(xs[i], bits)
+	}
+	w.put(precision - 1, 4)
+	w.put_signed(shift, 5)
+	for c in q {
+		w.put_signed(c, precision)
+	}
+	write_residual(w, res, order, len(xs), max_po)
+	w
+}
+
+// The residual: Rice coding, 4-bit parameters (5-bit when one passes 14),
+// the partition order (dividing the block evenly) that costs least.
+fn write_residual(w: mut BitWriter, res: []i64, order: i64, n: i64, max_po: i64) {
+	let mut best_po := 0
+	let mut best_bits := -1
+	let mut best_ks: [..]i64
+	let mut po := 0
+	while po <= max_po {
+		let parts := 1 << po
+		if n % parts != 0 or n / parts <= order {
+			break
+		}
+		let mut total := 0
+		let mut ks: [..]i64
+		let mut at := 0
+		for p in 0..parts {
+			let count := if p == 0 { n / parts - order } else { n / parts }
+			let k, cost := rice_cost(res[at..at + count])
+			ks.append(k)
+			total += cost + 4
+			at += count
+		}
+		if best_bits < 0 or total < best_bits {
+			best_bits = total
+			best_po = po
+			best_ks = ks
+		}
+		po += 1
+	}
+	let mut wide := false
+	for k in best_ks {
+		wide = wide or k > 14
+	}
+	w.put(if wide { 1 } else { 0 }, 2)
+	w.put(best_po, 4)
+	let parts := 1 << best_po
+	let mut at := 0
+	for p in 0..parts {
+		let count := if p == 0 { n / parts - order } else { n / parts }
+		let k := best_ks[p]
+		w.put(k, if wide { 5 } else { 4 })
+		for i in at..at + count {
+			let v := res[i]
+			let u := if v >= 0 { v << 1 } else { ((-v) << 1) - 1 }
+			w.put_unary(u >> k)
+			w.put(u & ((1 << k) - 1), k)
+		}
+		at += count
+	}
+}
+
+// The best Rice parameter for a partition and its cost in bits: from the
+// mean of the zigzagged values, then its neighbours checked.
+fn rice_cost(res: []i64) -> (i64, i64) {
+	let mut sum := 0
+	for v in res {
+		sum += if v >= 0 { v << 1 } else { ((-v) << 1) - 1 }
+	}
+	let n := max_i(len(res), 1)
+	let mean := sum / n
+	let mut k0 := 0
+	while k0 < 30 and (1 << (k0 + 1)) <= mean {
+		k0 += 1
+	}
+	let mut best_k := k0
+	let mut best := -1
+	for k in [max_i(k0 - 1, 0), k0, min_i(k0 + 1, 30)] {
+		let mut bits := 0
+		for v in res {
+			let u := if v >= 0 { v << 1 } else { ((-v) << 1) - 1 }
+			bits += (u >> k) + 1 + k
+		}
+		if best < 0 or bits < best {
+			best = bits
+			best_k = k
+		}
+	}
+	(best_k, best)
+}
+
+// The block's autocorrelation for lags 0 … `max` under a Welch window.
+fn autocorrelation(xs: []i64, max: i64) -> [..]f64 {
+	let n := len(xs)
+	let mut wx: [..]f64
+	for i in 0..n {
+		let t := (2.0 * i as f64 - (n - 1) as f64) / (n + 1) as f64
+		wx.append(xs[i] as f64 * (1.0 - t * t))
+	}
+	let mut out: [..]f64
+	for lag in 0..max + 1 {
+		let mut s := 0.0
+		for i in lag..n {
+			s += wx[i] * wx[i - lag]
+		}
+		out.append(s)
+	}
+	out
+}
+
+// Levinson-Durbin: the predictor coefficients of every order 1 … max,
+// each list for `x[i] ≈ Σ c[j] · x[i-1-j]`.
+fn levinson(ac: []f64, max: i64) -> [..][..]f64 {
+	let mut out: [..][..]f64
+	let mut a: [..]f64
+	let mut err := ac[0]
+	for m in 0..max {
+		let mut k := ac[m + 1]
+		for j in 0..m {
+			k -= a[j] * ac[m - j]
+		}
+		k /= if err != 0.0 { err } else { 1.0e-12 }
+		let mut next := a.clone()
+		next.append(k)
+		for j in 0..m {
+			next[j] = a[j] - k * a[m - 1 - j]
+		}
+		a = next
+		err *= 1.0 - k * k
+		out.append(a.clone())
+	}
+	out
+}
+
+fn clamp_i(x: i64, lo: i64, hi: i64) -> i64 {
+	if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn min_i(a: i64, b: i64) -> i64 {
+	if a < b { a } else { b }
+}
+
+fn max_i(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}
+
+// Bits written from the most significant down.
+struct BitWriter {
+	bytes: [..]u8 = []
+	acc: u64 = 0
+	n: i64 = 0
+
+	fn put(mut self, v: i64, bits: i64) {
+		let mut left := bits
+		while left > 0 {
+			let take := if left > 8 { 8 } else { left }
+			let chunk := ((v >> (left - take) as u64) & ((1 << take) - 1)) as u64
+			self.acc = self.acc << take as u64 | chunk
+			self.n += take
+			left -= take
+			while self.n >= 8 {
+				self.bytes.append(((self.acc >> (self.n - 8) as u64) & 0xff) as u8)
+				self.n -= 8
+			}
+			self.acc &= (1 << self.n as u64) - 1
+		}
+	}
+
+	fn put_signed(mut self, v: i64, bits: i64) {
+		self.put(v & ((1 << bits) - 1), bits)
+	}
+
+	fn put_unary(mut self, q: i64) {
+		let mut z := q
+		while z >= 32 {
+			self.put(0, 32)
+			z -= 32
+		}
+		self.put(1, z + 1)
+	}
+
+	// The frame number as UTF-8-like bytes.
+	fn put_utf8(mut self, v: i64) {
+		if v < 0x80 {
+			self.put(v, 8)
+			return
+		}
+		let mut bytes: [..]i64
+		let mut x := v
+		let mut extra := 0
+		while x >= (1 << (6 - extra)) or extra == 0 {
+			bytes.insert(0, 0x80 | (x & 0x3f))
+			x >>= 6
+			extra += 1
+		}
+		let lead := ((0xff00 >> (extra + 1)) & 0xff) | x
+		self.put(lead, 8)
+		for b in bytes {
+			self.put(b, 8)
+		}
+	}
+
+	fn align(mut self) {
+		if self.n > 0 {
+			self.put(0, 8 - self.n)
+		}
+	}
+
+	// Bits written so far.
+	fn count(self) -> i64 {
+		len(self.bytes) * 8 + self.n
+	}
+
+	// Another writer's bits after these.
+	fn append(mut self, o: BitWriter) {
+		for b in o.bytes {
+			self.put(b as i64, 8)
+		}
+		if o.n > 0 {
+			self.put(o.acc as i64, o.n)
+		}
+	}
+}

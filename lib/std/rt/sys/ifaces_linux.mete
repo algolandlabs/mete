@@ -1,0 +1,322 @@
+// The network interfaces on Linux: asked of the kernel over a netlink socket
+// (the C library's `getifaddrs` does the same; there is no C library here).
+//
+// Two questions, each answered by a run of messages: every link (its
+// name, number, flags, MTU, hardware address), then every address (its
+// interface's number, the IP, the prefix length). A message is a header
+// (length, kind, flags, sequence, process: 16 bytes), a fixed part of its
+// kind, then attributes (length and kind in 16 bits each, the value,
+// padded to 4 bytes).
+//
+// What goes out is `std.net`'s record form: for each link and each
+// address, `name_len u8, name, index u32, flags u32, mtu u32, kind u8`,
+// then for kind 0 (a link) `hw_len u8, hw`, for kind 4 / 6 the 24-byte
+// address and `prefix u8`. Little endian.
+
+const raw := @import("raw.mete")
+const sock := @import("socket.mete")
+const sys := @import("sys.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+
+const AF_NETLINK: u64 = 16
+const SOCK_RAW: u64 = 3
+const SOCK_CLOEXEC: u64 = 0x80000
+
+// Message kinds: the end of a run, an error, a link, an address, and the
+// two questions.
+const NLMSG_ERROR: u16 = 2
+const NLMSG_DONE: u16 = 3
+const RTM_NEWLINK: u16 = 16
+const RTM_GETLINK: u16 = 18
+const RTM_NEWADDR: u16 = 20
+const RTM_GETADDR: u16 = 22
+// "A question", "all of them".
+const NLM_F_REQUEST: u16 = 0x1
+const NLM_F_DUMP: u16 = 0x300
+
+// Attributes of a link, and of an address.
+const IFLA_ADDRESS: u16 = 1
+const IFLA_IFNAME: u16 = 3
+const IFLA_MTU: u16 = 4
+const IFA_ADDRESS: u16 = 1
+const IFA_LOCAL: u16 = 2
+
+// The most links kept (a machine with more shows the first ones).
+const MAX_LINKS: i64 = 256
+
+extern struct Link {
+	index: u32
+	flags: u32
+	mtu: u32
+	name_len: i64
+	name: [16]u8
+	hw_len: i64
+	hw: [32]u8
+}
+
+// One byte of the records at `out` (`cap` bytes of room): written when it
+// fits, counted either way, so the caller learns the room it needs.
+fn put(out: *u8, cap: i64, at: *i64, b: u8) {
+	if at.* < cap {
+		out.offset(at.*).* = b
+	}
+	at.* += 1
+}
+
+// A 32-bit number, little endian.
+fn put32(out: *u8, cap: i64, at: *i64, v: u32) {
+	put(out, cap, at, (v & 0xff) as u8)
+	put(out, cap, at, ((v >> 8) & 0xff) as u8)
+	put(out, cap, at, ((v >> 16) & 0xff) as u8)
+	put(out, cap, at, ((v >> 24) & 0xff) as u8)
+}
+
+// The start of every record: the interface's name, number, flags and MTU,
+// then the record's kind (0 a hardware address, 4 or 6 an IP address).
+fn put_head(out: *u8, cap: i64, at: *i64, name: *u8, name_len: i64, index: u32, flags: u32, mtu: u32, kind: u8) {
+	put(out, cap, at, name_len as u8)
+	let mut i: i64 = 0
+	while i < name_len {
+		put(out, cap, at, name.offset(i).*)
+		i += 1
+	}
+	put32(out, cap, at, index)
+	put32(out, cap, at, flags)
+	put32(out, cap, at, mtu)
+	put(out, cap, at, kind)
+}
+
+// The bits set in the `n` bytes at `p`: a netmask's prefix length.
+fn bits_set(p: *u8, n: i64) -> u8 {
+	let mut count: u8 = 0
+	let mut i: i64 = 0
+	while i < n {
+		let mut b := p.offset(i).*
+		while b != 0 {
+			b &= b - 1
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fn at16(p: *u8) -> u16 {
+	(p.* as u16) | ((p.offset(1).* as u16) << 8)
+}
+
+fn at32(p: *u8) -> u32 {
+	(p.* as u32) | ((p.offset(1).* as u32) << 8) | ((p.offset(2).* as u32) << 16) | ((p.offset(3).* as u32) << 24)
+}
+
+// Asks the kernel the question `kind` (a header and `body` bytes of
+// zeros: every family, every link).
+fn ask(fd: i32, kind: u16, body: i64, seq: u32) -> i64 {
+	let mut m: [8]u32 = [0; 8]
+	let p := &m[0] as *any as *u8
+	let len := 16 + body
+	m[0] = len as u32
+	m[1] = (kind as u32) | (((NLM_F_REQUEST | NLM_F_DUMP) as u32) << 16)
+	m[2] = seq
+	let mut r := sys.sys_write(fd, p, len as usize)
+	while r == -sys.EINTR {
+		r = sys.sys_write(fd, p, len as usize)
+	}
+	r
+}
+
+// A link's message (after its header): the fixed part (family, type,
+// number at byte 4, flags at 8; 16 bytes), then its attributes.
+fn take_link(body: *u8, n: i64, links: *Link, count: *i64) {
+	if n < 16 or count.* >= MAX_LINKS {
+		return
+	}
+	let l: *Link = @ptr(@intFromPtr(links) + (count.* as usize) * (@sizeOf(Link) as usize))
+	l.*.index = at32(body.offset(4))
+	l.*.flags = at32(body.offset(8))
+	l.*.mtu = 0
+	l.*.name_len = 0
+	l.*.hw_len = 0
+	let mut at: i64 = 16
+	while at + 4 <= n {
+		let len := at16(body.offset(at)) as i64
+		let kind := at16(body.offset(at + 2))
+		if len < 4 or at + len > n {
+			break
+		}
+		let value := body.offset(at + 4)
+		let size := len - 4
+		if kind == IFLA_IFNAME {
+			// Zero-terminated in the message.
+			let mut k: i64 = 0
+			while k < size and k < 16 and value.offset(k).* != 0 {
+				l.*.name[k] = value.offset(k).*
+				k += 1
+			}
+			l.*.name_len = k
+		} else if kind == IFLA_MTU and size >= 4 {
+			l.*.mtu = at32(value)
+		} else if kind == IFLA_ADDRESS and size <= 32 {
+			// A loopback's address is zeros: it has none (as macOS says).
+			let mut any := false
+			let mut k: i64 = 0
+			while k < size {
+				l.*.hw[k] = value.offset(k).*
+				any = any or value.offset(k).* != 0
+				k += 1
+			}
+			l.*.hw_len = if any { size } else { 0 }
+		}
+		at += (len + 3) / 4 * 4
+	}
+	count.* += 1
+}
+
+// An address's message: the fixed part (family, prefix length, flags,
+// scope, the interface's number at byte 4; 8 bytes), then attributes. Its
+// record goes out with its link's name, flags and MTU.
+fn take_addr(body: *u8, n: i64, links: *Link, count: i64, out: *u8, cap: i64, w: *i64) {
+	if n < 8 {
+		return
+	}
+	let family := body.*
+	let prefix := body.offset(1).*
+	let index := at32(body.offset(4))
+	let size: i64 = if family == 2 { 4 } else if family == 10 { 16 } else { 0 }
+	if size == 0 {
+		return
+	}
+	// The address: IFA_LOCAL where there is one (a point-to-point link's
+	// IFA_ADDRESS is the other end), else IFA_ADDRESS.
+	let mut ip: *u8 = @ptr(0)
+	let mut local := false
+	let mut at: i64 = 8
+	while at + 4 <= n {
+		let len := at16(body.offset(at)) as i64
+		let kind := at16(body.offset(at + 2))
+		if len < 4 or at + len > n {
+			break
+		}
+		if len - 4 >= size and (kind == IFA_LOCAL or (kind == IFA_ADDRESS and not local)) {
+			ip = body.offset(at + 4)
+			local = kind == IFA_LOCAL
+		}
+		at += (len + 3) / 4 * 4
+	}
+	if @intFromPtr(ip) == 0 {
+		return
+	}
+	let mut k: i64 = 0
+	while k < count {
+		let l: *Link = @ptr(@intFromPtr(links) + (k as usize) * (@sizeOf(Link) as usize))
+		k += 1
+		if l.*.index != index {
+			continue
+		}
+		put_head(out, cap, w, &l.*.name[0], l.*.name_len, l.*.index, l.*.flags, l.*.mtu, if family == 2 { 4 } else { 6 })
+		// The 24-byte address: the family, no port, the IP, and for a
+		// link-local IPv6 address (fe80::/10) its interface as the scope.
+		let mut a: [24]u8 = [0; 24]
+		a[0] = if family == 2 { 4 } else { 6 }
+		memcpy(&a[4] as *any, ip as *any, size as usize)
+		if family == 10 and a[4] == 0xfe and a[5] & 0xc0 == 0x80 {
+			a[20] = (index & 0xff) as u8
+			a[21] = ((index >> 8) & 0xff) as u8
+			a[22] = ((index >> 16) & 0xff) as u8
+			a[23] = ((index >> 24) & 0xff) as u8
+		}
+		let mut i: i64 = 0
+		while i < 24 {
+			put(out, cap, w, a[i])
+			i += 1
+		}
+		put(out, cap, w, prefix)
+		return
+	}
+}
+
+// Reads the answer to a question: every message to `take_link` (`links`
+// being filled) or `take_addr`. 0, or -errno.
+fn answers(fd: i32, buf: *u8, links: *Link, count: *i64, out: *u8, cap: i64, w: *i64) -> i64 {
+	while true {
+		let n := sys.sys_read(fd, buf, 16384)
+		if n == -sys.EINTR {
+			continue
+		}
+		if n <= 0 {
+			return if n < 0 { n } else { -sys.EIO }
+		}
+		let mut at: i64 = 0
+		while at + 16 <= n {
+			let len := at32(buf.offset(at)) as i64
+			let kind := at16(buf.offset(at + 4))
+			if len < 16 or at + len > n {
+				break
+			}
+			if kind == NLMSG_DONE {
+				return 0
+			}
+			if kind == NLMSG_ERROR {
+				return -sys.EIO
+			}
+			if kind == RTM_NEWLINK {
+				take_link(buf.offset(at + 16), len - 16, links, count)
+			} else if kind == RTM_NEWADDR {
+				take_addr(buf.offset(at + 16), len - 16, links, count.*, out, cap, w)
+			}
+			at += (len + 3) / 4 * 4
+		}
+	}
+	0
+}
+
+/// Writes the interfaces as records into `out` (see the top of the file):
+/// the bytes written, or the size needed (more than `cap`) so the caller
+/// can come back with room; a negative code when the kernel cannot be
+/// asked.
+pub fn interfaces(out: *u8, cap: i64) -> i64 {
+	let fd := raw.syscall3(raw.SYS_SOCKET, AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0)
+	if fd < 0 {
+		return sock.fail(-fd)
+	}
+	let links := mete_heap_get((MAX_LINKS as usize) * (@sizeOf(Link) as usize)) as *Link
+	// As words: the messages' numbers are read where they are aligned.
+	let buf := mete_heap_get(16384) as *u8
+	let mut r := -sys.ENOMEM
+	let mut w: i64 = 0
+	if @intFromPtr(links) != 0 and @intFromPtr(buf) != 0 {
+		let mut count: i64 = 0
+		// Links: the fixed part is 16 bytes.
+		r = ask(fd as i32, RTM_GETLINK, 16, 1)
+		if r >= 0 {
+			r = answers(fd as i32, buf, links, &count, out, cap, &w)
+		}
+		if r >= 0 {
+			// A record for every link, as the system lists them.
+			let mut k: i64 = 0
+			while k < count {
+				let l: *Link = @ptr(@intFromPtr(links) + (k as usize) * (@sizeOf(Link) as usize))
+				put_head(out, cap, &w, &l.*.name[0], l.*.name_len, l.*.index, l.*.flags, l.*.mtu, 0)
+				put(out, cap, &w, l.*.hw_len as u8)
+				let mut i: i64 = 0
+				while i < l.*.hw_len {
+					put(out, cap, &w, l.*.hw[i])
+					i += 1
+				}
+				k += 1
+			}
+			// Addresses: the fixed part is 8 bytes.
+			r = ask(fd as i32, RTM_GETADDR, 8, 2)
+		}
+		if r >= 0 {
+			r = answers(fd as i32, buf, links, &count, out, cap, &w)
+		}
+	}
+	mete_heap_put(links as *any)
+	mete_heap_put(buf as *any)
+	sys.sys_close(fd as i32)
+	if r < 0 { sock.fail(-r) } else { w }
+}

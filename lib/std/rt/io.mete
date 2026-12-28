@@ -1,0 +1,326 @@
+// Descriptors for `std.io` and `std.fs.File`, the runtime's in Mete. Every
+// function gives a count or a descriptor (not negative), or `-errno`.
+// Interrupted calls (EINTR) are retried here, so the code above never sees
+// them.
+//
+// Descriptors 1 and 2 are the runtime's own streams (`stdio.mete`), the
+// ones `print` uses, so output from `print` and from `io.stdout()` comes
+// out in the order it was written. Descriptor 0 is read through a buffer
+// of the runtime's own (`mete_io_stdin_fill`), shared by the whole
+// process, so no part of the input is lost between two readers.
+
+const counts := @import("counts.mete")
+const atomic := @import("std/atomic")
+const blocking := @import("sys/blocking.mete")
+const errtext := @import("sys/errtext.mete")
+const sys := @import("sys/sys.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+// stdio.mete's.
+extern fn mete_stdio_write(fd: i32, p: *u8, n: i64) -> i64
+extern fn mete_stdio_flush(fd: i32) -> i64
+extern fn mete_stdout_flush()
+// The scheduler's: a green task gives its worker up until `fd` can be read (or
+// written); the poller forgets a closed descriptor.
+extern fn mete_fd_forget(fd: i32)
+
+// `mete_io_open`'s flags (`std.io`'s, C's `METE_IO_*`).
+const READ: i32 = 1
+const WRITE: i32 = 2
+const APPEND: i32 = 4
+const TRUNCATE: i32 = 8
+const CREATE: i32 = 16
+const CREATE_NEW: i32 = 32
+
+// --- Paths --------------------------------------------------------------------
+
+// A zero-terminated copy of the `n` bytes at `path` (the system takes
+// paths that way); the caller frees it. Null when memory ran out.
+fn c_path(path: *u8, n: u64) -> *u8 {
+	let p := mete_heap_get((n + 1) as usize) as *u8
+	if @intFromPtr(p) == 0 {
+		return p
+	}
+	memcpy(p as *any, path as *any, n as usize)
+	p.offset(n as i64).* = 0
+	p
+}
+
+// `std.io`'s flags as the system's `O_*` bits. A descriptor is never
+// passed on to a child process by accident (O_CLOEXEC).
+fn open_flags(flags: i32) -> i32 {
+	let mut o := sys.O_CLOEXEC
+	if flags & READ != 0 and flags & WRITE != 0 {
+		o |= sys.O_RDWR
+	} else if flags & WRITE != 0 {
+		o |= sys.O_WRONLY
+	} else {
+		o |= sys.O_RDONLY
+	}
+	if flags & APPEND != 0 {
+		o |= sys.O_APPEND
+	}
+	if flags & TRUNCATE != 0 {
+		o |= sys.O_TRUNC
+	}
+	// "A new file only" wins over "make it when missing".
+	if flags & CREATE_NEW != 0 {
+		o |= sys.O_CREAT | sys.O_EXCL
+	} else if flags & CREATE != 0 {
+		o |= sys.O_CREAT
+	}
+	o
+}
+
+/// Opens `path` (not zero-terminated) with `std.io`'s flags; `mode` is the
+/// permission bits of a file that is created. The descriptor.
+extern fn mete_io_open(path: *u8, path_len: u64, flags: i32, mode: i32) -> i64 {
+	let p := c_path(path, path_len)
+	if @intFromPtr(p) == 0 {
+		return -sys.ENOMEM
+	}
+	let o := open_flags(flags)
+	let mut fd := sys.sys_open(p, o, mode)
+	while fd == -sys.EINTR {
+		fd = sys.sys_open(p, o, mode)
+	}
+	mete_heap_put(p as *any)
+	fd
+}
+
+/// Deletes the file at `path` (not zero-terminated): `fs.remove`.
+extern fn mete_io_remove(path: *u8, path_len: u64) -> i32 {
+	let p := c_path(path, path_len)
+	if @intFromPtr(p) == 0 {
+		return -(sys.ENOMEM as i32)
+	}
+	let r := sys.sys_unlink(p)
+	mete_heap_put(p as *any)
+	r as i32
+}
+
+// --- Standard input -----------------------------------------------------------
+
+const STDIN_CAP: i64 = 65536
+
+// The runtime's buffer for descriptor 0: the bytes from `pos` to `len`
+// are read and not yet taken.
+extern struct Stdin {
+	pos: i64
+	len: i64
+	buf: [65536]u8
+}
+
+let stdin_at := atomic.Atomic[usize].new(0)
+
+// The buffer, made at its first use (a global cannot hold it: only atomics
+// change inside globals). Two first uses at once: one wins, the other is
+// freed. Null when memory ran out.
+fn stdin() -> *Stdin {
+	let at := counts.load_usize(&stdin_at, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	let s := mete_heap_zero(@sizeOf(Stdin) as usize) as *Stdin
+	if @intFromPtr(s) == 0 {
+		return s
+	}
+	let cell := &stdin_at as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(s), atomic.Order.AcqRel) {
+		return s
+	}
+	mete_heap_put(s as *any)
+	@ptr(counts.load_usize(&stdin_at, atomic.Order.Acquire))
+}
+
+/// How many bytes the buffer of descriptor 0 holds, refilled when empty:
+/// 0 at the end of the input, or -errno.
+extern fn mete_io_stdin_fill() -> i64 {
+	let s := stdin()
+	if @intFromPtr(s) == 0 {
+		return -sys.ENOMEM
+	}
+	if s.*.pos == s.*.len {
+		// A program that prompts expects its prompt to be out before it waits.
+		mete_stdout_flush()
+		let r := blocking.read(0, &s.*.buf[0], STDIN_CAP as usize)
+		if r < 0 {
+			return r
+		}
+		s.*.pos = 0
+		s.*.len = r
+	}
+	s.*.len - s.*.pos
+}
+
+/// Where the buffered input is.
+extern fn mete_io_stdin_data() -> *u8 {
+	// Asked after `mete_io_stdin_fill` gave a count: the buffer is there.
+	let s := stdin()
+	(&s.*.buf[0] as *u8).offset(s.*.pos)
+}
+
+/// The caller used `n` of the buffered bytes (never more than there are).
+extern fn mete_io_stdin_consume(n: u64) {
+	let s := stdin()
+	if @intFromPtr(s) == 0 {
+		return
+	}
+	let have := s.*.len - s.*.pos
+	s.*.pos += if n < have as u64 { n as i64 } else { have }
+}
+
+// --- Reading and writing ------------------------------------------------------
+
+/// Up to `n` bytes into `buf`; 0 at the end of the input.
+extern fn mete_io_read(fd: i32, buf: *u8, n: u64) -> i64 {
+	if fd == 0 {
+		let have := mete_io_stdin_fill()
+		if have <= 0 {
+			return have
+		}
+		let take := if (have as u64) < n { have } else { n as i64 }
+		memcpy(buf as *any, mete_io_stdin_data() as *any, take as usize)
+		mete_io_stdin_consume(take as u64)
+		return take
+	}
+	blocking.read(fd, buf, n as usize)
+}
+
+/// Up to `n` bytes from `buf`; how many were written.
+extern fn mete_io_write(fd: i32, buf: *u8, n: u64) -> i64 {
+	// The standard streams are the runtime's, in their order with `print`.
+	if fd == 1 or fd == 2 {
+		return mete_stdio_write(fd, buf, n as i64)
+	}
+	blocking.write(fd, buf, n as usize)
+}
+
+/// What the runtime buffers for `fd` goes out (only the standard streams
+/// are buffered here).
+extern fn mete_io_flush(fd: i32) -> i32 {
+	if fd == 1 or fd == 2 {
+		return mete_stdio_flush(fd) as i32
+	}
+	0
+}
+
+/// `whence`: 0 from the start, 1 from here, 2 from the end (the system's
+/// own numbers everywhere). The new offset.
+extern fn mete_io_seek(fd: i32, offset: i64, whence: i32) -> i64 {
+	sys.sys_seek(fd, offset, if whence == 0 or whence == 1 { whence } else { 2 })
+}
+
+extern fn mete_io_close(fd: i32) -> i32 {
+	// A descriptor a green task waited on is in the poller's table: the
+	// next one with this number must not look registered already.
+	mete_fd_forget(fd)
+	sys.sys_close(fd) as i32
+}
+
+extern fn mete_io_size(fd: i32) -> i64 {
+	sys.sys_file_size(fd)
+}
+
+/// Up to `n` bytes from the place `at` of a file; its position is not used.
+extern fn mete_io_read_at(fd: i32, buf: *u8, n: u64, at: i64) -> i64 {
+	let mut r := sys.sys_read_at(fd, buf, n as usize, at)
+	// Again when a signal interrupted.
+	while r == -sys.EINTR {
+		r = sys.sys_read_at(fd, buf, n as usize, at)
+	}
+	r
+}
+
+/// Up to `n` bytes from `buf` to the place `at` of a file; how many.
+extern fn mete_io_write_at(fd: i32, buf: *u8, n: u64, at: i64) -> i64 {
+	let mut r := sys.sys_write_at(fd, buf, n as usize, at)
+	while r == -sys.EINTR {
+		r = sys.sys_write_at(fd, buf, n as usize, at)
+	}
+	r
+}
+
+/// What was written reaches the disk; with `data_only` 1 without the
+/// metadata that reading it back does not need. Asked again only when a
+/// signal interrupted: after any other error the system may have dropped
+/// the data, and a second call would say all is well.
+extern fn mete_io_sync(fd: i32, data_only: i32) -> i32 {
+	let mut r := if data_only != 0 { sys.sys_datasync(fd) } else { sys.sys_fsync(fd) }
+	while r == -sys.EINTR {
+		r = if data_only != 0 { sys.sys_datasync(fd) } else { sys.sys_fsync(fd) }
+	}
+	r as i32
+}
+
+extern fn mete_io_truncate(fd: i32, length: i64) -> i32 {
+	sys.sys_truncate(fd, length) as i32
+}
+
+extern fn mete_io_is_tty(fd: i32) -> i32 {
+	if sys.sys_is_terminal(fd) { 1 } else { 0 }
+}
+
+// --- Errors -------------------------------------------------------------------
+
+/// What an errno means, as a kind (1 not found, 2 permission, 3 exists,
+/// 4 broken pipe, 5 is a directory, 6 not a directory, 7 no space, 8 timed
+/// out, 9 invalid input, 0 other): the code above must not know the errno
+/// numbers, which differ between systems.
+extern fn mete_io_kind(code: i32) -> i32 {
+	let c := code as i64
+	// (No such process is "not found" too.)
+	if c == sys.ENOENT or c == sys.ESRCH {
+		1
+	} else if c == sys.EACCES or c == sys.EPERM {
+		2
+	} else if c == sys.EEXIST {
+		3
+	} else if c == sys.EPIPE {
+		4
+	} else if c == sys.EISDIR {
+		5
+	} else if c == sys.ENOTDIR {
+		6
+	} else if c == sys.ENOSPC {
+		7
+	} else if c == sys.ETIMEDOUT {
+		8
+	} else if c == sys.EINVAL {
+		9
+	} else {
+		0
+	}
+}
+
+/// The system's number for a kind of `mete_io_kind`'s, for an error that the
+/// code above finds itself; 0 for 0 and what is no kind.
+extern fn mete_io_code(kind: i32) -> i32 {
+	let code := match kind {
+		1 => sys.ENOENT
+		2 => sys.EACCES
+		3 => sys.EEXIST
+		4 => sys.EPIPE
+		5 => sys.EISDIR
+		6 => sys.ENOTDIR
+		7 => sys.ENOSPC
+		8 => sys.ETIMEDOUT
+		9 => sys.EINVAL
+		// No kind of its own (`mete_io_kind` says 0): a closed descriptor.
+		10 => sys.EBADF
+		_ => 0
+	}
+	code as i32
+}
+
+/// The system's words for an errno, into `buf` (`cap` bytes); their length.
+extern fn mete_io_strerror(code: i32, buf: *u8, cap: u64) -> i64 {
+	errtext.error_text(code, buf, cap as i64)
+}
+
+// fs.mete's: the system's temporary folder (a test writes there, never into the
+// source tree, whose `build/` may not exist yet).
+extern fn mete_fs_temp_dir(out: *u8, cap: u64) -> i64

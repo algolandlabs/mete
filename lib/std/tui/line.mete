@@ -1,0 +1,445 @@
+// `tui.LineEditor`: a REPL's input line, read with editing and history, as
+// readline / rustyline do.
+//
+//     let mut ed := tui.LineEditor.new("calc> ")
+//     ed.continuation = "...> "
+//     ed.more = fn(entry: str) -> bool { brackets_open(entry) }
+//     ed.history_file = "/home/me/.calc_history"
+//     ed.load_history()
+//     while true {
+//         let entry := ed.read() else |e| { break }   // Eof (Ctrl+D) / Interrupted (Ctrl+C)
+//         ...
+//     }
+//
+// On a terminal the line is edited in place (raw mode, no alternate
+// screen): the keys of `InputState` (Left/Right, Home/End, Ctrl+A/E/B/F,
+// Backspace/Delete, Ctrl+W/U/K, Alt+B/F/D, Up/Down for the history), and
+//
+//     Enter     the line ends; when `more` says the entry goes on, the
+//               next line starts with `continuation`
+//     Tab       completes the word before the cursor from `words`
+//               (the common part; several: they are listed)
+//     Ctrl+R    searches the history backwards (Ctrl+R again: older;
+//               Enter takes it, Esc / Ctrl+G leaves)
+//     Ctrl+C    `Interrupted` (the entry is dropped)
+//     Ctrl+D    `Eof` on an empty line, else deletes
+//     Ctrl+L    clears the screen
+//
+// Only the line being typed is edited; the lines before it in a long entry
+// are already written (as Python's REPL). An entry of several lines comes
+// back from the history in one line, its line breaks shown as `↵`.
+//
+// Not a terminal (stdin is a pipe or a file): the lines are read from stdin
+// without prompts, `more` joining them into entries, so a script can drive
+// a REPL and its output stays the results alone.
+
+const buffer := @import("buffer.mete")
+const input := @import("input.mete")
+const fs := @import("std/fs")
+const io := @import("std/io")
+const term := @import("std/term")
+const time := @import("std/time")
+const InputState := input.InputState
+const KeyCode := term.KeyCode
+const KeyEvent := term.KeyEvent
+const Mods := term.Mods
+
+/// Why no entry was read.
+pub error LineError {
+	/// Ctrl+C: the entry being typed was dropped.
+	Interrupted
+	/// Ctrl+D on an empty line, or the end of piped input.
+	Eof
+	/// The terminal failed.
+	Io(msg: str)
+}
+
+/// A REPL's line editor; its history lives as long as it does (and in
+/// `history_file`, when set).
+pub struct LineEditor {
+	/// Written before the first line of an entry.
+	pub prompt: str = "> "
+	/// Written before each further line of an entry.
+	pub continuation: str = "... "
+	/// Whether an entry needs another line (an open bracket, …); none: one
+	/// line is an entry.
+	pub more: ?fn(str) -> bool = none
+	/// The words Tab completes to (names, commands).
+	pub words: [..]str = []
+	/// Where the history is kept between runs ("": nowhere).
+	pub history_file: str = ""
+	/// How many entries the history file keeps.
+	pub history_limit: i64 = 1000
+	state: InputState
+	entries: [..]str = []
+
+	/// An editor writing `prompt`.
+	pub fn new(prompt: str) -> LineEditor {
+		LineEditor{prompt: prompt, state: InputState.new()}
+	}
+
+	/// The entries of the history, oldest first.
+	pub fn history(self) -> [..]str {
+		self.entries.clone()
+	}
+
+	/// Adds an entry to the history (as after it is read).
+	pub fn add_history(mut self, entry: str) {
+		if entry.trim() == "" {
+			return
+		}
+		if len(self.entries) > 0 and self.entries[len(self.entries) - 1] == entry {
+			return
+		}
+		self.entries.append(entry)
+		// The one-line state keeps no line breaks: ↵ stands for them, and
+		// Enter turns them back.
+		self.state.push_history(shown(entry))
+	}
+
+	/// Reads `history_file` (one entry a line, `\n` and `\\` escaped); a
+	/// missing file is an empty history.
+	pub fn load_history(mut self) {
+		if self.history_file == "" {
+			return
+		}
+		let text := fs.read_string(self.history_file) else {
+			return
+		}
+		for line in text.lines() {
+			self.add_history(unescape(line))
+		}
+	}
+
+	/// Writes the last `history_limit` entries to `history_file`.
+	pub fn save_history(self) -> io.IoError! {
+		if self.history_file == "" {
+			return
+		}
+		let mut out := ""
+		let from := if len(self.entries) > self.history_limit { len(self.entries) - self.history_limit } else { 0 }
+		for i in from..len(self.entries) {
+			out = "{out}{escape(self.entries[i])}\n"
+		}
+		try fs.write_file(self.history_file, out.bytes())
+	}
+
+	// Whether `entry` needs another line.
+	fn wants_more(self, entry: str) -> bool {
+		let f := self.more else {
+			return false
+		}
+		f(entry)
+	}
+
+	/// The next entry: edited on a terminal, read from stdin otherwise.
+	pub fn read(mut self) -> LineError!str {
+		if not io.stdin().is_terminal() {
+			return self.read_piped()
+		}
+		let mut tty := term.Tty.open() else |e| {
+			return LineError.Io("{e}")
+		}
+		let result := self.read_on(tty)
+		tty.close() else {}
+		result
+	}
+
+	// Lines from stdin joined by `more`, no prompts written.
+	fn read_piped(mut self) -> LineError!str {
+		let mut stdin := io.stdin()
+		let first := io.read_line(stdin) else {
+			return LineError.Eof
+		}
+		let mut entry := trim_newline(first)
+		while self.wants_more(entry) {
+			let next := io.read_line(stdin) else {
+				break
+			}
+			entry = "{entry}\n{trim_newline(next)}"
+		}
+		self.add_history(entry)
+		entry
+	}
+
+	/// The next entry, edited on `b` (a `term.TestBackend` in tests).
+	pub fn read_on[B: term.Backend](mut self, b: mut B) -> LineError!str {
+		b.begin(term.Session{alt_screen: false, hide_cursor: false}) else |e| {
+			return LineError.Io("{e}")
+		}
+		let result := self.edit(b)
+		b.restore() else {}
+		if let entry := result {
+			self.add_history(entry)
+		}
+		result
+	}
+
+	// The editing loop: lines until an entry is whole.
+	fn edit[B: term.Backend](mut self, b: mut B) -> LineError!str {
+		let mut done: [..]str
+		self.state.clear()
+		let mut lead := self.prompt.clone()
+		self.draw(b, lead)
+		while true {
+			let ev := b.poll_event(time_forever()) else |e| {
+				return LineError.Io("{e}")
+			}
+			let e := ev else {
+				// A test's script ran out: as Ctrl+D.
+				return LineError.Eof
+			}
+			let k := match e {
+				Key(k) => k
+				Resize(_, _) => {
+					self.draw(b, lead)
+					continue
+				}
+				_ => continue
+			}
+			if k.kind == term.KeyKind.Release {
+				continue
+			}
+			let ctrl := k.mods.has(Mods.CTRL)
+			match k.code {
+				Enter => {
+					let line := self.state.value().replace("↵", "\n")
+					write(b, "\r\n")
+					done.append(line)
+					let entry := done.join("\n")
+					if self.wants_more(entry) {
+						self.state = fresh(self.state)
+						lead = self.continuation.clone()
+						self.draw(b, lead)
+						continue
+					}
+					return entry
+				}
+				Tab => {
+					self.complete(b, lead)
+					continue
+				}
+				Char(c) => {
+					if ctrl and c == 'c' {
+						write(b, "^C\r\n")
+						return LineError.Interrupted
+					}
+					if ctrl and c == 'd' and self.state.is_empty() and len(done) == 0 {
+						write(b, "\r\n")
+						return LineError.Eof
+					}
+					if ctrl and c == 'l' {
+						write(b, "\u{1b}[2J\u{1b}[H")
+						self.draw(b, lead)
+						continue
+					}
+					if ctrl and c == 'r' {
+						self.search(b, lead)
+						continue
+					}
+				}
+				_ => {}
+			}
+			if self.state.handle_key(k) {
+				self.draw(b, lead)
+			}
+		}
+		LineError.Eof
+	}
+
+	// The line drawn again: lead, text (line breaks as ↵), the cursor.
+	fn draw[B: term.Backend](self, b: mut B, lead: str) {
+		let text := shown(self.state.value())
+		let before := shown(prefix(self.state.value(), self.state.cursor))
+		let col := term.display_width(lead) + term.display_width(before)
+		let mut out := "\r{lead}{text}\u{1b}[K\r"
+		if col > 0 {
+			out = "{out}\u{1b}[{col}C"
+		}
+		write(b, out)
+	}
+
+	// Tab: the word before the cursor completed from `words`.
+	fn complete[B: term.Backend](mut self, b: mut B, lead: str) {
+		let before := prefix(self.state.value(), self.state.cursor)
+		let word := last_word(before)
+		if word == "" {
+			return
+		}
+		let mut found: [..]str
+		for w in self.words {
+			if w.starts_with(word) and w != word {
+				found.append(w)
+			}
+		}
+		if len(found) == 0 {
+			return
+		}
+		let common := common_prefix(found)
+		if len(common) > len(word) {
+			self.state.insert(common[len(word)..len(common)])
+			self.draw(b, lead)
+			return
+		}
+		// Several, nothing more in common: listed under the line.
+		write(b, "\r\n{found.join("  ")}\r\n")
+		self.draw(b, lead)
+	}
+
+	// Ctrl+R: the newest history entry holding what is typed.
+	fn search[B: term.Backend](mut self, b: mut B, lead: str) {
+		let mut query := ""
+		let mut at := len(self.entries)
+		let mut found := ""
+		while true {
+			write(b, "\r(search) '{query}': {shown(found)}\u{1b}[K")
+			let ev := b.poll_event(time_forever()) else {
+				return
+			}
+			let e := ev else {
+				return
+			}
+			let k := match e {
+				Key(k) => k
+				_ => continue
+			}
+			let ctrl := k.mods.has(Mods.CTRL)
+			match k.code {
+				Enter => {
+					if found != "" {
+						self.state.set_value(shown(found))
+					}
+					self.draw(b, lead)
+					return
+				}
+				Esc => {
+					self.draw(b, lead)
+					return
+				}
+				Backspace => {
+					let gs := buffer.graphemes(query)
+					query = prefix(query, len(gs) - 1)
+					at = len(self.entries)
+				}
+				Char(c) => {
+					if ctrl and c == 'g' {
+						self.draw(b, lead)
+						return
+					}
+					if not (ctrl and c == 'r') {
+						query = "{query}{c}"
+						at = len(self.entries)
+					}
+				}
+				_ => continue
+			}
+			// The next older entry holding the query.
+			let mut i := at - 1
+			while i >= 0 and not self.entries[i].contains(query) {
+				i -= 1
+			}
+			if i >= 0 {
+				found = self.entries[i].clone()
+				at = i
+			}
+		}
+	}
+}
+
+// A state for the next line: empty, the history kept.
+fn fresh(s: InputState) -> InputState {
+	let mut t := s.clone()
+	t.clear()
+	t
+}
+
+fn write[B: term.Backend](b: mut B, s: str) {
+	let _ := b.write(s.bytes()) else 0
+	b.flush() else {}
+}
+
+// How long a poll waits: an hour (a person typing; a test never waits).
+fn time_forever() -> time.Duration {
+	time.Duration.secs(3600)
+}
+
+// The first `n` graphemes of `s`.
+fn prefix(s: str, n: i64) -> str {
+	let gs := buffer.graphemes(s)
+	let mut out := ""
+	for i in 0..(if n < len(gs) { n } else { len(gs) }) {
+		out = "{out}{gs[i].text}"
+	}
+	out
+}
+
+// Line breaks shown as ↵ (an entry of several lines in one line).
+fn shown(s: str) -> str {
+	s.replace("\n", "↵")
+}
+
+// The word at the end of `s`: letters, digits, `_`, `:` (REPL commands).
+fn last_word(s: str) -> str {
+	let gs := buffer.graphemes(s)
+	let mut i := len(gs)
+	while i > 0 {
+		let b := gs[i - 1].text.bytes()
+		let word := len(b) > 1 or (b[0] >= 'a' and b[0] <= 'z') or (b[0] >= 'A' and b[0] <= 'Z') or (b[0] >= '0' and b[0] <= '9') or b[0] == '_' or b[0] == ':'
+		if not word {
+			break
+		}
+		i -= 1
+	}
+	let mut out := ""
+	for k in i..len(gs) {
+		out = "{out}{gs[k].text}"
+	}
+	out
+}
+
+fn common_prefix(words: []str) -> str {
+	let mut p := words[0].clone()
+	for w in words {
+		while not w.starts_with(p) {
+			p = p[0..len(p) - 1]
+		}
+	}
+	p
+}
+
+fn trim_newline(s: str) -> str {
+	let mut t := s
+	while t.ends_with("\n") or t.ends_with("\r") {
+		t = t[0..len(t) - 1]
+	}
+	t
+}
+
+// A history line: `\` and line breaks escaped, so an entry is one line.
+fn escape(s: str) -> str {
+	s.replace("\\", "\\\\").replace("\n", "\\n")
+}
+
+fn unescape(s: str) -> str {
+	let mut out := ""
+	let b := s.bytes()
+	let mut i := 0
+	while i < len(b) {
+		if b[i] == '\\' and i + 1 < len(b) {
+			out = if b[i + 1] == 'n' { "{out}\n" } else { "{out}\\" }
+			i += 2
+			continue
+		}
+		let mut j := i
+		while j < len(b) and b[j] != '\\' {
+			j += 1
+		}
+		out = "{out}{s[i..j]}"
+		i = j
+	}
+	out
+}
+
+fn ctrl(c: char) -> term.Event {
+	term.Event.Key(KeyEvent.with_mods(KeyCode.Char(c), Mods.CTRL))
+}

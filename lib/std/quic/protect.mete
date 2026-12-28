@@ -1,0 +1,190 @@
+// How packets are sealed (RFC 9001 §5): their
+// payload by the cipher TLS agreed on, then the number and some bits of the
+// head by a mask made from the sealed bytes.
+
+const crypto := @import("std/crypto")
+const tls := @import("std/tls")
+const wire := @import("wire.mete")
+const Suite := tls.handshake.Suite
+const expand_label := tls.handshake.expand_label
+
+/// What the seal adds to a payload.
+pub const TAG: i64 = 16
+// The sealed bytes the mask is made from.
+const SAMPLE: i64 = 16
+
+// RFC 9001 §5.2 and §5.8: the salt of version 1, and the key and nonce of
+// Retry's tag. Nothing here is secret: they only keep out what is not QUIC.
+const SALT: [20]u8 = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a]
+const RETRY_KEY: [16]u8 = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e]
+const RETRY_NONCE: [12]u8 = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+// The cipher of payloads, its key made ready once.
+enum Aead {
+	Gcm(c: crypto.AesGcm)
+	ChaCha(c: crypto.ChaCha20Poly1305)
+}
+
+// The cipher of the mask.
+enum Mask {
+	Aes(c: crypto.aes.Aes)
+	ChaCha(key: [..]u8)
+}
+
+/// The keys of one direction at one level.
+pub struct Keys {
+	suite: Suite
+	secret: [..]u8
+	aead: Aead
+	iv: [..]u8
+	mask: Mask
+
+	/// The keys a secret of TLS gives.
+	pub fn of(suite: Suite, secret: []u8) -> Keys {
+		let hp := expand_label(suite.hash, secret, "quic hp", [], suite.key_len)
+		let mask := if suite.id == 0x1303 { Mask.ChaCha(hp) } else { Mask.Aes(crypto.aes.Aes.new(hp) else panic("unreachable: an AES key")) }
+		with_mask(suite, secret, mask)
+	}
+
+	/// The keys after these (RFC 9001 §6); the mask's stays.
+	pub fn following(self) -> Keys {
+		let next := expand_label(self.suite.hash, self.secret, "quic ku", [], self.suite.hash_len())
+		with_mask(self.suite, next, self.mask.clone())
+	}
+
+	/// How many packets one key may seal, and how many that do not open it may
+	/// be tried on (RFC 9001 §6.6).
+	pub fn most_sealed(self) -> i64 {
+		if self.suite.id == 0x1303 { wire.MOST } else { 1 << 23 }
+	}
+
+	/// The same for packets that did not open.
+	pub fn most_forged(self) -> i64 {
+		if self.suite.id == 0x1303 { 1 << 36 } else { 1 << 52 }
+	}
+
+	/// Appends a packet to `out`: `head`, which ends with the packet number
+	/// `pn` in `pn_size` bytes, and `payload`, sealed. The two together must be
+	/// 4 bytes or more after the head's other fields.
+	pub fn seal(self, out: mut [..]u8, head: []u8, pn: i64, pn_size: i64, payload: []u8) {
+		if len(payload) + pn_size < 4 {
+			panic("unreachable: a payload too short for the mask")
+		}
+		let start := len(out)
+		out.append_all(head)
+		let nonce := self.nonce(pn)
+		out.append_all(match self.aead {
+			Gcm(c) => c.seal(nonce, payload, head) else panic("unreachable: a 12-byte nonce")
+			ChaCha(c) => c.seal(nonce, payload, head) else panic("unreachable: a 12-byte nonce")
+		})
+		let at := start + len(head) - pn_size
+		let m := self.mask_of(out[at + 4..at + 4 + SAMPLE])
+		out[start] ^= m[0] & bits_of(head[0])
+		for i in 0..pn_size {
+			out[at + i] ^= m[1 + i]
+		}
+	}
+
+	/// Takes the mask off a packet's head, whose number is at `pn_at`: the head
+	/// as it was sent, the last 1 to 4 bytes of it the number, cut. None: too
+	/// short to be a packet.
+	pub fn unmask(self, packet: []u8, pn_at: i64) -> ?[..]u8 {
+		if len(packet) < pn_at + 4 + SAMPLE {
+			return none
+		}
+		let m := self.mask_of(packet[pn_at + 4..pn_at + 4 + SAMPLE])
+		let first := packet[0] ^ (m[0] & bits_of(packet[0]))
+		let size := (first & 3) as i64 + 1
+		let mut head := packet[..pn_at + size].clone()
+		head[0] = first
+		for i in 0..size {
+			head[pn_at + i] ^= m[1 + i]
+		}
+		head
+	}
+
+	/// The payload of the packet numbered `pn`: `sealed` is all after `head`.
+	/// None: not sealed with these keys, or changed on the way.
+	pub fn open(self, head: []u8, pn: i64, sealed: []u8) -> ?[..]u8 {
+		let nonce := self.nonce(pn)
+		let r := match self.aead {
+			Gcm(c) => c.open(nonce, sealed, head)
+			ChaCha(c) => c.open(nonce, sealed, head)
+		}
+		match r {
+			ok(p) => p
+			err(_) => none
+		}
+	}
+
+	fn nonce(self, pn: i64) -> [..]u8 {
+		let mut n := self.iv.clone()
+		for k in 0..8 {
+			n[11 - k] ^= ((pn >> (8 * k)) & 0xff) as u8
+		}
+		n
+	}
+
+	// (Of AES 16 bytes, of ChaCha20 as many as the head has: 5 are used.)
+	fn mask_of(self, sample: []u8) -> [5]u8 {
+		let mut out: [5]u8
+		match self.mask {
+			Aes(c) => {
+				let b := c.encrypt_block(sample)
+				for i in 0..5 {
+					out[i] = b[i]
+				}
+			}
+			ChaCha(key) => {
+				let mut counter: u32 = 0
+				for i in 0..4 {
+					counter = counter | (sample[i] as u32) << (8 * i) as u32
+				}
+				let zeros: [5]u8 = [0, 0, 0, 0, 0]
+				let b := crypto.chacha.xor_stream(key, counter, sample[4..16], zeros) else panic("unreachable: a key of 32 bytes")
+				for i in 0..5 {
+					out[i] = b[i]
+				}
+			}
+		}
+		out
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"quic.Keys"
+	}
+}
+
+fn with_mask(suite: Suite, secret: []u8, mask: own Mask) -> Keys {
+	let key := expand_label(suite.hash, secret, "quic key", [], suite.key_len)
+	let aead := if suite.id == 0x1303 {
+		Aead.ChaCha(crypto.ChaCha20Poly1305.new(key) else panic("unreachable: a 32-byte key"))
+	} else {
+		Aead.Gcm(crypto.AesGcm.new(key) else panic("unreachable: an AES key"))
+	}
+	Keys{suite: suite, secret: secret.clone(), aead: aead, iv: expand_label(suite.hash, secret, "quic iv", [], 12), mask: mask}
+}
+
+// The bits of the first byte that are masked: 4 of a long head, 5 of a short.
+fn bits_of(first: u8) -> u8 {
+	if first & 0x80 != 0 { 0x0f } else { 0x1f }
+}
+
+/// The keys of Initial packets, the client's and the server's, from the first
+/// destination id the client wrote (RFC 9001 §5.2).
+pub fn initial(id: []u8) -> (Keys, Keys) {
+	let suite := Suite{id: 0x1301, hash: crypto.Algorithm.Sha256, key_len: 16}
+	let secret := tls.handshake.extract(suite.hash, SALT, id)
+	(Keys.of(suite, expand_label(suite.hash, secret, "client in", [], 32)), Keys.of(suite, expand_label(suite.hash, secret, "server in", [], 32)))
+}
+
+/// The last 16 bytes of a Retry packet, `retry` being those before them: they
+/// show that it answers the client's packet to `id` (RFC 9001 §5.8).
+pub fn retry_tag(id: []u8, retry: []u8) -> [..]u8 {
+	let mut said: [..]u8 = [len(id) as u8]
+	said.append_all(id)
+	said.append_all(retry)
+	let c := crypto.AesGcm.new(RETRY_KEY) else panic("unreachable: an AES key")
+	c.seal(RETRY_NONCE, [], said) else panic("unreachable: a 12-byte nonce")
+}

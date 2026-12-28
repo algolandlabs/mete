@@ -1,0 +1,338 @@
+// The frames QUIC's packets are made of (RFC 9000
+// §19). `next` reads one; a frame that is wrong by itself is refused here, one
+// that comes at the wrong time is the connection's to refuse.
+
+const errors := @import("error.mete")
+const wire := @import("wire.mete")
+const QuicError := errors.QuicError
+const Reader := wire.Reader
+
+// The types, by number.
+pub const PADDING: i64 = 0x00
+pub const PING: i64 = 0x01
+pub const ACK: i64 = 0x02
+pub const ACK_ECN: i64 = 0x03
+pub const RESET_STREAM: i64 = 0x04
+pub const STOP_SENDING: i64 = 0x05
+pub const CRYPTO: i64 = 0x06
+pub const NEW_TOKEN: i64 = 0x07
+pub const STREAM: i64 = 0x08
+pub const MAX_DATA: i64 = 0x10
+pub const MAX_STREAM_DATA: i64 = 0x11
+pub const MAX_STREAMS: i64 = 0x12
+pub const MAX_STREAMS_UNI: i64 = 0x13
+pub const DATA_BLOCKED: i64 = 0x14
+pub const STREAM_DATA_BLOCKED: i64 = 0x15
+pub const STREAMS_BLOCKED: i64 = 0x16
+pub const STREAMS_BLOCKED_UNI: i64 = 0x17
+pub const NEW_CONNECTION_ID: i64 = 0x18
+pub const RETIRE_CONNECTION_ID: i64 = 0x19
+pub const PATH_CHALLENGE: i64 = 0x1a
+pub const PATH_RESPONSE: i64 = 0x1b
+pub const CONNECTION_CLOSE: i64 = 0x1c
+pub const APPLICATION_CLOSE: i64 = 0x1d
+pub const HANDSHAKE_DONE: i64 = 0x1e
+
+// Bits of a STREAM frame's type.
+const HAS_END: i64 = 0x01
+const HAS_LENGTH: i64 = 0x02
+const HAS_OFFSET: i64 = 0x04
+
+/// The most streams of a kind there can be.
+pub const MOST_STREAMS: i64 = 1 << 60
+
+/// Packet numbers from `low` through `high`.
+pub struct Range {
+	pub low: i64
+	pub high: i64
+}
+
+/// One frame, read.
+pub enum Frame {
+	/// `count` bytes of it.
+	Padding(count: i64)
+	Ping
+	/// What came, the largest first, no two ranges touching; `delay` as it
+	/// was written (the other side's exponent makes it a time).
+	Ack(ranges: [..]Range, delay: i64, ce: ?i64)
+	ResetStream(id: i64, code: i64, size: i64)
+	StopSending(id: i64, code: i64)
+	Crypto(offset: i64, data: [..]u8)
+	NewToken(token: [..]u8)
+	Stream(id: i64, offset: i64, data: [..]u8, end: bool)
+	MaxData(most: i64)
+	MaxStreamData(id: i64, most: i64)
+	MaxStreams(uni: bool, most: i64)
+	DataBlocked(at: i64)
+	StreamDataBlocked(id: i64, at: i64)
+	StreamsBlocked(uni: bool, at: i64)
+	NewConnectionId(seq: i64, retire: i64, id: [..]u8, token: [..]u8)
+	RetireConnectionId(seq: i64)
+	PathChallenge(data: [..]u8)
+	PathResponse(data: [..]u8)
+	/// `app`: the code is the application's, not QUIC's.
+	Close(app: bool, code: i64, frame: i64, why: [..]u8)
+	HandshakeDone
+
+	/// Whether the other side must acknowledge a packet with it (RFC 9002 §2).
+	pub fn elicits(self) -> bool {
+		match self {
+			Padding(_) => false
+			Ack(_, _, _) => false
+			Close(_, _, _, _) => false
+			_ => true
+		}
+	}
+
+	/// Whether it may be in Initial and Handshake packets (RFC 9000 §12.4).
+	pub fn is_early(self) -> bool {
+		match self {
+			Padding(_) => true
+			Ping => true
+			Ack(_, _, _) => true
+			Crypto(_, _) => true
+			Close(app, _, _, _) => not app
+			_ => false
+		}
+	}
+
+	/// Whether it may come from an address not proven yet without the
+	/// connection moving there (RFC 9000 §9.1).
+	pub fn is_probing(self) -> bool {
+		match self {
+			Padding(_) => true
+			PathChallenge(_) => true
+			PathResponse(_) => true
+			NewConnectionId(_, _, _, _) => true
+			_ => false
+		}
+	}
+}
+
+fn malformed(t: i64, why: str) -> QuicError {
+	QuicError.Transport(errors.FRAME_ENCODING_ERROR, t, why)
+}
+
+/// The next frame of the payload `b`; none after the last.
+pub fn next(b: []u8, r: mut Reader) -> QuicError!?Frame {
+	if r.done() {
+		return none
+	}
+	let from := r.at
+	let t := r.varint(b)
+	if r.bad or r.at - from != wire.size_of(t) {
+		return malformed(0, "a frame type that is cut or longer than it need be")
+	}
+	let f := match t {
+		PADDING => {
+			while r.at < r.end and b[r.at] == 0 {
+				r.at += 1
+			}
+			Frame.Padding(r.at - from)
+		}
+		PING => Frame.Ping
+		ACK, ACK_ECN => try ack(b, r, t)
+		RESET_STREAM => Frame.ResetStream(r.varint(b), r.varint(b), r.varint(b))
+		STOP_SENDING => Frame.StopSending(r.varint(b), r.varint(b))
+		CRYPTO => {
+			let offset := r.varint(b)
+			let n := r.varint(b)
+			try in_range(t, offset, n)
+			Frame.Crypto(offset, r.take(b, n))
+		}
+		NEW_TOKEN => {
+			let n := r.varint(b)
+			if n == 0 and not r.bad {
+				return malformed(t, "an empty token")
+			}
+			Frame.NewToken(r.take(b, n))
+		}
+		MAX_DATA => Frame.MaxData(r.varint(b))
+		MAX_STREAM_DATA => Frame.MaxStreamData(r.varint(b), r.varint(b))
+		MAX_STREAMS, MAX_STREAMS_UNI => Frame.MaxStreams(t != MAX_STREAMS, try count(b, r, t))
+		DATA_BLOCKED => Frame.DataBlocked(r.varint(b))
+		STREAM_DATA_BLOCKED => Frame.StreamDataBlocked(r.varint(b), r.varint(b))
+		STREAMS_BLOCKED, STREAMS_BLOCKED_UNI => Frame.StreamsBlocked(t != STREAMS_BLOCKED, try count(b, r, t))
+		NEW_CONNECTION_ID => {
+			let seq := r.varint(b)
+			let retire := r.varint(b)
+			let n := r.fixed(b, 1)
+			if not r.bad and (n < 1 or n > 20 or retire > seq) {
+				return malformed(t, "a connection id of {n} bytes, number {seq}, that retires those before {retire}")
+			}
+			Frame.NewConnectionId(seq, retire, r.take(b, n), r.take(b, 16))
+		}
+		RETIRE_CONNECTION_ID => Frame.RetireConnectionId(r.varint(b))
+		PATH_CHALLENGE => Frame.PathChallenge(r.take(b, 8))
+		PATH_RESPONSE => Frame.PathResponse(r.take(b, 8))
+		CONNECTION_CLOSE, APPLICATION_CLOSE => {
+			let code := r.varint(b)
+			let frame := if t == CONNECTION_CLOSE { r.varint(b) } else { 0 }
+			let n := r.varint(b)
+			Frame.Close(t == APPLICATION_CLOSE, code, frame, r.take(b, n))
+		}
+		HANDSHAKE_DONE => Frame.HandshakeDone
+		_ => {
+			if t < STREAM or t > STREAM + 7 {
+				return malformed(t, "a frame of the unknown type {t}")
+			}
+			let id := r.varint(b)
+			let offset := if t & HAS_OFFSET != 0 { r.varint(b) } else { 0 }
+			let n := if t & HAS_LENGTH != 0 { r.varint(b) } else { r.left() }
+			try in_range(t, offset, n)
+			Frame.Stream(id, offset, r.take(b, n), t & HAS_END != 0)
+		}
+	}
+	if r.bad {
+		return malformed(t, "a frame of type {t} that is cut")
+	}
+	f
+}
+
+// A stream has 2^62 - 1 bytes at most.
+fn in_range(t: i64, offset: i64, n: i64) -> QuicError! {
+	if offset + n > wire.MOST {
+		return malformed(t, "data past the end of any stream")
+	}
+}
+
+fn count(b: []u8, r: mut Reader, t: i64) -> QuicError!i64 {
+	let n := r.varint(b)
+	if n > MOST_STREAMS {
+		return malformed(t, "{n} streams, more than there can be")
+	}
+	n
+}
+
+fn ack(b: []u8, r: mut Reader, t: i64) -> QuicError!Frame {
+	let mut high := r.varint(b)
+	let delay := r.varint(b)
+	let more := r.varint(b)
+	let first := r.varint(b)
+	// (Each range takes two bytes or more: the packet's size limits them.)
+	if r.bad or more > r.left() / 2 {
+		return malformed(t, "an ACK that is cut")
+	}
+	let mut ranges: [..]Range
+	let mut low := high - first
+	if low < 0 {
+		return malformed(t, "an ACK of packets before the first")
+	}
+	ranges.append(Range{low: low, high: high})
+	for _ in 0..more {
+		high = low - r.varint(b) - 2
+		low = high - r.varint(b)
+		if r.bad or low < 0 {
+			return malformed(t, "an ACK that is cut, or of packets before the first")
+		}
+		ranges.append(Range{low: low, high: high})
+	}
+	let mut ce: ?i64 = none
+	if t == ACK_ECN {
+		let _ := r.varint(b)
+		let _ := r.varint(b)
+		ce = r.varint(b)
+	}
+	Frame.Ack(ranges, delay, ce)
+}
+
+// --- Writing ---
+
+/// Appends an ACK of `ranges`, the largest first; as many as fit `room` bytes,
+/// the largest being what matters. False: not even one fits.
+pub fn put_ack(out: mut [..]u8, ranges: []Range, delay: i64, room: i64) -> bool {
+	let head := 1 + wire.size_of(ranges[0].high) + wire.size_of(delay) + wire.size_of(len(ranges)) + wire.size_of(ranges[0].high - ranges[0].low)
+	if head > room {
+		return false
+	}
+	let mut size := head
+	let mut n := 1
+	while n < len(ranges) {
+		size += wire.size_of(ranges[n - 1].low - ranges[n].high - 2) + wire.size_of(ranges[n].high - ranges[n].low)
+		if size > room {
+			break
+		}
+		n += 1
+	}
+	wire.put(out, ACK)
+	wire.put(out, ranges[0].high)
+	wire.put(out, delay)
+	wire.put(out, n - 1)
+	wire.put(out, ranges[0].high - ranges[0].low)
+	for i in 1..n {
+		wire.put(out, ranges[i - 1].low - ranges[i].high - 2)
+		wire.put(out, ranges[i].high - ranges[i].low)
+	}
+	true
+}
+
+/// Appends a frame that is its type and numbers.
+pub fn put_numbers(out: mut [..]u8, t: i64, numbers: []i64) {
+	wire.put(out, t)
+	for n in numbers {
+		wire.put(out, n)
+	}
+}
+
+/// What a CRYPTO frame at `offset` takes beside its data, for data of up to
+/// 16383 bytes.
+pub fn crypto_overhead(offset: i64) -> i64 {
+	3 + wire.size_of(offset)
+}
+
+/// Appends a CRYPTO frame.
+pub fn put_crypto(out: mut [..]u8, offset: i64, data: []u8) {
+	wire.put(out, CRYPTO)
+	wire.put(out, offset)
+	wire.put(out, len(data))
+	out.append_all(data)
+}
+
+/// The same for a STREAM frame.
+pub fn stream_overhead(id: i64, offset: i64) -> i64 {
+	3 + wire.size_of(id) + if offset > 0 { wire.size_of(offset) } else { 0 }
+}
+
+/// Appends a STREAM frame, with its length.
+pub fn put_stream(out: mut [..]u8, id: i64, offset: i64, data: []u8, end: bool) {
+	wire.put(out, STREAM | HAS_LENGTH | (if offset > 0 { HAS_OFFSET } else { 0 }) | (if end { HAS_END } else { 0 }))
+	wire.put(out, id)
+	if offset > 0 {
+		wire.put(out, offset)
+	}
+	wire.put(out, len(data))
+	out.append_all(data)
+}
+
+/// Appends a NEW_TOKEN frame.
+pub fn put_new_token(out: mut [..]u8, token: []u8) {
+	wire.put(out, NEW_TOKEN)
+	wire.put(out, len(token))
+	out.append_all(token)
+}
+
+/// Appends a NEW_CONNECTION_ID frame; `token` has 16 bytes.
+pub fn put_new_id(out: mut [..]u8, seq: i64, retire: i64, id: []u8, token: []u8) {
+	put_numbers(out, NEW_CONNECTION_ID, [seq, retire])
+	out.append(len(id) as u8)
+	out.append_all(id)
+	out.append_all(token)
+}
+
+/// Appends a PATH_CHALLENGE or PATH_RESPONSE of 8 bytes.
+pub fn put_path(out: mut [..]u8, t: i64, data: []u8) {
+	wire.put(out, t)
+	out.append_all(data)
+}
+
+/// Appends a CONNECTION_CLOSE; `why` is cut after 200 bytes.
+pub fn put_close(out: mut [..]u8, app: bool, code: i64, frame: i64, why: str) {
+	put_numbers(out, if app { APPLICATION_CLOSE } else { CONNECTION_CLOSE }, [code])
+	if not app {
+		wire.put(out, frame)
+	}
+	let words := why.bytes()
+	let n := if len(words) > 200 { 200 } else { len(words) }
+	wire.put(out, n)
+	out.append_all(words[..n])
+}

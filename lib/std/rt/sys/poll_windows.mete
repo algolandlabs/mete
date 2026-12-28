@@ -1,0 +1,374 @@
+// The kernel's queue on Windows: a completion port, under the names of
+// poll_linux.mete, which the green scheduler's poller asks. Out of it come the
+// wake of a worker that waits (`mete_poll_wake`) and the readiness of sockets.
+//
+// A port tells what has ended, not what is ready. Readiness is asked of the
+// driver under Winsock, `\\Device\\Afd`: `IOCTL_AFD_POLL` ends when a socket
+// can be read or written, at once when it can already (no document has it, and
+// libuv, Rust's mio, Zig and Node stand on it). It reports once, so it is asked
+// anew by every task that is about to wait (`mete_poll_arm`), for one
+// direction. The wait of macOS and Linux is "tell me of every change", asked
+// once a descriptor.
+//
+// The port counts its own waits in ticks of the system, up to 15.6 ms: a
+// task that sleeps for 1 ms would wake 14 ms late. So a wait with an end
+// is alertable, and a timer of the exact kind (Windows 10 1803) ends it: it
+// calls a function in the thread that set it, and an alertable wait
+// returns after such a call. (Go ties the timer to the port by
+// `NtAssociateWaitCompletionPacket`, which no document has and Wine 10
+// lacks.)
+
+const counts := @import("../counts.mete")
+const atomic := @import("std/atomic")
+
+extern fn CreateIoCompletionPort(file: usize, port: usize, key: usize, threads: u32) -> usize
+extern fn GetQueuedCompletionStatusEx(port: usize, out: *Entry, n: u32, got: *u32, ms: u32, alertable: i32) -> i32
+extern fn PostQueuedCompletionStatus(port: usize, bytes: u32, key: usize, tag: *any) -> i32
+extern fn CreateWaitableTimerExW(security: *any, name: *u16, flags: u32, access: u32) -> usize
+extern fn SetWaitableTimer(timer: usize, due: *i64, period: i32, call: ?extern fn(*any, u32, u32), arg: *any, resume: i32) -> i32
+extern fn CancelWaitableTimer(timer: usize) -> i32
+extern fn CloseHandle(h: usize) -> i32
+extern fn CancelIoEx(file: usize, one: *any) -> i32
+extern fn WSAIoctl(s: usize, code: u32, in_: *any, in_size: u32, out: *any, out_size: u32, done: *u32, overlapped: *any, call: *any) -> i32
+extern fn NtCreateFile(out: *usize, access: u32, name: *any, status: *any, size: *any, attributes: u32, share: u32, how: u32, options: u32, more: *any, more_size: u32) -> i32
+extern fn NtDeviceIoControlFile(file: usize, event: usize, call: *any, arg: *any, status: *any, code: u32, in_: *any, in_size: u32, out: *any, out_size: u32) -> i32
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+
+// `OVERLAPPED_ENTRY`: the key its source was added with, the address of its
+// `OVERLAPPED`, a word of the system's, the bytes that moved.
+extern struct Entry {
+	key: usize
+	tag: *any
+	inner: usize
+	bytes: u32
+}
+
+const NO_FILE: usize = ~(0 as usize)
+const FOREVER: u32 = 0xFFFFFFFF
+// CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.
+const EXACT: u32 = 2
+const ALL_ACCESS: u32 = 0x1F0003
+
+// The most events one call takes.
+const BATCH: i64 = 128
+
+// The key of a wake, of a socket's readiness.
+const WAKE: usize = 1
+const SOCKET: usize = 2
+
+/// A new queue: its handle, or -1.
+extern fn mete_poll_open() -> i32 {
+	let q := CreateIoCompletionPort(NO_FILE, 0, 0, 0)
+	if q == 0 { -1 } else { q as i32 }
+}
+
+/// Puts a wake with `tag` into the queue `q`: the next wait gives it.
+extern fn mete_poll_wake(q: i32, tag: *any) {
+	PostQueuedCompletionStatus(q as u32 as usize, 0, WAKE, tag)
+}
+
+// --- Sockets ------------------------------------------------------------------
+
+// `AFD_POLL_INFO` for one socket: how long to wait (100 ns), how many
+// sockets, whether others' polls of them end; then each socket, the events
+// asked for (and, back, those that are), its status.
+extern struct AfdPoll {
+	timeout: i64
+	count: u32
+	exclusive: u32
+	socket: usize
+	events: u32
+	status: i32
+}
+
+// One direction of a descriptor: a question to AFD. The kernel writes into
+// it until the answer is out of the port, so it is never freed (nor is the
+// scheduler's record of a descriptor, which has two).
+extern struct Ask {
+	// `IO_STATUS_BLOCK`; its address is what the port gives back.
+	status: [2]u64
+	poll: AfdPoll
+	// The scheduler's record of the descriptor, the direction (1 read, 2
+	// write).
+	tag: *any
+	mode: i32
+	// Atomic: IDLE, OPEN, TAKEN_BACK or AGAIN.
+	state: i32
+	// The socket as AFD knows it, and the handle of AFD it is asked through.
+	base: usize
+	afd: usize
+}
+
+// What the runtime waits for before a read (data, the end, a connection to
+// accept) and before a write (room, a connect that is over). Each with what
+// ends every wait: an abort, the socket closed, a connect that failed.
+const READS: u32 = 0x1 | 0x2 | 0x8 | 0x80 | 0x10 | 0x20 | 0x100
+const WRITES: u32 = 0x4 | 0x10 | 0x20 | 0x100
+
+// Where a question stands: none is open; one is; one is, of a socket closed
+// since, whose answer says nothing; the same, and somebody waits by now for
+// the next socket with that number, so its answer is the time to ask anew.
+const IDLE: i32 = 0
+const OPEN: i32 = 1
+const TAKEN_BACK: i32 = 2
+const AGAIN: i32 = 3
+
+const IOCTL_AFD_POLL: u32 = 0x12024
+const SIO_BASE_HANDLE: u32 = 0x48000022
+const PENDING: i32 = 0x103
+const NEVER: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+// A handle of AFD serves this many descriptors: the kernel goes through all
+// the open questions of a handle to take one back (mio and wepoll have the
+// same number).
+const SHARE: i64 = 32
+// Descriptors asked about so far; the handle for the next ones.
+let watched := atomic.Atomic[i64].new(0)
+let afd_now := atomic.Atomic[usize].new(0)
+
+// A new handle of AFD whose answers go to the queue `q`; 0 when it cannot
+// be had.
+fn afd_open(q: i32) -> usize {
+	// `UNICODE_STRING` (bytes, room, text) and `OBJECT_ATTRIBUTES` (its size,
+	// a folder, the name; no more).
+	let mut path: [24]u16 = [0; 24]
+	let text := "\\Device\\Afd\\Mete".bytes()
+	for i in 0..len(text) {
+		path[i] = text[i] as u16
+	}
+	let bytes := len(text) as u64 * 2
+	let mut name: [2]u64 = [bytes | bytes << 16, @intFromPtr(&path[0]) as u64]
+	let mut object: [6]u64 = [48, 0, @intFromPtr(&name[0]) as u64, 0, 0, 0]
+	let mut status: [2]u64 = [0, 0]
+	let mut h: usize = 0
+	// SYNCHRONIZE; shared for reading and writing; FILE_OPEN.
+	if NtCreateFile(&h, 0x100000, &object[0] as *any, &status[0] as *any, @ptr(0), 0, 3, 1, 0, @ptr(0), 0) != 0 {
+		return 0
+	}
+	if CreateIoCompletionPort(h, q as u32 as usize, SOCKET, 0) == 0 {
+		CloseHandle(h)
+		return 0
+	}
+	h
+}
+
+// The handle for one more descriptor.
+fn afd_for(q: i32) -> usize {
+	let n := counts.add_i64(&watched, 1, atomic.Order.Relaxed)
+	let now := counts.load_usize(&afd_now, atomic.Order.Acquire)
+	if now != 0 and n % SHARE != 0 {
+		return now
+	}
+	let fresh := afd_open(q)
+	if fresh != 0 {
+		// (The one before stays open: its descriptors go on with it.)
+		counts.store_usize(&afd_now, fresh, atomic.Order.Release)
+		return fresh
+	}
+	now
+}
+
+/// The descriptor `fd` is going to be waited for: its events carry `tag`.
+/// `kept` is a word beside the scheduler's record of the number `fd`, 0 at
+/// first: the two questions, made once. 0, or -1 when `fd` is no open
+/// socket.
+extern fn mete_poll_watch(q: i32, fd: i32, tag: *any, kept: *usize) -> i32 {
+	let mut base: usize = 0
+	let mut done: u32 = 0
+	// (A firewall or a filter may stand between Winsock and AFD.)
+	if WSAIoctl(fd as u32 as usize, SIO_BASE_HANDLE, @ptr(0), 0, &base as *any, 8, &done, @ptr(0), @ptr(0)) != 0 {
+		return -1
+	}
+	let mut at: usize = @intrinsic("atomic_load_at", kept, atomic.Order.Acquire)
+	if at == 0 {
+		let two := mete_heap_zero(2 * @sizeOf(Ask) as usize) as *Ask
+		if @intFromPtr(two) == 0 {
+			return -1
+		}
+		let afd := afd_for(q)
+		if afd == 0 {
+			mete_heap_put(two as *any)
+			return -1
+		}
+		for i in 0..2 {
+			let a := two.offset(i)
+			a.*.tag = tag
+			a.*.mode = (i + 1) as i32
+			a.*.afd = afd
+		}
+		// A reader and a writer may come at once: one pair stays.
+		if @intrinsic("atomic_cas_at", kept, 0 as usize, @intFromPtr(two), atomic.Order.AcqRel) {
+			at = @intFromPtr(two)
+		} else {
+			mete_heap_put(two as *any)
+			at = @intrinsic("atomic_load_at", kept, atomic.Order.Acquire)
+		}
+	}
+	let two: *Ask = @ptr(at)
+	for i in 0..2 {
+		let a := two.offset(i)
+		@intrinsic("atomic_store_at", &a.*.base, base, atomic.Order.Release)
+	}
+	0
+}
+
+// Changes the state of `a` from `from` to `to`; false when it is another.
+fn turn(a: *Ask, from: i32, to: i32) -> bool {
+	@intrinsic("atomic_cas_at", &a.*.state, from, to, atomic.Order.SeqCst)
+}
+
+/// Asks for the direction `mode` (0 read, 1 write) of what `kept` was made
+/// for: an event comes when it is ready, now or later. A question that is
+/// still open stays. -1 when it cannot be asked: the socket is closed.
+extern fn mete_poll_arm(kept: usize, mode: i64) -> i32 {
+	let two: *Ask = @ptr(kept)
+	let a := two.offset(mode)
+	while true {
+		if turn(a, IDLE, OPEN) {
+			return ask(a)
+		}
+		let state: i32 = @intrinsic("atomic_load_at", &a.*.state, atomic.Order.SeqCst)
+		if state == OPEN or state == AGAIN or (state == TAKEN_BACK and turn(a, TAKEN_BACK, AGAIN)) {
+			return 0
+		}
+	}
+	0
+}
+
+// The question itself, of the socket the descriptor is now; its state is
+// OPEN already. -1 (and IDLE) when it cannot be asked.
+fn ask(a: *Ask) -> i32 {
+	a.*.status[0] = PENDING as u64
+	a.*.poll = AfdPoll{timeout: NEVER, count: 1, exclusive: 0, socket: @intrinsic("atomic_load_at", &a.*.base, atomic.Order.Acquire), events: if a.*.mode == 1 { READS } else { WRITES }, status: 0}
+	let p := &a.*.poll as *any
+	let size := @sizeOf(AfdPoll) as u32
+	let r := NtDeviceIoControlFile(a.*.afd, 0, @ptr(0), a as *any, a as *any, IOCTL_AFD_POLL, p, size, p, size)
+	// Answered at once: the port gives it too.
+	if r == 0 or r == PENDING {
+		return 0
+	}
+	@intrinsic("atomic_store_at", &a.*.state, IDLE, atomic.Order.SeqCst)
+	-1
+}
+
+// The answer of `a` came out of the port: whether it is to be told.
+fn answered(a: *Ask) -> bool {
+	while true {
+		// Before it is told: whoever waits from here on asks anew.
+		if turn(a, OPEN, IDLE) {
+			return true
+		}
+		// Of a closed socket: whoever waited for that was woken by the close.
+		if turn(a, TAKEN_BACK, IDLE) {
+			return false
+		}
+		// That cannot be asked: he is told, and finds the socket closed.
+		if turn(a, AGAIN, OPEN) {
+			return ask(a) != 0
+		}
+	}
+	false
+}
+
+/// The descriptor is about to be closed: open questions are taken back.
+/// Their answers still come, and wake nobody.
+extern fn mete_poll_unwatch(kept: usize) {
+	if kept == 0 {
+		return
+	}
+	let two: *Ask = @ptr(kept)
+	for i in 0..2 {
+		let a := two.offset(i)
+		if turn(a, OPEN, TAKEN_BACK) {
+			CancelIoEx(a.*.afd, a as *any)
+		} else {
+			// (Taken back already: no question about this socket was asked.)
+			turn(a, AGAIN, TAKEN_BACK)
+		}
+	}
+}
+
+// --- Waiting ------------------------------------------------------------------
+
+/// See poll_linux.mete. A wake is for one that waits: a call that does not
+/// (`wait_ns` 0) puts it back and does not report it.
+extern fn mete_poll_wait(q: i32, tags: **any, modes: *i32, max: i32, wait_ns: i64) -> i32 {
+	let port := q as u32 as usize
+	let mut got: [128]Entry = [Entry{key: 0, tag: @ptr(0), inner: 0, bytes: 0}; 128]
+	let want := if max as i64 > BATCH { BATCH as u32 } else { max as u32 }
+	let mut n: u32 = 0
+	if wait_ns <= 0 {
+		if GetQueuedCompletionStatusEx(port, &got[0], want, &n, if wait_ns < 0 { FOREVER } else { 0 }, 0) == 0 {
+			n = 0
+		}
+	} else {
+		let timer := timer_take()
+		let mut due := -((wait_ns - 1) / 100 + 1)
+		let set := timer != 0 and SetWaitableTimer(timer, &due, 0, time_is_up, @ptr(0), 0) != 0
+		// Without a timer the port's own time, and with one as a net under
+		// it: whole milliseconds, not fewer than asked for.
+		let ms := (wait_ns - 1) / 1000000 + 1
+		if GetQueuedCompletionStatusEx(port, &got[0], want, &n, (if ms > 0x7FFFFFFF { 0x7FFFFFFF } else { ms }) as u32, 1) == 0 {
+			n = 0
+		}
+		if set {
+			// Takes back a call that has not run yet, too.
+			CancelWaitableTimer(timer)
+		}
+		timer_put(timer)
+	}
+	let mut out: i64 = 0
+	for i in 0..n as i64 {
+		let one := got[i]
+		if one.key == WAKE and wait_ns == 0 {
+			mete_poll_wake(q, one.tag)
+			continue
+		}
+		if one.key == SOCKET {
+			let a := one.tag as *Ask
+			if answered(a) {
+				tags.offset(out).* = a.*.tag
+				modes.offset(out).* = a.*.mode
+				out += 1
+			}
+			continue
+		}
+		tags.offset(out).* = one.tag
+		modes.offset(out).* = 1
+		out += 1
+	}
+	out as i32
+}
+
+// Only its coming matters: it ends the wait.
+extern fn time_is_up(arg: *any, low: u32, high: u32) {
+}
+
+// One worker waits at a time, so one timer is kept (0: none, or in use); a
+// wait beside it makes its own.
+let kept := atomic.Atomic[usize].new(0)
+
+fn timer_take() -> usize {
+	let t := counts.load_usize(&kept, atomic.Order.Acquire)
+	if t != 0 and @intrinsic("atomic_cas_at", &kept as *any as *usize, t, 0 as usize, atomic.Order.AcqRel) {
+		return t
+	}
+	CreateWaitableTimerExW(@ptr(0), @ptr(0), EXACT, ALL_ACCESS)
+}
+
+fn timer_put(t: usize) {
+	if t != 0 and not @intrinsic("atomic_cas_at", &kept as *any as *usize, 0 as usize, t, atomic.Order.AcqRel) {
+		CloseHandle(t)
+	}
+}
+
+const thread := @import("thread_windows.mete")
+
+extern fn mete_time_now_ns() -> i64
+
+extern fn wakes_later(arg: *any) -> *any {
+	thread.pause_ms(30)
+	mete_poll_wake((arg as *i32).*, arg)
+	@ptr(0)
+}

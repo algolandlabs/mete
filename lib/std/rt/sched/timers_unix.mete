@@ -1,0 +1,265 @@
+// The deadlines of the green scheduler: a socket's timeout, `time.sleep`, the
+// timeout of a `task.select`.
+//
+// Each worker has a heap of timers, the earliest first, under a lock of its
+// own. A timer is a record in the frame of the task that waits: it is put in
+// when the task parks and taken out when it runs again, so a heap holds no
+// memory of its own but its array. What a timer does when its moment comes
+// (wake a sleeper, tell a wait it timed out, end a select) is the scheduler's:
+// `mete_timer_fire`.
+
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_fit(p: *any, size: usize) -> *any
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn mete_time_now_ns() -> i64
+
+// The system's lock, in eight words (see mutex.mete).
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+// What a timer does when its moment comes is the scheduler's: the
+// function it gave `mete_timers_init` (called with the heap's lock held,
+// so the task that owns the timer cannot leave `mete_timer_del` before
+// it is over).
+let fire_at := atomic.Atomic[usize].new(0)
+
+fn fire(t: *Timer) {
+	let mut cell: usize = @intrinsic("atomic_load_at", &fire_at as *any as *usize, atomic.Order.Relaxed)
+	// An address as a function: through a cell that holds it.
+	let f := (&cell as *any as *extern fn(*Timer)).*
+	f(t)
+}
+
+/// "No deadline": later than any.
+pub const NEVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+/// A timer, as the scheduler lays it out (core_unix.mete makes them
+/// in the frames of waiting tasks).
+pub extern struct Timer {
+	// Monotonic nanoseconds.
+	when: i64
+	// The task to wake; the wait it bounds (null for a sleep) and that
+	// wait's direction.
+	task: *any
+	wait: *any
+	mode: i32
+	// Where it is (atomic): null once popped or removed.
+	heap: *Heap
+	// The heap it was added to: its lock covers a firing.
+	home: *Heap
+	// Its place in the heap's array.
+	index: i64
+	// A `task.select`'s `armed`: wake only after taking it 1 -> 0.
+	gate: *i32
+}
+
+extern struct Heap {
+	lock: [8]u64
+	items: **Timer
+	len: i64
+	cap: i64
+	// Atomic: the first item's `when`, `NEVER` when empty.
+	next_due: i64
+}
+
+// The workers' heaps (made once, before the workers start) and how many.
+let heaps_at := atomic.Atomic[usize].new(0)
+let heaps_n := atomic.Atomic[i64].new(0)
+
+fn heap_of(i: i64) -> *Heap {
+	let at: usize = @intrinsic("atomic_load_at", &heaps_at as *any as *usize, atomic.Order.Relaxed)
+	@ptr(at + (i as usize) * (@sizeOf(Heap) as usize))
+}
+
+fn item(h: *Heap, i: i64) -> *Timer {
+	h.*.items.offset(i).*
+}
+
+fn set(h: *Heap, i: i64, t: *Timer) {
+	h.*.items.offset(i).* = t
+	t.*.index = i
+}
+
+// The item at `i` moves towards the first place while it is earlier than
+// its parent.
+fn up(h: *Heap, at: i64) {
+	let t := item(h, at)
+	let mut i := at
+	while i > 0 {
+		let parent := (i - 1) / 2
+		if item(h, parent).*.when <= t.*.when {
+			break
+		}
+		set(h, i, item(h, parent))
+		i = parent
+	}
+	set(h, i, t)
+}
+
+// The item at `i` moves away from the first place while a child is
+// earlier.
+fn down(h: *Heap, at: i64) {
+	let t := item(h, at)
+	let mut i := at
+	while true {
+		let mut child := 2 * i + 1
+		if child >= h.*.len {
+			break
+		}
+		if child + 1 < h.*.len and item(h, child + 1).*.when < item(h, child).*.when {
+			child += 1
+		}
+		if item(h, child).*.when >= t.*.when {
+			break
+		}
+		set(h, i, item(h, child))
+		i = child
+	}
+	set(h, i, t)
+}
+
+// The lock is held.
+fn note_due(h: *Heap) {
+	let due: i64 = if h.*.len > 0 { item(h, 0).*.when } else { NEVER }
+	@intrinsic("atomic_store_at", &h.*.next_due, due, atomic.Order.SeqCst)
+}
+
+// Takes `t` out of `h`. The lock is held.
+fn remove(h: *Heap, t: *Timer) {
+	let i := t.*.index
+	h.*.len -= 1
+	if i != h.*.len {
+		set(h, i, item(h, h.*.len))
+		down(h, i)
+		up(h, i)
+	}
+	let none_: *Heap = @ptr(0)
+	@intrinsic("atomic_store_at", &t.*.heap as *any as *usize, @intFromPtr(none_), atomic.Order.Release)
+	note_due(h)
+}
+
+/// One heap for each of `workers` workers, all empty; `on_fire` is what a
+/// due timer is given to. Called once, when the scheduler starts.
+extern fn mete_timers_init(workers: i64, on_fire: extern fn(*Timer)) {
+	let mut holder: [1]extern fn(*Timer) = [on_fire]
+	@intrinsic("atomic_store_at", &fire_at as *any as *usize, (&holder[0] as *any as *usize).*, atomic.Order.Release)
+	let size := (workers as usize) * (@sizeOf(Heap) as usize)
+	let all := mete_heap_zero(size)
+	if @intFromPtr(all) == 0 {
+		let m := "out of memory".bytes()
+		let at := "runtime".bytes()
+		mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+	}
+	let no_attr: *any = @ptr(0)
+	let mut i: i64 = 0
+	while i < workers {
+		let h: *Heap = @ptr(@intFromPtr(all) + (i as usize) * (@sizeOf(Heap) as usize))
+		pthread_mutex_init(&h.*.lock[0], no_attr)
+		h.*.next_due = NEVER
+		i += 1
+	}
+	@intrinsic("atomic_store_at", &heaps_at as *any as *usize, @intFromPtr(all), atomic.Order.Release)
+	@intrinsic("atomic_store_at", &heaps_n as *any as *i64, workers, atomic.Order.Release)
+}
+
+/// Adds `t` (its `when`, task, wait and gate set) to the heap of worker
+/// `worker`.
+extern fn mete_timer_add(t: *Timer, worker: i64) {
+	let h := heap_of(worker)
+	pthread_mutex_lock(&h.*.lock[0])
+	if h.*.len == h.*.cap {
+		let cap: i64 = if h.*.cap > 0 { h.*.cap * 2 } else { 64 }
+		let items := mete_heap_fit(h.*.items as *any, (cap * 8) as usize)
+		if @intFromPtr(items) == 0 {
+			pthread_mutex_unlock(&h.*.lock[0])
+			let m := "out of memory".bytes()
+			let at := "runtime".bytes()
+			mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+		}
+		h.*.items = items as **Timer
+		h.*.cap = cap
+	}
+	t.*.home = h
+	@intrinsic("atomic_store_at", &t.*.heap as *any as *usize, @intFromPtr(h), atomic.Order.Release)
+	set(h, h.*.len, t)
+	h.*.len += 1
+	up(h, t.*.index)
+	note_due(h)
+	pthread_mutex_unlock(&h.*.lock[0])
+}
+
+/// Removes `t` if it has not fired. Returns once nobody touches `t` any
+/// more: a firing in progress holds the heap's lock until it is done.
+///
+/// A timer that was popped has no heap any more, but its firing may still be
+/// going on: it reads `t`, and a select's `gate` or a wait through it, all on
+/// the stack of the task that owns `t`. That task can be here before the firing
+/// is over when something else woke it (a channel, an event), so it waits for
+/// the lock of the heap the timer was in; leaving at once let it reuse that
+/// stack under the firing. A plain sleep is woken by the firing itself, whose
+/// last step is that wake: it need not wait.
+extern fn mete_timer_del(t: *Timer) {
+	let mut at: usize = @intrinsic("atomic_load_at", &t.*.heap as *any as *usize, atomic.Order.Acquire)
+	if at == 0 {
+		if @intFromPtr(t.*.gate) == 0 and @intFromPtr(t.*.wait) == 0 {
+			return
+		}
+		at = @intFromPtr(t.*.home)
+	}
+	let h: *Heap = @ptr(at)
+	pthread_mutex_lock(&h.*.lock[0])
+	if @intFromPtr(t.*.heap) == at {
+		remove(h, t)
+	}
+	pthread_mutex_unlock(&h.*.lock[0])
+}
+
+/// Fires the due timers of worker `worker`'s heap. Cheap when none is due
+/// (one atomic load).
+extern fn mete_timers_run(worker: i64) {
+	let h := heap_of(worker)
+	let due: i64 = @intrinsic("atomic_load_at", &h.*.next_due, atomic.Order.Relaxed)
+	if due == NEVER or mete_time_now_ns() < due {
+		return
+	}
+	pthread_mutex_lock(&h.*.lock[0])
+	let now := mete_time_now_ns()
+	while h.*.len > 0 and item(h, 0).*.when <= now {
+		let t := item(h, 0)
+		remove(h, t)
+		fire(t)
+	}
+	pthread_mutex_unlock(&h.*.lock[0])
+}
+
+/// The earliest deadline in worker `worker`'s heap (`NEVER`: none).
+extern fn mete_timers_due(worker: i64) -> i64 {
+	let h := heap_of(worker)
+	@intrinsic("atomic_load_at", &h.*.next_due, atomic.Order.Relaxed)
+}
+
+/// The earliest deadline of every heap (`NEVER`: none).
+extern fn mete_timers_next_due() -> i64 {
+	let n: i64 = @intrinsic("atomic_load_at", &heaps_n as *any as *i64, atomic.Order.Relaxed)
+	let mut due := NEVER
+	let mut i: i64 = 0
+	while i < n {
+		let h := heap_of(i)
+		let d: i64 = @intrinsic("atomic_load_at", &h.*.next_due, atomic.Order.SeqCst)
+		if d < due {
+			due = d
+		}
+		i += 1
+	}
+	due
+}
+
+// The test's own firing: counts, and wakes nobody.
+let fired := atomic.Atomic[i64].new(0)
+
+extern fn count_fired(t: *Timer) {
+	let _: i64 = @intrinsic("atomic_add_at", &fired as *any as *i64, 1 as i64, atomic.Order.Relaxed)
+}

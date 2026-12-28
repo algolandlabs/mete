@@ -1,0 +1,1616 @@
+// One QUIC connection, either side, as a
+// machine (RFC 9000, 9001, 9002): datagrams and the time go in, datagrams and
+// the next time to look come out. No socket, no task, no clock: whoever drives
+// it (a test, an endpoint) calls
+//
+//     receive(datagram, now)      for each that came
+//     next_datagram(now)          until there is none, after anything was done
+//     timer()                     when to call `tick(now)`
+//
+// and works with the streams in between. Times are nanoseconds of any clock
+// that only goes forward.
+
+const crypto := @import("std/crypto")
+const Deque := @import("std/collections").Deque
+const buffers := @import("buffers.mete")
+const errors := @import("error.mete")
+const frame := @import("frame.mete")
+const packet := @import("packet.mete")
+const params := @import("params.mete")
+const protect := @import("protect.mete")
+const ranges := @import("ranges.mete")
+const recovery := @import("recovery.mete")
+const tls := @import("std/tls")
+const wire := @import("wire.mete")
+const Carried := recovery.Carried
+const Frame := frame.Frame
+const Incoming := buffers.Incoming
+const Keys := protect.Keys
+const Kind := packet.Kind
+const Outgoing := buffers.Outgoing
+const Params := params.Params
+const QuicError := errors.QuicError
+const Ranges := ranges.Ranges
+const Recovery := recovery.Recovery
+const Sent := recovery.Sent
+const MS := recovery.MS
+const INITIAL := recovery.INITIAL
+const HANDSHAKE := recovery.HANDSHAKE
+const DATA := recovery.DATA
+
+// The length of our connection ids, how many of the other side's we keep, and
+// how many of ours it is given.
+pub const ID_SIZE: i64 = 8
+const KEPT_IDS: i64 = 4
+const GIVEN_IDS: i64 = 4
+// TLS messages that may wait for a hole before them.
+const MOST_CRYPTO: i64 = 65536
+// Ids to retire that wait to be told: a peer that makes more of them than it
+// lets us tell is making them on purpose (CVE-2024-22189).
+const MOST_RETIRING: i64 = 32
+// Ranges of packet numbers an ACK tells of.
+const MOST_RANGES: i64 = 64
+// How long we wait with an ACK.
+const ACK_DELAY_MS: i64 = 25
+
+/// The limits of one side.
+pub struct Options {
+	/// How long the connection may be silent; 0: for ever.
+	pub idle_ms: i64 = 30000
+	/// How many bytes are held for a reader that is slow, on one stream and on
+	/// all of them, and how many of a writer on one stream.
+	pub window: i64 = 1048576
+	pub connection_window: i64 = 16777216
+	/// How many streams the other side may have open at once.
+	pub streams: i64 = 100
+	pub uni_streams: i64 = 100
+	/// What stateless reset tokens are made from; empty: none are given.
+	pub reset_key: [..]u8 = []
+}
+
+/// Why nothing more can be done on a stream.
+pub error StreamError {
+	/// The other side gave up sending on it, with its code.
+	Reset(code: i64)
+	/// The other side does not want what we send, with its code.
+	Stopped(code: i64)
+	/// This side ended it, or it was never open this way.
+	Closed
+	/// The connection has ended.
+	Gone
+}
+
+/// How a connection ended.
+pub struct End {
+	/// Whether the other side ended it.
+	pub remote: bool
+	/// Whether `code` is the application's; else it is one of QUIC's
+	/// (`errors`).
+	pub app: bool
+	pub code: i64
+	pub why: str
+
+	/// The words for it.
+	pub fn describe(self) -> str {
+		let who := if self.remote { "the other side ended it: " } else { "" }
+		let what := if self.app { "code {self.code}" } else { errors.code_name(self.code) }
+		let why := if self.why == "" { "" } else { ": {self.why}" }
+		"{who}{what}{why}"
+	}
+}
+
+// Whose handshake it is.
+enum Side {
+	Client(c: tls.handshake.Client)
+	Server(s: tls.server_handshake.Server)
+}
+
+// What there is of each packet number space.
+struct Space {
+	read: ?Keys = none
+	write: ?Keys = none
+	// The packets that came; those below `floor` count as come.
+	came: Ranges
+	floor: i64 = 0
+	// When the largest came; how many that ask for an ACK have none yet, and
+	// when it must go at the latest (0: not due).
+	came_at: i64 = 0
+	unanswered: i64 = 0
+	ack_at: i64 = 0
+	// TLS's messages.
+	crypto_in: Incoming
+	crypto_out: Outgoing
+	// Packets to send whatever the window says.
+	probes: i64 = 0
+}
+
+fn new_space() -> Space {
+	Space{came: Ranges.new(), crypto_in: Incoming.new(), crypto_out: Outgoing.new()}
+}
+
+struct Stream {
+	incoming: Incoming
+	outgoing: Outgoing
+	// Which ways it goes.
+	reads: bool
+	writes: bool
+	// Up to where the other side takes, and up to where it may send.
+	send_limit: i64
+	recv_limit: i64
+	tell_limit: bool = false
+	// Our reset and our wish that it stops: the code, -1 for none; whether it
+	// must be told, and whether it is there.
+	reset: i64 = -1
+	tell_reset: bool = false
+	reset_there: bool = false
+	stop: i64 = -1
+	tell_stop: bool = false
+	// Theirs.
+	peer_reset: i64 = -1
+	peer_stop: i64 = -1
+	// It is in `ready`.
+	queued: bool = false
+
+	// Whether the way in, and the way out, is over.
+	fn is_over(self) -> bool {
+		let read := not self.reads or self.peer_reset >= 0 or self.incoming.is_read() or (self.stop >= 0 and self.incoming.size != none)
+		let written := not self.writes or self.reset_there or self.outgoing.is_done()
+		read and written
+	}
+}
+
+// A connection id, with what a stateless reset for it ends with.
+struct Id {
+	seq: i64
+	id: [..]u8
+	token: [..]u8 = []
+}
+
+/// The connection.
+pub struct Connection {
+	serves: bool
+	side: Side
+	opts: Options
+	ours: Params
+	theirs: Params
+	spaces: [3]Space
+	recovery: Recovery
+	// The size of datagrams.
+	datagram: i64 = params.LEAST_DATAGRAM
+
+	// Ids: ours, theirs, and the numbers of theirs we are done with and have
+	// to say so.
+	mine: [..]Id
+	next_id: i64 = 1
+	tell_ids: [..]i64 = []
+	peers: [..]Id
+	retired_to: i64 = 0
+	retiring: [..]i64 = []
+	// The client's first destination, the token of a Retry and whom it was
+	// from.
+	first_to: [..]u8
+	token: [..]u8 = []
+	retry_from: ?[..]u8 = none
+	// Whether a packet of the other side opened: then its id is known.
+	heard: bool = false
+
+	// The handshake: done here, and known to be done there.
+	connected: bool = false
+	confirmed: bool = false
+	tell_done: bool = false
+	// The other side's address is proven (a server's worry); what came and
+	// went before.
+	proven: bool
+	bytes_in: i64 = 0
+	bytes_out: i64 = 0
+
+	// Keys of data: how often each direction's changed, the first packet of
+	// the present ones each way, those before and after.
+	read_turn: i64 = 0
+	write_turn: i64 = 0
+	read_from: i64 = 0
+	write_from: i64 = 0
+	before: ?Keys = none
+	after: ?Keys = none
+	forged: i64 = 0
+
+	// Streams, by number; how many of each kind there have been (index 0 to 3:
+	// the two low bits of their numbers), and how many there may be.
+	streams: map[i64]Stream = {}
+	opened: [4]i64 = [0, 0, 0, 0]
+	allowed: [4]i64 = [0, 0, 0, 0]
+	tell_streams: [2]bool = [false, false]
+	accepted: Deque[i64]
+	// Streams with something to send, taking turns.
+	ready: Deque[i64]
+	// Of all streams: sent and how much may be; came, was read, and may come.
+	data_out: i64 = 0
+	data_out_limit: i64 = 0
+	data_in: i64 = 0
+	data_read: i64 = 0
+	data_in_limit: i64
+	tell_data: bool = false
+	// Challenges of the path to be answered.
+	answers: Deque[[..]u8]
+
+	// When something last came, or first went after that.
+	alive: i64
+	asked_since: bool = false
+	// The end: how, until when it is remembered, whether it is to be told.
+	end: ?End = none
+	end_frame: i64 = 0
+	gone_at: i64 = 0
+	tell_end: bool = false
+	heard_since_end: i64 = 0
+	gone: bool = false
+
+	/// A client's connection to the server `host`; `config.alpn` must name the
+	/// protocol.
+	pub fn client(host: str, config: tls.Config, opts: Options, now: i64) -> Connection {
+		let id := crypto.random.bytes(ID_SIZE)
+		let to := crypto.random.bytes(ID_SIZE)
+		let ours := our_params(opts, id)
+		let mut hs := tls.handshake.Client.over_quic(host, config, ours.encode())
+		hs.start()
+		let mut c := new_connection(false, Side.Client(hs), opts, ours, id, to, to, now)
+		let mine, theirs := protect.initial(to)
+		c.spaces[INITIAL].write = mine
+		c.spaces[INITIAL].read = theirs
+		c.collect()
+		c
+	}
+
+	/// A server's, for a client whose first packet has the head `h`. `first_to`
+	/// is where that client's very first went when a Retry sent it here with a
+	/// token that was good: its address is proven then.
+	pub fn server(config: tls.ServerConfig, opts: Options, h: packet.Head, first_to: ?[..]u8, now: i64) -> Connection {
+		let id := crypto.random.bytes(ID_SIZE)
+		let mut ours := our_params(opts, id)
+		ours.first_to = first_to.clone() else h.to.clone()
+		if first_to != none {
+			ours.retry_from = h.to.clone()
+		}
+		if len(opts.reset_key) > 0 {
+			ours.reset_token = reset_token(opts.reset_key, id)
+		}
+		let hs := tls.server_handshake.Server.over_quic(config, ours.encode())
+		let mut c := new_connection(true, Side.Server(hs), opts, ours, id, h.from, h.to, now)
+		c.proven = first_to != none
+		let theirs, mine := protect.initial(h.to)
+		c.spaces[INITIAL].write = mine
+		c.spaces[INITIAL].read = theirs
+		c
+	}
+
+	// ---- What the driver asks ----
+
+	/// The ids datagrams for this connection come to.
+	pub fn ids(self) -> [..][..]u8 {
+		let mut out: [..][..]u8
+		for i in self.mine {
+			out.append(i.id.clone())
+		}
+		out
+	}
+
+	/// Whether the handshake is done.
+	pub fn is_connected(self) -> bool {
+		self.connected
+	}
+
+	/// How it ended; none while it has not. It still has things to send and to
+	/// wait for until `is_gone`.
+	pub fn ended(self) -> ?End {
+		self.end.clone()
+	}
+
+	/// Whether it can be forgotten.
+	pub fn is_gone(self) -> bool {
+		self.gone
+	}
+
+	/// The protocol agreed on.
+	pub fn alpn(self) -> str {
+		match self.side {
+			Client(c) => c.alpn
+			Server(s) => s.alpn
+		}
+	}
+
+	/// The time a round trip takes, in nanoseconds.
+	pub fn round_trip(self) -> i64 {
+		self.recovery.rtt.smoothed
+	}
+
+	/// When `tick` is due, none for never.
+	pub fn timer(self) -> ?i64 {
+		if self.gone {
+			return none
+		}
+		if self.end != none {
+			return self.gone_at
+		}
+		let mut at := 0
+		let idle := self.idle_wait()
+		if idle > 0 {
+			at = self.alive + idle
+		}
+		for s in 0..3 {
+			let t := self.spaces[s].ack_at
+			if t != 0 and (at == 0 or t < at) {
+				at = t
+			}
+		}
+		if not self.is_held() {
+			if let t := self.loss_timer() {
+				if at == 0 or t.0 < at {
+					at = t.0
+				}
+			}
+		}
+		if at == 0 { none } else { at }
+	}
+
+	// The recovery's timer. A client whose server may be held back until it
+	// hears more goes on asking with nothing on its way (RFC 9002 §6.2.2.1).
+	fn loss_timer(self) -> ?(i64, i64, bool) {
+		if let t := self.recovery.timer(self.theirs.ack_delay_ms * MS, self.confirmed) {
+			return t
+		}
+		if self.serves or self.confirmed or self.recovery.largest_acked(HANDSHAKE) >= 0 {
+			return none
+		}
+		let space := if self.spaces[HANDSHAKE].write != none { HANDSHAKE } else { INITIAL }
+		(self.alive + self.recovery.probe_wait(0), space, false)
+	}
+
+	fn idle_wait(self) -> i64 {
+		let a := self.ours.idle_ms
+		let b := self.theirs.idle_ms
+		let ms := if a == 0 { b } else if b == 0 or a < b { a } else { b }
+		if ms == 0 {
+			return 0
+		}
+		// (Three probes, §10.1: of the first wait, not of one that has doubled, or
+		// the end would move away with every probe.)
+		let least := 3 * (self.recovery.rtt.probe() + self.theirs.ack_delay_ms * MS)
+		if ms * MS > least { ms * MS } else { least }
+	}
+
+	/// The time has come that `timer` said, or it has passed.
+	pub fn tick(mut self, now: i64) {
+		if self.gone {
+			return
+		}
+		if self.end != none {
+			if now >= self.gone_at {
+				self.gone = true
+			}
+			return
+		}
+		let idle := self.idle_wait()
+		if idle > 0 and now >= self.alive + idle {
+			self.end = End{remote: false, app: false, code: errors.NO_ERROR, why: "nothing was heard for {idle / MS} ms"}
+			self.gone = true
+			return
+		}
+		for s in 0..3 {
+			if self.spaces[s].ack_at != 0 and now >= self.spaces[s].ack_at {
+				// (Two are always answered at once.)
+				self.spaces[s].unanswered = 2
+			}
+		}
+		if self.is_held() {
+			return
+		}
+		if let t := self.loss_timer() {
+			let at, space, for_loss := t
+			if now < at {
+				return
+			}
+			if for_loss {
+				for p in self.recovery.look(space, now) {
+					self.lost(space, p.carried)
+				}
+				return
+			}
+			self.recovery.probes += 1
+			self.spaces[space].probes = 2
+			// The oldest goes again: new data may be none, or wait for it.
+			self.lost(space, self.recovery.oldest(space))
+		}
+	}
+
+	// ---- Streams ----
+
+	/// Opens a stream, `uni` for one way only; none while the other side takes
+	/// no more, or the connection is not there yet or has ended.
+	pub fn open(mut self, uni: bool) -> ?i64 {
+		let kind := (if self.serves { 1 } else { 0 }) | (if uni { 2 } else { 0 })
+		if not self.connected or self.end != none or self.opened[kind] >= self.allowed[kind] {
+			return none
+		}
+		let id := self.opened[kind] << 2 | kind
+		self.opened[kind] += 1
+		self.add_stream(id)
+		id
+	}
+
+	/// The next stream the other side has opened; none when there is none now.
+	pub fn accept(mut self) -> ?i64 {
+		self.accepted.pop_front()
+	}
+
+	/// Takes what is to be sent on a stream: how much of it, 0 when so much
+	/// waits already that the writer has to.
+	pub fn write(mut self, id: i64, data: []u8) -> StreamError!i64 {
+		try self.may_write(id)
+		let free := self.opts.window - self.streams[id].outgoing.held()
+		let n := if len(data) < free { len(data) } else if free > 0 { free } else { 0 }
+		self.streams[id].outgoing.write(data[..n])
+		self.make_ready(id)
+		n
+	}
+
+	/// Nothing more will be written on the stream.
+	pub fn finish(mut self, id: i64) -> StreamError! {
+		try self.may_write(id)
+		self.streams[id].outgoing.end()
+		self.make_ready(id)
+	}
+
+	fn may_write(self, id: i64) -> StreamError! {
+		if self.end != none {
+			return StreamError.Gone
+		}
+		if not (id in self.streams) {
+			return StreamError.Closed
+		}
+		if self.streams[id].peer_stop >= 0 {
+			return StreamError.Stopped(self.streams[id].peer_stop)
+		}
+		if not self.streams[id].writes or self.streams[id].outgoing.ended or self.streams[id].reset >= 0 {
+			return StreamError.Closed
+		}
+	}
+
+	/// Whether everything written on the stream is there.
+	pub fn is_delivered(self, id: i64) -> bool {
+		not (id in self.streams) or not self.streams[id].writes or self.streams[id].outgoing.is_done()
+	}
+
+	/// Moves what came on a stream to `buf`; the count, 0 at its end, none
+	/// when nothing is there now. What came before the connection's end can
+	/// still be read.
+	pub fn read(mut self, id: i64, buf: []mut u8) -> StreamError!?i64 {
+		if not (id in self.streams) or not self.streams[id].reads or self.streams[id].stop >= 0 {
+			return StreamError.Closed
+		}
+		if self.streams[id].peer_reset >= 0 {
+			let code := self.streams[id].peer_reset
+			return StreamError.Reset(code)
+		}
+		let n := self.streams[id].incoming.read(buf)
+		if n > 0 {
+			self.used(n)
+			let to := self.streams[id].incoming.read_to()
+			let s := self.streams[id].incoming.size
+			// Room is told when half of it is used, and a stream whose length
+			// is known needs none.
+			if s == none and self.streams[id].recv_limit - to < self.opts.window / 2 {
+				self.streams[id].recv_limit = to + self.opts.window
+				self.streams[id].tell_limit = true
+				self.make_ready(id)
+			}
+			return n
+		}
+		if self.streams[id].incoming.is_read() {
+			return 0
+		}
+		if self.end != none {
+			return StreamError.Gone
+		}
+		none
+	}
+
+	/// Gives up sending on a stream: what is not there yet is not sent again.
+	pub fn reset(mut self, id: i64, code: i64) {
+		if id in self.streams and self.streams[id].writes and self.streams[id].reset < 0 and not self.streams[id].outgoing.is_done() {
+			self.streams[id].reset = code
+			self.streams[id].tell_reset = true
+			self.make_ready(id)
+		}
+	}
+
+	/// Tells the other side that nothing more is wanted of a stream.
+	pub fn stop(mut self, id: i64, code: i64) {
+		if not (id in self.streams) or not self.streams[id].reads or self.streams[id].stop >= 0 or self.streams[id].peer_reset >= 0 or self.streams[id].incoming.is_read() {
+			return
+		}
+		self.streams[id].stop = code
+		self.streams[id].tell_stop = self.streams[id].incoming.size == none
+		// What came and will not be read is used up.
+		self.used(self.streams[id].incoming.highest - self.streams[id].incoming.read_to())
+		self.make_ready(id)
+	}
+
+	/// Lets go of a stream whose ways are both over; the driver calls it when
+	/// nobody holds the stream any more. Until then it can be asked how it
+	/// ended.
+	pub fn forget(mut self, id: i64) {
+		if not (id in self.streams) or not self.streams[id].is_over() {
+			return
+		}
+		self.streams.remove(id)
+		if (id & 1 == 1) != self.serves {
+			// One more may be opened in its place.
+			let uni := if id & 2 != 0 { 1 } else { 0 }
+			self.allowed[id & 3] += 1
+			self.tell_streams[uni] = true
+		}
+	}
+
+	/// How many streams are not forgotten.
+	pub fn stream_count(self) -> i64 {
+		len(self.streams)
+	}
+
+	/// Ends the connection with a code of the application's.
+	pub fn close(mut self, code: i64, why: str, now: i64) {
+		if self.end == none {
+			self.finish_with(End{remote: false, app: true, code: code, why: why}, now)
+			self.tell_end = true
+		}
+	}
+
+	// It has ended; it is remembered for three probes, so that what is still on
+	// its way is answered and not taken for something new (§10.2).
+	fn finish_with(mut self, e: End, now: i64) {
+		self.end = e.clone()
+		self.gone_at = now + 3 * self.recovery.probe_wait(self.theirs.ack_delay_ms * MS)
+	}
+
+	fn fail(mut self, e: QuicError, now: i64) {
+		match e {
+			Transport(code, frame, why) => {
+				if self.end == none {
+					self.finish_with(End{remote: false, app: false, code: code, why: why}, now)
+					self.end_frame = frame
+					self.tell_end = true
+				}
+			}
+		}
+	}
+
+	fn add_stream(mut self, id: i64) {
+		let ours := (id & 1 == 1) == self.serves
+		let uni := id & 2 != 0
+		let send := if uni { self.theirs.max_uni } else if ours { self.theirs.max_peer } else { self.theirs.max_own }
+		self.streams[id] = Stream{incoming: Incoming.new(), outgoing: Outgoing.new(), reads: not uni or not ours, writes: not uni or ours, send_limit: send, recv_limit: self.opts.window}
+	}
+
+	fn make_ready(mut self, id: i64) {
+		if not self.streams[id].queued and self.stream_has_work(id) {
+			self.streams[id].queued = true
+			self.ready.push_back(id)
+		}
+	}
+
+	fn stream_has_work(self, id: i64) -> bool {
+		if self.streams[id].tell_limit or self.streams[id].tell_reset or self.streams[id].tell_stop {
+			return true
+		}
+		self.streams[id].reset < 0 and self.streams[id].outgoing.has_work(self.limit_of(id))
+	}
+
+	// Up to where a stream may send new bytes: its own limit, and the
+	// connection's.
+	fn limit_of(self, id: i64) -> i64 {
+		let all := self.streams[id].outgoing.sent + self.data_out_limit - self.data_out
+		if self.streams[id].send_limit < all { self.streams[id].send_limit } else { all }
+	}
+
+	// `n` bytes that came will not be held any more.
+	fn used(mut self, n: i64) {
+		self.data_read += n
+		if self.data_in_limit - self.data_read < self.opts.connection_window / 2 {
+			self.data_in_limit = self.data_read + self.opts.connection_window
+			self.tell_data = true
+		}
+	}
+
+	// ---- What comes ----
+
+	/// A datagram from the other side's address.
+	pub fn receive(mut self, b: []u8, now: i64) {
+		if self.gone {
+			return
+		}
+		self.bytes_in += len(b)
+		let mut at := 0
+		let mut opened := false
+		while true {
+			let h := packet.read_head(b, at, ID_SIZE) else break
+			at = h.end
+			match self.take(b, h, now) {
+				ok(good) => {
+					opened = opened or good
+				}
+				err(e) => {
+					opened = true
+					self.fail(e, now)
+				}
+			}
+		}
+		if not opened and self.is_reset(b) {
+			self.end = End{remote: true, app: false, code: errors.NO_ERROR, why: "it does not know the connection any more (a stateless reset)"}
+			self.tell_end = false
+			self.gone_at = now
+			self.gone = true
+		}
+	}
+
+	// Whether it ends with the token of an id we send to (§10.3).
+	fn is_reset(self, b: []u8) -> bool {
+		if len(b) < 21 {
+			return false
+		}
+		for p in self.peers {
+			if len(p.token) == 16 and crypto.constant_time_eq(p.token, b[len(b) - 16..]) {
+				return true
+			}
+		}
+		false
+	}
+
+	// One packet; whether it was from the other side.
+	fn take(mut self, b: []u8, h: packet.Head, now: i64) -> QuicError!bool {
+		let space := match h.kind {
+			Initial => INITIAL
+			Handshake => HANDSHAKE
+			Short => DATA
+			Retry => {
+				self.take_retry(b, h)
+				return false
+			}
+			Versions => {
+				// (A list with ours in it answers nothing we said.)
+				if not self.serves and not self.heard and h.to == self.mine[0].id and not packet.read_versions(b, h).contains(packet.VERSION) {
+					self.end = End{remote: true, app: false, code: errors.CONNECTION_REFUSED, why: "the server does not speak version 1 of QUIC"}
+					self.gone_at = now
+					self.gone = true
+				}
+				return false
+			}
+			_ => return false
+		}
+		let o := (if space == DATA { try self.open_data(b, h) } else { self.open_early(b, h, space) }) else {
+			return false
+		}
+		let reserved := if space == DATA { packet.RESERVED_SHORT } else { packet.RESERVED_LONG }
+		if o.first & reserved != 0 {
+			return broken("bits that must be zero are set in a packet's head")
+		}
+		if self.end != none {
+			// What comes now is answered with the end again, ever more seldom.
+			self.heard_since_end += 1
+			if self.heard_since_end & (self.heard_since_end - 1) == 0 and not self.is_remote_end() {
+				self.tell_end = true
+			}
+			self.look_for_close(o.payload, now)
+			return true
+		}
+		if o.pn < self.spaces[space].floor or self.spaces[space].came.contains(o.pn) {
+			return true
+		}
+		if len(o.payload) == 0 {
+			return broken("a packet without frames")
+		}
+		if not self.heard {
+			self.heard = true
+			if not self.serves {
+				self.peers[0].id = h.from.clone()
+			}
+		} else if space != DATA and h.from != self.first_peer_id() {
+			// (§7.2: its id does not change during the handshake.)
+			return false
+		}
+		self.alive = now
+		self.asked_since = false
+		if self.serves and space == HANDSHAKE {
+			// It has our keys: it is where it says. Nothing goes in Initial
+			// packets any more.
+			self.proven = true
+			self.drop_keys(INITIAL)
+		}
+		let largest := self.spaces[space].came.largest()
+		let _ := self.spaces[space].came.insert(o.pn, o.pn)
+		if o.pn > largest {
+			self.spaces[space].came_at = now
+		}
+		if self.spaces[space].came.count() > MOST_RANGES {
+			self.spaces[space].came.keep(MOST_RANGES)
+			self.spaces[space].floor = self.spaces[space].came.at(0).low
+		}
+		let mut elicits := false
+		let mut r := wire.Reader.of(o.payload)
+		while true {
+			let f := try frame.next(o.payload, r) else break
+			if space != DATA and not f.is_early() {
+				return broken("a frame of data in a packet of the handshake")
+			}
+			elicits = elicits or f.elicits()
+			try self.on_frame(f, space, now)
+		}
+		// (Its keys may be gone by now.)
+		if elicits and self.spaces[space].read != none {
+			self.spaces[space].unanswered += 1
+			// Out of order: the sooner the other side knows, the better.
+			if space != DATA or o.pn != largest + 1 {
+				self.spaces[space].unanswered += 1
+			}
+			if self.spaces[space].ack_at == 0 {
+				self.spaces[space].ack_at = now + ACK_DELAY_MS * MS
+			}
+		}
+		true
+	}
+
+	fn is_remote_end(self) -> bool {
+		if let e := self.end { e.remote } else { false }
+	}
+
+	fn first_peer_id(self) -> [..]u8 {
+		self.peers[0].id.clone()
+	}
+
+	fn open_early(mut self, b: []u8, h: packet.Head, space: i64) -> ?packet.Opened {
+		if let k := self.spaces[space].read {
+			return packet.open(k, b, h, self.spaces[space].came.largest())
+		}
+		none
+	}
+
+	// A packet of data: with the present keys, those before (it is late), or
+	// the next (the other side changed them, RFC 9001 §6).
+	fn open_data(mut self, b: []u8, h: packet.Head) -> QuicError!?packet.Opened {
+		let mut o: ?packet.Opened = none
+		let mut turned := false
+		if let k := self.spaces[DATA].read {
+			let p := b[h.start..h.end]
+			let head := k.unmask(p, h.pn_at - h.start) else return none
+			let pn := packet.number_of(head, self.spaces[DATA].came.largest())
+			let sealed := p[len(head)..]
+			let first := head[0] as i64
+			let mut payload: ?[..]u8 = none
+			if (first & packet.KEY_PHASE != 0) == (self.read_turn & 1 == 1) {
+				payload = k.open(head, pn, sealed)
+			} else if pn < self.read_from {
+				if let old := self.before {
+					payload = old.open(head, pn, sealed)
+				}
+			} else if let next := self.after {
+				payload = next.open(head, pn, sealed)
+				turned = payload != none
+			}
+			if let text := payload {
+				o = packet.Opened{pn: pn, first: first, payload: text}
+			} else {
+				self.forged += 1
+				if self.forged > k.most_forged() {
+					return QuicError.Transport(errors.AEAD_LIMIT_REACHED, 0, "too many packets that do not open")
+				}
+			}
+		}
+		if turned {
+			if let good := o {
+				self.turn_read_keys(good.pn)
+			}
+		}
+		o
+	}
+
+	fn turn_read_keys(mut self, pn: i64) {
+		let next := self.after.clone() else return
+		self.before = self.spaces[DATA].read.clone()
+		self.after = next.following()
+		self.spaces[DATA].read = next
+		self.read_turn += 1
+		self.read_from = pn
+		if self.write_turn < self.read_turn {
+			self.turn_write_keys()
+		}
+	}
+
+	fn turn_write_keys(mut self) {
+		if let w := self.spaces[DATA].write {
+			let next := w.following()
+			self.spaces[DATA].write = next
+			self.write_turn += 1
+			self.write_from = self.recovery.next_pn(DATA)
+		}
+	}
+
+	/// New keys for what this side sends; the other side follows. False when
+	/// it is too soon: the last change is not known to be there.
+	pub fn update_keys(mut self) -> bool {
+		if not self.confirmed or self.write_turn != self.read_turn or self.recovery.largest_acked(DATA) < self.write_from {
+			return false
+		}
+		self.turn_write_keys()
+		true
+	}
+
+	fn take_retry(mut self, b: []u8, h: packet.Head) {
+		if self.serves or self.heard or self.retry_from != none or h.to != self.mine[0].id or not packet.is_retry_for(self.first_to, b, h) {
+			return
+		}
+		self.retry_from = h.from.clone()
+		self.token = h.token.clone()
+		self.peers[0].id = h.from.clone()
+		let mine, theirs := protect.initial(h.from)
+		self.spaces[INITIAL].write = mine
+		self.spaces[INITIAL].read = theirs
+		// What went is not answered any more: the hello goes again.
+		self.recovery.drop_space(INITIAL)
+		let n := self.spaces[INITIAL].crypto_out.sent
+		self.spaces[INITIAL].crypto_out.lose(0, n, false)
+	}
+
+	// The connection has ended here; whether the other side ends it too.
+	fn look_for_close(mut self, payload: []u8, now: i64) {
+		let mut r := wire.Reader.of(payload)
+		while true {
+			let next := frame.next(payload, r) else return
+			let f := next else return
+			match f {
+				Close(_, _, _, _) => {
+					self.gone_at = now
+					self.gone = true
+				}
+				_ => {}
+			}
+		}
+	}
+
+	fn on_frame(mut self, f: Frame, space: i64, now: i64) -> QuicError! {
+		match f {
+			Padding(_) => {}
+			Ping => {}
+			Ack(list, delay, ce) => try self.on_ack(list, delay, ce, space, now)
+			Crypto(offset, data) => {
+				if offset + len(data) > self.spaces[space].crypto_in.read_to() + MOST_CRYPTO {
+					return QuicError.Transport(errors.CRYPTO_BUFFER_EXCEEDED, frame.CRYPTO, "too much of the handshake at once")
+				}
+				try self.spaces[space].crypto_in.add(offset, data, false)
+				let next := self.spaces[space].crypto_in.take()
+				if len(next) > 0 {
+					try self.feed(space, next, now)
+				}
+			}
+			Stream(id, offset, data, end) => {
+				if not try self.find(id, true, frame.STREAM) {
+					return
+				}
+				let to := offset + len(data)
+				let more := self.streams[id].incoming.growth(to)
+				try self.count_in(id, to, more)
+				try self.streams[id].incoming.add(offset, data, end)
+				if self.streams[id].stop >= 0 {
+					self.used(more)
+				}
+			}
+			ResetStream(id, code, size) => {
+				if not try self.find(id, true, frame.RESET_STREAM) {
+					return
+				}
+				let more := self.streams[id].incoming.growth(size)
+				try self.count_in(id, size, more)
+				try self.streams[id].incoming.check_size(size, true)
+				if self.streams[id].peer_reset < 0 and not self.streams[id].incoming.is_read() {
+					let held := self.streams[id].incoming.highest - self.streams[id].incoming.read_to()
+					self.used(more + if self.streams[id].stop < 0 { held } else { 0 })
+					self.streams[id].incoming.highest += more
+					self.streams[id].incoming.size = size
+					self.streams[id].peer_reset = code
+				}
+			}
+			StopSending(id, code) => {
+				if not try self.find(id, false, frame.STOP_SENDING) {
+					return
+				}
+				if self.streams[id].peer_stop < 0 {
+					self.streams[id].peer_stop = code
+					// (§3.5: it is answered with a reset of the same code.)
+					self.reset(id, code)
+				}
+			}
+			MaxData(most) => {
+				if most > self.data_out_limit {
+					self.data_out_limit = most
+					self.wake_all()
+				}
+			}
+			MaxStreamData(id, most) => {
+				if not try self.find(id, false, frame.MAX_STREAM_DATA) {
+					return
+				}
+				if most > self.streams[id].send_limit {
+					self.streams[id].send_limit = most
+					self.make_ready(id)
+				}
+			}
+			MaxStreams(uni, most) => {
+				let kind := (if self.serves { 1 } else { 0 }) | (if uni { 2 } else { 0 })
+				if most > self.allowed[kind] {
+					self.allowed[kind] = most
+				}
+			}
+			DataBlocked(_) => {}
+			StreamDataBlocked(id, _) => {
+				let _ := try self.find(id, true, frame.STREAM_DATA_BLOCKED)
+			}
+			StreamsBlocked(_, _) => {}
+			NewConnectionId(seq, retire, id, token) => try self.on_new_id(seq, retire, id, token)
+			RetireConnectionId(seq) => try self.on_retire(seq)
+			// (Moving is not done yet: what asks whether we are here is told.)
+			PathChallenge(data) => self.answers.push_back(data.clone())
+			PathResponse(_) => {}
+			NewToken(_) => {
+				if self.serves {
+					return broken("a token from a client")
+				}
+			}
+			Close(app, code, _, why) => {
+				self.finish_with(End{remote: true, app: app, code: code, why: str.from_utf8(why) else ""}, now)
+				self.tell_end = false
+			}
+			HandshakeDone => {
+				if self.serves {
+					return broken("a client that says the handshake is done")
+				}
+				self.confirm()
+			}
+		}
+	}
+
+	fn wake_all(mut self) {
+		let mut ids: [..]i64
+		for id, _ in self.streams {
+			ids.append(id)
+		}
+		for id in ids {
+			self.make_ready(id)
+		}
+	}
+
+	// Bytes up to `to` on a stream, `more` of them new: within both limits.
+	fn count_in(mut self, id: i64, to: i64, more: i64) -> QuicError! {
+		if to > self.streams[id].recv_limit or self.data_in + more > self.data_in_limit {
+			return QuicError.Transport(errors.FLOW_CONTROL_ERROR, frame.STREAM, "more bytes than there was room for")
+		}
+		self.data_in += more
+	}
+
+	// The stream of a frame, for which the other side has to be the one that
+	// sends (`theirs`), or we. False: it was there, and is over. (§19.8, §4.6)
+	fn find(mut self, id: i64, theirs: bool, t: i64) -> QuicError!bool {
+		let ours := (id & 1 == 1) == self.serves
+		if id & 2 != 0 and ours == theirs {
+			return QuicError.Transport(errors.STREAM_STATE_ERROR, t, "a frame of type {t} on a stream that goes the other way")
+		}
+		let kind := id & 3
+		let index := id >> 2
+		if index < self.opened[kind] {
+			return id in self.streams
+		}
+		if ours {
+			return QuicError.Transport(errors.STREAM_STATE_ERROR, t, "stream {id}, which we have not opened")
+		}
+		if index >= self.allowed[kind] {
+			return QuicError.Transport(errors.STREAM_LIMIT_ERROR, t, "stream {id}, more than may be open")
+		}
+		// Those before it are open with it (§3.2).
+		while self.opened[kind] <= index {
+			let n := self.opened[kind] << 2 | kind
+			self.opened[kind] += 1
+			self.add_stream(n)
+			self.accepted.push_back(n)
+		}
+		true
+	}
+
+	fn on_ack(mut self, list: []frame.Range, delay: i64, ce: ?i64, space: i64, now: i64) -> QuicError! {
+		// What it says it waited, no more than it promised to (RFC 9002 §5.3);
+		// in the handshake it does not wait.
+		let most := self.theirs.ack_delay_ms * MS
+		let said := if delay > 1 << 32 { most } else { (delay << self.theirs.ack_exponent) * 1000 }
+		let waited := if space != DATA { 0 } else if said < most { said } else { most }
+		let full := self.recovery.congestion.room() < 2 * self.datagram
+		let o := try self.recovery.acknowledge(space, list, waited, ce, full, now)
+		if len(o.acked) > 0 {
+			// (A client that is not sure of being let in keeps its patience.)
+			if self.serves or self.confirmed or space == HANDSHAKE {
+				self.recovery.probes = 0
+			}
+		}
+		for p in o.acked {
+			self.there(space, p.carried)
+		}
+		for p in o.lost {
+			self.lost(space, p.carried)
+		}
+	}
+
+	// What reached the other side.
+	fn there(mut self, space: i64, list: []Carried) {
+		for c in list {
+			match c {
+				Crypto(offset, size) => self.spaces[space].crypto_out.acknowledge(offset, size, false)
+				Stream(id, offset, size, end) => {
+					if id in self.streams {
+						self.streams[id].outgoing.acknowledge(offset, size, end)
+					}
+				}
+				Reset(id) => {
+					if id in self.streams {
+						self.streams[id].reset_there = true
+					}
+				}
+				Ack(largest) => {
+					// It knows of those: they need not be told again.
+					if largest + 1 > self.spaces[space].floor {
+						self.spaces[space].floor = largest + 1
+						self.spaces[space].came.remove_below(largest)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// What did not: it is to go again, as it is now.
+	fn lost(mut self, space: i64, list: []Carried) {
+		for c in list {
+			match c {
+				Crypto(offset, size) => self.spaces[space].crypto_out.lose(offset, size, false)
+				Stream(id, offset, size, end) => {
+					if id in self.streams and self.streams[id].reset < 0 {
+						self.streams[id].outgoing.lose(offset, size, end)
+						self.make_ready(id)
+					}
+				}
+				Reset(id) => {
+					if id in self.streams and not self.streams[id].reset_there {
+						self.streams[id].tell_reset = true
+						self.make_ready(id)
+					}
+				}
+				Stop(id) => {
+					if id in self.streams and self.streams[id].incoming.size == none {
+						self.streams[id].tell_stop = true
+						self.make_ready(id)
+					}
+				}
+				MaxStreamData(id) => {
+					if id in self.streams and self.streams[id].incoming.size == none {
+						self.streams[id].tell_limit = true
+						self.make_ready(id)
+					}
+				}
+				MaxData => self.tell_data = true
+				MaxStreams(uni) => self.tell_streams[if uni { 1 } else { 0 }] = true
+				NewId(seq) => {
+					for i in self.mine {
+						if i.seq == seq and not self.tell_ids.contains(seq) {
+							self.tell_ids.append(seq)
+						}
+					}
+				}
+				RetireId(seq) => self.retiring.append(seq)
+				Done => self.tell_done = true
+				_ => {}
+			}
+		}
+	}
+
+	// ---- Ids ----
+
+	fn on_new_id(mut self, seq: i64, retire: i64, id: []u8, token: []u8) -> QuicError! {
+		if len(self.peers[0].id) == 0 {
+			return broken("a new connection id from one that uses none")
+		}
+		for p in self.peers {
+			if (p.seq == seq) != (p.id == id) {
+				return broken("the connection id {seq} is not what it was")
+			}
+			if p.seq == seq {
+				return
+			}
+		}
+		if retire > self.retired_to {
+			self.retired_to = retire
+		}
+		if seq < self.retired_to {
+			self.retiring.append(seq)
+		} else {
+			self.peers.append(Id{seq: seq, id: id.clone(), token: token.clone()})
+		}
+		let mut kept: [..]Id
+		for p in self.peers {
+			if p.seq < self.retired_to {
+				self.retiring.append(p.seq)
+			} else {
+				kept.append(p.clone())
+			}
+		}
+		if len(kept) == 0 {
+			return broken("every connection id is retired")
+		}
+		self.peers = kept
+		if len(self.peers) > KEPT_IDS {
+			return QuicError.Transport(errors.CONNECTION_ID_LIMIT_ERROR, frame.NEW_CONNECTION_ID, "more connection ids than we keep")
+		}
+		if len(self.retiring) > MOST_RETIRING {
+			return QuicError.Transport(errors.CONNECTION_ID_LIMIT_ERROR, frame.NEW_CONNECTION_ID, "more connection ids retired than told of")
+		}
+	}
+
+	fn on_retire(mut self, seq: i64) -> QuicError! {
+		if seq >= self.next_id {
+			return broken("the connection id {seq} retired, which was never given")
+		}
+		for i in 0..len(self.mine) {
+			if self.mine[i].seq == seq {
+				self.mine.remove(i)
+				self.give_ids()
+				return
+			}
+		}
+	}
+
+	fn give_ids(mut self) {
+		let most := if self.theirs.ids < GIVEN_IDS { self.theirs.ids } else { GIVEN_IDS }
+		while len(self.mine) < most {
+			let id := crypto.random.bytes(ID_SIZE)
+			// (Without a key its token is one nobody will ever use.)
+			let token := if len(self.opts.reset_key) > 0 { reset_token(self.opts.reset_key, id) } else { crypto.random.bytes(16) }
+			self.mine.append(Id{seq: self.next_id, id: id, token: token})
+			self.tell_ids.append(self.next_id)
+			self.next_id += 1
+		}
+	}
+
+	// ---- The handshake ----
+
+	fn feed(mut self, space: i64, data: []u8, now: i64) -> QuicError! {
+		let level := match space {
+			INITIAL => tls.Level.Initial
+			HANDSHAKE => tls.Level.Handshake
+			_ => tls.Level.Application
+		}
+		let r := match self.side {
+			Client(mut c) => c.feed_quic(level, data)
+			Server(mut s) => s.feed_quic(level, data)
+		}
+		let alert := match self.side {
+			Client(c) => c.session.quic.alert
+			Server(s) => s.session.quic.alert
+		}
+		match r {
+			ok => {}
+			err(e) => return QuicError.Transport(errors.CRYPTO_ERROR + if alert >= 0 { alert } else { 80 }, frame.CRYPTO, "{e}")
+		}
+		self.collect()
+		let done := match self.side {
+			Client(c) => c.session.connected
+			Server(s) => s.session.connected
+		}
+		if done and not self.connected {
+			try self.connect()
+		}
+	}
+
+	// Takes what TLS has to say, and its new keys.
+	fn collect(mut self) {
+		let said := match self.side {
+			Client(mut c) => c.session.take_said()
+			Server(mut s) => s.session.take_said()
+		}
+		for m in said {
+			self.spaces[space_of(m.level)].crypto_out.write(m.data)
+		}
+		let secrets := match self.side {
+			Client(mut c) => c.session.take_secrets()
+			Server(mut s) => s.session.take_secrets()
+		}
+		for s in secrets {
+			let space := space_of(s.level)
+			let keys := Keys.of(s.suite, s.secret)
+			if s.sending {
+				self.spaces[space].write = keys
+			} else {
+				if space == DATA {
+					self.after = keys.following()
+				}
+				self.spaces[space].read = keys
+			}
+		}
+	}
+
+	// TLS is done: the other side's parameters are proven, and count.
+	fn connect(mut self) -> QuicError! {
+		let raw := match self.side {
+			Client(c) => c.session.quic.peer_params.clone()
+			Server(s) => s.session.quic.peer_params.clone()
+		}
+		let p := try Params.decode(raw else [], not self.serves)
+		// The ids in the handshake's packets were not sealed by TLS: here they
+		// are checked (§7.3).
+		if (p.from.clone() else return wrong_ids()) != self.first_peer_id() {
+			return wrong_ids()
+		}
+		if not self.serves {
+			if (p.first_to.clone() else return wrong_ids()) != self.first_to or p.retry_from != self.retry_from {
+				return wrong_ids()
+			}
+			self.peers[0].token = p.reset_token.clone() else []
+		}
+		self.theirs = p.clone()
+		self.data_out_limit = p.max_data
+		let mine := if self.serves { 1 } else { 0 }
+		self.allowed[mine] = p.streams
+		self.allowed[mine | 2] = p.uni_streams
+		self.connected = true
+		if self.serves {
+			self.tell_done = true
+			self.confirm()
+		}
+		self.give_ids()
+	}
+
+	fn confirm(mut self) {
+		if not self.confirmed {
+			self.confirmed = true
+			self.drop_keys(INITIAL)
+			self.drop_keys(HANDSHAKE)
+		}
+	}
+
+	fn drop_keys(mut self, space: i64) {
+		if self.spaces[space].write == none {
+			return
+		}
+		self.spaces[space] = new_space()
+		self.recovery.drop_space(space)
+	}
+
+	// ---- What goes ----
+
+	// Whether a server may send nothing: three times what came is out, and the
+	// address is not proven.
+	fn is_held(self) -> bool {
+		not self.proven and self.bytes_out >= 3 * self.bytes_in
+	}
+
+	/// The next datagram to send, none when there is none now.
+	pub fn next_datagram(mut self, now: i64) -> ?[..]u8 {
+		if self.gone {
+			return none
+		}
+		let mut most := self.datagram
+		if not self.proven and 3 * self.bytes_in - self.bytes_out < most {
+			most = 3 * self.bytes_in - self.bytes_out
+		}
+		if self.end != none {
+			return self.last_words(most, now)
+		}
+		// The payloads first: only when all are there is it known how much
+		// must be filled up.
+		let mut parts: [..]Part
+		let mut size := 0
+		let mut fill := false
+		for space in 0..3 {
+			if self.spaces[space].write == none or (space == DATA and not self.connected) {
+				continue
+			}
+			let pn := self.recovery.next_pn(space)
+			let pn_size := packet.pn_size(pn, self.recovery.largest_acked(space))
+			let over := self.overhead(space, pn_size)
+			let room := most - size - over
+			if room < 32 {
+				break
+			}
+			let mut p := Part{space: space, pn: pn, pn_size: pn_size}
+			self.fill_part(p, room, now)
+			if len(p.payload) == 0 {
+				continue
+			}
+			// (§14.1: a client's Initial shows that the path carries as much,
+			// a server's that asks for an answer too.)
+			if space == INITIAL and (not self.serves or p.elicits) {
+				fill = true
+			}
+			if len(p.payload) + pn_size < 4 {
+				p.payload.resize(4 - pn_size, 0)
+			}
+			size += over + len(p.payload)
+			parts.append(p)
+		}
+		if len(parts) == 0 {
+			return none
+		}
+		if fill and size < params.LEAST_DATAGRAM {
+			// (Not above what may be sent; then the client's next brings more.)
+			let to := if most < params.LEAST_DATAGRAM { most } else { params.LEAST_DATAGRAM }
+			let last := len(parts) - 1
+			let n := len(parts[last].payload)
+			if to > size {
+				parts[last].payload.resize(n + to - size, 0)
+			}
+		}
+		let mut out: [..]u8
+		for p in parts {
+			let start := len(out)
+			self.seal(out, p.space, p.pn, p.pn_size, p.payload)
+			self.recovery.sent(p.space, Sent{pn: p.pn, time: now, size: len(out) - start, elicits: p.elicits, carried: p.carried.clone()})
+			if p.elicits and not self.asked_since {
+				self.asked_since = true
+				self.alive = now
+			}
+			if p.space == HANDSHAKE and not self.serves {
+				// The server has what it needs of our Initial packets.
+				self.drop_keys(INITIAL)
+			}
+		}
+		self.bytes_out += len(out)
+		if let w := self.spaces[DATA].write {
+			// (Early: the other side needs time to follow.)
+			if self.recovery.next_pn(DATA) - self.write_from > w.most_sealed() / 2 {
+				let _ := self.update_keys()
+			}
+		}
+		out
+	}
+
+	fn overhead(self, space: i64, pn_size: i64) -> i64 {
+		match space {
+			INITIAL => packet.long_overhead(Kind.Initial, self.peers[0].id, self.mine_first(), self.token, pn_size)
+			HANDSHAKE => packet.long_overhead(Kind.Handshake, self.peers[0].id, self.mine_first(), [], pn_size)
+			_ => packet.short_overhead(self.peers[0].id, pn_size)
+		}
+	}
+
+	fn mine_first(self) -> [..]u8 {
+		self.ours.from.clone() else panic("unreachable: ours is always said")
+	}
+
+	fn seal(self, out: mut [..]u8, space: i64, pn: i64, pn_size: i64, payload: []u8) {
+		if let k := self.spaces[space].write {
+			match space {
+				INITIAL => packet.put_long(out, k, Kind.Initial, self.peers[0].id, self.mine_first(), self.token, pn, pn_size, payload)
+				HANDSHAKE => packet.put_long(out, k, Kind.Handshake, self.peers[0].id, self.mine_first(), [], pn, pn_size, payload)
+				_ => packet.put_short(out, k, self.peers[0].id, self.write_turn & 1 == 1, pn, pn_size, payload)
+			}
+			return
+		}
+		panic("unreachable: a packet without keys")
+	}
+
+	// The end, in every kind of packet the other side may be able to open.
+	fn last_words(mut self, most: i64, now: i64) -> ?[..]u8 {
+		if not self.tell_end or most < 200 {
+			return none
+		}
+		self.tell_end = false
+		let e := self.end.clone() else return none
+		let mut out: [..]u8
+		for space in 0..3 {
+			if self.spaces[space].write == none or (space == DATA and not self.connected) {
+				continue
+			}
+			let mut payload: [..]u8
+			if e.app and space != DATA {
+				// (§10.2.3: what the application says is not for eyes on the way.)
+				frame.put_close(payload, false, errors.APPLICATION_ERROR, 0, "")
+			} else {
+				frame.put_close(payload, e.app, e.code, self.end_frame, e.why)
+			}
+			let pn := self.recovery.next_pn(space)
+			let pn_size := packet.pn_size(pn, self.recovery.largest_acked(space))
+			if len(out) + self.overhead(space, pn_size) + len(payload) > most {
+				break
+			}
+			self.seal(out, space, pn, pn_size, payload)
+			self.recovery.sent(space, Sent{pn: pn, time: now, size: 0, elicits: false, carried: []})
+		}
+		self.bytes_out += len(out)
+		if len(out) == 0 { none } else { out }
+	}
+
+	// The frames of one packet, `room` bytes of them at most.
+	fn fill_part(mut self, p: mut Part, room: i64, now: i64) {
+		let s := p.space
+		let probing := self.spaces[s].probes > 0
+		// The handshake's messages do not wait behind data that fills the window:
+		// data is not asked about before the handshake is confirmed (RFC 9002
+		// §6.2.1), so both would wait for ever. One packet at a time.
+		let first := s != DATA and self.spaces[s].crypto_out.has_work(wire.MOST) and not self.recovery.is_waiting(s)
+		let may := probing or first or self.recovery.congestion.room() >= self.datagram
+		let due := self.spaces[s].unanswered >= 2 or (self.spaces[s].ack_at != 0 and now >= self.spaces[s].ack_at)
+		// An ACK goes when it is due, or along with anything else.
+		if due or (self.spaces[s].unanswered > 0 and may and self.has_work(s)) {
+			let list := self.spaces[s].came.highest_first()
+			// (Two tasks may read the clock in one order and come here in the other.)
+			let since := if now > self.spaces[s].came_at { now - self.spaces[s].came_at } else { 0 }
+			let waited := since / 1000 >> self.ours.ack_exponent
+			if len(list) > 0 and frame.put_ack(p.payload, list, waited, room) {
+				p.carried.append(Carried.Ack(list[0].high))
+				self.spaces[s].unanswered = 0
+				self.spaces[s].ack_at = 0
+			}
+		}
+		if not may {
+			return
+		}
+		while true {
+			let left := room - len(p.payload) - frame.crypto_overhead(self.spaces[s].crypto_out.sent)
+			if left < 1 {
+				break
+			}
+			let one := self.spaces[s].crypto_out.next(left, wire.MOST) else break
+			frame.put_crypto(p.payload, one.offset, one.data)
+			p.add(Carried.Crypto(one.offset, len(one.data)))
+		}
+		if s == DATA {
+			self.fill_control(p, room)
+			self.fill_streams(p, room)
+		}
+		if probing {
+			self.spaces[s].probes -= 1
+			if not p.elicits and room > len(p.payload) {
+				p.payload.append(frame.PING as u8)
+				p.elicits = true
+			}
+		}
+	}
+
+	fn has_work(self, s: i64) -> bool {
+		self.spaces[s].probes > 0 or self.spaces[s].crypto_out.has_work(wire.MOST) or (s == DATA and (self.ready.len() > 0 or self.tell_done or self.tell_data or self.tell_streams[0] or self.tell_streams[1] or len(self.tell_ids) > 0 or len(self.retiring) > 0 or self.answers.len() > 0))
+	}
+
+	// Frames of the connection itself. (The largest takes 45 bytes.)
+	fn fill_control(mut self, p: mut Part, room: i64) {
+		if self.tell_done and room - len(p.payload) > 45 {
+			self.tell_done = false
+			frame.put_numbers(p.payload, frame.HANDSHAKE_DONE, [])
+			p.add(Carried.Done)
+		}
+		if self.tell_data and room - len(p.payload) > 45 {
+			self.tell_data = false
+			frame.put_numbers(p.payload, frame.MAX_DATA, [self.data_in_limit])
+			p.add(Carried.MaxData)
+		}
+		for uni in 0..2 {
+			if self.tell_streams[uni] and room - len(p.payload) > 45 {
+				self.tell_streams[uni] = false
+				let kind := (if self.serves { 0 } else { 1 }) | uni << 1
+				frame.put_numbers(p.payload, frame.MAX_STREAMS + uni, [self.allowed[kind]])
+				p.add(Carried.MaxStreams(uni == 1))
+			}
+		}
+		while len(self.tell_ids) > 0 and room - len(p.payload) > 45 {
+			let seq := self.tell_ids.pop()
+			for i in self.mine {
+				if i.seq == seq {
+					frame.put_new_id(p.payload, seq, 0, i.id, i.token)
+					p.add(Carried.NewId(seq))
+				}
+			}
+		}
+		while len(self.retiring) > 0 and room - len(p.payload) > 45 {
+			let seq := self.retiring.pop()
+			frame.put_numbers(p.payload, frame.RETIRE_CONNECTION_ID, [seq])
+			p.add(Carried.RetireId(seq))
+		}
+		while self.answers.len() > 0 and room - len(p.payload) > 45 {
+			let data := self.answers.pop_front() else break
+			// (Not sent again: who asked asks again.)
+			frame.put_path(p.payload, frame.PATH_RESPONSE, data)
+			p.elicits = true
+		}
+	}
+
+	fn fill_streams(mut self, p: mut Part, room: i64) {
+		while room - len(p.payload) > 45 {
+			let id := self.ready.pop_front() else break
+			if not (id in self.streams) {
+				continue
+			}
+			self.streams[id].queued = false
+			if self.streams[id].tell_reset {
+				self.streams[id].tell_reset = false
+				frame.put_numbers(p.payload, frame.RESET_STREAM, [id, self.streams[id].reset, self.streams[id].outgoing.sent])
+				p.add(Carried.Reset(id))
+			}
+			if self.streams[id].tell_stop {
+				self.streams[id].tell_stop = false
+				frame.put_numbers(p.payload, frame.STOP_SENDING, [id, self.streams[id].stop])
+				p.add(Carried.Stop(id))
+			}
+			if self.streams[id].tell_limit {
+				self.streams[id].tell_limit = false
+				frame.put_numbers(p.payload, frame.MAX_STREAM_DATA, [id, self.streams[id].recv_limit])
+				p.add(Carried.MaxStreamData(id))
+			}
+			if self.streams[id].reset < 0 {
+				let before := self.streams[id].outgoing.sent
+				let limit := self.limit_of(id)
+				let left := room - len(p.payload) - frame.stream_overhead(id, self.streams[id].outgoing.written() + 1)
+				if left > 0 {
+					if let one := self.streams[id].outgoing.next(left, limit) {
+						self.data_out += self.streams[id].outgoing.sent - before
+						frame.put_stream(p.payload, id, one.offset, one.data, one.end)
+						p.add(Carried.Stream(id, one.offset, len(one.data), one.end))
+					}
+				}
+			}
+			self.make_ready(id)
+		}
+	}
+
+	/// What a `print` shows: no keys.
+	pub fn format(self) -> str {
+		"quic.Connection({if self.serves { "server" } else { "client" }}, {if self.end != none { "ended" } else if self.connected { "connected" } else { "in the handshake" }})"
+	}
+}
+
+// One packet on its way to be made.
+struct Part {
+	space: i64
+	pn: i64
+	pn_size: i64
+	payload: [..]u8 = []
+	elicits: bool = false
+	carried: [..]Carried = []
+
+	// It carries a frame that must arrive.
+	fn add(mut self, c: own Carried) {
+		self.carried.append(c)
+		self.elicits = true
+	}
+}
+
+fn broken(why: str) -> QuicError {
+	QuicError.Transport(errors.PROTOCOL_VIOLATION, 0, why)
+}
+
+fn wrong_ids() -> QuicError {
+	QuicError.Transport(errors.TRANSPORT_PARAMETER_ERROR, 0, "the connection ids of the handshake are not those of its packets")
+}
+
+fn space_of(l: tls.Level) -> i64 {
+	match l {
+		Initial => INITIAL
+		Handshake => HANDSHAKE
+		Application => DATA
+	}
+}
+
+/// What a stateless reset for our id `id` ends with (§10.3.2): whoever has the
+/// key can make it without knowing the connection.
+pub fn reset_token(key: []u8, id: []u8) -> [..]u8 {
+	crypto.hmac(crypto.Algorithm.Sha256, key, id)[..16].clone()
+}
+
+fn our_params(opts: Options, id: []u8) -> Params {
+	Params{idle_ms: opts.idle_ms, max_data: opts.connection_window, max_own: opts.window, max_peer: opts.window, max_uni: opts.window, streams: opts.streams, uni_streams: opts.uni_streams, ack_delay_ms: ACK_DELAY_MS, ids: KEPT_IDS, stays: true, from: id.clone()}
+}
+
+fn new_connection(server: bool, side: own Side, opts: Options, ours: Params, id: []u8, to: []u8, first_to: []u8, now: i64) -> Connection {
+	let mut allowed: [4]i64 = [0, 0, 0, 0]
+	let theirs := if server { 0 } else { 1 }
+	allowed[theirs] = opts.streams
+	allowed[theirs | 2] = opts.uni_streams
+	Connection{serves: server, side: side, opts: opts.clone(), ours: ours.clone(), theirs: Params{}, spaces: [new_space(), new_space(), new_space()], recovery: Recovery.new(params.LEAST_DATAGRAM), mine: [Id{seq: 0, id: id.clone()}], peers: [Id{seq: 0, id: to.clone()}], first_to: first_to.clone(), proven: not server, allowed: allowed, accepted: Deque[i64].new(), ready: Deque[i64].new(), answers: Deque[[..]u8].new(), data_in_limit: opts.connection_window, alive: now}
+}

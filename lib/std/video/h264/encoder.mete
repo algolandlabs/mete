@@ -1,0 +1,1250 @@
+// The H.264 encoder: Constrained Baseline profile, CAVLC; I and P frames.
+//
+// A frame becomes one slice of macroblocks (16 × 16), each coded either as
+// Intra 16 × 16 (one prediction for the whole block, its sixteen DC values
+// transformed again) or Intra 4 × 4 (sixteen blocks, each predicted from
+// the ones before it), whichever costs less: the sum of the absolute
+// Hadamard-transformed residual (SATD) plus λ times the bits the modes
+// take. Chroma has one of four predictions for both its planes.
+//
+// A P frame predicts from the frame before (one reference). Each
+// macroblock is skipped (P_Skip: the predicted motion, nothing coded)
+// when coding it would give nothing anyway — most of a cartoon's still
+// background — else coded with one motion vector for its 16 × 16
+// (found by a diamond search over whole pixels, then refined to half and
+// quarter pixels), or as an intra macroblock where that costs less.
+//
+// The encoder keeps the picture as the decoder will rebuild it
+// (`recon`): every prediction is made from rebuilt samples, and the
+// inverse quantization and transform are the decoder's (transform.mete),
+// so a decoder's output equals `recon` exactly (checked against ffmpeg).
+//
+// Streams: Annex B (start codes). An IDR frame carries the SPS (with the
+// size, the crop of the padding, and the colors: BT.709 limited range)
+// and the PPS. The deblocking filter runs on every rebuilt picture
+// (deblock.mete), as in the decoder.
+
+const bits := @import("bits.mete")
+const Bits := bits.Bits
+const intra := @import("intra.mete")
+const tr := @import("transform.mete")
+const Edge := intra.Edge
+const cavlc := @import("cavlc.mete")
+const deblock := @import("deblock.mete")
+const frames := @import("frame.mete")
+const inter := @import("inter.mete")
+const Frame := frames.Frame
+
+// NAL unit types.
+const NAL_SLICE := 1
+const NAL_IDR := 5
+const NAL_SPS := 7
+const NAL_PPS := 8
+
+/// Intra 4 × 4 coded_block_pattern to its me(v) code (Table 9-4, the
+/// inverse of the intra column).
+const CBP_INTRA: [48]i64 = [3, 29, 30, 17, 31, 18, 37, 8, 32, 38, 19, 9, 20, 10, 11, 2, 16, 33, 34, 21, 35, 22, 39, 4, 36, 40, 23, 5, 24, 6, 7, 1, 41, 42, 43, 25, 44, 26, 46, 12, 45, 47, 27, 13, 28, 14, 15, 0]
+/// Inter coded_block_pattern to its code (Table 9-4, the inter column).
+const CBP_INTER: [48]i64 = [0, 2, 3, 7, 4, 8, 17, 13, 5, 18, 9, 14, 10, 15, 16, 11, 1, 32, 33, 36, 34, 37, 44, 40, 35, 45, 38, 41, 39, 42, 43, 19, 6, 24, 25, 20, 26, 21, 46, 28, 27, 47, 22, 29, 23, 30, 31, 12]
+
+/// An H.264 encoder for frames of one size.
+pub struct Encoder {
+	pub w: i64
+	pub h: i64
+	pub fps: i64
+	/// The QP of the frame being coded; `base` the PPS's (the frames' QPs
+	/// are sent as differences from it).
+	pub qp: i64
+	pub base: i64
+	/// An IDR frame every `gop` frames (0: only the first).
+	pub gop: i64
+	mbw: i64
+	mbh: i64
+	count: i64 = 0
+	since: i64 = 0
+	idr_id: i64 = 0
+	/// The frame as the decoder rebuilds it, and the one before (the
+	/// reference of a P frame).
+	rec: Frame
+	refp: Frame
+	// The reference's half-pixel planes, made once a P frame.
+	planes: inter.Planes
+	// The frame being coded is a P frame; intra mb_types are then 5 more.
+	p_frame: bool = false
+	ioff: i64 = 0
+	// Per macroblock: intra, and its motion (quarter pixels).
+	mbi: [..]bool = []
+	mvx: [..]i64 = []
+	mvy: [..]i64 = []
+	// Per 4 × 4 luma block (a grid of mbw·4 × mbh·4): its coefficient
+	// count (for nC) and its 4 × 4 mode (2 for Intra 16 × 16 blocks).
+	nz: [..]i64 = []
+	modes: [..]i64 = []
+	// Per 4 × 4 chroma block of each plane (mbw·2 × mbh·2).
+	nzu: [..]i64 = []
+	nzv: [..]i64 = []
+
+	/// An encoder for `w` × `h` frames (even sizes) at `fps`, quantizer
+	/// `qp` (0..51). `idr_id`: the first IDR frame's idr_pic_id (0 or 1);
+	/// streams coded in pieces alternate it, since two IDR frames in a row
+	/// must differ in it.
+	pub fn new(w: i64, h: i64, fps: i64, qp: i64, gop: i64 = 0, idr_id: i64 = 0) -> Encoder {
+		let f := Frame.blank(w, h)
+		let q := if qp < 0 { 0 } else if qp > 51 { 51 } else { qp }
+		Encoder{w: w, h: h, fps: fps, qp: q, base: q, gop: gop, idr_id: idr_id % 2, mbw: f.cw / 16, mbh: f.ch / 16, rec: f.clone(), refp: f, planes: inter.Planes{stride: 0}}
+	}
+
+	/// The frame as a decoder shows it after the last `encode`.
+	pub fn recon(self) -> Frame {
+		self.rec.clone()
+	}
+
+	/// One frame's NAL units (SPS and PPS before an IDR frame). `qp`:
+	/// this frame's quantizer (−1: the encoder's); `idr`: start a new
+	/// group here (a scene's start); `intra`: an I frame without starting
+	/// one. Otherwise frames after the first are P frames, with an IDR
+	/// every `gop`.
+	pub fn encode(mut self, f: Frame, qp: i64 = -1, idr: bool = false, intra: bool = false) -> [..]u8 {
+		self.qp = if qp < 0 { self.base } else if qp > 51 { 51 } else { qp }
+		let is_idr := self.count == 0 or idr or (self.gop > 0 and self.since >= self.gop)
+		if is_idr {
+			self.since = 0
+		}
+		self.p_frame = not is_idr and not intra
+		self.ioff = if self.p_frame { 5 } else { 0 }
+		let mut out: [..]u8
+		if is_idr {
+			out.append_all(bits.nal(3, NAL_SPS, self.sps()))
+			out.append_all(bits.nal(3, NAL_PPS, self.pps()))
+		}
+		// The picture before, filtered, is the reference.
+		if self.p_frame {
+			self.refp = self.rec.clone()
+			self.planes = inter.Planes.of(self.refp)
+		}
+		let mut b := Bits.new()
+		self.slice_header(b, is_idr, self.since % 256)
+		self.reset()
+		let mut run: i64 = 0
+		for my in 0..self.mbh {
+			for mx in 0..self.mbw {
+				if self.p_frame {
+					run = self.p_macroblock(b, f, mx, my, run)
+				} else {
+					self.macroblock(b, f, mx, my)
+				}
+			}
+		}
+		// Skipped macroblocks at the end: their count closes the slice.
+		if run > 0 {
+			b.ue(run)
+		}
+		b.trailing()
+		// The decoder filters the rebuilt picture: so does the encoder.
+		deblock.filter(self.rec, self.filter_info())
+		out.append_all(bits.nal(3, if is_idr { NAL_IDR } else { NAL_SLICE }, b.bytes))
+		if is_idr {
+			self.idr_id = (self.idr_id + 1) % 2
+		}
+		self.count += 1
+		self.since += 1
+		out
+	}
+
+	// What the deblocking filter needs of the frame just coded.
+	fn filter_info(self) -> deblock.Info {
+		let mut info := deblock.Info.new(self.mbw, self.mbh, self.qp)
+		let stride := self.mbw * 4
+		for i in 0..self.mbw * self.mbh {
+			info.intra[i] = self.mbi[i]
+		}
+		for gy in 0..self.mbh * 4 {
+			for gx in 0..stride {
+				let m := (gy / 4) * self.mbw + gx / 4
+				info.coded[gy * stride + gx] = self.nz[gy * stride + gx] > 0
+				info.mvx[gy * stride + gx] = self.mvx[m]
+				info.mvy[gy * stride + gx] = self.mvy[m]
+			}
+		}
+		info
+	}
+
+	fn reset(mut self) {
+		self.nz = []
+		self.nz.resize(self.mbw * self.mbh * 16, 0)
+		self.modes = []
+		self.modes.resize(self.mbw * self.mbh * 16, 2)
+		self.nzu = []
+		self.nzu.resize(self.mbw * self.mbh * 4, 0)
+		self.nzv = []
+		self.nzv.resize(self.mbw * self.mbh * 4, 0)
+		self.mbi = []
+		self.mbi.resize(self.mbw * self.mbh, true)
+		self.mvx = []
+		self.mvx.resize(self.mbw * self.mbh, 0)
+		self.mvy = []
+		self.mvy.resize(self.mbw * self.mbh, 0)
+	}
+
+	// --- parameter sets (7.3.2.1, 7.3.2.2, E.1) ---
+
+	/// The SPS and PPS NAL units, without start codes (MP4's avcC holds
+	/// them).
+	pub fn parameter_sets(self) -> ([..]u8, [..]u8) {
+		let s := bits.nal(3, NAL_SPS, self.sps())
+		let p := bits.nal(3, NAL_PPS, self.pps())
+		(s[4..len(s)].clone(), p[4..len(p)].clone())
+	}
+
+	fn sps(self) -> [..]u8 {
+		let mut b := Bits.new()
+		b.u(8, 66)
+		// constraint_set0 and 1: Constrained Baseline.
+		b.u(8, 0xc0)
+		b.u(8, level(self.mbw * self.mbh, self.fps))
+		b.ue(0)
+		// log2_max_frame_num − 4: 8-bit frame numbers.
+		b.ue(4)
+		// pic_order_cnt_type 2: output order is decoding order.
+		b.ue(2)
+		b.ue(1)
+		b.bit(0)
+		b.ue(self.mbw - 1)
+		b.ue(self.mbh - 1)
+		// frame_mbs_only, direct_8x8_inference.
+		b.bit(1)
+		b.bit(1)
+		// The padding cropped off, in units of two pixels.
+		let right := (self.mbw * 16 - self.w) / 2
+		let bottom := (self.mbh * 16 - self.h) / 2
+		if right > 0 or bottom > 0 {
+			b.bit(1)
+			b.ue(0)
+			b.ue(right)
+			b.ue(0)
+			b.ue(bottom)
+		} else {
+			b.bit(0)
+		}
+		// VUI: square pixels; BT.709 primaries, transfer and matrix,
+		// limited range; chroma between its four pixels (location 1); the
+		// frame rate; no reordering.
+		b.bit(1)
+		b.bit(1)
+		b.u(8, 1)
+		b.bit(0)
+		b.bit(1)
+		b.u(3, 5)
+		b.bit(0)
+		b.bit(1)
+		b.u(8, 1)
+		b.u(8, 1)
+		b.u(8, 1)
+		b.bit(1)
+		b.ue(1)
+		b.ue(1)
+		b.bit(1)
+		b.u(32, 1)
+		b.u(32, 2 * self.fps)
+		b.bit(1)
+		b.bit(0)
+		b.bit(0)
+		b.bit(0)
+		b.bit(1)
+		b.bit(1)
+		b.ue(0)
+		b.ue(0)
+		b.ue(16)
+		b.ue(16)
+		b.ue(0)
+		b.ue(1)
+		b.trailing()
+		b.bytes
+	}
+
+	fn pps(self) -> [..]u8 {
+		let mut b := Bits.new()
+		b.ue(0)
+		b.ue(0)
+		// CAVLC; no field order; one slice group; one reference.
+		b.bit(0)
+		b.bit(0)
+		b.ue(0)
+		b.ue(0)
+		b.ue(0)
+		b.bit(0)
+		b.u(2, 0)
+		b.se(self.base - 26)
+		b.se(0)
+		b.se(0)
+		// deblocking_filter_control_present (slices turn it off), no
+		// constrained intra, no redundant pictures.
+		b.bit(1)
+		b.bit(0)
+		b.bit(0)
+		b.trailing()
+		b.bytes
+	}
+
+	fn slice_header(self, b: mut Bits, idr: bool, frame_num: i64) {
+		b.ue(0)
+		// slice_type 5 / 7: P / I, and every slice of the picture is.
+		b.ue(if self.p_frame { 5 } else { 7 })
+		b.ue(0)
+		b.u(8, frame_num)
+		if idr {
+			b.ue(self.idr_id)
+		}
+		// P: the PPS's one reference, the list as it is.
+		if self.p_frame {
+			b.bit(0)
+			b.bit(0)
+		}
+		// dec_ref_pic_marking: IDR keeps no older pictures; the others the
+		// sliding window.
+		if idr {
+			b.bit(0)
+			b.bit(0)
+		} else {
+			b.bit(0)
+		}
+		b.se(self.qp - self.base)
+		// disable_deblocking_filter_idc 0: on, with no offsets.
+		b.ue(0)
+		b.se(0)
+		b.se(0)
+	}
+
+	// --- one macroblock ---
+
+	fn macroblock(mut self, b: mut Bits, f: Frame, mx: i64, my: i64) {
+		let src := luma_block(f, mx, my)
+		let qp := self.qp
+		let lambda := lambda_of(qp)
+		// Intra 16 × 16: the cheapest of its modes.
+		let e16 := self.edge16(mx, my)
+		let mut best16 := -1
+		let mut cost16: i64 = 0
+		for m in 0..4 {
+			if not intra.usable16(m, e16) {
+				continue
+			}
+			let p := intra.predict16(m, e16)
+			let c := satd16(src, p) + lambda * 4
+			if best16 < 0 or c < cost16 {
+				best16 = m
+				cost16 = c
+			}
+		}
+		// Intra 4 × 4: each block's cheapest mode, rebuilt as it goes (the
+		// next block predicts from it). It writes the macroblock's samples:
+		// they are put back when Intra 16 × 16 wins (it predicts from the
+		// neighbours only, which the trial does not touch).
+		let saved := self.luma_of(mx, my)
+		let i4 := self.try_intra4(src, mx, my, lambda)
+		if i4.cost + lambda * 24 < cost16 {
+			self.code_intra4(b, f, mx, my, i4)
+		} else {
+			self.put_luma(mx, my, saved)
+			self.code_intra16(b, f, src, mx, my, best16, e16)
+		}
+	}
+
+	// Intra 16 × 16 (mb_type 1..24): prediction, 16 DCs, AC, chroma.
+	fn code_intra16(mut self, b: mut Bits, f: Frame, src: [..]i64, mx: i64, my: i64, mode: i64, e: Edge) {
+		let qp := self.qp
+		let pred := intra.predict16(mode, e)
+		let mut dcs: [16]i64 = [0; 16]
+		let mut ac: [16][16]i64 = [[0; 16]; 16]
+		// Blocks in raster order of the macroblock's 4 × 4 grid.
+		for k in 0..16 {
+			let bx := (k % 4) * 4
+			let by := (k / 4) * 4
+			let mut r: [16]i64 = [0; 16]
+			for i in 0..16 {
+				let at := (by + i / 4) * 16 + bx + i % 4
+				r[i] = src[at] - pred[at]
+			}
+			let w := tr.forward(r)
+			dcs[k] = w[0]
+			ac[k] = tr.quantize(w, qp, skip_dc: true)
+			limit(ac[k])
+		}
+		let mut dcl := tr.quantize_dc16(dcs, qp)
+		limit(dcl)
+		let mut any_ac := false
+		for k in 0..16 {
+			for i in 1..16 {
+				if ac[k][i] != 0 {
+					any_ac = true
+				}
+			}
+		}
+		let cbp_luma := if any_ac { 15 } else { 0 }
+		// Rebuilt as the decoder will.
+		let dcv := tr.dequantize_dc16(dcl, qp)
+		for k in 0..16 {
+			let bx := (k % 4) * 4
+			let by := (k / 4) * 4
+			let mut z := if any_ac { ac[k] } else { [0; 16] }
+			z[0] = dcv[k]
+			let res := tr.inverse(tr.dequantize(z, qp, dc_given: true))
+			for i in 0..16 {
+				let at := (by + i / 4) * 16 + bx + i % 4
+				self.set_y(mx * 16 + bx + i % 4, my * 16 + by + i / 4, pred[at] + res[i])
+			}
+		}
+		let cm := self.chroma_mode(f, mx, my)
+		let ch := self.code_chroma(f, mx, my, cm)
+		// mb_type 1 + mode + 4 · cbp_chroma + 12 · (cbp_luma = 15).
+		b.ue(self.ioff + 1 + mode + 4 * ch.cbp + (if cbp_luma == 15 { 12 } else { 0 }))
+		b.ue(cm)
+		b.se(0)
+		// The DC block: nC from the macroblock's first block's neighbours.
+		cavlc.block(b, scan(dcl, 0), self.nc_luma(mx * 4, my * 4))
+		for blk in 0..16 {
+			let gx := mx * 4 + blk_x(blk) / 4
+			let gy := my * 4 + blk_y(blk) / 4
+			let k := (blk_y(blk) / 4) * 4 + blk_x(blk) / 4
+			self.modes[gy * self.mbw * 4 + gx] = 2
+			if cbp_luma == 15 {
+				let n := cavlc.block(b, scan(ac[k], 1), self.nc_luma(gx, gy))
+				self.nz[gy * self.mbw * 4 + gx] = n
+			} else {
+				self.nz[gy * self.mbw * 4 + gx] = 0
+			}
+		}
+		self.write_chroma(b, mx, my, ch)
+	}
+
+	// Each 4 × 4 block's best mode, coded and rebuilt in order: the costs.
+	fn try_intra4(mut self, src: [..]i64, mx: i64, my: i64, lambda: i64) -> Intra4 {
+		let qp := self.qp
+		let mut out := Intra4{cost: 0, modes: [0; 16], levels: [[0; 16]; 16]}
+		for blk in 0..16 {
+			let bx := blk_x(blk)
+			let by := blk_y(blk)
+			let e := self.edge4(mx, my, bx, by)
+			let predicted := self.predicted_mode(mx * 4 + bx / 4, my * 4 + by / 4)
+			let mut best := -1
+			let mut cost: i64 = 0
+			let mut best_pred: [16]i64 = [0; 16]
+			let mut s: [16]i64 = [0; 16]
+			for i in 0..16 {
+				s[i] = src[(by + i / 4) * 16 + bx + i % 4]
+			}
+			for m in 0..9 {
+				if not intra.usable4(m, e) {
+					continue
+				}
+				let p := intra.predict4(m, e)
+				let c := satd4(s, p) + lambda * (if m == predicted { 1 } else { 4 })
+				if best < 0 or c < cost {
+					best = m
+					cost = c
+					best_pred = p
+				}
+			}
+			let mut r: [16]i64 = [0; 16]
+			for i in 0..16 {
+				r[i] = s[i] - best_pred[i]
+			}
+			let mut z := tr.quantize(tr.forward(r), qp)
+			limit(z)
+			let res := tr.inverse(tr.dequantize(z, qp))
+			for i in 0..16 {
+				self.set_y(mx * 16 + bx + i % 4, my * 16 + by + i / 4, best_pred[i] + res[i])
+			}
+			self.modes[(my * 4 + by / 4) * self.mbw * 4 + mx * 4 + bx / 4] = best
+			out.cost += cost
+			out.modes[blk] = best
+			out.levels[blk] = z
+		}
+		out
+	}
+
+	// Intra 4 × 4 (mb_type 0): the modes, the pattern, the blocks.
+	fn code_intra4(mut self, b: mut Bits, f: Frame, mx: i64, my: i64, i4: Intra4) {
+		let cm := self.chroma_mode(f, mx, my)
+		let ch := self.code_chroma(f, mx, my, cm)
+		let mut cbp_luma := 0
+		for q in 0..4 {
+			for k in 0..4 {
+				for i in 0..16 {
+					if i4.levels[q * 4 + k][i] != 0 {
+						cbp_luma |= 1 << q
+					}
+				}
+			}
+		}
+		b.ue(self.ioff)
+		// Each block's mode against the predicted one (8.3.1.1), from the
+		// left and upper blocks: set as the trial went, block by block, so
+		// as the decoder will know them.
+		for blk in 0..16 {
+			let gx := mx * 4 + blk_x(blk) / 4
+			let gy := my * 4 + blk_y(blk) / 4
+			let pm := self.predicted_mode(gx, gy)
+			let m := i4.modes[blk]
+			if m == pm {
+				b.bit(1)
+			} else {
+				b.bit(0)
+				b.u(3, if m < pm { m } else { m - 1 })
+			}
+		}
+		b.ue(cm)
+		let cbp := cbp_luma | (ch.cbp << 4)
+		b.ue(CBP_INTRA[cbp])
+		if cbp > 0 {
+			b.se(0)
+		}
+		for blk in 0..16 {
+			let gx := mx * 4 + blk_x(blk) / 4
+			let gy := my * 4 + blk_y(blk) / 4
+			if cbp_luma & (1 << (blk / 4)) != 0 {
+				let n := cavlc.block(b, scan(i4.levels[blk], 0), self.nc_luma(gx, gy))
+				self.nz[gy * self.mbw * 4 + gx] = n
+			} else {
+				self.nz[gy * self.mbw * 4 + gx] = 0
+			}
+		}
+		self.write_chroma(b, mx, my, ch)
+	}
+
+	// The cheapest chroma mode for both planes.
+	fn chroma_mode(self, f: Frame, mx: i64, my: i64) -> i64 {
+		let eu := self.edge_chroma(true, mx, my)
+		let ev := self.edge_chroma(false, mx, my)
+		let su := chroma_block(f.u, f.cw / 2, mx, my)
+		let sv := chroma_block(f.v, f.cw / 2, mx, my)
+		let mut best := 0
+		let mut cost: i64 = -1
+		for m in 0..4 {
+			if not intra.usable_chroma(m, eu) {
+				continue
+			}
+			let c := satd8(su, intra.predict_chroma(m, eu)) + satd8(sv, intra.predict_chroma(m, ev))
+			if cost < 0 or c < cost {
+				best = m
+				cost = c
+			}
+		}
+		best
+	}
+
+	// Both chroma planes in intra `mode`: levels, and the planes rebuilt.
+	fn code_chroma(mut self, f: Frame, mx: i64, my: i64, mode: i64) -> Chroma {
+		let pu := intra.predict_chroma(mode, self.edge_chroma(true, mx, my))
+		let pv := intra.predict_chroma(mode, self.edge_chroma(false, mx, my))
+		let ch := self.chroma_levels(f, mx, my, pu, pv, true)
+		self.chroma_rebuild(mx, my, pu, pv, ch)
+		ch
+	}
+
+	// Both planes' levels against predictions `pu`, `pv`.
+	fn chroma_levels(self, f: Frame, mx: i64, my: i64, pu: []i64, pv: []i64, is_intra: bool) -> Chroma {
+		let qpc := tr.chroma_qp(self.qp)
+		let mut out := Chroma{cbp: 0, dc: [[0; 4]; 2], ac: [[[0; 16]; 4]; 2]}
+		let mut any_dc := false
+		let mut any_ac := false
+		for plane in 0..2 {
+			let src := chroma_block(if plane == 0 { f.u } else { f.v }, f.cw / 2, mx, my)
+			let mut dcs: [4]i64 = [0; 4]
+			for k in 0..4 {
+				let bx := (k % 2) * 4
+				let by := (k / 2) * 4
+				let mut r: [16]i64 = [0; 16]
+				for i in 0..16 {
+					let at := (by + i / 4) * 8 + bx + i % 4
+					r[i] = src[at] - (if plane == 0 { pu[at] } else { pv[at] })
+				}
+				let w := tr.forward(r)
+				dcs[k] = w[0]
+				let mut z := tr.quantize(w, qpc, skip_dc: true, intra: is_intra)
+				limit(z)
+				out.ac[plane][k] = z
+				for i in 1..16 {
+					if z[i] != 0 {
+						any_ac = true
+					}
+				}
+			}
+			let mut dl := tr.quantize_dc2(dcs, qpc, intra: is_intra)
+			for i in 0..4 {
+				dl[i] = if dl[i] > cavlc.MAX_LEVEL { cavlc.MAX_LEVEL } else if dl[i] < -cavlc.MAX_LEVEL { -cavlc.MAX_LEVEL } else { dl[i] }
+				if dl[i] != 0 {
+					any_dc = true
+				}
+			}
+			out.dc[plane] = dl
+		}
+		out.cbp = if any_ac { 2 } else if any_dc { 1 } else { 0 }
+		out
+	}
+
+	// The planes rebuilt: AC only when it is coded (cbp 2), as the decoder
+	// does.
+	fn chroma_rebuild(mut self, mx: i64, my: i64, pu: []i64, pv: []i64, ch: Chroma) {
+		let qpc := tr.chroma_qp(self.qp)
+		for plane in 0..2 {
+			let dcv := tr.dequantize_dc2(ch.dc[plane], qpc)
+			for k in 0..4 {
+				let bx := (k % 2) * 4
+				let by := (k / 2) * 4
+				let mut z := if ch.cbp == 2 { ch.ac[plane][k] } else { [0; 16] }
+				z[0] = dcv[k]
+				let res := tr.inverse(tr.dequantize(z, qpc, dc_given: true))
+				for i in 0..16 {
+					let at := (by + i / 4) * 8 + bx + i % 4
+					let p := if plane == 0 { pu[at] } else { pv[at] }
+					self.set_c(plane == 0, mx * 8 + bx + i % 4, my * 8 + by + i / 4, p + res[i])
+				}
+			}
+		}
+	}
+
+	// Chroma residual (7.3.5.3): both DCs, then (cbp 2) both planes' AC.
+	fn write_chroma(mut self, b: mut Bits, mx: i64, my: i64, ch: Chroma) {
+		if ch.cbp > 0 {
+			for plane in 0..2 {
+				cavlc.block(b, ch.dc[plane], -1)
+			}
+		}
+		for plane in 0..2 {
+			for k in 0..4 {
+				let gx := mx * 2 + k % 2
+				let gy := my * 2 + k / 2
+				let mut n := 0
+				if ch.cbp == 2 {
+					n = cavlc.block(b, scan(ch.ac[plane][k], 1), self.nc_chroma(plane == 0, gx, gy))
+				}
+				if plane == 0 {
+					self.nzu[gy * self.mbw * 2 + gx] = n
+				} else {
+					self.nzv[gy * self.mbw * 2 + gx] = n
+				}
+			}
+		}
+	}
+
+	// --- P macroblocks ---
+
+	// A P frame's macroblock: skipped (the count `run` grows), inter or
+	// intra. Gives the skip count after it.
+	fn p_macroblock(mut self, b: mut Bits, f: Frame, mx: i64, my: i64, run: i64) -> i64 {
+		let src := luma_block(f, mx, my)
+		let lambda := lambda_of(self.qp)
+		let m := my * self.mbw + mx
+		let skip := self.skip_mv(mx, my)
+		// P_Skip when the skip motion leaves nothing to code.
+		let sp := self.pred_luma(mx, my, skip)
+		let su := inter.chroma(self.refp, true, mx, my, skip.0, skip.1)
+		let sv := inter.chroma(self.refp, false, mx, my, skip.0, skip.1)
+		if all_zero(inter_levels(src, sp, self.qp)) and self.chroma_levels(f, mx, my, su, sv, false).cbp == 0 {
+			self.put_pred(mx, my, sp, su, sv)
+			self.set_inter(mx, my, skip)
+			return run + 1
+		}
+		// The best motion, and intra's best, by cost.
+		let mvp := self.predict_mv(mx, my)
+		let mv := self.search(src, mx, my, mvp, skip)
+		let pred := self.pred_luma(mx, my, mv)
+		let cost_inter := satd16(src, pred) + lambda * (mv_bits(mv.0 - mvp.0, mv.1 - mvp.1) + 1)
+		let e16 := self.edge16(mx, my)
+		let mut best16 := -1
+		let mut cost16: i64 = 0
+		for k in 0..4 {
+			if not intra.usable16(k, e16) {
+				continue
+			}
+			let c := satd16(src, intra.predict16(k, e16)) + lambda * 10
+			if best16 < 0 or c < cost16 {
+				best16 = k
+				cost16 = c
+			}
+		}
+		// Intra 4 × 4 only where neither motion nor 16 × 16 predicts well:
+		// it is the slowest to try.
+		let good := if cost_inter < cost16 { cost_inter } else { cost16 }
+		if good > 320 + 32 * lambda {
+			let saved := self.luma_of(mx, my)
+			let i4 := self.try_intra4(src, mx, my, lambda)
+			let cost4 := i4.cost + lambda * 30
+			if cost4 < cost_inter and cost4 <= cost16 {
+				b.ue(run)
+				self.code_intra4(b, f, mx, my, i4)
+				return 0
+			}
+			self.put_luma(mx, my, saved)
+		}
+		if cost16 < cost_inter {
+			b.ue(run)
+			self.code_intra16(b, f, src, mx, my, best16, e16)
+			return 0
+		}
+		// P_L0_16x16: the residual against the motion's prediction.
+		let levels := inter_levels(src, pred, self.qp)
+		let pu := inter.chroma(self.refp, true, mx, my, mv.0, mv.1)
+		let pv := inter.chroma(self.refp, false, mx, my, mv.0, mv.1)
+		let ch := self.chroma_levels(f, mx, my, pu, pv, false)
+		let mut cbp_luma := 0
+		for blk in 0..16 {
+			for i in 0..16 {
+				if levels[blk][i] != 0 {
+					cbp_luma |= 1 << (blk / 4)
+				}
+			}
+		}
+		// Rebuilt: the residual of the coded 8 × 8 quarters only.
+		for blk in 0..16 {
+			let bx := blk_x(blk)
+			let by := blk_y(blk)
+			let coded := cbp_luma & (1 << (blk / 4)) != 0
+			let res := if coded { tr.inverse(tr.dequantize(levels[blk], self.qp)) } else { [0; 16] }
+			for i in 0..16 {
+				let at := (by + i / 4) * 16 + bx + i % 4
+				self.set_y(mx * 16 + bx + i % 4, my * 16 + by + i / 4, pred[at] + res[i])
+			}
+		}
+		self.chroma_rebuild(mx, my, pu, pv, ch)
+		self.set_inter(mx, my, mv)
+		let cbp := cbp_luma | (ch.cbp << 4)
+		// Nothing to code and the skip motion: that is a skip after all.
+		if cbp == 0 and mv.0 == skip.0 and mv.1 == skip.1 {
+			return run + 1
+		}
+		b.ue(run)
+		b.ue(0)
+		b.se(mv.0 - mvp.0)
+		b.se(mv.1 - mvp.1)
+		b.ue(CBP_INTER[cbp])
+		if cbp > 0 {
+			b.se(0)
+		}
+		for blk in 0..16 {
+			let gx := mx * 4 + blk_x(blk) / 4
+			let gy := my * 4 + blk_y(blk) / 4
+			if cbp_luma & (1 << (blk / 4)) != 0 {
+				self.nz[gy * self.mbw * 4 + gx] = cavlc.block(b, scan(levels[blk], 0), self.nc_luma(gx, gy))
+			}
+		}
+		self.write_chroma(b, mx, my, ch)
+		let _ := m
+		0
+	}
+
+	// The luma prediction of motion `mv`: from the planes when the block
+	// lies within them, else computed sample by sample.
+	fn pred_luma(self, mx: i64, my: i64, mv: (i64, i64)) -> [..]i64 {
+		if self.reachable(mx * 16 + (mv.0 >> 2), my * 16 + (mv.1 >> 2)) {
+			return self.planes.luma(mx * 16, my * 16, mv.0, mv.1)
+		}
+		inter.luma(self.refp, mx * 16, my * 16, mv.0, mv.1)
+	}
+
+	// Whether a block at whole pixel (x, y) and its filter taps lie
+	// within the planes.
+	fn reachable(self, x: i64, y: i64) -> bool {
+		let m := inter.PAD - 8
+		x >= -m and y >= -m and x + 16 <= self.refp.cw + m and y + 16 <= self.refp.ch + m
+	}
+
+	// The macroblock's samples set to a prediction (a skip).
+	fn put_pred(mut self, mx: i64, my: i64, l: []i64, pu: []i64, pv: []i64) {
+		for i in 0..256 {
+			self.set_y(mx * 16 + i % 16, my * 16 + i / 16, l[i])
+		}
+		for i in 0..64 {
+			self.set_c(true, mx * 8 + i % 8, my * 8 + i / 8, pu[i])
+			self.set_c(false, mx * 8 + i % 8, my * 8 + i / 8, pv[i])
+		}
+	}
+
+	// A macroblock coded by motion: not intra, its vector; its blocks
+	// count as DC for later 4 × 4 mode predictions (8.3.1.1).
+	fn set_inter(mut self, mx: i64, my: i64, mv: (i64, i64)) {
+		let m := my * self.mbw + mx
+		self.mbi[m] = false
+		self.mvx[m] = mv.0
+		self.mvy[m] = mv.1
+		for k in 0..16 {
+			self.modes[(my * 4 + k / 4) * self.mbw * 4 + mx * 4 + k % 4] = 2
+		}
+	}
+
+	// A neighbour macroblock for motion prediction: whether it exists,
+	// its reference (−1 for intra) and motion.
+	fn neighbour(self, mx: i64, my: i64) -> (bool, i64, i64, i64) {
+		if mx < 0 or my < 0 or mx >= self.mbw {
+			return (false, -1, 0, 0)
+		}
+		let m := my * self.mbw + mx
+		if self.mbi[m] {
+			return (true, -1, 0, 0)
+		}
+		(true, 0, self.mvx[m], self.mvy[m])
+	}
+
+	// The predicted motion of a 16 × 16 partition (8.4.1.3): the median of the
+	// left (A), upper (B) and upper right (else upper left) neighbours', or the
+	// one neighbour with the same reference.
+	fn predict_mv(self, mx: i64, my: i64) -> (i64, i64) {
+		let a := self.neighbour(mx - 1, my)
+		let mut bb := self.neighbour(mx, my - 1)
+		let mut c := if mx + 1 < self.mbw and my > 0 { self.neighbour(mx + 1, my - 1) } else { self.neighbour(mx - 1, my - 1) }
+		if not bb.0 and not c.0 and a.0 {
+			bb = a
+			c = a
+		}
+		let same := (if a.1 == 0 { 1 } else { 0 }) + (if bb.1 == 0 { 1 } else { 0 }) + (if c.1 == 0 { 1 } else { 0 })
+		if same == 1 {
+			if a.1 == 0 {
+				return (a.2, a.3)
+			}
+			if bb.1 == 0 {
+				return (bb.2, bb.3)
+			}
+			return (c.2, c.3)
+		}
+		(median(a.2, bb.2, c.2), median(a.3, bb.3, c.3))
+	}
+
+	// The motion of P_Skip (8.4.1.1): none at the picture's top or left
+	// edge, or when the left or upper neighbour stands still; else the
+	// predicted motion.
+	fn skip_mv(self, mx: i64, my: i64) -> (i64, i64) {
+		let a := self.neighbour(mx - 1, my)
+		let bb := self.neighbour(mx, my - 1)
+		if not a.0 or not bb.0 {
+			return (0, 0)
+		}
+		if (a.1 == 0 and a.2 == 0 and a.3 == 0) or (bb.1 == 0 and bb.2 == 0 and bb.3 == 0) {
+			return (0, 0)
+		}
+		self.predict_mv(mx, my)
+	}
+
+	// The motion search: whole pixels by SAD (the start the best of the
+	// predicted, skip, zero and neighbours' motions; then diamonds of
+	// steps 16 down to 1), then half and quarter pixels by SATD; λ times
+	// the vector's bits added.
+	fn search(self, src: []i64, mx: i64, my: i64, mvp: (i64, i64), skip: (i64, i64)) -> (i64, i64) {
+		let lambda := lambda_of(self.qp)
+		let x0 := mx * 16
+		let y0 := my * 16
+		let mut cands: [..](i64, i64) = [(0, 0), ((mvp.0 + 2) >> 2, (mvp.1 + 2) >> 2), ((skip.0 + 2) >> 2, (skip.1 + 2) >> 2)]
+		let left := self.neighbour(mx - 1, my)
+		let up := self.neighbour(mx, my - 1)
+		if left.1 == 0 {
+			cands.append(((left.2 + 2) >> 2, (left.3 + 2) >> 2))
+		}
+		if up.1 == 0 {
+			cands.append(((up.2 + 2) >> 2, (up.3 + 2) >> 2))
+		}
+		let mut best := (0, 0)
+		let mut bc: i64 = -1
+		// (0, 0) is always within reach: the search starts somewhere.
+		for c in cands {
+			if not self.reachable(x0 + c.0, y0 + c.1) {
+				continue
+			}
+			let cost := self.planes.sad(src, x0 + c.0, y0 + c.1) + lambda * mv_bits(c.0 * 4 - mvp.0, c.1 * 4 - mvp.1)
+			if bc < 0 or cost < bc {
+				best = c
+				bc = cost
+			}
+		}
+		for step in [16, 8, 4, 2, 1] {
+			let mut moves := 0
+			while moves < 16 {
+				let mut moved := false
+				for d in [(step, 0), (-step, 0), (0, step), (0, -step)] {
+					let c := (best.0 + d.0, best.1 + d.1)
+					// Within the planes (and so the levels' motion range).
+					if not self.reachable(x0 + c.0, y0 + c.1) {
+						continue
+					}
+					let cost := self.planes.sad(src, x0 + c.0, y0 + c.1) + lambda * mv_bits(c.0 * 4 - mvp.0, c.1 * 4 - mvp.1)
+					if cost < bc {
+						best = c
+						bc = cost
+						moved = true
+					}
+				}
+				if not moved {
+					break
+				}
+				moves += 1
+			}
+		}
+		// Half, then quarter pixels around it.
+		let mut q := (best.0 * 4, best.1 * 4)
+		let mut qc := satd16(src, self.planes.luma(x0, y0, q.0, q.1)) + lambda * mv_bits(q.0 - mvp.0, q.1 - mvp.1)
+		for half in [2, 1] {
+			let centre := q
+			for dy in [-half, 0, half] {
+				for dx in [-half, 0, half] {
+					if dx == 0 and dy == 0 {
+						continue
+					}
+					let c := (centre.0 + dx, centre.1 + dy)
+					if not self.reachable(x0 + (c.0 >> 2) - 1, y0 + (c.1 >> 2) - 1) {
+						continue
+					}
+					let cost := satd16(src, self.planes.luma(x0, y0, c.0, c.1)) + lambda * mv_bits(c.0 - mvp.0, c.1 - mvp.1)
+					if cost < qc {
+						q = c
+						qc = cost
+					}
+				}
+			}
+		}
+		q
+	}
+
+	// --- neighbours ---
+
+	// nC of luma block (gx, gy) on the 4 × 4 grid (9.2.1).
+	fn nc_luma(self, gx: i64, gy: i64) -> i64 {
+		let stride := self.mbw * 4
+		let has_a := gx > 0
+		let has_b := gy > 0
+		let a := if has_a { self.nz[gy * stride + gx - 1] } else { 0 }
+		let bb := if has_b { self.nz[(gy - 1) * stride + gx] } else { 0 }
+		if has_a and has_b { (a + bb + 1) >> 1 } else if has_a { a } else { bb }
+	}
+
+	fn nc_chroma(self, u: bool, gx: i64, gy: i64) -> i64 {
+		let stride := self.mbw * 2
+		let g := if u { self.nzu.clone() } else { self.nzv.clone() }
+		let has_a := gx > 0
+		let has_b := gy > 0
+		let a := if has_a { g[gy * stride + gx - 1] } else { 0 }
+		let bb := if has_b { g[(gy - 1) * stride + gx] } else { 0 }
+		if has_a and has_b { (a + bb + 1) >> 1 } else if has_a { a } else { bb }
+	}
+
+	// The predicted 4 × 4 mode of block (gx, gy) (8.3.1.1): the smaller of
+	// the left's and the upper's, DC when either is missing.
+	fn predicted_mode(self, gx: i64, gy: i64) -> i64 {
+		if gx == 0 or gy == 0 {
+			return 2
+		}
+		let stride := self.mbw * 4
+		let a := self.modes[gy * stride + gx - 1]
+		let bb := self.modes[(gy - 1) * stride + gx]
+		if a < bb { a } else { bb }
+	}
+
+	fn edge16(self, mx: i64, my: i64) -> Edge {
+		let mut e := Edge{has_top: my > 0, has_left: mx > 0, has_corner: mx > 0 and my > 0}
+		for i in 0..16 {
+			e.top.append(if my > 0 { self.y_at(mx * 16 + i, my * 16 - 1) } else { 0 })
+			e.left.append(if mx > 0 { self.y_at(mx * 16 - 1, my * 16 + i) } else { 0 })
+		}
+		e.corner = if e.has_corner { self.y_at(mx * 16 - 1, my * 16 - 1) } else { 0 }
+		e
+	}
+
+	// The edge of the 4 × 4 block at (bx, by) inside macroblock (mx, my).
+	fn edge4(self, mx: i64, my: i64, bx: i64, by: i64) -> Edge {
+		let x := mx * 16 + bx
+		let y := my * 16 + by
+		let has_top := by > 0 or my > 0
+		let has_left := bx > 0 or mx > 0
+		let has_corner := (bx > 0 or mx > 0) and (by > 0 or my > 0)
+		// The upper right: inside this macroblock only when that block
+		// came before; above, when the macroblock there (or to its right)
+		// exists.
+		let has_right := if by == 0 {
+			if bx < 12 { my > 0 } else { my > 0 and mx + 1 < self.mbw }
+		} else if bx == 12 {
+			false
+		} else {
+			blk_index(bx + 4, by - 4) < blk_index(bx, by)
+		}
+		let mut e := Edge{has_top: has_top, has_left: has_left, has_corner: has_corner}
+		for i in 0..4 {
+			e.top.append(if has_top { self.y_at(x + i, y - 1) } else { 0 })
+		}
+		for i in 4..8 {
+			e.top.append(if has_right { self.y_at(x + i, y - 1) } else if has_top { e.top[3] } else { 0 })
+		}
+		for i in 0..4 {
+			e.left.append(if has_left { self.y_at(x - 1, y + i) } else { 0 })
+		}
+		e.corner = if has_corner { self.y_at(x - 1, y - 1) } else { 0 }
+		e
+	}
+
+	fn edge_chroma(self, u: bool, mx: i64, my: i64) -> Edge {
+		let mut e := Edge{has_top: my > 0, has_left: mx > 0, has_corner: mx > 0 and my > 0}
+		for i in 0..8 {
+			e.top.append(if my > 0 { self.c_at(u, mx * 8 + i, my * 8 - 1) } else { 0 })
+			e.left.append(if mx > 0 { self.c_at(u, mx * 8 - 1, my * 8 + i) } else { 0 })
+		}
+		e.corner = if e.has_corner { self.c_at(u, mx * 8 - 1, my * 8 - 1) } else { 0 }
+		e
+	}
+
+	// The rebuilt samples of a macroblock, and putting them back.
+	fn luma_of(self, mx: i64, my: i64) -> [..]u8 {
+		let mut out: [..]u8
+		for y in 0..16 {
+			for x in 0..16 {
+				out.append(self.rec.y[(my * 16 + y) * self.rec.cw + mx * 16 + x])
+			}
+		}
+		out
+	}
+
+	fn put_luma(mut self, mx: i64, my: i64, v: []u8) {
+		for y in 0..16 {
+			for x in 0..16 {
+				self.rec.y[(my * 16 + y) * self.rec.cw + mx * 16 + x] = v[y * 16 + x]
+			}
+		}
+	}
+
+	fn y_at(self, x: i64, y: i64) -> i64 {
+		self.rec.y[y * self.rec.cw + x] as i64
+	}
+
+	fn c_at(self, u: bool, x: i64, y: i64) -> i64 {
+		let i := y * (self.rec.cw / 2) + x
+		(if u { self.rec.u[i] } else { self.rec.v[i] }) as i64
+	}
+
+	fn set_y(mut self, x: i64, y: i64, v: i64) {
+		self.rec.y[y * self.rec.cw + x] = clip(v) as u8
+	}
+
+	fn set_c(mut self, u: bool, x: i64, y: i64, v: i64) {
+		let i := y * (self.rec.cw / 2) + x
+		if u {
+			self.rec.u[i] = clip(v) as u8
+		} else {
+			self.rec.v[i] = clip(v) as u8
+		}
+	}
+}
+
+// What trying Intra 4 × 4 found.
+struct Intra4 {
+	cost: i64
+	modes: [16]i64
+	levels: [16][16]i64
+}
+
+// A macroblock's chroma levels and pattern.
+struct Chroma {
+	cbp: i64
+	dc: [2][4]i64
+	ac: [2][4][16]i64
+}
+
+/// The QP of a `[video] quality` 1..100: QP =
+/// round(51 − quality × 0.345); 90 → 20.
+pub fn qp_of_quality(quality: i64) -> i64 {
+	let q := if quality < 1 { 1 } else if quality > 100 { 100 } else { quality }
+	(51000 - q * 345 + 500) / 1000
+}
+
+// The level (A.3.1, Table A-1) that holds `mbs` macroblocks at `fps`.
+fn level(mbs: i64, fps: i64) -> i64 {
+	let rate := mbs * fps
+	if mbs <= 1620 and rate <= 40500 {
+		31
+	} else if mbs <= 8192 and rate <= 245760 {
+		40
+	} else if mbs <= 8704 and rate <= 522240 {
+		42
+	} else if mbs <= 22080 and rate <= 589824 {
+		50
+	} else {
+		51
+	}
+}
+
+// λ for SATD costs: about 2^((QP − 12) / 6).
+fn lambda_of(qp: i64) -> i64 {
+	let mut l: i64 = 1
+	let mut q := qp - 12
+	while q >= 6 {
+		l *= 2
+		q -= 6
+	}
+	if l < 1 { 1 } else { l }
+}
+
+// The x, y of luma block `i` inside its macroblock (6.4.3: 8 × 8
+// quarters in raster order, their 4 × 4 blocks in raster order).
+fn blk_x(i: i64) -> i64 {
+	4 * (i & 1) + 8 * ((i >> 2) & 1)
+}
+
+fn blk_y(i: i64) -> i64 {
+	4 * ((i >> 1) & 1) + 8 * ((i >> 3) & 1)
+}
+
+// The index of the luma block at (x, y) inside a macroblock.
+fn blk_index(x: i64, y: i64) -> i64 {
+	((x >> 2) & 1) | (((y >> 2) & 1) << 1) | (((x >> 3) & 1) << 2) | (((y >> 3) & 1) << 3)
+}
+
+// Levels in zig-zag order from position `from` (1 for AC blocks).
+fn scan(z: [16]i64, from: i64) -> [..]i64 {
+	let mut out: [..]i64
+	for i in from..16 {
+		out.append(z[tr.ZIGZAG[i]])
+	}
+	out
+}
+
+fn limit(z: mut [16]i64) {
+	for i in 0..16 {
+		if z[i] > cavlc.MAX_LEVEL {
+			z[i] = cavlc.MAX_LEVEL
+		} else if z[i] < -cavlc.MAX_LEVEL {
+			z[i] = -cavlc.MAX_LEVEL
+		}
+	}
+}
+
+fn luma_block(f: Frame, mx: i64, my: i64) -> [..]i64 {
+	let mut out: [..]i64
+	for y in 0..16 {
+		for x in 0..16 {
+			out.append(f.y[(my * 16 + y) * f.cw + mx * 16 + x] as i64)
+		}
+	}
+	out
+}
+
+fn chroma_block(p: []u8, stride: i64, mx: i64, my: i64) -> [..]i64 {
+	let mut out: [..]i64
+	for y in 0..8 {
+		for x in 0..8 {
+			out.append(p[(my * 8 + y) * stride + mx * 8 + x] as i64)
+		}
+	}
+	out
+}
+
+// SATD: the absolute sum of the 4 × 4 Hadamard transform of a residual,
+// halved.
+fn satd4(s: [16]i64, p: [16]i64) -> i64 {
+	let mut d: [16]i64 = [0; 16]
+	for i in 0..16 {
+		d[i] = s[i] - p[i]
+	}
+	let mut t: [16]i64 = [0; 16]
+	for r in 0..4 {
+		let a := d[r * 4] + d[r * 4 + 1]
+		let b := d[r * 4] - d[r * 4 + 1]
+		let c := d[r * 4 + 2] + d[r * 4 + 3]
+		let e := d[r * 4 + 2] - d[r * 4 + 3]
+		t[r * 4] = a + c
+		t[r * 4 + 1] = b + e
+		t[r * 4 + 2] = a - c
+		t[r * 4 + 3] = b - e
+	}
+	let mut sum: i64 = 0
+	for c in 0..4 {
+		let a := t[c] + t[4 + c]
+		let b := t[c] - t[4 + c]
+		let cc := t[8 + c] + t[12 + c]
+		let e := t[8 + c] - t[12 + c]
+		sum += abs(a + cc) + abs(b + e) + abs(a - cc) + abs(b - e)
+	}
+	sum >> 1
+}
+
+fn satd16(s: []i64, p: []i64) -> i64 {
+	let mut sum: i64 = 0
+	for k in 0..16 {
+		let mut a: [16]i64 = [0; 16]
+		let mut b: [16]i64 = [0; 16]
+		for i in 0..16 {
+			let at := ((k / 4) * 4 + i / 4) * 16 + (k % 4) * 4 + i % 4
+			a[i] = s[at]
+			b[i] = p[at]
+		}
+		sum += satd4(a, b)
+	}
+	sum
+}
+
+fn satd8(s: []i64, p: []i64) -> i64 {
+	let mut sum: i64 = 0
+	for k in 0..4 {
+		let mut a: [16]i64 = [0; 16]
+		let mut b: [16]i64 = [0; 16]
+		for i in 0..16 {
+			let at := ((k / 2) * 4 + i / 4) * 8 + (k % 2) * 4 + i % 4
+			a[i] = s[at]
+			b[i] = p[at]
+		}
+		sum += satd4(a, b)
+	}
+	sum
+}
+
+// The levels of a 16 × 16 inter residual, per luma block (blkIdx
+// order), inter rounding.
+fn inter_levels(src: []i64, pred: []i64, qp: i64) -> [16][16]i64 {
+	let mut out: [16][16]i64 = [[0; 16]; 16]
+	for blk in 0..16 {
+		let bx := blk_x(blk)
+		let by := blk_y(blk)
+		let mut r: [16]i64 = [0; 16]
+		for i in 0..16 {
+			let at := (by + i / 4) * 16 + bx + i % 4
+			r[i] = src[at] - pred[at]
+		}
+		let mut z := tr.quantize(tr.forward(r), qp, intra: false)
+		limit(z)
+		out[blk] = z
+	}
+	out
+}
+
+fn all_zero(z: [16][16]i64) -> bool {
+	for blk in 0..16 {
+		for i in 0..16 {
+			if z[blk][i] != 0 {
+				return false
+			}
+		}
+	}
+	true
+}
+
+// The bits of a motion vector difference: se(v) of each part.
+fn mv_bits(dx: i64, dy: i64) -> i64 {
+	se_bits(dx) + se_bits(dy)
+}
+
+fn se_bits(v: i64) -> i64 {
+	let x := (if v > 0 { 2 * v - 1 } else { -2 * v }) + 1
+	let mut n := 0
+	while (x >> n) > 1 {
+		n += 1
+	}
+	2 * n + 1
+}
+
+fn median(a: i64, b: i64, c: i64) -> i64 {
+	let lo := if a < b { a } else { b }
+	let hi := if a < b { b } else { a }
+	if c < lo { lo } else if c > hi { hi } else { c }
+}
+
+fn abs(x: i64) -> i64 {
+	if x < 0 { -x } else { x }
+}
+
+fn clip(v: i64) -> i64 {
+	if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}

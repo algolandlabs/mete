@@ -1,0 +1,368 @@
+// text.mete — text with embedded fonts (ISO 32000-2 §9): runs of glyphs to
+// draw, and the font objects that make them show and copy right.
+//
+// Input: a font (`std.font`) and the runs a page draws with it. Output: the
+// text operators of a run, and per font the objects of a Type 0 font with
+// Identity-H encoding: the CID font with its widths, the font descriptor,
+// the embedded font program (a TrueType subset of only the glyphs used, or
+// a hollow CFF subset), the CID-to-glyph map, and a ToUnicode map so that
+// copying or searching the text gives the characters that were set.
+//
+// A glyph's code in the content stream (its CID) is its id in the original
+// font. Subsetting renumbers glyphs, so a CIDToGIDMap leads each CID to its
+// glyph in the subset. Layout (where lines break, where each run goes) is
+// the caller's job; a run carries its own kerning.
+
+const font := @import("std/font")
+const read := font.read
+const object := @import("object.mete")
+const crypto := @import("std/crypto")
+
+/// A line of glyphs ready to draw: each glyph's id, how far it moves the
+/// pen (with kerning) and its natural advance, in font units, and the
+/// characters it stands for.
+pub struct Run {
+	pub glyphs: [..]i64
+	pub advances: [..]i64
+	pub natural: [..]i64
+	pub texts: [..]str
+	pub units_per_em: i64
+	/// The code written for each glyph (`Document.code_for`): another
+	/// code than the glyph's id where one glyph stands for different
+	/// characters in one document (a shaped script's shared shapes), so
+	/// each has its own entry in the ToUnicode map. Empty: the ids.
+	pub codes: [..]i64 = []
+
+	/// The run's width at `size` (in the size's units, points usually).
+	pub fn width(self, size: f64) -> f64 {
+		let mut total := 0
+		for a in self.advances {
+			total += a
+		}
+		total as f64 * size / self.units_per_em as f64
+	}
+}
+
+/// `text` shaped with `f`: glyphs, ligatures and kerning (std.font).
+pub fn run_of(f: font.Font, text: str) -> Run {
+	let mut r := Run{glyphs: [], advances: [], natural: [], texts: [], units_per_em: f.units_per_em}
+	for p in font.shape(f, text) {
+		r.glyphs.append(p.glyph)
+		r.advances.append(p.advance)
+		r.natural.append(f.advance(p.glyph))
+		r.texts.append(p.text)
+	}
+	r
+}
+
+/// The text operators drawing `run` with font resource `/F{id}` at `size`,
+/// its baseline starting at (x, y): a TJ array whose numbers are the
+/// kerning, in thousandths of the size (§9.4.3: a positive number moves the
+/// next glyph left).
+pub fn operators(id: i64, size: f64, x: f64, y: f64, run: Run) -> [..]u8 {
+	let mut b: [..]u8
+	b.append_all("BT\n/F{id} {object.number(size)} Tf\n{object.number(x)} {object.number(y)} Td\n[".bytes())
+	let hex := "0123456789ABCDEF".bytes()
+	let mut open := false
+	for i in 0..len(run.glyphs) {
+		if not open {
+			b.append('<')
+			open = true
+		}
+		let g := if i < len(run.codes) { run.codes[i] } else { run.glyphs[i] }
+		for shift in [12, 8, 4, 0] {
+			b.append(hex[(g >> shift) & 15])
+		}
+		let adjust := run.natural[i] - run.advances[i]
+		if adjust != 0 and i + 1 < len(run.glyphs) {
+			b.append_all("> ".bytes())
+			open = false
+			object.write_number(b, adjust as f64 * 1000.0 / run.units_per_em as f64)
+			b.append(' ')
+		}
+	}
+	if open {
+		b.append('>')
+	}
+	b.append_all("] TJ\nET\n".bytes())
+	b
+}
+
+/// What a font needs to know about its use: each code drawn, its glyph
+/// and the characters it stood for (the first ones seen). A code is its
+/// glyph's id, or an alias of it (`Run.codes`).
+pub struct Usage {
+	pub glyphs: [..]i64
+	pub texts: [..]str
+	pub codes: [..]i64 = []
+
+	/// Records glyph `g` standing for `text`, written as `code` (-1: as
+	/// its own id).
+	pub fn add(mut self, g: i64, text: str, code: i64 = -1) {
+		let c := if code < 0 { g } else { code }
+		for k in self.codes {
+			if k == c {
+				return
+			}
+		}
+		self.glyphs.append(g)
+		self.texts.append(text)
+		self.codes.append(c)
+	}
+}
+
+/// Why a font cannot go into the document.
+pub fn embeddable(f: font.Font) -> str {
+	let at, length := f.table("OS/2") else {
+		return ""
+	}
+	// fsType bit 1 (value 2) alone: "Restricted License embedding", the
+	// font's maker forbids embedding it.
+	let fs := read.u16(f.bytes(), at + 8)
+	if length >= 10 and fs & 0x000F == 0x0002 {
+		return "its licence forbids embedding (OS/2 fsType 2)"
+	}
+	""
+}
+
+/// The objects of one font, numbered by the caller: [0] the Type 0 font
+/// (what pages refer to), [1] the CID font, [2] the descriptor, [3] the
+/// font program, [4] ToUnicode, [5] the CIDToGIDMap (TrueType only).
+pub struct FontObjects {
+	pub bodies: [..][..]u8
+	/// For each body: "" an object, otherwise a stream's dictionary
+	/// entries; `deflate` whether the stream is compressed.
+	pub stream_dicts: [..]str
+	pub data: [..][..]u8
+}
+
+/// Builds the objects of `f` as used, given their object numbers `objs`
+/// (6 of them; the last unused for CFF).
+pub fn font_objects(f: font.Font, use: Usage, objs: []i64) -> font.FontError!FontObjects {
+	let upem := f.units_per_em as f64
+	let sorted := sorted_glyphs(use)
+	let tag := subset_tag(sorted)
+	let name := "{tag}+{postscript_name(f)}"
+	let mut program: [..]u8
+	let mut map: [..]u8
+	if f.cff {
+		// A hollow CFF subset: the same glyph ids, the glyphs not used emptied;
+		// a CID-keyed font's charset made the identity, so a code is the glyph
+		// id whether a viewer reads it as a CID (PDFKit, through the charset)
+		// or as a glyph id (pdfium).
+		let s := try font.subset.subset(f, sorted)
+		program = s.bytes
+	} else {
+		let s := try font.subset.subset(f, sorted)
+		// CIDToGIDMap: two bytes per CID up to the largest, the glyph in the
+		// subset (0 for CIDs not used).
+		// A code is a glyph's id, or an alias of a glyph (Usage.codes).
+		let mut last := sorted[len(sorted) - 1]
+		for c in use.codes {
+			if c > last {
+				last = c
+			}
+		}
+		for cid in 0..last + 1 {
+			let new := s.new_id(glyph_of(use, cid)) else 0
+			map.append((new >> 8) as u8)
+			map.append((new & 0xFF) as u8)
+		}
+		program = s.bytes
+	}
+	let d := f.bytes()
+	let head, _ := f.table("head") else {
+		return font.FontError.Missing("head")
+	}
+	let scale := fn(v: i64) -> str { object.number(v as f64 * 1000.0 / upem) }
+	let bbox := "[{scale(read.i16(d, head + 36))} {scale(read.i16(d, head + 38))} {scale(read.i16(d, head + 40))} {scale(read.i16(d, head + 42))}]"
+	let mut italic := 0.0
+	if let post := f.table("post") {
+		let at, _ := post
+		italic = read.i32(d, at + 4) as f64 / 65536.0
+	}
+	let mut cap := f.ascender
+	if let os2 := f.table("OS/2") {
+		let at, length := os2
+		if read.u16(d, at) >= 2 and length >= 90 {
+			cap = read.i16(d, at + 88)
+		}
+	}
+	let mut out := FontObjects{bodies: [], stream_dicts: [], data: []}
+	let subtype := if f.cff { "CIDFontType0" } else { "CIDFontType2" }
+	let file_key := if f.cff { "FontFile3" } else { "FontFile2" }
+	push(out, "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{objs[1]} 0 R] /ToUnicode {objs[4]} 0 R >>", "", [])
+	let map_ref := if f.cff { "" } else { " /CIDToGIDMap {objs[5]} 0 R" }
+	push(out, "<< /Type /Font /Subtype /{subtype} /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {objs[2]} 0 R /W {widths(f, sorted, use)}{map_ref} >>", "", [])
+	// Flags 4: symbolic, as for every CID font reached by glyph id.
+	push(out, "<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox {bbox} /ItalicAngle {object.number(italic)} /Ascent {scale(f.ascender)} /Descent {scale(f.descender)} /CapHeight {scale(cap)} /StemV 80 /{file_key} {objs[3]} 0 R >>", "", [])
+	let program_dict := if f.cff { "/Subtype /OpenType" } else { "/Length1 {len(program)}" }
+	push(out, "", program_dict, program)
+	push(out, "", "", to_unicode(use))
+	if not f.cff {
+		push(out, "", "", map)
+	}
+	out
+}
+
+fn push(out: mut FontObjects, body: str, dict: str, data: own [..]u8) {
+	out.bodies.append(body.bytes().clone())
+	out.stream_dicts.append(dict)
+	out.data.append(data)
+}
+
+// The glyphs used, sorted, glyph 0 always among them (a PDF needs .notdef).
+fn sorted_glyphs(use: Usage) -> [..]i64 {
+	let mut s: [..]i64 = [0]
+	for g in use.glyphs {
+		if g != 0 {
+			s.append(g)
+		}
+	}
+	for i in 1..len(s) {
+		let mut j := i
+		while j > 0 and s[j - 1] > s[j] {
+			let t := s[j]
+			s[j] = s[j - 1]
+			s[j - 1] = t
+			j -= 1
+		}
+	}
+	s
+}
+
+// Six capital letters from the glyph set (§9.6.4: a subset's name starts
+// "ABCDEF+"): the same glyphs give the same tag, so the file stays the
+// same from run to run.
+fn subset_tag(glyphs: []i64) -> str {
+	let mut b: [..]u8
+	for g in glyphs {
+		b.append(((g >> 8) & 0xFF) as u8)
+		b.append((g & 0xFF) as u8)
+	}
+	let digest := crypto.sha256.sum(b)
+	let mut t: [..]u8
+	for i in 0..6 {
+		t.append('A' + digest[i] % 26)
+	}
+	str.from_utf8(t) else "AAAAAA"
+}
+
+// The PostScript name (name ID 6, ASCII), else the family and style with
+// the spaces taken out.
+fn postscript_name(f: font.Font) -> str {
+	let d := f.bytes()
+	if let name := f.table("name") {
+		let at, _ := name
+		let n := read.u16(d, at + 2)
+		let strings := at + read.u16(d, at + 4)
+		for i in 0..n {
+			let rec := at + 6 + 12 * i
+			if read.u16(d, rec + 6) != 6 {
+				continue
+			}
+			let platform := read.u16(d, rec)
+			let length := read.u16(d, rec + 8)
+			let off := strings + read.u16(d, rec + 10)
+			if not read.fits(d, off, length) {
+				continue
+			}
+			let mut b: [..]u8
+			// Windows names are UTF-16BE; their ASCII bytes are every
+			// second one.
+			let step := if platform == 3 or platform == 0 { 2 } else { 1 }
+			let mut k := step - 1
+			while k < length {
+				let c := d[off + k]
+				if c > 0x20 and c < 0x7F and c != '/' and c != '(' and c != ')' and c != '[' and c != ']' {
+					b.append(c)
+				}
+				k += step
+			}
+			if len(b) > 0 {
+				return str.from_utf8(b) else "Font"
+			}
+		}
+	}
+	let mut b: [..]u8
+	for c in "{f.family}-{f.style}".bytes() {
+		if c > 0x20 and c < 0x7F {
+			b.append(c)
+		}
+	}
+	str.from_utf8(b) else "Font"
+}
+
+// The /W array: each glyph's width in thousandths of an em.
+fn widths(f: font.Font, glyphs: []i64, use: Usage) -> str {
+	let mut b := "["
+	for g in glyphs {
+		b = "{b} {g} [{object.number(f.advance(g) as f64 * 1000.0 / f.units_per_em as f64)}]"
+	}
+	// Alias codes: their glyphs' widths.
+	for i in 0..len(use.codes) {
+		if use.codes[i] != use.glyphs[i] {
+			b = "{b} {use.codes[i]} [{object.number(f.advance(use.glyphs[i]) as f64 * 1000.0 / f.units_per_em as f64)}]"
+		}
+	}
+	"{b} ]"
+}
+
+// The glyph a code stands for: an alias's glyph, else the code itself.
+fn glyph_of(use: Usage, code: i64) -> i64 {
+	for i in 0..len(use.codes) {
+		if use.codes[i] == code {
+			return use.glyphs[i]
+		}
+	}
+	code
+}
+
+// The ToUnicode CMap (§9.10.3): each CID to the UTF-16BE of its
+// characters, at most 100 entries per block as the format asks.
+fn to_unicode(use: Usage) -> [..]u8 {
+	let mut b: [..]u8
+	let add := fn(b: mut [..]u8, s: str) { b.append_all(s.bytes()) }
+	add(b, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+	add(b, "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+	add(b, "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+	add(b, "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+	let mut i := 0
+	let n := len(use.glyphs)
+	while i < n {
+		let count := if n - i > 100 { 100 } else { n - i }
+		add(b, "{count} beginbfchar\n")
+		for k in i..i + count {
+			add(b, "<{hex4(if k < len(use.codes) { use.codes[k] } else { use.glyphs[k] })}> <{utf16_hex(use.texts[k])}>\n")
+		}
+		add(b, "endbfchar\n")
+		i += count
+	}
+	add(b, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+	b
+}
+
+fn hex4(v: i64) -> str {
+	let hex := "0123456789ABCDEF".bytes()
+	let mut b: [..]u8
+	for shift in [12, 8, 4, 0] {
+		b.append(hex[(v >> shift) & 15])
+	}
+	str.from_utf8(b) else "0000"
+}
+
+// The text as UTF-16BE hex digits; FFFD for an empty one, so every entry
+// maps to something.
+fn utf16_hex(text: str) -> str {
+	let mut out := ""
+	for ch in text {
+		let v := ch as i64
+		if v < 0x10000 {
+			out = "{out}{hex4(v)}"
+		} else {
+			let w := v - 0x10000
+			out = "{out}{hex4(0xD800 + (w >> 10))}{hex4(0xDC00 + (w & 0x3FF))}"
+		}
+	}
+	if out == "" { "FFFD" } else { out }
+}

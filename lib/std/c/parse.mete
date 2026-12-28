@@ -1,0 +1,3069 @@
+// The declarations of a preprocessed C translation unit ("parse"; C17 6.7, and
+// the GNU / Clang / MSVC extensions system headers use).
+//
+// Input: the preprocessor's tokens (pragmas are lines starting with `#`
+// `pragma`). Output: an `ast.Unit`.
+//
+// The C grammar needs to know which identifiers are typedef names
+// (`T * x;` declares `x` when `T` is a type): the parser keeps the set of
+// typedef names as it goes (the "lexer hack").
+//
+// A declarator is read inside out with a placeholder: in `int (*f)(void)`
+// the part in parentheses is read first with a hole for "what the
+// parentheses stand for", then the suffixes after them (`(void)`) are
+// applied to the specifiers' type and the result is written into the
+// hole. Types are nodes in the unit's arrays, so this is one write.
+//
+// Function bodies and initializers are skipped (balanced brackets): only
+// declarations matter for bindings. A declaration that cannot be read is
+// reported and skipped up to its `;`, and parsing goes on.
+
+const ast := @import("ast.mete")
+const diag := @import("diag.mete")
+const lex := @import("lex.mete")
+const pp := @import("pp.mete")
+const mem := @import("std/mem")
+const target := @import("target.mete")
+const Token := lex.Token
+const Pos := diag.Pos
+const TK := ast.TK
+
+// Words that make up a scalar type (C17 6.7.2), plus the compilers' own.
+// (`_Float32`, `_Float64`, `_Float128` are not keywords in clang's C:
+// glibc typedefs them.)
+const SCALAR_WORDS := ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "bool", "_Complex", "__complex__", "__complex", "__int128", "__int64", "__int32", "__int16", "__int8", "_Float16", "__fp16", "__bf16", "__float128", "__ibm128", "__signed", "__signed__"]
+
+/// The attributes that make a vector of the type they are on.
+const VECTOR_ATTRS := ["vector_size", "ext_vector_type", "neon_vector_type", "neon_polyvector_type"]
+
+// Type qualifiers, with their spellings.
+const CONST_WORDS := ["const", "__const", "__const__"]
+const VOLATILE_WORDS := ["volatile", "__volatile", "__volatile__"]
+const RESTRICT_WORDS := ["restrict", "__restrict", "__restrict__"]
+
+// Words with no meaning for bindings, or kept as attributes: calling
+// conventions (`cc_of` reads them back), MSVC pointer modifiers,
+// Objective-C ownership, `__extension__`.
+const IGNORED_WORDS := ["__cdecl", "_cdecl", "__stdcall", "_stdcall", "__fastcall", "_fastcall", "__vectorcall", "__thiscall", "__regcall", "__pascal", "__clrcall", "__ptr32", "__ptr64", "__sptr", "__uptr", "__unaligned", "__w64", "__extension__", "__strong", "__weak", "__autoreleasing", "__unsafe_unretained", "__kindof", "__single"]
+
+// C17's, as clang reads C by default (gnu17): C23's `thread_local` and
+// `constexpr` are names there (`<threads.h>` makes `thread_local` a macro).
+const STORAGE_WORDS := ["typedef", "extern", "static", "auto", "register", "_Thread_local", "__thread"]
+// The thread storage words (6.7.1p3): with `static` or `extern` or alone, kept
+// apart from the storage class.
+const THREAD_WORDS := ["_Thread_local", "__thread"]
+const INLINE_WORDS := ["inline", "__inline", "__inline__", "__forceinline"]
+const NORETURN_WORDS := ["_Noreturn", "noreturn"]
+
+// Identifiers clang declares itself (they are typedef names in every
+// translation unit).
+const BUILTIN_TYPEDEFS := ["__builtin_va_list", "__builtin_ms_va_list", "__int128_t", "__uint128_t", "__NSConstantString"]
+
+/// clang's scalable vector types of AArch64 (SVE), which glibc's <math.h>
+/// declares functions with. They have no size: std.c reads declarations of
+/// them, and an object of one is an error.
+const SVE_TYPES := ["__SVBool_t", "__SVInt8_t", "__SVInt16_t", "__SVInt32_t", "__SVInt64_t", "__SVUint8_t", "__SVUint16_t", "__SVUint32_t", "__SVUint64_t", "__SVFloat16_t", "__SVFloat32_t", "__SVFloat64_t"]
+
+/// A calling convention keyword and the attribute name clang prints it
+/// as.
+const CC_WORDS := ["__cdecl=cdecl", "_cdecl=cdecl", "__stdcall=stdcall", "_stdcall=stdcall", "__fastcall=fastcall", "_fastcall=fastcall", "__vectorcall=vectorcall", "__thiscall=thiscall", "__regcall=regcall", "__pascal=pascal"]
+// GNU attributes that are calling conventions.
+const CC_ATTRS := ["cdecl", "stdcall", "fastcall", "vectorcall", "thiscall", "regcall", "pascal", "ms_abi", "sysv_abi", "preserve_most", "preserve_all", "swiftcall"]
+
+/// What the declaration specifiers said.
+struct Specs {
+	base: i64
+	storage: str
+	is_inline: bool
+	attrs: [..]ast.Attr
+	defines: [..]ast.Tag
+	// Anything at all was read (a type, a storage class, a qualifier).
+	any: bool
+	// `_Thread_local` (or GNU's `__thread`): the word as written and where.
+	thread_local: bool = false
+	thread_word: str = ""
+	thread_pos: ?Pos = none
+}
+
+/// The calling convention among `attrs`, as clang prints it, or "".
+fn cc_of(attrs: []ast.Attr) -> str {
+	for a in attrs {
+		if has(CC_ATTRS, a.name) {
+			return a.name
+		}
+	}
+	""
+}
+
+fn cc_word(w: str) -> str {
+	for e in CC_WORDS {
+		let k, v := split_eq(e)
+		if k == w {
+			return v
+		}
+	}
+	""
+}
+
+fn split_eq(e: str) -> (str, str) {
+	let at := e.find("=") else return (e, "")
+	(e[0..at], e[at + 1..len(e)])
+}
+
+/// A declarator's result.
+struct Declarator {
+	name: str
+	ty: i64
+	pos: Pos
+	attrs: [..]ast.Attr
+	asm_name: str
+}
+
+/// One suffix after a declarator's name: `[size]` or `(params)`.
+struct Suffix {
+	is_array: bool
+	size: i64
+	// Qualifiers inside `[]` of a parameter (`int a[const 3]`) become the
+	// pointer's after the parameter's adjustment.
+	is_const: bool
+	is_restrict: bool
+	params: [..]ast.Param
+	variadic: bool
+	prototype: bool
+}
+
+/// The meanings of a name a block changes (6.2.1p4, 6.2.3).
+enum NameKind {
+	/// A typedef name, its type's unit-wide name in `names`.
+	Typedef
+	/// `names`: a typedef's or an enumeration constant's name.
+	Name
+	RecordTag
+	EnumTag
+	/// The block a tag was declared in.
+	TagDepth
+	Label
+}
+
+/// What name `name` meant before a block's declaration of it: given back
+/// at the block's end.
+struct Shadow {
+	kind: NameKind
+	name: str
+	/// It meant something; `text` or `id`.
+	had: bool
+	text: str = ""
+	id: i64 = 0
+}
+
+/// What a name is in its scope, for one declared twice there (6.7p3):
+/// `typedef`, `object`, `function`, `enumerator`; a tag's `struct`,
+/// `union`, `enum`, and whether it is `defined`.
+struct Known {
+	what: str
+	pos: Pos
+	defined: bool = false
+}
+
+struct Parser {
+	tokens: [..]Token
+	at: i64
+	u: ast.Unit
+	typedefs: map[str]bool
+	// The type each typedef name stands for (to see through it: a
+	// parameter of an array typedef becomes a pointer).
+	typedef_types: map[str]i64
+	// Record / enum by tag, so `struct X` refers to one record.
+	record_tags: map[str]i64
+	enum_tags: map[str]i64
+	ds: *diag.Diags
+	// Object-like macros (name -> body text) at the end of preprocessing:
+	// `#pragma pack(push, _CRT_PACKING)` names its value through one.
+	macros: map[str]str
+	// `#pragma pack`: the value in force and the pushed ones.
+	pack: i64
+	pack_stack: [..]i64
+	// Inside `#pragma clang assume_nonnull begin` ... `end`, and the file
+	// that said so: the region covers that file's declarations only, not
+	// the headers it includes (as clang).
+	assume_nonnull: bool
+	assume_nonnull_file: str
+	// Open `extern "C" {` blocks.
+	extern_c: i64
+	// The type of each function's first declaration: a redeclaration
+	// takes it (clang merges them into the first's type, nullability
+	// included).
+	first_fn: map[str]i64
+	// The attributes written after the last `suffixes` call's `[...]` /
+	// `(...)` (`void f(int) __attribute__((noreturn))`).
+	suffix_attrs: [..]ast.Attr
+	// Parse the bodies of function definitions (cc); bindgen skips them.
+	bodies: bool = false
+	// Inside a body: expressions take assignments, the comma operator and
+	// postfix `++` / `--`, which a constant expression has none of.
+	in_body: bool = false
+	// The blocks around (6.2.1p4): how many (0: file scope), and what the names
+	// they declared meant before.
+	depth: i64 = 0
+	shadows: [..]Shadow = []
+	// A block's typedefs and enumeration constants have a name of their
+	// own in the unit (`T#3`), so that one of another block or the file's
+	// is another; here by the name written.
+	names: map[str]str = {}
+	// The block each tag was declared in (none: the file).
+	tag_depth: map[str]i64 = {}
+	// `__label__` names (GNU), each block's its own.
+	label_names: map[str]str = {}
+	made_names: i64 = 0
+	// The scopes around by number, the file's 0 first, and each name declared
+	// there: `SCOPE:NAME`, a tag's `SCOPE:struct NAME`.
+	scopes: [..]i64 = [0]
+	made_scopes: i64 = 0
+	known: map[str]Known = {}
+	// The next block is a function's body, its scope the parameters'.
+	same_scope: bool = false
+
+	// --- Block scopes --------------------------------------------------------
+
+	/// A block starts; what `close_scope` takes.
+	fn open_scope(mut self) -> i64 {
+		self.depth += 1
+		if self.same_scope {
+			self.scopes.append(self.scopes[len(self.scopes) - 1])
+		} else {
+			self.made_scopes += 1
+			self.scopes.append(self.made_scopes)
+		}
+		self.same_scope = false
+		len(self.shadows)
+	}
+
+	/// The block that `open_scope` gave `mark` for ends: the names it
+	/// declared mean what they did before it.
+	fn close_scope(mut self, mark: i64) {
+		self.depth -= 1
+		self.scopes.pop()
+		while len(self.shadows) > mark {
+			let s := self.shadows.pop()
+			match s.kind {
+				Typedef => {
+					if s.had { self.typedefs[s.name] = true } else { self.typedefs.remove(s.name) }
+				}
+				Name => {
+					if s.had { self.names[s.name] = s.text } else { self.names.remove(s.name) }
+				}
+				RecordTag => {
+					if s.had { self.record_tags[s.name] = s.id } else { self.record_tags.remove(s.name) }
+				}
+				EnumTag => {
+					if s.had { self.enum_tags[s.name] = s.id } else { self.enum_tags.remove(s.name) }
+				}
+				TagDepth => {
+					if s.had { self.tag_depth[s.name] = s.id } else { self.tag_depth.remove(s.name) }
+				}
+				Label => {
+					if s.had { self.label_names[s.name] = s.text } else { self.label_names.remove(s.name) }
+				}
+			}
+		}
+	}
+
+	/// The ordinary identifier `name` is declared at `pos` as `what`; in
+	/// clang's words when its scope has it as something else (6.7p3).
+	/// Two declarations of one kind are held together by their types, in
+	/// body.check, but for enumerators, which have none.
+	fn introduce(mut self, name: str, what: str, pos: Pos) {
+		let key := "{self.scopes[len(self.scopes) - 1]}:{name}"
+		if let old := self.known.get(key) {
+			if old.what != what or what == "enumerator" {
+				self.ds.add_error(pos, if old.what != what { "redefinition of '{name}' as different kind of symbol" } else { "redefinition of enumerator '{name}'" })
+				self.ds.add_note(old.pos, "previous definition is here")
+				return
+			}
+		}
+		self.known[key] = Known{what: what, pos: pos}
+	}
+
+	/// Tag `tag`, at `pos`, after the word `what` at `word`: declared here
+	/// when `own`, its definition when `defines`. A second definition
+	/// in one scope, or another kind than the tag is, is told (6.7.2.3p1,
+	/// p3).
+	fn tag_used(mut self, tag: str, pos: Pos, what: str, word: Pos, own_scope: bool, defines: bool) {
+		let mut i := len(self.scopes) - 1
+		let here := "{self.scopes[i]}:struct {tag}"
+		let mut key := here
+		while i > 0 and not own_scope and self.known.get(key) == none {
+			i -= 1
+			key = "{self.scopes[i]}:struct {tag}"
+		}
+		let old := self.known.get(key) else {
+			self.known[here] = Known{what: what, pos: pos, defined: defines}
+			return
+		}
+		if old.what != what {
+			self.ds.add_error(word, "use of '{tag}' with tag type that does not match previous declaration")
+			self.ds.add_note(old.pos, "previous use is here")
+		} else if old.defined and defines {
+			self.ds.add_error(pos, "redefinition of '{tag}'")
+			self.ds.add_note(old.pos, "previous definition is here")
+		} else if defines or not old.defined {
+			self.known[key] = Known{what: what, pos: pos, defined: defines}
+		}
+	}
+
+	/// The ordinary identifier `name` is declared in a block (6.2.3): what
+	/// it meant as a typedef or an enumeration constant is hidden.
+	fn hide(mut self, name: str) {
+		if self.depth == 0 {
+			return
+		}
+		if name in self.typedefs {
+			self.shadows.append(Shadow{kind: NameKind.Typedef, name: name, had: true})
+			self.typedefs.remove(name)
+		}
+		if let old := self.names.get(name) {
+			self.shadows.append(Shadow{kind: NameKind.Name, name: name, had: true, text: old})
+			self.names.remove(name)
+		}
+	}
+
+	/// A typedef or an enumeration constant `name` is declared: the name
+	/// it has in the unit, one of its own in a block.
+	fn declare_name(mut self, name: str) -> str {
+		if self.depth == 0 {
+			return name
+		}
+		self.hide(name)
+		self.shadows.append(Shadow{kind: NameKind.Name, name: name, had: false})
+		self.made_names += 1
+		let unique := "{name}#{self.made_names}"
+		self.names[name] = unique
+		unique
+	}
+
+	/// Tag `tag` is declared here, as record or enumeration `id`.
+	fn declare_tag(mut self, tag: str, id: i64, is_enum: bool) {
+		if self.depth > 0 {
+			let old := if is_enum { self.enum_tags.get(tag) } else { self.record_tags.get(tag) }
+			self.shadows.append(Shadow{kind: if is_enum { NameKind.EnumTag } else { NameKind.RecordTag }, name: tag, had: old != none, id: old else 0})
+			let at := self.tag_depth.get(tag)
+			self.shadows.append(Shadow{kind: NameKind.TagDepth, name: tag, had: at != none, id: at else 0})
+			self.tag_depth[tag] = self.depth
+		}
+		if is_enum { self.enum_tags[tag] = id } else { self.record_tags[tag] = id }
+	}
+
+	/// Whether `struct tag` (or `enum tag`) next is a declaration of its
+	/// own (6.7.2.3p4, p7): it is defined here, or `;` follows.
+	fn declares_tag(self, tag: str) -> bool {
+		(self.peek().is("\{") or self.peek().is(";")) and (self.tag_depth.get(tag) else 0) < self.depth
+	}
+
+	// --- Tokens --------------------------------------------------------------
+
+	fn peek(self) -> Token {
+		self.tokens[self.at]
+	}
+
+	fn peek_at(self, k: i64) -> Token {
+		let i := self.at + k
+		if i < len(self.tokens) { self.tokens[i] } else { self.tokens[len(self.tokens) - 1] }
+	}
+
+	fn next(mut self) -> Token {
+		let t := self.tokens[self.at]
+		if t.kind != lex.Kind.Eof {
+			self.at += 1
+		}
+		t
+	}
+
+	fn at_end(self) -> bool {
+		self.peek().kind == lex.Kind.Eof
+	}
+
+	fn eat(mut self, text: str) -> bool {
+		if self.peek().is(text) {
+			self.at += 1
+			return true
+		}
+		false
+	}
+
+	fn expect(mut self, text: str) -> bool {
+		if self.eat(text) {
+			return true
+		}
+		let t := self.peek()
+		self.ds.add_error(t.pos, "expected `{text}`, found `{shown(t)}`")
+		false
+	}
+
+	/// Skips a balanced `(...)`, `[...]` or `{...}` starting at the
+	/// current opening token.
+	fn skip_balanced(mut self) {
+		let mut depth := 0
+		while not self.at_end() {
+			let t := self.next()
+			if t.is("(") or t.is("[") or t.is("\{") {
+				depth += 1
+			} else if t.is(")") or t.is("]") or t.is("\}") {
+				depth -= 1
+				if depth <= 0 {
+					return
+				}
+			}
+		}
+	}
+
+	/// Skips to after the next `;` at depth 0 (or to a `}` that closes an
+	/// outer block): the recovery point after a bad declaration.
+	fn skip_declaration(mut self) {
+		while not self.at_end() {
+			let t := self.peek()
+			if t.is(";") {
+				self.next()
+				return
+			}
+			if t.is("(") or t.is("[") or t.is("\{") {
+				self.skip_balanced()
+				continue
+			}
+			if t.is("\}") {
+				return
+			}
+			self.next()
+		}
+	}
+
+	fn is_typedef_name(self, t: Token) -> bool {
+		t.kind == lex.Kind.Ident and t.text in self.typedefs
+	}
+
+	/// Whether `t` can start a type name (6.7.7): a specifier, a
+	/// qualifier, an attribute, or a typedef name.
+	fn starts_type(self, t: Token) -> bool {
+		if t.kind != lex.Kind.Ident {
+			return false
+		}
+		let w := t.text
+		has(SCALAR_WORDS, w) or has(CONST_WORDS, w) or has(VOLATILE_WORDS, w) or has(RESTRICT_WORDS, w) or w == "struct" or w == "union" or w == "enum" or w == "typeof" or w == "__typeof__" or w == "__typeof" or w == "typeof_unqual" or w == "_Atomic" or w == "__attribute__" or w == "__attribute" or w == "__declspec" or w == "_Alignas" or w == "alignas" or w == "__auto_type" or is_null_word(w) or self.is_typedef_name(t)
+	}
+
+	// --- Pragmas ---------------------------------------------------------------
+
+	/// A `# pragma ...` line from the preprocessor: `pack` and
+	/// `clang assume_nonnull` matter here; the rest is skipped.
+	fn pragma(mut self) {
+		let hash := self.next()
+		let mut line: [..]Token = []
+		while not self.at_end() and not self.peek().line_start {
+			line.append(self.next())
+		}
+		if len(line) < 2 or line[0].text != "pragma" {
+			self.ds.add_error(hash.pos, "a stray `#`")
+			return
+		}
+		if line[1].text == "pack" {
+			self.pragma_pack(line)
+		} else if len(line) >= 4 and line[1].text == "clang" and line[2].text == "assume_nonnull" {
+			self.assume_nonnull = line[3].text == "begin"
+			self.assume_nonnull_file = hash.pos.file
+		}
+	}
+
+	/// `#pragma pack(N)`, `pack()`, `pack(push[, N])`, `pack(pop[, N])`.
+	fn pragma_pack(mut self, line: [..]Token) {
+		let mut words: [..]str = []
+		for i in 2..len(line) {
+			let t := line[i]
+			if t.kind == lex.Kind.Ident or t.kind == lex.Kind.Number {
+				words.append(t.text)
+			}
+		}
+		if len(words) == 0 {
+			self.pack = 0
+			return
+		}
+		if words[0] == "push" {
+			self.pack_stack.append(self.pack)
+			if len(words) > 1 {
+				self.pack = self.pack_value(words[len(words) - 1]) else self.pack
+			}
+		} else if words[0] == "pop" {
+			if len(self.pack_stack) > 0 {
+				self.pack = self.pack_stack.pop()
+			}
+		} else {
+			self.pack = self.pack_value(words[0]) else 0
+		}
+	}
+
+	/// A `pack` argument: a number, or a macro standing for one (the
+	/// compiler expands macros in `#pragma pack`).
+	fn pack_value(self, word: str) -> ?i64 {
+		let mut w := word
+		for _ in 0..10 {
+			if let n := w.parse_int() {
+				return n
+			}
+			w = self.macros.get(w) else return none
+			w = w.trim()
+		}
+		none
+	}
+
+	// --- Attributes ------------------------------------------------------------
+
+	/// Any run of `__attribute__((...))`, `__declspec(...)`, `[[...]]`,
+	/// calling conventions and ignored words; their attributes.
+	fn attributes(mut self) -> [..]ast.Attr {
+		let mut out: [..]ast.Attr = []
+		while true {
+			let t := self.peek()
+			if t.text == "__attribute__" or t.text == "__attribute" {
+				self.next()
+				out.append_all(self.gnu_attributes())
+			} else if t.text == "__declspec" {
+				self.next()
+				out.append_all(self.declspec())
+			} else if t.is("[") and self.peek_at(1).is("[") {
+				out.append_all(self.c23_attributes())
+			} else if t.kind == lex.Kind.Ident and has(IGNORED_WORDS, t.text) {
+				self.next()
+				let cc := cc_word(t.text)
+				if cc != "" {
+					out.append(ast.Attr{name: cc, args: ""})
+				}
+			} else if t.text == "__ptrauth" and self.peek_at(1).is("(") {
+				self.next()
+				self.skip_balanced()
+			} else {
+				break
+			}
+		}
+		out
+	}
+
+	/// `((name, name(args), ...))` after `__attribute__`.
+	fn gnu_attributes(mut self) -> [..]ast.Attr {
+		let mut out: [..]ast.Attr = []
+		if not self.expect("(") or not self.expect("(") {
+			return out
+		}
+		while not self.at_end() and not self.peek().is(")") {
+			if self.eat(",") {
+				continue
+			}
+			let name := self.next()
+			let plain := plain_name(name.text)
+			let size := if self.bodies and plain in VECTOR_ATTRS { self.vector_size() } else { -1 }
+			out.append(ast.Attr{name: plain, args: self.attr_args(), pos: name.pos, size: size})
+		}
+		self.expect(")")
+		self.expect(")")
+		out
+	}
+
+	/// The expression in `(...)` after a vector attribute's name (it may
+	/// ask for a type's size); the tokens are read again as text.
+	fn vector_size(mut self) -> i64 {
+		let start := self.at
+		if not self.eat("(") {
+			return -1
+		}
+		let e := self.expression(0)
+		self.at = start
+		e
+	}
+
+	/// `(name name(args) ...)` after `__declspec`.
+	fn declspec(mut self) -> [..]ast.Attr {
+		let mut out: [..]ast.Attr = []
+		if not self.expect("(") {
+			return out
+		}
+		while not self.at_end() and not self.peek().is(")") {
+			let name := self.next()
+			out.append(ast.Attr{name: name.text, args: self.attr_args()})
+		}
+		self.expect(")")
+		out
+	}
+
+	/// `[[ns::name(args), ...]]` (C23).
+	fn c23_attributes(mut self) -> [..]ast.Attr {
+		let mut out: [..]ast.Attr = []
+		self.next()
+		self.next()
+		while not self.at_end() and not (self.peek().is("]") and self.peek_at(1).is("]")) {
+			if self.eat(",") {
+				continue
+			}
+			let mut name := self.next().text
+			if self.peek().is(":") and self.peek_at(1).is(":") {
+				self.next()
+				self.next()
+				name = "{name}::{self.next().text}"
+			}
+			// C23 attributes are not type attributes: `[[noreturn]]` is not
+			// GNU `noreturn`.
+			out.append(ast.Attr{name: "[[{plain_name(name)}]]", args: self.attr_args()})
+		}
+		self.next()
+		self.next()
+		out
+	}
+
+	/// An attribute's `(args)` as written, or "".
+	fn attr_args(mut self) -> str {
+		if not self.peek().is("(") {
+			return ""
+		}
+		let start := self.at
+		self.skip_balanced()
+		let mut parts: [..]str = []
+		for i in start + 1..self.at - 1 {
+			parts.append(self.tokens[i].text)
+		}
+		parts[..].join(" ")
+	}
+
+	// --- Specifiers ------------------------------------------------------------
+
+	/// Declaration specifiers (6.7): storage class, function specifiers,
+	/// qualifiers, the type, attributes.
+	fn specifiers(mut self) -> Specs {
+		let mut sp := Specs{base: -1, storage: "", is_inline: false, attrs: [], defines: [], any: false}
+		let mut words: [..]str = []
+		let mut is_const := false
+		let mut is_volatile := false
+		let mut is_restrict := false
+		let mut is_atomic := false
+		let mut null := ast.Null.None
+		let mut named := -1
+		while true {
+			let t := self.peek()
+			if t.is("[") and self.peek_at(1).is("[") {
+				sp.attrs.append_all(self.c23_attributes())
+				continue
+			}
+			if t.kind != lex.Kind.Ident {
+				break
+			}
+			let w := t.text
+			if has(THREAD_WORDS, w) {
+				sp.thread_local = true
+				sp.thread_word = w
+				sp.thread_pos = t.pos
+			} else if has(STORAGE_WORDS, w) {
+				sp.storage = w
+			} else if has(INLINE_WORDS, w) {
+				sp.is_inline = true
+			} else if has(NORETURN_WORDS, w) {
+				// `_Noreturn` is not part of the function's type (GNU
+				// `noreturn` is): kept under its own name.
+				sp.attrs.append(ast.Attr{name: "_Noreturn", args: ""})
+			} else if has(CONST_WORDS, w) {
+				is_const = true
+			} else if has(VOLATILE_WORDS, w) {
+				is_volatile = true
+			} else if has(RESTRICT_WORDS, w) {
+				is_restrict = true
+			} else if is_null_word(w) {
+				null = null_of(w)
+			} else if w == "__attribute__" or w == "__attribute" or w == "__declspec" or has(IGNORED_WORDS, w) or w == "__ptrauth" {
+				sp.attrs.append_all(self.attributes())
+				sp.any = true
+				continue
+			} else if (w == "_Alignas" or w == "alignas") and self.peek_at(1).is("(") {
+				self.next()
+				let start := self.at
+				self.skip_balanced()
+				let mut parts: [..]str = []
+				for i in start + 1..self.at - 1 {
+					parts.append(self.tokens[i].text)
+				}
+				sp.attrs.append(ast.Attr{name: "aligned", args: parts[..].join(" ")})
+				sp.any = true
+				continue
+			} else if has(SCALAR_WORDS, w) and named < 0 {
+				words.append(w)
+			} else if (w == "struct" or w == "union") and named < 0 and len(words) == 0 {
+				named = self.record(w == "union", sp.defines)
+				sp.any = true
+				continue
+			} else if w == "enum" and named < 0 and len(words) == 0 {
+				named = self.enumeration(sp.defines)
+				sp.any = true
+				continue
+			} else if (w == "typeof" or w == "__typeof__" or w == "__typeof" or w == "typeof_unqual") and named < 0 and len(words) == 0 {
+				named = self.typeof_()
+				sp.any = true
+				continue
+			} else if w == "_Atomic" and self.peek_at(1).is("(") and named < 0 and len(words) == 0 {
+				self.next()
+				self.next()
+				let inner := self.type_name()
+				self.expect(")")
+				let mut n := ast.node(TK.Atomic)
+				n.of = inner
+				named = self.u.add_type(n)
+				sp.any = true
+				continue
+			} else if w == "_Atomic" {
+				// `_Atomic` as a qualifier: the same type as `_Atomic(T)`
+				// (6.7.2.4p4).
+				is_atomic = true
+			} else if w == "__auto_type" and named < 0 {
+				// In a body its initializer's type (`local_declaration`).
+				let mut n := ast.node(if self.in_body { TK.Typeof } else { TK.Builtin })
+				n.name = if self.in_body { w } else { "int" }
+				named = self.u.add_type(n)
+			} else if named < 0 and len(words) == 0 and self.is_typedef_name(t) {
+				let mut n := ast.node(TK.Typedef)
+				n.name = self.names.get(w) else w
+				named = self.u.add_type(n)
+			} else {
+				break
+			}
+			self.next()
+			sp.any = true
+		}
+		let base := if named >= 0 {
+			named
+		} else if len(words) > 0 {
+			let name := canonical_scalar(words)
+			if name == "void" { self.u.add_type(ast.node(TK.Void)) } else { self.builtin(name) }
+		} else {
+			// No type at all (`const x;`): C89's implicit `int`.
+			self.builtin("int")
+		}
+		let mut typed := self.apply_vector(base, sp.attrs)
+		if is_atomic {
+			let mut n := ast.node(TK.Atomic)
+			n.of = base
+			typed = self.u.add_type(n)
+		}
+		sp.base = self.qualified(typed, is_const, is_volatile, is_restrict, null)
+		sp
+	}
+
+	fn builtin(mut self, name: str) -> i64 {
+		let mut n := ast.node(TK.Builtin)
+		n.name = name
+		self.u.add_type(n)
+	}
+
+	/// `t` with qualifiers added (a copy of its node when any is set).
+	fn qualified(mut self, t: i64, is_const: bool, is_volatile: bool, is_restrict: bool, null: ast.Null) -> i64 {
+		if not is_const and not is_volatile and not is_restrict and null == ast.Null.None {
+			return t
+		}
+		let mut n := self.u.types[t].clone()
+		n.is_const = n.is_const or is_const
+		n.is_volatile = n.is_volatile or is_volatile
+		n.is_restrict = n.is_restrict or is_restrict
+		if null != ast.Null.None {
+			n.null = null
+		}
+		self.u.add_type(n)
+	}
+
+	/// `typeof(type)` or `typeof(expr)` (C23, GNU).
+	fn typeof_(mut self) -> i64 {
+		self.next()
+		self.expect("(")
+		let mut n := ast.node(TK.Typeof)
+		if self.starts_type(self.peek()) {
+			n.of = self.type_name()
+		} else {
+			n.size = self.expression(0)
+		}
+		self.expect(")")
+		self.u.add_type(n)
+	}
+
+	/// A type name (6.7.7): specifiers and an abstract declarator.
+	fn type_name(mut self) -> i64 {
+		let sp := self.specifiers()
+		let d := self.declarator(sp.base, true)
+		d.ty
+	}
+
+	// --- Records and enums -------------------------------------------------------
+
+	/// `struct` / `union` [attributes] [tag] [`{` members `}`] [attributes];
+	/// the type. A definition is added to `defines`.
+	fn record(mut self, is_union: bool, defines: mut [..]ast.Tag) -> i64 {
+		let kw := self.next()
+		let mut attrs := self.attributes()
+		let mut tag := ""
+		let at := self.peek().pos
+		if self.peek().kind == lex.Kind.Ident {
+			tag = self.next().text
+		}
+		attrs.append_all(self.attributes())
+		if tag != "" {
+			self.tag_used(tag, at, if is_union { "union" } else { "struct" }, kw.pos, self.peek().is("\{") or self.peek().is(";"), self.peek().is("\{"))
+		}
+		let mut id := -1
+		if tag != "" {
+			if let existing := self.record_tags.get(tag) {
+				// A forward declaration is completed by its definition; a
+				// second definition of a complete record is a new one.
+				// Nor is one of a block around it completed (6.7.2.3p4).
+				if not (self.peek().is("\{") and self.u.records[existing].complete) and not self.declares_tag(tag) {
+					id = existing
+				}
+			}
+		}
+		if id < 0 {
+			self.u.records.append(ast.Record{is_union: is_union, tag: tag, fields: [], complete: false, attrs: [], pack: 0, pos: kw.pos, typedef_name: ""})
+			id = len(self.u.records) - 1
+			if tag != "" {
+				self.declare_tag(tag, id, false)
+			}
+		}
+		if self.peek().is("\{") {
+			self.next()
+			self.u.records[id].pos = kw.pos
+			self.u.records[id].pack = self.pack
+			self.members(id)
+			self.members_twice(id)
+			self.u.records[id].complete = true
+			attrs.append_all(self.attributes())
+			self.u.records[id].attrs.append_all(attrs)
+			defines.append(ast.Tag{is_enum: false, id: id})
+		}
+		let mut n := ast.node(TK.Record)
+		n.of = id
+		self.u.add_type(n)
+	}
+
+	/// Two members of one name in record `id` (6.7.2.1p2 of C's
+	/// constraints, as clang tells it), an anonymous member's being the
+	/// record's own (p13).
+	fn members_twice(mut self, id: i64) {
+		let mut seen: map[str]Pos = {}
+		for f in self.u.records[id].fields.clone() {
+			let mut names: [..](str, Pos) = []
+			if f.name != "" {
+				names.append((f.name, f.pos))
+			} else if f.bits < 0 {
+				self.inner_members(f.ty, &names)
+			}
+			for item in names {
+				let name, pos := item
+				if let old := seen.get(name) {
+					let node := self.u.types[f.ty].clone()
+					self.ds.add_error(pos, if f.name != "" { "duplicate member '{name}'" } else { "member of anonymous {if self.u.records[node.of].is_union { "union" } else { "struct" }} redeclares '{name}'" })
+					self.ds.add_note(old, "previous declaration is here")
+				} else {
+					seen[name] = pos
+				}
+			}
+		}
+	}
+
+	/// The names anonymous member type `t` gives the record around.
+	fn inner_members(self, t: i64, out: *[..](str, Pos)) {
+		let node := self.u.types[t].clone()
+		if node.kind != TK.Record {
+			return
+		}
+		for f in self.u.records[node.of].fields {
+			if f.name != "" {
+				out.append((f.name, f.pos))
+			} else if f.bits < 0 {
+				self.inner_members(f.ty, out)
+			}
+		}
+	}
+
+	/// The members of a record, up to its `}`.
+	fn members(mut self, id: i64) {
+		while not self.at_end() and not self.peek().is("\}") {
+			let t := self.peek()
+			if t.line_start and t.is("#") {
+				self.pragma()
+				continue
+			}
+			if self.eat(";") {
+				continue
+			}
+			if t.text == "_Static_assert" or t.text == "static_assert" {
+				self.static_assert()
+				continue
+			}
+			let start := self.at
+			let sp := self.specifiers()
+			if not sp.any {
+				self.ds.add_error(t.pos, "expected a field, found `{shown(t)}`")
+				self.at = start
+				self.skip_declaration()
+				continue
+			}
+			// `struct { ... };` / `union { ... };` inside a record: an
+			// anonymous member (C11 6.7.2.1p13).
+			if self.peek().is(";") {
+				self.next()
+				let k := self.u.types[sp.base].kind
+				if k == TK.Record or k == TK.Enum {
+					self.u.records[id].fields.append(ast.Field{name: "", ty: sp.base, bits: -1, pos: t.pos, defines: sp.defines.clone(), attrs: sp.attrs.clone()})
+				}
+				continue
+			}
+			let mut first := true
+			while true {
+				let mut d := Declarator{name: "", ty: sp.base, pos: self.peek().pos, attrs: [], asm_name: ""}
+				if not self.peek().is(":") {
+					d = self.declarator(sp.base, false)
+				}
+				let mut bits := -1
+				if self.eat(":") {
+					bits = self.expression(0)
+				}
+				// The field's attributes: from the specifiers (`_Alignas`),
+				// the declarator, and after the width.
+				let mut fattrs := sp.attrs.clone()
+				fattrs.append_all(d.attrs.clone())
+				fattrs.append_all(self.attributes())
+				let defines := if first { sp.defines.clone() } else { [] }
+				first = false
+				if self.in_nonnull_region(d.pos) {
+					self.infer_top(d.ty)
+				}
+				let ty := self.apply_vector(d.ty, d.attrs)
+				self.u.records[id].fields.append(ast.Field{name: d.name, ty: ty, bits: bits, pos: d.pos, defines: defines, attrs: fattrs})
+				if self.eat(",") {
+					continue
+				}
+				if not self.expect(";") {
+					self.skip_declaration()
+				}
+				break
+			}
+		}
+		self.expect("\}")
+	}
+
+	/// `enum` [attributes] [tag] [`:` type] [`{` enumerators `}`].
+	fn enumeration(mut self, defines: mut [..]ast.Tag) -> i64 {
+		let kw := self.next()
+		let mut attrs := self.attributes()
+		let mut tag := ""
+		let at := self.peek().pos
+		if self.peek().kind == lex.Kind.Ident {
+			tag = self.next().text
+		}
+		attrs.append_all(self.attributes())
+		let mut fixed := -1
+		if self.peek().is(":") {
+			self.next()
+			fixed = self.type_name()
+		}
+		if tag != "" {
+			self.tag_used(tag, at, "enum", kw.pos, self.peek().is("\{") or self.peek().is(";"), self.peek().is("\{"))
+		}
+		let mut id := -1
+		if tag != "" {
+			if let existing := self.enum_tags.get(tag) {
+				if not self.declares_tag(tag) {
+					id = existing
+				}
+			}
+		}
+		if id < 0 {
+			self.u.enums.append(ast.EnumDef{tag: tag, members: [], fixed: fixed, complete: false, attrs: [], pos: kw.pos, typedef_name: ""})
+			id = len(self.u.enums) - 1
+			if tag != "" {
+				self.declare_tag(tag, id, true)
+			}
+		}
+		if fixed >= 0 {
+			self.u.enums[id].fixed = fixed
+		}
+		if self.eat("\{") {
+			self.u.enums[id].pos = kw.pos
+			while not self.at_end() and not self.peek().is("\}") {
+				let name := self.next()
+				if name.kind != lex.Kind.Ident {
+					self.ds.add_error(name.pos, "expected an enumerator, found `{shown(name)}`")
+					self.skip_to_close()
+					break
+				}
+				self.attributes()
+				let mut value := -1
+				if self.eat("=") {
+					value = self.expression(0)
+				}
+				// In scope after its value (6.2.1p7).
+				self.introduce(name.text, "enumerator", name.pos)
+				let unique := self.declare_name(name.text)
+				self.u.enums[id].members.append(ast.EnumMember{name: unique, value: value, pos: name.pos})
+				if not self.eat(",") {
+					break
+				}
+			}
+			self.expect("\}")
+			self.u.enums[id].complete = true
+			attrs.append_all(self.attributes())
+			self.u.enums[id].attrs.append_all(attrs)
+			defines.append(ast.Tag{is_enum: true, id: id})
+		}
+		let mut n := ast.node(TK.Enum)
+		n.of = id
+		self.u.add_type(n)
+	}
+
+	/// Skips to the `)` / `]` / `}` that closes the current depth.
+	fn skip_to_close(mut self) {
+		let mut depth := 0
+		while not self.at_end() {
+			let t := self.peek()
+			if t.is("(") or t.is("[") or t.is("\{") {
+				depth += 1
+			} else if t.is(")") or t.is("]") or t.is("\}") {
+				if depth == 0 {
+					return
+				}
+				depth -= 1
+			}
+			self.next()
+		}
+	}
+
+	// --- Declarators -----------------------------------------------------------
+
+	/// A declarator (6.7.6) around `base`: pointers, then a name or a
+	/// parenthesized declarator, then `[...]` / `(...)` suffixes. With
+	/// `abstract` the name may be missing (a type name, a parameter).
+	fn declarator(mut self, base: i64, abstract: bool) -> Declarator {
+		let mut d := Declarator{name: "", ty: base, pos: self.peek().pos, attrs: [], asm_name: ""}
+		d.attrs.append_all(self.attributes())
+		// Pointers, each with its own qualifiers and nullability:
+		// `int *const *p` is a pointer to a const pointer to int.
+		let mut current := base
+		while self.peek().is("*") or self.peek().is("^") {
+			let star := self.next()
+			let mut n := ast.node(if star.is("^") { TK.Block } else { TK.Pointer })
+			n.of = current
+			let mut atomic := false
+			while true {
+				let w := self.peek()
+				if w.kind != lex.Kind.Ident {
+					break
+				}
+				if has(CONST_WORDS, w.text) {
+					n.is_const = true
+				} else if has(VOLATILE_WORDS, w.text) {
+					n.is_volatile = true
+				} else if has(RESTRICT_WORDS, w.text) {
+					n.is_restrict = true
+				} else if is_null_word(w.text) {
+					n.null = null_of(w.text)
+				} else if w.text == "_Atomic" and not self.peek_at(1).is("(") {
+					atomic = true
+				} else if w.text == "__attribute__" or w.text == "__attribute" or w.text == "__declspec" or has(IGNORED_WORDS, w.text) or w.text == "__ptrauth" {
+					d.attrs.append_all(self.attributes())
+					continue
+				} else {
+					break
+				}
+				self.next()
+			}
+			current = self.u.add_type(n)
+			// `T *_Atomic p`: the pointer is atomic.
+			if atomic {
+				let mut a := ast.node(TK.Atomic)
+				a.of = current
+				current = self.u.add_type(a)
+			}
+		}
+		d.attrs.append_all(self.attributes())
+		if self.peek().is("(") and self.nested_declarator(abstract) {
+			// `(inner)`: read the inner declarator around a hole, then fill
+			// the hole with the suffixes applied to what came before.
+			self.next()
+			let hole := self.u.add_type(ast.node(TK.Hole))
+			let inner := self.declarator(hole, abstract)
+			self.expect(")")
+			let outer := self.suffixes(current)
+			let after := self.suffix_attrs.clone()
+			self.u.types[hole] = self.u.types[outer].clone()
+			// `void (__cdecl *f)(int) __attribute__((noreturn))`: what is
+			// written inside the parentheses and after the parameters is
+			// the function's.
+			let mut fn_attrs := inner.attrs.clone()
+			fn_attrs.append_all(after.clone())
+			self.apply_cc(hole, fn_attrs[..])
+			d.attrs.append_all(after)
+			d.name = inner.name
+			d.pos = inner.pos
+			d.ty = inner.ty
+			d.attrs.append_all(inner.attrs)
+			if inner.asm_name != "" {
+				d.asm_name = inner.asm_name
+			}
+		} else {
+			if self.peek().kind == lex.Kind.Ident and not self.is_keyword_here(self.peek()) {
+				let name := self.next()
+				d.name = name.text
+				d.pos = name.pos
+			}
+			d.ty = self.suffixes(current)
+			d.attrs.append_all(self.suffix_attrs.clone())
+		}
+		// After the declarator: `__asm__("symbol")` and attributes.
+		while true {
+			let t := self.peek()
+			if t.kind == lex.Kind.Ident and (t.text == "__asm__" or t.text == "__asm" or t.text == "asm") and self.peek_at(1).is("(") {
+				self.next()
+				self.next()
+				let mut sym := ""
+				while self.peek().kind == lex.Kind.String {
+					sym = "{sym}{unquote(self.next().text)}"
+				}
+				self.expect(")")
+				d.asm_name = sym
+				continue
+			}
+			let before := self.at
+			d.attrs.append_all(self.attributes())
+			if self.at == before {
+				break
+			}
+		}
+		self.apply_cc(d.ty, d.attrs[..])
+		d
+	}
+
+	/// `__attribute__((mode(M)))` on an integer type: the standard type of
+	/// that size and the same signedness (GCC: `QI` 1 byte, `HI` 2, `SI` 4,
+	/// `DI` 8, `TI` 16, `word` / `pointer` the target's pointer size).
+	fn apply_mode(mut self, t: i64, attrs: []ast.Attr) -> i64 {
+		let mut mode := ""
+		for a in attrs {
+			if a.name == "mode" {
+				mode = plain_name(a.args.trim())
+			}
+		}
+		// A vector type has its lane's mode already.
+		if mode == "" or self.u.types[t].kind != TK.Builtin {
+			return t
+		}
+		let pointer := self.u.sizes.get("*", default: 8)
+		let size := match mode {
+			"QI", "byte" => 1
+			"HI" => 2
+			"SI" => 4
+			"DI" => 8
+			"TI" => 16
+			"word", "pointer", "unwind_word" => pointer
+			_ => 0
+		}
+		if size == 0 {
+			return t
+		}
+		let unsigned := self.u.types[t].name.starts_with("unsigned")
+		let names := if unsigned { ["unsigned char", "unsigned short", "unsigned int", "unsigned long", "unsigned long long", "unsigned __int128"] } else { ["signed char", "short", "int", "long", "long long", "__int128"] }
+		for n in names {
+			let base := if n.starts_with("unsigned ") { n[9..len(n)] } else if n == "signed char" { "char" } else { n }
+			if self.u.sizes.get(base, default: 0) == size or (n.ends_with("__int128") and size == 16) {
+				let mut q := self.u.types[t].clone()
+				q.name = n
+				return self.u.add_type(q)
+			}
+		}
+		t
+	}
+
+	/// The attributes of typedef `name` kept when they align it.
+	fn keep_align(mut self, name: str, attrs: [..]ast.Attr) {
+		for a in attrs {
+			if a.name == "aligned" {
+				self.u.typedef_aligns[name] = attrs.clone()
+				return
+			}
+		}
+	}
+
+	/// Whether type `t` is a function type's typedef.
+	fn names_function(self, t: i64) -> bool {
+		let mut cur := t
+		let mut guard := 0
+		while self.u.types[cur].kind == TK.Typedef and guard < 100 {
+			cur = self.typedef_types.get(self.u.types[cur].name) else return false
+			guard += 1
+		}
+		self.u.types[cur].kind == TK.Function
+	}
+
+	/// GNU's `vector_size` (and clang's kin) among `attrs` on type `t`: a
+	/// vector of `t`s. bindgen reads its lane alone, as before.
+	fn apply_vector(mut self, t: i64, attrs: []ast.Attr) -> i64 {
+		if not self.bodies {
+			return t
+		}
+		for a in attrs {
+			if a.size >= 0 {
+				let mut n := ast.node(TK.Vector)
+				n.name = a.name
+				n.of = t
+				n.size = a.size
+				return self.u.add_type(n)
+			}
+		}
+		t
+	}
+
+	/// The function type attributes among `attrs` (in the order written)
+	/// go on `t` when it is a function: the calling convention and GNU
+	/// `noreturn`.
+	fn apply_cc(mut self, t: i64, attrs: []ast.Attr) {
+		if self.u.types[t].kind != TK.Function {
+			return
+		}
+		let mut cc_at := -1
+		let mut nr_at := -1
+		for i in 0..len(attrs) {
+			if has(CC_ATTRS, attrs[i].name) {
+				cc_at = i
+				self.u.types[t].callconv = attrs[i].name
+			} else if attrs[i].name == "noreturn" {
+				nr_at = i
+				self.u.types[t].noreturn = true
+			}
+		}
+		if cc_at >= 0 or nr_at >= 0 {
+			self.u.types[t].cc_after_noreturn = cc_at > nr_at
+		}
+	}
+
+	/// A word that cannot be a declarator's name (a qualifier the
+	/// specifier loop did not take).
+	fn is_keyword_here(self, t: Token) -> bool {
+		has(CONST_WORDS, t.text) or has(VOLATILE_WORDS, t.text) or has(RESTRICT_WORDS, t.text)
+	}
+
+	/// At `(` in a declarator: a parenthesized declarator, or the
+	/// parameter list of a function declarator.
+	fn nested_declarator(self, abstract: bool) -> bool {
+		let n := self.peek_at(1)
+		if n.is("*") or n.is("^") or n.is("(") {
+			return true
+		}
+		if n.is("[") {
+			return not abstract
+		}
+		if n.kind == lex.Kind.Ident {
+			if n.text == "__attribute__" or n.text == "__attribute" or n.text == "__declspec" or has(IGNORED_WORDS, n.text) {
+				return true
+			}
+			// `(T)` with `T` a type: a parameter list; `(x)`: a name.
+			if self.starts_type(n) {
+				return false
+			}
+			return not abstract
+		}
+		false
+	}
+
+	/// The `[...]` and `(...)` after a declarator, applied to `t`; the
+	/// first written binds closest to the name, so they are applied last
+	/// to first: `a[2][3]` is an array of 2 arrays of 3.
+	fn suffixes(mut self, t: i64) -> i64 {
+		let mut list: [..]Suffix = []
+		let mut attrs: [..]ast.Attr = []
+		while true {
+			if self.peek().is("[") {
+				self.next()
+				let mut s := Suffix{is_array: true, size: -1, is_const: false, is_restrict: false, params: [], variadic: false, prototype: false}
+				// Parameter arrays: `[static 3]`, `[const restrict]`, `[*]`.
+				while self.peek().kind == lex.Kind.Ident and (self.peek().text == "static" or has(CONST_WORDS, self.peek().text) or has(RESTRICT_WORDS, self.peek().text) or has(VOLATILE_WORDS, self.peek().text)) {
+					let w := self.next().text
+					s.is_const = s.is_const or has(CONST_WORDS, w)
+					s.is_restrict = s.is_restrict or has(RESTRICT_WORDS, w)
+				}
+				if self.peek().is("*") and self.peek_at(1).is("]") {
+					self.next()
+				} else if not self.peek().is("]") {
+					// Read in a body at run time, a parameter's on entry
+					// (6.7.6.2p5), it is any expression (`int a[n++]`).
+					let outside := self.in_body
+					self.in_body = outside or self.bodies
+					s.size = self.expression(0)
+					self.in_body = outside
+				}
+				self.expect("]")
+				list.append(s)
+			} else if self.peek().is("(") {
+				self.next()
+				list.append(self.params())
+			} else {
+				break
+			}
+			attrs.append_all(self.attributes())
+		}
+		self.suffix_attrs = attrs
+		let mut cur := t
+		let mut i := len(list) - 1
+		while i >= 0 {
+			let s := list[i].clone()
+			let mut n := ast.node(if s.is_array { TK.Array } else { TK.Function })
+			n.of = cur
+			n.size = s.size
+			n.is_const = s.is_const
+			n.is_restrict = s.is_restrict
+			n.variadic = s.variadic
+			n.prototype = s.prototype
+			n.params = s.params
+			cur = self.u.add_type(n)
+			i -= 1
+		}
+		cur
+	}
+
+	/// A parameter list after `(` (6.7.6.3): `)` alone is an old-style
+	/// declaration; `(void)` is none; each parameter's array or function
+	/// type becomes a pointer (6.7.6.3p7–8).
+	fn params(mut self) -> Suffix {
+		let mut s := Suffix{is_array: false, size: -1, is_const: false, is_restrict: false, params: [], variadic: false, prototype: true}
+		if self.eat(")") {
+			s.prototype = false
+			return s
+		}
+		if self.peek().is("void") and self.peek_at(1).is(")") {
+			self.next()
+			self.next()
+			return s
+		}
+		// An identifier list (`f(a, b)`, K&R): old style.
+		if self.peek().kind == lex.Kind.Ident and not self.starts_type(self.peek()) and (self.peek_at(1).is(",") or self.peek_at(1).is(")")) {
+			s.prototype = false
+			while self.peek().kind == lex.Kind.Ident {
+				let n := self.next()
+				s.params.append(ast.Param{name: n.text, ty: -1, pos: n.pos, noescape: false})
+				if not self.eat(",") {
+					break
+				}
+			}
+			self.expect(")")
+			return s
+		}
+		while not self.at_end() {
+			if self.eat("...") {
+				s.variadic = true
+				break
+			}
+			let sp := self.specifiers()
+			let d := self.declarator(sp.base, true)
+			self.apply_cc(d.ty, sp.attrs[..])
+			let mut noescape := false
+			for a in sp.attrs {
+				noescape = noescape or a.name == "noescape"
+			}
+			for a in d.attrs {
+				noescape = noescape or a.name == "noescape"
+			}
+			for p in s.params {
+				if p.name == d.name and d.name != "" {
+					self.ds.add_error(d.pos, "redefinition of parameter '{d.name}'")
+					self.ds.add_note(p.pos, "previous declaration is here")
+				}
+			}
+			s.params.append(ast.Param{name: d.name, ty: self.adjust(self.apply_vector(d.ty, d.attrs)), pos: d.pos, noescape: noescape})
+			if not self.eat(",") {
+				break
+			}
+		}
+		self.expect(")")
+		s
+	}
+
+	/// A parameter's type after adjustment: an array of T is a pointer to
+	/// T (keeping the qualifiers written in its `[]`), a function a
+	/// pointer to it.
+	fn adjust(mut self, t: i64) -> i64 {
+		// Through typedef names: an array typedef (`va_list` on x86-64 is
+		// `struct __va_list_tag[1]`) adjusts to a pointer to its element,
+		// and the name is gone (clang prints the pointer).
+		let r := self.resolve(t)
+		if r != t and self.u.types[r].kind == TK.Array {
+			// Qualifiers on an array type are its element's (C17 6.7.3p9):
+			// `const uuid_t` is `const unsigned char *` after adjustment.
+			let elem := self.qualified(self.u.types[r].of, self.u.types[t].is_const, self.u.types[t].is_volatile, false, ast.Null.None)
+			let mut p := ast.node(TK.Pointer)
+			p.of = elem
+			p.decayed = true
+			return self.u.add_type(p)
+		}
+		// A function typedef adjusts to a pointer to it, keeping the name
+		// (`fn_t f` is `fn_t *`).
+		if r != t and self.u.types[r].kind == TK.Function {
+			return self.pointer_to(t)
+		}
+		let k := self.u.types[t].kind
+		if k == TK.Array {
+			let mut p := ast.node(TK.Pointer)
+			p.of = self.u.types[t].of
+			p.is_const = self.u.types[t].is_const
+			p.is_restrict = self.u.types[t].is_restrict
+			p.decayed = true
+			// `int a[n++]`: the length a definition's entry reads, though
+			// the parameter's type has none (6.9.1p10).
+			p.size = self.u.types[t].size
+			return self.u.add_type(p)
+		}
+		if k == TK.Function {
+			let mut p := ast.node(TK.Pointer)
+			p.of = t
+			return self.u.add_type(p)
+		}
+		t
+	}
+
+	/// The type clang gives `__builtin_va_list` on the target (the ABI's
+	/// definition): a `char *`, or the AAPCS / SysV structs.
+	fn builtin_va_list(mut self, kind: str) -> i64 {
+		let p := Pos{file: "<built-in>", line: 0, col: 0}
+		let void_ptr := self.pointer_to(self.u.add_type(ast.node(TK.Void)))
+		let int := self.builtin("int")
+		let uint := self.builtin("unsigned int")
+		match kind {
+			"x86_64" => {
+				let r := self.builtin_record("__va_list_tag", [("gp_offset", uint), ("fp_offset", uint), ("overflow_arg_area", void_ptr), ("reg_save_area", void_ptr)][..], p)
+				let one := self.u.add_expr(ast.Expr{kind: ast.EK.Int, op: "", text: "1", a: -1, b: -1, c: -1, ty: -1, args: [], pos: p})
+				let mut a := ast.node(TK.Array)
+				a.of = r
+				a.size = one
+				self.u.add_type(a)
+			}
+			"aapcs64" => self.builtin_record("__va_list", [("__stack", void_ptr), ("__gr_top", void_ptr), ("__vr_top", void_ptr), ("__gr_offs", int), ("__vr_offs", int)][..], p)
+			"aapcs" => self.builtin_record("__va_list", [("__ap", void_ptr)][..], p)
+			_ => self.pointer_to(self.builtin("char"))
+		}
+	}
+
+	fn pointer_to(mut self, t: i64) -> i64 {
+		let mut n := ast.node(TK.Pointer)
+		n.of = t
+		self.u.add_type(n)
+	}
+
+	/// A complete record clang declares itself; its type.
+	fn builtin_record(mut self, tag: str, fields: [](str, i64), p: Pos) -> i64 {
+		let mut fs: [..]ast.Field = []
+		for f in fields {
+			let name, ty := f
+			fs.append(ast.Field{name: name, ty: ty, bits: -1, pos: p, defines: [], attrs: []})
+		}
+		self.u.records.append(ast.Record{is_union: false, tag: tag, fields: fs, complete: true, attrs: [], pack: 0, pos: p, typedef_name: ""})
+		let id := len(self.u.records) - 1
+		self.record_tags[tag] = id
+		let mut n := ast.node(TK.Record)
+		n.of = id
+		self.u.add_type(n)
+	}
+
+	// --- Nullability inference ----------------------------------------------
+
+	/// Inside `#pragma clang assume_nonnull`, a pointer with no nullability
+	/// written is `_Nonnull` when it is a single-level pointer declared as
+	/// a variable, field, parameter or result (clang's rule): `char *` is,
+	/// `char **` is not (neither level), a typedef's own top level is not
+	/// (its uses are), an array parameter's adjusted pointer is not (its
+	/// element is). Pointers inside function types (parameters, results)
+	/// follow the same rule.
+	fn in_nonnull_region(self, at: Pos) -> bool {
+		self.assume_nonnull and at.file == self.assume_nonnull_file
+	}
+
+	fn infer_top(mut self, t: i64) {
+		if t < 0 {
+			return
+		}
+		let k := self.u.types[t].kind
+		if k == TK.Array {
+			self.infer_top(self.u.types[t].of)
+			return
+		}
+		if k == TK.Function {
+			self.infer_fn(t)
+			return
+		}
+		let r := self.resolve(t)
+		let rk := self.u.types[r].kind
+		if rk != TK.Pointer and rk != TK.Block {
+			return
+		}
+		let pointee := self.resolve(self.u.types[r].of)
+		let pk := self.u.types[pointee].kind
+		if pk == TK.Pointer or pk == TK.Block {
+			return
+		}
+		if self.u.types[t].null == ast.Null.None and self.u.types[r].null == ast.Null.None {
+			self.u.types[t].null = ast.Null.NonNull
+			self.u.types[t].assumed_nonnull = true
+		}
+		if k == TK.Pointer or k == TK.Block {
+			self.infer_inner(self.u.types[t].of)
+		}
+	}
+
+	/// The pointers inside `t` (a typedef's type): function parameters and
+	/// results, not `t`'s own top level.
+	fn infer_inner(mut self, t: i64) {
+		if t < 0 {
+			return
+		}
+		let k := self.u.types[t].kind
+		if k == TK.Function {
+			self.infer_fn(t)
+		} else if k == TK.Pointer or k == TK.Block or k == TK.Array {
+			self.infer_inner(self.u.types[t].of)
+		}
+	}
+
+	fn infer_fn(mut self, f: i64) {
+		self.infer_top(self.u.types[f].of)
+		for i in 0..len(self.u.types[f].params) {
+			let p := self.u.types[f].params[i].ty
+			if p >= 0 and self.u.types[p].decayed {
+				self.infer_top(self.u.types[p].of)
+			} else {
+				self.infer_top(p)
+			}
+		}
+	}
+
+	// --- K&R definitions ----------------------------------------------------
+
+	/// `void f(a, b) int a; char b; { ... }`: the declarations between the
+	/// parameter list and the body give the parameters' types, after the
+	/// default promotions (6.5.2.2p6: `char`, `short`, `_Bool` to `int`,
+	/// `float` to `double`); an undeclared one is `int`.
+	fn kr_parameters(mut self, f: i64) {
+		let mut declared: map[str]i64 = {}
+		while not self.at_end() and not self.peek().is("\{") {
+			let sp := self.specifiers()
+			while true {
+				let d := self.declarator(sp.base, false)
+				declared[d.name] = self.adjust(d.ty)
+				if not self.eat(",") {
+					break
+				}
+			}
+			if not self.expect(";") {
+				self.skip_declaration()
+				return
+			}
+		}
+		for i in 0..len(self.u.types[f].params) {
+			let name := self.u.types[f].params[i].name
+			let ty := declared.get(name) else self.builtin("int")
+			self.u.types[f].params[i].ty = self.promoted(ty)
+		}
+		self.u.types[f].prototype = true
+	}
+
+	fn promoted(mut self, t: i64) -> i64 {
+		let r := self.resolve(t)
+		if self.u.types[r].kind != TK.Builtin {
+			return t
+		}
+		let n := self.u.types[r].name
+		if n == "char" or n == "signed char" or n == "unsigned char" or n == "short" or n == "unsigned short" or n == "_Bool" {
+			return self.builtin("int")
+		}
+		if n == "float" or n == "__fp16" {
+			return self.builtin("double")
+		}
+		t
+	}
+
+	/// `t` with typedef names replaced by what they stand for.
+	fn resolve(self, t: i64) -> i64 {
+		let mut cur := t
+		let mut guard := 0
+		while self.u.types[cur].kind == TK.Typedef and guard < 100 {
+			let next := self.typedef_types.get(self.u.types[cur].name) else return cur
+			cur = next
+			guard += 1
+		}
+		cur
+	}
+
+	// --- Expressions -------------------------------------------------------------
+
+	/// An expression by precedence climbing (6.5), stopping before `,` at
+	/// depth 0 (the comma operator only inside parentheses).
+	fn expression(mut self, min: i64) -> i64 {
+		let mut lhs := self.unary()
+		while true {
+			let op := self.peek()
+			// 6.5.16: an assignment, right to left, the loosest but the
+			// comma; only at the top (`a + b = c` is not one).
+			if self.in_body and min <= 0 and is_assignment(op) {
+				self.next()
+				let mut e := ast.expr(ast.EK.Assign, op.pos)
+				e.op = op.text
+				e.a = lhs
+				e.b = self.expression(0)
+				lhs = self.u.add_expr(e)
+				continue
+			}
+			if op.is("?") and min <= 1 {
+				self.next()
+				// GNU's `a ?: c`: `a`'s value when it is not 0.
+				if self.peek().is(":") {
+					self.next()
+					let mut held := ast.expr(ast.EK.Held, op.pos)
+					held.a = lhs
+					let mut e := ast.expr(ast.EK.Cond, op.pos)
+					e.a = lhs
+					e.b = self.u.add_expr(held)
+					e.c = self.expression(1)
+					lhs = self.u.add_expr(e)
+					continue
+				}
+				// 6.5.15: the middle operand is an `expression`, the comma
+				// operator's too (SQLite's `getVarint32`).
+				let a := self.comma_operand()
+				self.expect(":")
+				let b := self.expression(1)
+				let mut e := ast.expr(ast.EK.Cond, op.pos)
+				e.a = lhs
+				e.b = a
+				e.c = b
+				lhs = self.u.add_expr(e)
+				continue
+			}
+			let p := binary_precedence(op)
+			if p < 0 or p < min {
+				break
+			}
+			self.next()
+			let rhs := self.expression(p + 1)
+			let mut e := ast.expr(ast.EK.Binary, op.pos)
+			e.op = lex.canonical(op.text)
+			e.a = lhs
+			e.b = rhs
+			lhs = self.u.add_expr(e)
+		}
+		lhs
+	}
+
+	fn unary(mut self) -> i64 {
+		let t := self.peek()
+		// GNU's `&&name`.
+		if t.is("&&") and self.bodies and self.peek_at(1).kind == lex.Kind.Ident {
+			self.next()
+			let mut e := ast.expr(ast.EK.LabelAddr, t.pos)
+			let label := self.next().text
+			e.text = self.label_name(label)
+			if not self.u.label_addrs[..].contains(e.text) {
+				self.u.label_addrs.append(e.text)
+			}
+			return self.u.add_expr(e)
+		}
+		if t.kind == lex.Kind.Punct and (t.is("-") or t.is("+") or t.is("~") or t.is("!") or t.is("&") or t.is("*") or t.is("++") or t.is("--")) {
+			self.next()
+			let mut e := ast.expr(ast.EK.Unary, t.pos)
+			e.op = t.text
+			e.a = self.unary()
+			return self.u.add_expr(e)
+		}
+		if t.kind == lex.Kind.Ident {
+			if t.text == "__extension__" {
+				self.next()
+				return self.unary()
+			}
+			// GNU's parts of a complex number.
+			if t.text in ["__real__", "__real", "__imag__", "__imag"] {
+				self.next()
+				let mut e := ast.expr(ast.EK.Unary, t.pos)
+				e.op = if t.text.starts_with("__real") { "__real__" } else { "__imag__" }
+				e.a = self.unary()
+				return self.u.add_expr(e)
+			}
+			if t.text == "sizeof" or t.text == "_Alignof" or t.text == "alignof" or t.text == "__alignof__" or t.text == "__alignof" {
+				self.next()
+				let is_size := t.text == "sizeof"
+				if self.peek().is("(") and self.starts_type(self.peek_at(1)) {
+					self.next()
+					let ty := self.type_name()
+					self.expect(")")
+					let mut e := ast.expr(if is_size { ast.EK.SizeofType } else { ast.EK.AlignofType }, t.pos)
+					e.ty = ty
+					return self.u.add_expr(e)
+				}
+				let mut e := ast.expr(if is_size { ast.EK.SizeofExpr } else { ast.EK.AlignofExpr }, t.pos)
+				e.a = self.unary()
+				return self.u.add_expr(e)
+			}
+		}
+		// `(type) x` and `(type){...}`.
+		if t.is("(") and self.starts_type(self.peek_at(1)) {
+			self.next()
+			let ty := self.type_name()
+			self.expect(")")
+			if self.peek().is("\{") {
+				let mut e := ast.expr(ast.EK.Compound, t.pos)
+				e.ty = ty
+				if self.in_body {
+					e.a = self.initializer()
+				} else {
+					self.skip_balanced()
+				}
+				return self.postfix(self.u.add_expr(e))
+			}
+			let mut e := ast.expr(ast.EK.Cast, t.pos)
+			e.ty = ty
+			e.a = self.unary()
+			return self.u.add_expr(e)
+		}
+		let p := self.primary()
+		self.postfix(p)
+	}
+
+	fn primary(mut self) -> i64 {
+		let t := self.next()
+		match t.kind {
+			Number => {
+				let hex := t.text.starts_with("0x") or t.text.starts_with("0X")
+				let is_float := if hex { t.text.contains("p") or t.text.contains("P") } else { t.text.contains(".") or t.text.contains("e") or t.text.contains("E") }
+				let mut e := ast.expr(if is_float { ast.EK.Float } else { ast.EK.Int }, t.pos)
+				let real := real_constant(t.text)
+				e.text = real
+				let a := self.u.add_expr(e)
+				if real == t.text {
+					return a
+				}
+				// GNU's `2.0i`: `i` times the constant.
+				let mut times := ast.expr(ast.EK.Unary, t.pos)
+				times.op = "i"
+				times.a = a
+				self.u.add_expr(times)
+			}
+			Char => {
+				let mut e := ast.expr(ast.EK.Char, t.pos)
+				e.text = t.text
+				self.u.add_expr(e)
+			}
+			String => {
+				// Adjacent string literals are one (6.4.5p5).
+				let mut text := t.text
+				while self.peek().kind == lex.Kind.String {
+					text = "{text} {self.next().text}"
+				}
+				let mut e := ast.expr(ast.EK.String, t.pos)
+				e.text = text
+				self.u.add_expr(e)
+			}
+			Ident => {
+				if t.text == "__builtin_offsetof" and self.peek().is("(") {
+					self.next()
+					let ty := self.type_name()
+					self.expect(",")
+					// `m.n[i]` is the path `m.n.[0]`: an index is a step of
+					// its own, naming its expression in `args`.
+					let mut member := ""
+					let mut indexes: [..]i64 = []
+					while not self.at_end() and not self.peek().is(")") {
+						if self.peek().is("[") {
+							self.next()
+							member = "{member}.[{len(indexes)}]"
+							indexes.append(self.expression(0))
+							self.expect("]")
+							continue
+						}
+						member = "{member}{self.next().text}"
+					}
+					self.expect(")")
+					let mut e := ast.expr(ast.EK.Offsetof, t.pos)
+					e.ty = ty
+					e.text = member
+					e.args = indexes
+					return self.u.add_expr(e)
+				}
+				// `__builtin_va_arg(ap, T)` (7.16.1.1): its second argument
+				// is a type.
+				if t.text == "__builtin_va_arg" and self.peek().is("(") {
+					self.next()
+					let list := self.expression(0)
+					self.expect(",")
+					let at := self.peek().pos
+					let ty := self.type_name()
+					self.expect(")")
+					let mut e := ast.expr(ast.EK.VaArg, t.pos)
+					e.a = list
+					e.ty = ty
+					e.end = at
+					return self.u.add_expr(e)
+				}
+				// `__builtin_convertvector(v, T)`: a call of one argument, its
+				// type on it.
+				if t.text == "__builtin_convertvector" and self.peek().is("(") {
+					let mut name := ast.expr(ast.EK.Ident, t.pos)
+					name.text = t.text
+					let mut e := ast.expr(ast.EK.Call, self.next().pos)
+					e.a = self.u.add_expr(name)
+					e.args = [self.expression(0)]
+					self.expect(",")
+					e.ty = self.type_name()
+					e.end = self.peek().pos
+					self.expect(")")
+					return self.u.add_expr(e)
+				}
+				// `__builtin_types_compatible_p(T, U)`: two types.
+				if t.text == "__builtin_types_compatible_p" and self.peek().is("(") {
+					self.next()
+					let first := self.type_name()
+					self.expect(",")
+					let second := self.type_name()
+					self.expect(")")
+					let mut e := ast.expr(ast.EK.TypesCompatible, t.pos)
+					e.ty = first
+					e.types.append(second)
+					return self.u.add_expr(e)
+				}
+				if t.text == "_Generic" and self.peek().is("(") {
+					// A constant computes no `_Generic`: only a body reads it.
+					if not self.in_body {
+						self.skip_balanced()
+						return self.u.add_expr(ast.expr(ast.EK.Error, t.pos))
+					}
+					return self.generic(t.pos)
+				}
+				let mut e := ast.expr(ast.EK.Ident, t.pos)
+				e.text = self.names.get(t.text) else t.text
+				self.u.add_expr(e)
+			}
+			_ => {
+				if t.is("(") {
+					// A GNU statement expression `({ ... })`: in a body its
+					// compound statement; not a constant.
+					if self.peek().is("\{") {
+						if self.in_body {
+							let s := self.compound()
+							self.value_after_label(s)
+							self.expect(")")
+							let mut e := ast.expr(ast.EK.StmtExpr, t.pos)
+							e.a = s
+							return self.u.add_expr(e)
+						}
+						self.skip_balanced()
+						self.expect(")")
+						return self.u.add_expr(ast.expr(ast.EK.Error, t.pos))
+					}
+					let mut inner := self.expression(0)
+					while self.peek().is(",") {
+						let comma := self.next()
+						let next := self.expression(0)
+						// In a body each operand runs (6.5.17); a constant keeps
+						// the last.
+						inner = if self.in_body { self.comma(comma, inner, next) } else { next }
+					}
+					self.expect(")")
+					return inner
+				}
+				self.ds.add_error(t.pos, "expected an expression, found `{shown(t)}`")
+				self.u.add_expr(ast.expr(ast.EK.Error, t.pos))
+			}
+		}
+	}
+
+	/// A statement expression whose value has a label (`({ ...; x: v; })`):
+	/// the value made the last statement of compound `s`, the label on an
+	/// empty one before it.
+	fn value_after_label(mut self, s: i64) {
+		let n := len(self.u.stmts[s].items)
+		if n == 0 or self.u.stmts[self.u.stmts[s].items[n - 1]].kind != ast.SK.Label {
+			return
+		}
+		let mut inner := self.u.stmts[s].items[n - 1]
+		while self.u.stmts[self.u.stmts[inner].body].kind == ast.SK.Label {
+			inner = self.u.stmts[inner].body
+		}
+		let value := self.u.stmts[inner].body
+		self.u.stmts[inner].body = self.u.add_stmt(ast.Stmt{kind: ast.SK.Empty, pos: self.u.stmts[value].pos})
+		self.u.stmts[s].items.append(value)
+	}
+
+	/// `_Generic(a, T: e, ..., default: e)` (6.5.1.1), after its word.
+	fn generic(mut self, pos: Pos) -> i64 {
+		self.expect("(")
+		let mut g := ast.expr(ast.EK.Generic, pos)
+		g.a = self.expression(0)
+		while self.peek().is(",") {
+			self.next()
+			let ty := if self.peek().is("default") {
+				self.next()
+				-1
+			} else {
+				self.type_name()
+			}
+			self.expect(":")
+			g.types.append(ty)
+			g.args.append(self.expression(0))
+		}
+		self.expect(")")
+		self.u.add_expr(g)
+	}
+
+	fn postfix(mut self, base: i64) -> i64 {
+		let mut e := base
+		while true {
+			let t := self.peek()
+			if t.is("[") {
+				self.next()
+				let mut x := ast.expr(ast.EK.Index, t.pos)
+				x.a = e
+				x.b = self.expression(0)
+				self.expect("]")
+				e = self.u.add_expr(x)
+			} else if t.is("(") {
+				self.next()
+				let mut x := ast.expr(ast.EK.Call, t.pos)
+				x.a = e
+				while not self.at_end() and not self.peek().is(")") {
+					x.args.append(self.expression(0))
+					if not self.eat(",") {
+						break
+					}
+				}
+				x.end = self.peek().pos
+				self.expect(")")
+				e = self.u.add_expr(x)
+			} else if t.is(".") or t.is("->") {
+				self.next()
+				let mut x := ast.expr(ast.EK.Member, t.pos)
+				x.op = t.text
+				x.a = e
+				x.text = self.next().text
+				e = self.u.add_expr(x)
+			} else if t.is("++") or t.is("--") {
+				self.next()
+				if self.in_body {
+					let mut x := ast.expr(ast.EK.Postfix, t.pos)
+					x.op = t.text
+					x.a = e
+					e = self.u.add_expr(x)
+				}
+			} else {
+				break
+			}
+		}
+		e
+	}
+
+	/// `a, b` as one expression of a body.
+	fn comma(mut self, t: Token, a: i64, b: i64) -> i64 {
+		let mut e := ast.expr(ast.EK.Comma, t.pos)
+		e.a = a
+		e.b = b
+		self.u.add_expr(e)
+	}
+
+	// --- Statements ------------------------------------------------------
+
+	/// A function definition's body, at its `{`: its compound statement.
+	fn function_body(mut self, f: i64) -> i64 {
+		self.in_body = true
+		// Its parameters are in scope in it (6.2.1p4).
+		let mark := self.open_scope()
+		for p in self.u.types[f].params.clone() {
+			self.hide(p.name)
+			if p.name != "" {
+				self.known["{self.scopes[len(self.scopes) - 1]}:{p.name}"] = Known{what: "object", pos: p.pos}
+			}
+		}
+		self.same_scope = true
+		let s := self.compound()
+		self.close_scope(mark)
+		self.in_body = false
+		s
+	}
+
+	/// An `expression` (6.5.17) where the grammar asks for one inside
+	/// another: `?:`'s middle. In a body each operand runs; a constant
+	/// keeps the last.
+	fn comma_operand(mut self) -> i64 {
+		let mut e := self.expression(0)
+		while self.peek().is(",") {
+			let t := self.next()
+			let next := self.expression(0)
+			e = if self.in_body { self.comma(t, e, next) } else { next }
+		}
+		e
+	}
+
+	/// A full expression of a body (6.8.3): assignments and the comma
+	/// operator included.
+	fn full_expression(mut self) -> i64 {
+		let mut e := self.expression(0)
+		while self.peek().is(",") {
+			let t := self.next()
+			e = self.comma(t, e, self.expression(0))
+		}
+		e
+	}
+
+	/// `{ ... }` (6.8.2): declarations and statements in any order.
+	fn compound(mut self) -> i64 {
+		let open := self.next()
+		let mark := self.open_scope()
+		let mut items: [..]i64 = []
+		while self.peek().is("__label__") {
+			self.local_labels()
+		}
+		while not self.at_end() and not self.peek().is("\}") {
+			let before := self.at
+			items.append(self.block_item())
+			// A mistake that read nothing would read it again forever.
+			if self.at == before {
+				self.next()
+			}
+		}
+		self.close_scope(mark)
+		let end := self.peek().pos
+		self.expect("\}")
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Compound, items: items, pos: open.pos, end: end})
+	}
+
+	/// GNU's `__label__ a, b;` first in a block: labels of its own, which
+	/// a nested block or another use of the macro it came from may name
+	/// again.
+	fn local_labels(mut self) {
+		self.next()
+		while true {
+			let name := self.next()
+			if name.kind != lex.Kind.Ident {
+				self.ds.add_error(name.pos, "expected identifier")
+				break
+			}
+			let old := self.label_names.get(name.text)
+			self.shadows.append(Shadow{kind: NameKind.Label, name: name.text, had: old != none, text: old else ""})
+			self.made_names += 1
+			self.label_names[name.text] = "{name.text}#{self.made_names}"
+			if not self.eat(",") {
+				break
+			}
+		}
+		self.end_statement()
+	}
+
+	/// The function's own name of label `name`.
+	fn label_name(self, name: str) -> str {
+		self.label_names.get(name) else name
+	}
+
+	/// A declaration or a statement.
+	fn block_item(mut self) -> i64 {
+		if self.starts_declaration() {
+			return self.local_declaration()
+		}
+		self.statement()
+	}
+
+	/// Whether the next tokens declare something: a type, a storage class
+	/// or a function specifier first, and not a label (`T: ...`).
+	fn starts_declaration(self) -> bool {
+		let t := self.peek()
+		if t.kind != lex.Kind.Ident or self.peek_at(1).is(":") {
+			return false
+		}
+		if t.text == "__extension__" {
+			let after := self.peek_at(1)
+			return self.starts_type(after) or has(STORAGE_WORDS, after.text)
+		}
+		self.starts_type(t) or has(STORAGE_WORDS, t.text) or has(INLINE_WORDS, t.text) or has(NORETURN_WORDS, t.text)
+	}
+
+	/// A declaration of locals (6.7): each declarator and its initializer.
+	fn local_declaration(mut self) -> i64 {
+		let first := self.peek()
+		let sp := self.specifiers()
+		let mut items: [..]i64 = []
+		if self.eat(";") {
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Decl, items: items, pos: first.pos})
+		}
+		while true {
+			let d := self.declarator(sp.base, false)
+			if d.name == "" {
+				self.ds.add_error(d.pos, "expected a name in the declaration, found `{shown(self.peek())}`")
+				self.skip_statement()
+				break
+			}
+			let mut attrs := sp.attrs.clone()
+			attrs.append_all(d.attrs)
+			self.apply_cc(d.ty, attrs[..])
+			let ty := self.apply_vector(self.apply_mode(d.ty, attrs[..]), d.attrs)
+			if self.u.types[d.ty].kind != TK.Typeof {
+				let is_fn := self.u.types[d.ty].kind == TK.Function or self.names_function(d.ty)
+				self.introduce(d.name, if sp.storage == "typedef" { "typedef" } else if is_fn { "function" } else { "object" }, d.pos)
+			}
+			if sp.storage == "typedef" {
+				let unique := self.declare_name(d.name)
+				self.shadows.append(Shadow{kind: NameKind.Typedef, name: d.name, had: false})
+				self.typedefs[d.name] = true
+				self.typedef_types[unique] = ty
+				self.keep_align(unique, attrs)
+			} else {
+				self.hide(d.name)
+			}
+			let mut l := ast.Local{name: d.name, ty: ty, storage: sp.storage, pos: d.pos, thread_local: sp.thread_local, thread_word: sp.thread_word, thread_pos: sp.thread_pos}
+			l.attrs = attrs
+			if self.eat("=") {
+				l.init = self.initializer()
+				// GNU's `__auto_type x = e;`: `typeof(e)`, decayed.
+				if self.u.types[ty].kind == TK.Typeof and self.u.types[ty].name != "" {
+					self.u.types[ty].size = l.init
+				}
+			}
+			self.u.locals.append(l)
+			items.append(len(self.u.locals) - 1)
+			if self.eat(",") {
+				continue
+			}
+			if not self.expect(";") {
+				self.skip_statement()
+			}
+			break
+		}
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Decl, items: items, pos: first.pos})
+	}
+
+	/// One statement (6.8).
+	fn statement(mut self) -> i64 {
+		let t := self.peek()
+		if t.is("\{") {
+			return self.compound()
+		}
+		if t.is(";") {
+			self.next()
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Empty, pos: t.pos})
+		}
+		if t.kind == lex.Kind.Ident {
+			match t.text {
+				"if" => return self.if_statement()
+				"while" => {
+					self.next()
+					let cond := self.condition()
+					let body := self.statement()
+					return self.u.add_stmt(ast.Stmt{kind: ast.SK.While, a: cond, body: body, pos: t.pos})
+				}
+				"for" => return self.for_statement()
+				"return" => {
+					self.next()
+					let value := if self.peek().is(";") { -1 } else { self.full_expression() }
+					self.end_statement()
+					return self.u.add_stmt(ast.Stmt{kind: ast.SK.Return, a: value, pos: t.pos})
+				}
+				"do" => return self.do_statement()
+				"switch" => {
+					self.next()
+					let value := self.condition()
+					let body := self.statement()
+					return self.u.add_stmt(ast.Stmt{kind: ast.SK.Switch, a: value, body: body, pos: t.pos})
+				}
+				"case" => return self.case_label()
+				"default" => {
+					self.next()
+					self.expect(":")
+					let body := self.labelled()
+					return self.u.add_stmt(ast.Stmt{kind: ast.SK.Default, body: body, pos: t.pos})
+				}
+				"break", "continue" => {
+					self.next()
+					self.end_statement()
+					let kind := if t.text == "break" { ast.SK.Break } else { ast.SK.Continue }
+					return self.u.add_stmt(ast.Stmt{kind: kind, pos: t.pos})
+				}
+				"goto" => return self.goto_statement()
+				"asm", "__asm__", "__asm" => return self.asm_statement()
+				_ => {}
+			}
+			// `name:` (6.8.1): a label, before the statement it names.
+			if self.peek_at(1).is(":") {
+				self.next()
+				self.next()
+				let body := self.labelled()
+				return self.u.add_stmt(ast.Stmt{kind: ast.SK.Label, name: self.label_name(t.text), body: body, pos: t.pos})
+			}
+		}
+		let e := self.full_expression()
+		self.end_statement()
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Expr, a: e, pos: t.pos})
+	}
+
+	/// `do s while (a);` (6.8.5.2).
+	fn do_statement(mut self) -> i64 {
+		let t := self.next()
+		let body := self.statement()
+		if not self.peek().is("while") {
+			self.ds.add_error(self.peek().pos, "expected 'while' in do/while loop")
+			self.skip_statement()
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Error, pos: t.pos})
+		}
+		self.next()
+		let cond := self.condition()
+		self.end_statement()
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Do, a: cond, body: body, pos: t.pos})
+	}
+
+	/// `case a:` or GNU's `case a ... b:` (6.8.1), and the statement after.
+	fn case_label(mut self) -> i64 {
+		let t := self.next()
+		let value := self.expression(0)
+		let high := if self.eat("...") { self.expression(0) } else { -1 }
+		self.expect(":")
+		let body := self.labelled()
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Case, a: value, step: high, body: body, pos: t.pos})
+	}
+
+	/// `goto name;` (6.8.6.1), or GNU's `goto *p;`.
+	fn goto_statement(mut self) -> i64 {
+		let t := self.next()
+		let name := self.peek()
+		if self.eat("*") {
+			let e := self.full_expression()
+			self.end_statement()
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Jump, a: e, pos: name.pos, keyword: t.pos})
+		}
+		if name.kind != lex.Kind.Ident {
+			self.ds.add_error(name.pos, "expected identifier")
+			self.skip_statement()
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Error, pos: t.pos})
+		}
+		self.next()
+		self.end_statement()
+		// At the name, where clang reports an undeclared label.
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Goto, name: self.label_name(name.text), pos: name.pos, keyword: t.pos})
+	}
+
+	/// GNU's `asm [volatile] [inline] [goto] ("code" [: outputs [: inputs
+	/// [: clobbers [: labels]]]]);`. An operand is
+	/// `[name] "constraint" (expression)`.
+	fn asm_statement(mut self) -> i64 {
+		let t := self.next()
+		let mut a := ast.AsmStmt{template: "", pieces: [], piece_pos: [], volatile: false, basic: true, is_goto: false, labels: [], outputs: [], inputs: [], clobbers: [], clobber_pos: []}
+		while self.peek().kind == lex.Kind.Ident {
+			let w := self.peek().text
+			if w == "volatile" or w == "__volatile__" or w == "__volatile" {
+				a.volatile = true
+			} else if w == "goto" {
+				a.is_goto = true
+			} else if w != "inline" and w != "__inline__" and w != "__inline" {
+				break
+			}
+			self.next()
+		}
+		self.expect("(")
+		if self.peek().kind != lex.Kind.String {
+			self.ds.add_error(self.peek().pos, "expected string literal in 'asm'")
+			self.skip_statement()
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Error, pos: t.pos})
+		}
+		while self.peek().kind == lex.Kind.String {
+			let s := self.next()
+			a.pieces.append(s.text)
+			a.piece_pos.append(s.pos)
+			a.template = "{a.template}{lex.string_text(s.text) else ""}"
+		}
+		// The sections, each after its `:`.
+		let mut section := 0
+		let mut places: [..]Pos = []
+		while section < (if a.is_goto { 4 } else { 3 }) and self.eat(":") {
+			section += 1
+			a.basic = false
+			if section == 1 or section == 2 {
+				let ops := self.asm_operands()
+				if section == 1 {
+					a.outputs = ops
+				} else {
+					a.inputs = ops
+				}
+			} else if section == 3 {
+				while self.peek().kind == lex.Kind.String {
+					let s := self.next()
+					a.clobbers.append(lex.string_text(s.text) else "")
+					a.clobber_pos.append(s.pos)
+					if not self.eat(",") {
+						break
+					}
+				}
+			} else {
+				while true {
+					let label := self.peek()
+					if label.kind != lex.Kind.Ident {
+						self.ds.add_error(label.pos, "expected identifier")
+						break
+					}
+					self.next()
+					a.labels.append(label.text)
+					places.append(label.pos)
+					if not self.eat(",") {
+						break
+					}
+				}
+			}
+		}
+		// With no `:` at all clang takes it for a basic one.
+		if section == 0 {
+			a.is_goto = false
+		}
+		if a.is_goto and section < 4 {
+			self.ds.add_error(self.peek().pos, "expected ':'")
+		}
+		self.expect(")")
+		self.end_statement()
+		if len(a.labels) > 0 {
+			return self.asm_goto(a, t.pos, places)
+		}
+		self.u.asms.append(a)
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Asm, a: len(self.u.asms) - 1, pos: t.pos})
+	}
+
+	/// `asm goto` as statements cc has already:
+	///
+	///     \{ int which; asm(...: which); if (which == 1) goto a; ... \}
+	///
+	/// body.check's `asm_template` ends the code with what sets `which`,
+	/// where each label's jump comes in.
+	fn asm_goto(mut self, asked: own ast.AsmStmt, pos: Pos, places: [..]Pos) -> i64 {
+		let mut a := asked
+		let name := "__asm_goto{len(self.u.asms)}"
+		let mut int := ast.node(TK.Builtin)
+		int.name = "int"
+		let ty := self.u.add_type(int)
+		self.u.locals.append(ast.Local{name: name, ty: ty, storage: "", pos: pos})
+		let mut items: [..]i64 = [self.u.add_stmt(ast.Stmt{kind: ast.SK.Decl, items: [len(self.u.locals) - 1], pos: pos})]
+		a.outputs.append(ast.AsmOperand{name: "", constraint: "=r", expr: self.made(ast.EK.Ident, name, pos), pos: pos})
+		a.volatile = true
+		let labels := a.labels.clone()
+		self.u.asms.append(a)
+		items.append(self.u.add_stmt(ast.Stmt{kind: ast.SK.Asm, a: len(self.u.asms) - 1, pos: pos}))
+		for k in 0..len(labels) {
+			let mut same := ast.expr(ast.EK.Binary, pos)
+			same.op = "=="
+			same.a = self.made(ast.EK.Ident, name, pos)
+			same.b = self.made(ast.EK.Int, "{k + 1}", pos)
+			let cond := self.u.add_expr(same)
+			// `a`: one of an `asm`, for the message of a bad jump.
+			let to := self.u.add_stmt(ast.Stmt{kind: ast.SK.Goto, name: self.label_name(labels[k]), a: 1, pos: places[k], keyword: pos})
+			items.append(self.u.add_stmt(ast.Stmt{kind: ast.SK.If, a: cond, body: to, els: -1, pos: pos}))
+		}
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.Compound, items: items, pos: pos, end: pos})
+	}
+
+	/// An expression of one word the parser makes.
+	fn made(mut self, kind: ast.EK, text: str, pos: Pos) -> i64 {
+		let mut e := ast.expr(kind, pos)
+		e.text = text
+		self.u.add_expr(e)
+	}
+
+	/// The operands of an `asm` section, up to its `:` or `)`.
+	fn asm_operands(mut self) -> [..]ast.AsmOperand {
+		let mut out: [..]ast.AsmOperand = []
+		while self.peek().is("[") or self.peek().kind == lex.Kind.String {
+			let mut name := ""
+			if self.eat("[") {
+				name = self.next().text
+				self.expect("]")
+			}
+			let at := self.peek().pos
+			let mut constraint := ""
+			while self.peek().kind == lex.Kind.String {
+				constraint = "{constraint}{lex.string_text(self.next().text) else ""}"
+			}
+			self.expect("(")
+			let e := self.full_expression()
+			self.expect(")")
+			out.append(ast.AsmOperand{name: name, constraint: constraint, expr: e, pos: at})
+			if not self.eat(",") {
+				break
+			}
+		}
+		out
+	}
+
+	/// The statement a label names. C23 lets a label stand before a
+	/// declaration or at a block's end (6.8.2), as clang reads C17: an
+	/// empty statement there.
+	fn labelled(mut self) -> i64 {
+		if self.peek().is("\}") {
+			return self.u.add_stmt(ast.Stmt{kind: ast.SK.Empty, pos: self.peek().pos})
+		}
+		self.block_item()
+	}
+
+	/// `if (a) s [else s]`: an `else` goes with the nearest `if` (6.8.4.1).
+	fn if_statement(mut self) -> i64 {
+		let t := self.next()
+		let cond := self.condition()
+		let body := self.statement()
+		let els := if self.peek().is("else") {
+			self.next()
+			self.statement()
+		} else {
+			-1
+		}
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.If, a: cond, body: body, els: els, pos: t.pos})
+	}
+
+	/// `for (init; cond; step) s` (6.8.5.3): `init` a declaration or an
+	/// expression, each clause may be empty.
+	fn for_statement(mut self) -> i64 {
+		let t := self.next()
+		self.expect("(")
+		let mark := self.open_scope()
+		let mut init := -1
+		if self.starts_declaration() {
+			init = self.local_declaration()
+		} else if not self.eat(";") {
+			let p := self.peek().pos
+			let e := self.full_expression()
+			self.expect(";")
+			init = self.u.add_stmt(ast.Stmt{kind: ast.SK.Expr, a: e, pos: p})
+		}
+		let cond := if self.peek().is(";") { -1 } else { self.full_expression() }
+		self.expect(";")
+		let step := if self.peek().is(")") { -1 } else { self.full_expression() }
+		self.expect(")")
+		let body := self.statement()
+		self.close_scope(mark)
+		self.u.add_stmt(ast.Stmt{kind: ast.SK.For, a: cond, step: step, init: init, body: body, pos: t.pos})
+	}
+
+	/// `( expression )` after `if` / `while`.
+	fn condition(mut self) -> i64 {
+		self.expect("(")
+		let e := self.full_expression()
+		self.expect(")")
+		e
+	}
+
+	/// The `;` that ends a statement; without it, the rest of the
+	/// statement is skipped.
+	fn end_statement(mut self) {
+		if not self.expect(";") {
+			self.skip_statement()
+		}
+	}
+
+	/// Skips to after the next `;` at depth 0, or to a `}` that closes the
+	/// block around (not eaten): the recovery point in a body.
+	fn skip_statement(mut self) {
+		while not self.at_end() {
+			let t := self.peek()
+			if t.is(";") {
+				self.next()
+				return
+			}
+			if t.is("\}") {
+				return
+			}
+			if t.is("(") or t.is("[") or t.is("\{") {
+				self.skip_balanced()
+			} else {
+				self.next()
+			}
+		}
+	}
+
+	// --- Declarations ------------------------------------------------------------
+
+	fn static_assert(mut self) {
+		let t := self.next()
+		self.expect("(")
+		let cond := self.expression(0)
+		if self.eat(",") {
+			while self.peek().kind == lex.Kind.String {
+				self.next()
+			}
+		}
+		self.expect(")")
+		self.eat(";")
+		self.u.decls.append(ast.Decl{kind: ast.DK.StaticAssert, name: "", ty: -1, storage: "", is_inline: false, has_body: false, asm_name: "", attrs: [], pos: t.pos, defines: [], expr: cond})
+	}
+
+	/// One declaration at file scope: specifiers, then declarators
+	/// separated by `,` (initializers skipped), ending with `;`, or a
+	/// function definition (its body skipped).
+	fn declaration(mut self) {
+		let first_tok := self.peek()
+		let sp := self.specifiers()
+		if not sp.any {
+			self.ds.add_error(first_tok.pos, "expected a declaration, found `{shown(first_tok)}`")
+			self.next()
+			self.skip_declaration()
+			return
+		}
+		if self.peek().is(";") {
+			self.next()
+			self.u.decls.append(ast.Decl{kind: ast.DK.TagOnly, name: "", ty: sp.base, storage: sp.storage, is_inline: false, has_body: false, asm_name: "", attrs: sp.attrs.clone(), pos: first_tok.pos, defines: sp.defines.clone(), expr: -1})
+			return
+		}
+		let mut first := true
+		while true {
+			let d := self.declarator(sp.base, false)
+			if d.name == "" {
+				self.ds.add_error(d.pos, "expected a name in the declaration, found `{shown(self.peek())}`")
+				self.skip_declaration()
+				return
+			}
+			// `void __cdecl f(void)`: function attributes among the specifiers
+			// are the declared function's, before the declarator's own.
+			let mut fn_attrs := sp.attrs.clone()
+			fn_attrs.append_all(d.attrs)
+			self.apply_cc(d.ty, fn_attrs[..])
+			// GCC's `mode` attribute picks the integer type by size.
+			let d_ty := self.apply_vector(self.apply_mode(d.ty, fn_attrs[..]), d.attrs)
+			// Read for cc, a function may be declared by a typedef of its type
+			// (6.7.6.3p1's `F f, *fip();`: `extern Tcl_AppInitProc
+			// Tcl_AppInit;`); bindgen's dumps keep it a variable.
+			let is_fn := self.u.types[d.ty].kind == TK.Function or (self.bodies and self.names_function(d.ty))
+			let kind := if sp.storage == "typedef" { ast.DK.Typedef } else if is_fn { ast.DK.Function } else { ast.DK.Variable }
+			if self.u.types[d.ty].kind != TK.Typeof {
+				let typed_fn := is_fn or self.names_function(d.ty)
+				self.introduce(d.name, if kind == ast.DK.Typedef { "typedef" } else if typed_fn { "function" } else { "object" }, d.pos)
+			}
+			let mut attrs := sp.attrs.clone()
+			attrs.append_all(d.attrs)
+			let defines := if first { sp.defines.clone() } else { [] }
+			first = false
+			let storage := if sp.storage == "typedef" { "" } else { sp.storage }
+			let mut decl := ast.Decl{kind: kind, name: d.name, ty: d_ty, storage: storage, is_inline: sp.is_inline, has_body: false, asm_name: d.asm_name, attrs: attrs, pos: d.pos, defines: defines, expr: -1, thread_local: sp.thread_local}
+			if kind == ast.DK.Typedef {
+				self.typedefs[d.name] = true
+				self.typedef_types[d.name] = d_ty
+				self.keep_align(d.name, decl.attrs)
+				self.name_anonymous(sp.base, d.ty, d.name)
+			}
+			// A K&R definition: its parameter declarations come before the body.
+			if kind == ast.DK.Function and not self.u.types[d.ty].prototype and len(self.u.types[d.ty].params) > 0 and not self.peek().is(";") and not self.peek().is(",") {
+				self.kr_parameters(d.ty)
+			}
+			if self.in_nonnull_region(d.pos) {
+				if kind == ast.DK.Typedef { self.infer_inner(d.ty) } else { self.infer_top(d.ty) }
+			}
+			if kind == ast.DK.Function {
+				// Read for cc each declaration keeps its own type: a definition
+				// names its parameters, which a prototype before it need not,
+				// and `body.check` compares them.
+				if let first_ty := self.first_fn.get(d.name) {
+					if not self.bodies {
+						decl.ty = first_ty
+					}
+				} else {
+					self.first_fn[d.name] = d.ty
+				}
+			}
+			// A function definition: its body is skipped, and it ends the
+			// declaration.
+			if kind == ast.DK.Function and self.peek().is("\{") {
+				decl.has_body = true
+				if self.bodies {
+					decl.body = self.function_body(d.ty)
+				} else {
+					self.skip_balanced()
+				}
+				self.u.decls.append(decl)
+				return
+			}
+			if self.bodies and self.eat("=") {
+				// Read for the code: `body.check` gives `a[]` its size.
+				self.in_body = true
+				decl.init = self.initializer()
+				self.in_body = false
+			} else if self.eat("=") {
+				// `int a[] = {1, 2}`: the array's size is the initializer's.
+				let count := self.skip_initializer()
+				if self.u.types[decl.ty].kind == TK.Array and self.u.types[decl.ty].size < 0 and count > 0 {
+					let mut n := self.u.types[decl.ty].clone()
+					n.size = self.u.add_expr(ast.Expr{kind: ast.EK.Int, op: "", text: "{count}", a: -1, b: -1, c: -1, ty: -1, args: [], pos: decl.pos})
+					decl.ty = self.u.add_type(n)
+				}
+			}
+			self.u.decls.append(decl)
+			if self.eat(",") {
+				continue
+			}
+			if not self.expect(";") {
+				self.skip_declaration()
+			}
+			return
+		}
+	}
+
+	/// `typedef struct { ... } T;`: the anonymous record (or enum) is named
+	/// by the typedef (clang writes it `struct T`).
+	fn name_anonymous(mut self, base: i64, ty: i64, name: str) {
+		if base != ty {
+			return
+		}
+		let n := self.u.types[base].kind
+		let of := self.u.types[base].of
+		if n == TK.Record and self.u.records[of].tag == "" and self.u.records[of].typedef_name == "" {
+			self.u.records[of].typedef_name = name
+		}
+		if n == TK.Enum and self.u.enums[of].tag == "" and self.u.enums[of].typedef_name == "" {
+			self.u.enums[of].typedef_name = name
+		}
+	}
+
+	/// An initializer in a function's body (6.7.9): an expression, or a
+	/// braced list of them with designators.
+	fn initializer(mut self) -> i64 {
+		if not self.peek().is("\{") {
+			return self.expression(0)
+		}
+		let open := self.next()
+		let mut list := ast.expr(ast.EK.InitList, open.pos)
+		while not self.peek().is("\}") and not self.at_end() {
+			let start := self.peek()
+			let mut ds: [..]i64 = []
+			while true {
+				let t := self.peek()
+				if self.eat(".") {
+					let mut d := ast.expr(ast.EK.Designator, t.pos)
+					d.op = "."
+					d.text = self.next().text
+					ds.append(self.u.add_expr(d))
+				} else if self.eat("[") {
+					let mut d := ast.expr(ast.EK.Designator, t.pos)
+					d.op = "["
+					d.a = self.expression(1)
+					if self.eat("...") {
+						d.b = self.expression(1)
+					}
+					self.expect("]")
+					ds.append(self.u.add_expr(d))
+				} else {
+					break
+				}
+			}
+			// GNU's old form of `.name =`: `name: value`.
+			let old := len(ds) == 0 and start.kind == lex.Kind.Ident and self.peek_at(1).is(":")
+			if old {
+				self.next()
+				let mut d := ast.expr(ast.EK.Designator, start.pos)
+				d.op = "."
+				d.text = start.text
+				ds.append(self.u.add_expr(d))
+			}
+			let mut item := -1
+			if len(ds) > 0 {
+				self.expect(if old { ":" } else { "=" })
+				let mut d := ast.expr(ast.EK.Designated, start.pos)
+				d.args = ds
+				d.a = self.initializer()
+				item = self.u.add_expr(d)
+			} else {
+				item = self.initializer()
+			}
+			list.args.append(item)
+			if not self.eat(",") {
+				break
+			}
+		}
+		self.expect("\}")
+		self.u.add_expr(list)
+	}
+
+	/// An initializer, up to the `,` or `;` that ends it at depth 0; for a
+	/// braced list, how many elements it has (for `a[] = {...}`), else 0.
+	fn skip_initializer(mut self) -> i64 {
+		let mut count := 0
+		if self.peek().is("\{") {
+			// Elements: commas at depth 1, plus one unless the list is empty
+			// or ends with a comma.
+			self.next()
+			let mut depth := 1
+			let mut last_comma := true
+			while not self.at_end() and depth > 0 {
+				let t := self.next()
+				if t.is("(") or t.is("[") or t.is("\{") {
+					depth += 1
+				} else if t.is(")") or t.is("]") or t.is("\}") {
+					depth -= 1
+					if depth == 0 {
+						break
+					}
+				}
+				if depth == 1 and t.is(",") {
+					count += 1
+					last_comma = true
+				} else {
+					last_comma = false
+				}
+			}
+			if not last_comma {
+				count += 1
+			}
+		}
+		while not self.at_end() {
+			let t := self.peek()
+			if t.is(",") or t.is(";") {
+				return count
+			}
+			if t.is("(") or t.is("[") or t.is("\{") {
+				self.skip_balanced()
+				continue
+			}
+			self.next()
+		}
+		count
+	}
+
+	/// The whole unit.
+	fn unit(mut self) {
+		while not self.at_end() {
+			let t := self.peek()
+			if t.line_start and t.is("#") {
+				self.pragma()
+				continue
+			}
+			if self.eat(";") {
+				continue
+			}
+			// `extern "C" {` ... `}` and `extern "C" decl` (C++ headers read
+			// as C).
+			if t.text == "extern" and self.peek_at(1).kind == lex.Kind.String {
+				self.next()
+				self.next()
+				if self.eat("\{") {
+					self.extern_c += 1
+				}
+				continue
+			}
+			if t.is("\}") and self.extern_c > 0 {
+				self.next()
+				self.extern_c -= 1
+				continue
+			}
+			if t.text == "__extension__" {
+				self.next()
+				continue
+			}
+			if t.text == "_Static_assert" or t.text == "static_assert" {
+				self.static_assert()
+				continue
+			}
+			// A top-level `asm("...")` statement.
+			if (t.text == "__asm__" or t.text == "__asm" or t.text == "asm") and self.peek_at(1).is("(") {
+				let at := self.next()
+				self.u.file_asm.append((self.attr_args(), at.pos))
+				self.eat(";")
+				continue
+			}
+			self.declaration()
+		}
+	}
+}
+
+// --- Helpers ----------------------------------------------------------------
+
+fn has(xs: []str, x: str) -> bool {
+	for y in xs {
+		if y == x {
+			return true
+		}
+	}
+	false
+}
+
+fn shown(t: Token) -> str {
+	if t.kind == lex.Kind.Eof { "end of file" } else { t.text }
+}
+
+fn is_null_word(w: str) -> bool {
+	w == "_Nonnull" or w == "_Nullable" or w == "_Null_unspecified" or w == "_Nullable_result"
+}
+
+fn null_of(w: str) -> ast.Null {
+	match w {
+		"_Nonnull" => ast.Null.NonNull
+		"_Nullable" => ast.Null.Nullable
+		"_Null_unspecified" => ast.Null.Unspecified
+		_ => ast.Null.NullableResult
+	}
+}
+
+/// An attribute's name without GNU's `__` around it (`__packed__` is
+/// `packed`).
+fn plain_name(n: str) -> str {
+	if n.starts_with("__") and n.ends_with("__") and len(n) > 4 {
+		return n[2..len(n) - 2]
+	}
+	n
+}
+
+fn unquote(s: str) -> str {
+	let b := s.bytes()
+	let mut i := 0
+	while i < len(b) and b[i] != '"' {
+		i += 1
+	}
+	if len(b) < i + 2 {
+		return ""
+	}
+	s[i + 1..len(s) - 1]
+}
+
+/// `=` and the compound assignments (6.5.16).
+fn is_assignment(t: Token) -> bool {
+	if t.kind != lex.Kind.Punct {
+		return false
+	}
+	match t.text {
+		"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|=" => true
+		_ => false
+	}
+}
+
+fn binary_precedence(t: Token) -> i64 {
+	if t.kind != lex.Kind.Punct {
+		return -1
+	}
+	match lex.canonical(t.text) {
+		"||" => 2
+		"&&" => 3
+		"|" => 4
+		"^" => 5
+		"&" => 6
+		"==", "!=" => 7
+		"<", ">", "<=", ">=" => 8
+		"<<", ">>" => 9
+		"+", "-" => 10
+		"*", "/", "%" => 11
+		_ => -1
+	}
+}
+
+/// Number `text` without the `i` or `j` of GNU's imaginary constants
+/// (`1.0fi`, `2iu`); itself when it has none (MSVC's `1i64` has not).
+fn real_constant(text: str) -> str {
+	let b := text.bytes()
+	for k in 0..len(b) {
+		let last := k + 1 == len(b) or b[k + 1] < '0' or b[k + 1] > '9'
+		if (b[k] == 'i' or b[k] == 'I' or b[k] == 'j' or b[k] == 'J') and last {
+			return "{text[..k]}{text[k + 1..]}"
+		}
+	}
+	text
+}
+
+/// The canonical spelling of a scalar's specifier words, as clang writes
+/// the type (6.7.2p2 lists the multisets that name the same type):
+/// `long unsigned int` is `unsigned long`, `signed` is `int`.
+pub fn canonical_scalar(words: [..]str) -> str {
+	let mut longs := 0
+	let mut unsigned := false
+	let mut signed := false
+	let mut complex := false
+	let mut base := ""
+	for w in words {
+		match w {
+			"long" => longs += 1
+			"unsigned" => unsigned = true
+			"signed", "__signed", "__signed__" => signed = true
+			"_Complex", "__complex__", "__complex" => complex = true
+			"short" => base = "short"
+			"bool" => base = "_Bool"
+			// MSVC's sized integers are the standard types.
+			"__int64" => longs = 2
+			"__int32" => base = "int"
+			"__int16" => base = "short"
+			"__int8" => base = "char"
+			"int" => {
+				if base == "" {
+					base = "int"
+				}
+			}
+			_ => base = w
+		}
+	}
+	let mut name := if base == "char" {
+		if unsigned { "unsigned char" } else if signed { "signed char" } else { "char" }
+	} else if base == "double" {
+		if longs > 0 { "long double" } else { "double" }
+	} else if base == "short" {
+		if unsigned { "unsigned short" } else { "short" }
+	} else if base == "__int128" {
+		if unsigned { "unsigned __int128" } else { "__int128" }
+	} else if longs >= 2 {
+		if unsigned { "unsigned long long" } else { "long long" }
+	} else if longs == 1 {
+		if unsigned { "unsigned long" } else { "long" }
+	} else if base == "" or base == "int" {
+		if unsigned { "unsigned int" } else { "int" }
+	} else {
+		base
+	}
+	if complex {
+		name = "_Complex {name}"
+	}
+	name
+}
+
+/// `tokens` read as one expression into `u` (a macro's expansion, for
+/// constants): the unit back and the expression, or -1 when they are not
+/// one expression (a statement, a type, leftovers).
+pub fn expression_of(u: own ast.Unit, tokens: own [..]Token) -> (ast.Unit, i64) {
+	let mut ds := diag.Diags{items: []}
+	let mut toks := tokens
+	let end := if len(toks) > 0 { toks[len(toks) - 1].pos } else { Pos{file: "", line: 0, col: 0} }
+	toks.append(Token{kind: lex.Kind.Eof, text: "", pos: end, line_start: true, space_before: false, hide: 0})
+	// What the expression may name: the unit's typedefs and tags. Only
+	// those it does name are looked up: a system header has thousands of
+	// each, and thousands of macros.
+	let mut tags := false
+	for t in toks {
+		if t.text == "struct" or t.text == "union" or t.text == "enum" {
+			tags = true
+		}
+	}
+	let mut typedefs: map[str]bool = {}
+	for name in BUILTIN_TYPEDEFS {
+		typedefs[name] = true
+	}
+	for t in toks {
+		if u.typedef_types.get(t.text) != none {
+			typedefs[t.text] = true
+		}
+	}
+	let mut record_tags: map[str]i64 = {}
+	for i in 0..(if tags { len(u.records) } else { 0 }) {
+		if u.records[i].tag != "" {
+			record_tags[u.records[i].tag] = i
+		}
+	}
+	let mut enum_tags: map[str]i64 = {}
+	for i in 0..(if tags { len(u.enums) } else { 0 }) {
+		if u.enums[i].tag != "" {
+			enum_tags[u.enums[i].tag] = i
+		}
+	}
+	let mut p := Parser{tokens: toks, at: 0, u: u, macros: {}, typedefs: typedefs, typedef_types: {}, record_tags: record_tags, enum_tags: enum_tags, ds: &ds, pack: 0, pack_stack: [], assume_nonnull: false, assume_nonnull_file: "", extern_c: 0, first_fn: {}, suffix_attrs: []}
+	if p.at_end() {
+		return (mem.take(p.u), -1)
+	}
+	let e := p.expression(0)
+	let ok := not ds.has_errors() and p.at_end()
+	(mem.take(p.u), if ok { e } else { -1 })
+}
+
+/// The declarations of `tokens`. `va_list` is the target's kind of
+/// `__builtin_va_list` (target.mete): `char*`, `x86_64` (SysV: an array of
+/// one `struct __va_list_tag`), `aapcs64`, `aapcs`.
+pub fn parse(tokens: own [..]Token, va_list: str, sizes: map[str]i64, macros: own map[str]str, ds: *diag.Diags) -> ast.Unit {
+	parse_with(tokens, va_list, sizes, macros, ds, false)
+}
+
+/// As `parse`, and the bodies of function definitions too when `bodies`
+/// (cc): statements in `Unit.stmts`, each definition's in
+/// `Decl.body`.
+pub fn parse_with(tokens: own [..]Token, va_list: str, sizes: map[str]i64, macros: own map[str]str, ds: *diag.Diags, bodies: bool) -> ast.Unit {
+	let mut u0 := ast.new_unit()
+	for k, v in sizes {
+		u0.sizes[k] = v
+	}
+	u0.weak = weak_pragmas(tokens[..])
+	let mut p := Parser{tokens: without_idle_pragmas(tokens), at: 0, u: u0, macros: macros, typedefs: {}, typedef_types: {}, record_tags: {}, enum_tags: {}, ds: ds, pack: 0, pack_stack: [], assume_nonnull: false, assume_nonnull_file: "", extern_c: 0, first_fn: {}, suffix_attrs: []}
+	for name in BUILTIN_TYPEDEFS {
+		p.typedefs[name] = true
+	}
+	p.bodies = bodies
+	p.typedef_types["__builtin_va_list"] = p.builtin_va_list(va_list)
+	// clang's own 128-bit integer typedefs.
+	if va_list == "aapcs64" {
+		for name in SVE_TYPES {
+			p.typedefs[name] = true
+			p.typedef_types[name] = p.builtin(name)
+		}
+	}
+	p.typedef_types["__int128_t"] = p.builtin("__int128")
+	p.typedef_types["__uint128_t"] = p.builtin("unsigned __int128")
+	p.unit()
+	let mut u := p.u.clone()
+	for name, t in p.typedef_types {
+		u.typedef_types[name] = t
+	}
+	u
+}
+
+/// What the `#pragma weak NAME [= OTHER]` lines of `tokens` name.
+/// They say something of the whole unit, wherever they are.
+fn weak_pragmas(tokens: []Token) -> [..](str, str) {
+	let mut out: [..](str, str) = []
+	for i in 0..len(tokens) {
+		if not (tokens[i].line_start and tokens[i].is("#")) or i + 3 >= len(tokens) or tokens[i + 1].text != "pragma" or tokens[i + 2].text != "weak" or tokens[i + 3].line_start {
+			continue
+		}
+		let of := if i + 5 < len(tokens) and tokens[i + 4].is("=") and not tokens[i + 4].line_start { tokens[i + 5].text } else { "" }
+		out.append((tokens[i + 3].text, of))
+	}
+	out
+}
+
+/// `tokens` without the pragma lines the parser does not act on (all but
+/// `pack` and `clang assume_nonnull`): `_Pragma("clang diagnostic push")`
+/// may sit anywhere, in a function body or a declaration (macOS's
+/// `FD_SET`, `SLIST_HEAD`), where no statement or declaration takes it.
+fn without_idle_pragmas(tokens: own [..]Token) -> [..]Token {
+	let mut out: [..]Token = []
+	let mut i := 0
+	while i < len(tokens) {
+		let t := tokens[i].clone()
+		if t.line_start and t.is("#") and i + 1 < len(tokens) and tokens[i + 1].text == "pragma" {
+			let kept := i + 2 < len(tokens) and (tokens[i + 2].text == "pack" or tokens[i + 2].text == "clang" and i + 3 < len(tokens) and tokens[i + 3].text == "assume_nonnull")
+			let mut end := i + 1
+			while end < len(tokens) and not tokens[end].line_start {
+				end += 1
+			}
+			if kept {
+				for k in i..end {
+					out.append(tokens[k].clone())
+				}
+			}
+			i = end
+			continue
+		}
+		out.append(t)
+		i += 1
+	}
+	out
+}
+
+/// The unit of the preprocessed tokens on `t`: the target's scalar sizes
+/// and the object-like macros the parser needs (`#pragma pack(push, N)`).
+pub fn unit_of(out: pp.Output, t: target.Target, ds: *diag.Diags) -> ast.Unit {
+	unit_with(out, t, ds, false)
+}
+
+/// As `unit_of`, with the bodies of function definitions when `bodies`
+/// (cc).
+pub fn unit_with(out: pp.Output, t: target.Target, ds: *diag.Diags, bodies: bool) -> ast.Unit {
+	let mut sizes: map[str]i64 = {}
+	for s in t.scalars {
+		let key := if s.c == "void *" { "*" } else { s.c }
+		sizes[key] = s.size
+		sizes["@{key}"] = s.align
+	}
+	let mut macros: map[str]str = {}
+	for name, i in out.names {
+		if not out.macros[i].function_like {
+			let mut body: [..]str = []
+			for b in out.macros[i].body {
+				body.append(b.text)
+			}
+			macros[name] = body[..].join(" ")
+		}
+	}
+	parse_with(out.tokens.clone(), t.va_list, sizes, macros, ds, bodies)
+}

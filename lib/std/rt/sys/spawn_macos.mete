@@ -1,0 +1,428 @@
+// Starting programs on macOS: libSystem's `posix_spawn`, the way Apple supports
+// (a process with more than one thread cannot safely `fork` and go on there).
+
+const counts := @import("../counts.mete")
+const sysenv := @import("env.mete")
+const atomic := @import("std/atomic")
+const tty := @import("tty.mete")
+
+extern fn pipe(ends: *i32) -> i32
+// Variable arguments (on arm64 those go on the stack): as C declares it.
+extern fn fcntl(fd: i32, cmd: i32, ...) -> i32
+extern fn close(fd: i32) -> i32
+extern fn write(fd: i32, p: *u8, n: usize) -> i64
+extern fn waitpid(pid: i32, status: *i32, options: i32) -> i32
+extern fn sched_yield() -> i32
+extern fn __error() -> *i32
+// The two "objects" of `posix_spawn` are handles (a pointer each) the
+// functions fill and free.
+extern fn posix_spawn_file_actions_init(actions: *usize) -> i32
+extern fn posix_spawn_file_actions_destroy(actions: *usize) -> i32
+extern fn posix_spawn_file_actions_adddup2(actions: *usize, fd: i32, to: i32) -> i32
+extern fn posix_spawn_file_actions_addopen(actions: *usize, fd: i32, path: *u8, flags: i32, mode: u16) -> i32
+extern fn posix_spawn_file_actions_addchdir_np(actions: *usize, path: *u8) -> i32
+extern fn posix_spawnattr_init(attr: *usize) -> i32
+extern fn posix_spawnattr_destroy(attr: *usize) -> i32
+extern fn posix_spawnattr_setsigdefault(attr: *usize, set: *u32) -> i32
+extern fn posix_spawnattr_setsigmask(attr: *usize, set: *u32) -> i32
+extern fn posix_spawnattr_setflags(attr: *usize, flags: i16) -> i32
+extern fn fork() -> i32
+extern fn setsid() -> i32
+extern fn ioctl(fd: i32, request: u64, ...) -> i32
+extern fn dup2(fd: i32, to: i32) -> i32
+extern fn chdir(path: *u8) -> i32
+extern fn signal(number: i32, handler: usize) -> usize
+extern fn sigprocmask(how: i32, set: *u32, old: *u32) -> i32
+extern fn execvp(name: *u8, args: *any) -> i32
+extern fn _exit(code: i32) -> never
+extern fn read(fd: i32, p: *u8, n: usize) -> i64
+extern fn _NSGetEnviron() -> *usize
+extern fn posix_spawn(pid: *i32, path: *u8, actions: *usize, attr: *usize, args: *any, envp: *any) -> i32
+extern fn posix_spawnp(pid: *i32, name: *u8, actions: *usize, attr: *usize, args: *any, envp: *any) -> i32
+
+const EINTR: i64 = 4
+
+// `fcntl`, Darwin's numbers.
+const F_SETFD: i32 = 2
+const F_DUPFD_CLOEXEC: i32 = 67
+const FD_CLOEXEC: i32 = 1
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 4
+// A write to this descriptor with no reader gives EPIPE, no SIGPIPE.
+const F_SETNOSIGPIPE: i32 = 73
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+
+const POSIX_SPAWN_SETSIGDEF: i16 = 0x04
+const POSIX_SPAWN_SETSIGMASK: i16 = 0x08
+// The program is the first of a process group; without a number set, of its own.
+const POSIX_SPAWN_SETPGROUP: i16 = 0x02
+
+const WNOHANG: i32 = 1
+
+// `ioctl`: this terminal is the session's controlling one.
+const TIOCSCTTY: u64 = 0x20007461
+// `sigprocmask`: replace the mask.
+const SIG_SETMASK: i32 = 3
+
+// Pipes are made and the child started under one lock: a pipe end made by
+// one start must not slip into the child of another start on a second
+// thread before it is marked close-on-exec (macOS has no `pipe2`).
+let spawn_lock := atomic.Atomic[i32].new(0)
+
+fn errno() -> i64 {
+	__error().* as i64
+}
+
+fn close_if(fd: i64) {
+	if fd >= 0 {
+		close(fd as i32)
+	}
+}
+
+// Marks `fd` close-on-exec, and non-blocking when asked. 0, or -errno.
+fn set_flags(fd: i32, nonblock: bool) -> i64 {
+	if fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 {
+		return -errno()
+	}
+	if nonblock {
+		let flags := fcntl(fd, F_GETFL)
+		if flags < 0 or fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+			return -errno()
+		}
+	}
+	0
+}
+
+/// Starts the program `args[0]` (`args`: zero-terminated texts, a null
+/// after the last; looked up in `PATH` when it has no `/`) with the
+/// environment `envp` (the same form; null: the process's own) in the
+/// folder `dir` (null: this one). `stdio[i]` for the program's descriptors
+/// 0, 1, 2: 0 inherit, 1 a pipe to the parent, 2 `/dev/null`, 3 the
+/// parent's descriptor `fds[i]`; `stdio[0]` 4: `fds[0]` is the terminal's
+/// side of a pseudo-terminal, which becomes all three and the program's
+/// controlling terminal, in a session of its own. `stdio[3]` 1: the program
+/// begins a process group. On return `fds[i]` is the parent's end of
+/// the pipe asked for (non-blocking, not passed on to other programs) or
+/// -1, and `pid_out` the program's id. 0, or -errno (ENOENT: no such
+/// program).
+pub fn spawn_start(args: *any, envp: *any, dir: *u8, stdio: *i32, fds: *i64, pid_out: *i64) -> i64 {
+	let first: *usize = @ptr(@intFromPtr(args))
+	let name: *u8 = @ptr(first.*)
+	let mut slash := false
+	let mut k: i64 = 0
+	while name.offset(k).* != 0 {
+		if name.offset(k).* == '/' {
+			slash = true
+		}
+		k += 1
+	}
+	if stdio.* == 4 {
+		return terminal_start(name, args, envp, dir, fds, pid_out)
+	}
+	let null := "/dev/null\0".bytes()
+	let mut parent: [3]i64 = [-1, -1, -1]
+	let mut theirs: [3]i64 = [-1, -1, -1]
+	let mut actions: usize = 0
+	let mut attr: usize = 0
+	posix_spawn_file_actions_init(&actions)
+	posix_spawnattr_init(&attr)
+	while not counts.cas_i32(&spawn_lock, 0, 1, atomic.Order.Acquire) {
+		sched_yield()
+	}
+	// The functions of `posix_spawn` give an error number as their result.
+	let mut r: i64 = 0
+	let mut i: i64 = 0
+	while i < 3 and r == 0 {
+		let how := stdio.offset(i).*
+		if how == 1 {
+			let mut ends: [2]i32 = [-1, -1]
+			if pipe(&ends[0]) != 0 {
+				r = -errno()
+			} else {
+				// The program reads its input and writes its output and
+				// errors.
+				theirs[i] = if i == 0 { ends[0] as i64 } else { ends[1] as i64 }
+				parent[i] = if i == 0 { ends[1] as i64 } else { ends[0] as i64 }
+				r = set_flags(theirs[i] as i32, false)
+				if r == 0 {
+					r = set_flags(parent[i] as i32, true)
+				}
+				if r == 0 and fcntl(parent[i] as i32, F_SETNOSIGPIPE, 1 as i32) < 0 {
+					r = -errno()
+				}
+				if r == 0 {
+					r = -(posix_spawn_file_actions_adddup2(&actions, theirs[i] as i32, i as i32) as i64)
+				}
+			}
+		} else if how == 2 {
+			let flags := if i == 0 { O_RDONLY } else { O_WRONLY }
+			r = -(posix_spawn_file_actions_addopen(&actions, i as i32, &null[0] as *u8, flags, 0) as i64)
+		} else if how == 3 {
+			r = -(posix_spawn_file_actions_adddup2(&actions, fds.offset(i).* as i32, i as i32) as i64)
+		}
+		i += 1
+	}
+	if r == 0 and @intFromPtr(dir) != 0 {
+		// `_np` is on every macOS since 10.15.
+		r = -(posix_spawn_file_actions_addchdir_np(&actions, dir) as i64)
+	}
+	if r == 0 {
+		// The program starts with every signal at its default and none
+		// blocked, whatever `std.os.signal` set up here (Rust and Go do
+		// the same). A set of signals is 32 bits here.
+		let mut all: u32 = 0xFFFFFFFF
+		let mut none_: u32 = 0
+		posix_spawnattr_setsigdefault(&attr, &all)
+		posix_spawnattr_setsigmask(&attr, &none_)
+		posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | (if stdio.offset(3).* == 1 { POSIX_SPAWN_SETPGROUP } else { 0 }))
+		// The process's own environment stays as it is until the program
+		// has taken it.
+		let ours := @intFromPtr(envp) == 0
+		let list := if ours { sysenv.env_hold() } else { envp }
+		let mut pid: i32 = 0
+		let e := if slash {
+			posix_spawn(&pid, name, &actions, &attr, args, list)
+		} else {
+			posix_spawnp(&pid, name, &actions, &attr, args, list)
+		}
+		if ours {
+			sysenv.env_release()
+		}
+		if e != 0 {
+			r = -(e as i64)
+		} else {
+			pid_out.* = pid as i64
+		}
+	}
+	counts.store_i32(&spawn_lock, 0, atomic.Order.Release)
+	posix_spawn_file_actions_destroy(&actions)
+	posix_spawnattr_destroy(&attr)
+	i = 0
+	while i < 3 {
+		// The child's ends are the program's now; a pipe of a start that
+		// failed is not handed out.
+		if stdio.offset(i).* == 1 {
+			close_if(theirs[i])
+		}
+		if r != 0 {
+			close_if(parent[i])
+			parent[i] = -1
+		}
+		fds.offset(i).* = parent[i]
+		i += 1
+	}
+	r
+}
+
+/// This process becomes the program `args[0]` (`args`, `envp`, `dir`: as for
+/// `spawn_start`). Comes back only when it cannot: -errno.
+pub fn become(args: *any, envp: *any, dir: *u8) -> i64 {
+	if @intFromPtr(dir) != 0 and chdir(dir) != 0 {
+		return -errno()
+	}
+	default_signals()
+	if @intFromPtr(envp) != 0 {
+		_NSGetEnviron().* = @intFromPtr(envp)
+	}
+	let first: *usize = @ptr(@intFromPtr(args))
+	execvp(@ptr(first.*), args)
+	-errno()
+}
+
+// Every signal at its default and none blocked: what a program starts with.
+fn default_signals() {
+	let mut number: i32 = 1
+	while number < 32 {
+		signal(number, 0)
+		number += 1
+	}
+	let mut none_: u32 = 0
+	sigprocmask(SIG_SETMASK, &none_, @ptr(0))
+}
+
+// Starts a program on the terminal `fds[0]`. `posix_spawn` can make a new
+// session but gives it no controlling terminal (its files are opened
+// before the session is there), so this is `fork`, as in `forkpty`: the
+// child only makes system calls until it is the program. Why it did not
+// become one comes back through a pipe that closes by itself in a program.
+fn terminal_start(name: *u8, args: *any, envp: *any, dir: *u8, fds: *i64, pid_out: *i64) -> i64 {
+	let fd := fds.* as i32
+	fds.* = -1
+	let mut report: [2]i32 = [-1, -1]
+	let p := make_pipe(&report[0])
+	if p != 0 {
+		return p
+	}
+	let ours := @intFromPtr(envp) == 0
+	let list := if ours { sysenv.env_hold() } else { envp }
+	let mut all: u32 = 0xFFFFFFFF
+	let mut old: u32 = 0
+	sigprocmask(SIG_SETMASK, &all, &old)
+	let pid := fork()
+	if pid == 0 {
+		terminal_child(fd, name, args, list, dir, report[1])
+	}
+	let mut r: i64 = if pid < 0 { -errno() } else { 0 }
+	sigprocmask(SIG_SETMASK, &old, @ptr(0))
+	if ours {
+		sysenv.env_release()
+	}
+	// Our copy of the child's end: with it open the read below would never
+	// see the pipe close.
+	close(report[1])
+	if r == 0 {
+		let mut code: [1]i64 = [0]
+		let mut got := read(report[0], &code[0] as *any as *u8, 8)
+		while got < 0 and errno() == EINTR {
+			got = read(report[0], &code[0] as *any as *u8, 8)
+		}
+		if got == 8 and code[0] > 0 {
+			r = -code[0]
+			let mut status: i32 = 0
+			while waitpid(pid, &status, 0) < 0 and errno() == EINTR {
+			}
+		} else {
+			pid_out.* = pid as i64
+		}
+	}
+	close(report[0])
+	r
+}
+
+// The child's side: a session of its own with `fd` as its terminal and
+// all three streams, the folder, signals at their defaults, the program.
+fn terminal_child(fd: i32, name: *u8, args: *any, envp: *any, dir: *u8, report: i32) -> never {
+	@inline(false)
+	let mut fine := setsid() >= 0 and ioctl(fd, TIOCSCTTY, 0 as i32) == 0
+	fine = fine and dup2(fd, 0) >= 0 and dup2(fd, 1) >= 0 and dup2(fd, 2) >= 0
+	if fd > 2 {
+		close(fd)
+	}
+	fine = fine and (@intFromPtr(dir) == 0 or chdir(dir) == 0)
+	if fine {
+		default_signals()
+		// This process's own copy: `execvp` takes the environment here.
+		_NSGetEnviron().* = @intFromPtr(envp)
+		execvp(name, args)
+	}
+	let mut code: [1]i64 = [errno()]
+	write(report, &code[0] as *any as *u8, 8)
+	_exit(127)
+}
+
+/// How the child `pid` is: `kind` 0 still running (only without `block`),
+/// 1 exited with `value` as its code, 2 ended by the signal `value` (the
+/// system's number). 0, or -errno (ECHILD: no such child).
+pub fn spawn_wait(pid: i64, block: bool, kind: *i32, value: *i32) -> i64 {
+	let mut status: i32 = 0
+	let options := if block { 0 } else { WNOHANG }
+	let mut r := waitpid(pid as i32, &status, options)
+	while r < 0 and errno() == EINTR {
+		r = waitpid(pid as i32, &status, options)
+	}
+	if r < 0 {
+		return -errno()
+	}
+	// The status: the low seven bits are the signal that ended it (0: it
+	// exited, with the code in the next byte; 127: stopped, not an end).
+	let sig := status & 0x7f
+	kind.* = 0
+	value.* = 0
+	if r != 0 and sig == 0 {
+		kind.* = 1
+		value.* = (status >> 8) & 0xff
+	} else if r != 0 and sig != 0x7f {
+		kind.* = 2
+		value.* = sig
+	}
+	0
+}
+
+/// A pipe of the program's own (`os.pipe`): made and marked close-on-exec
+/// under the start's lock (no end slips into a program another thread
+/// starts meanwhile), blocking. 0, or -errno.
+pub fn make_pipe(ends: *i32) -> i64 {
+	while not counts.cas_i32(&spawn_lock, 0, 1, atomic.Order.Acquire) {
+		sched_yield()
+	}
+	let mut r: i64 = 0
+	if pipe(ends) != 0 {
+		r = -errno()
+	} else {
+		r = set_flags(ends.*, false)
+		if r == 0 {
+			r = set_flags(ends.offset(1).*, false)
+		}
+		if r != 0 {
+			close(ends.*)
+			close(ends.offset(1).*)
+		}
+	}
+	counts.store_i32(&spawn_lock, 0, atomic.Order.Release)
+	r
+}
+
+/// A new pseudo-terminal of `cols` by `rows`: the program's side (which
+/// does not block) and the terminal's into `ends`; neither is passed on to
+/// programs started. 0, or -errno.
+pub fn open_terminal(ends: *i32, cols: i64, rows: i64) -> i64 {
+	while not counts.cas_i32(&spawn_lock, 0, 1, atomic.Order.Acquire) {
+		sched_yield()
+	}
+	let mut r := tty.open_pty(ends)
+	if r == 0 {
+		r = set_flags(ends.*, true)
+		if r == 0 {
+			r = set_flags(ends.offset(1).*, false)
+		}
+		if r == 0 {
+			r = tty.set_size(ends.*, cols, rows)
+		}
+		if r != 0 {
+			close(ends.*)
+			close(ends.offset(1).*)
+		}
+	}
+	counts.store_i32(&spawn_lock, 0, atomic.Order.Release)
+	r
+}
+
+/// Gives the terminal another size; its programs are told (SIGWINCH).
+pub fn size_terminal(fd: i32, cols: i64, rows: i64) -> i64 {
+	tty.set_size(fd, cols, rows)
+}
+
+/// The process group in the terminal's foreground, or -errno.
+pub fn terminal_foreground(fd: i32) -> i64 {
+	tty.foreground(fd)
+}
+
+/// A second descriptor of the same pipe or terminal, not passed on to
+/// programs started; or -errno.
+pub fn copy_end(fd: i32) -> i64 {
+	let r := fcntl(fd, F_DUPFD_CLOEXEC, 0 as i32)
+	if r < 0 { -errno() } else { r as i64 }
+}
+
+/// Closes one of our ends of a pipe or a terminal: 0, or -errno.
+pub fn close_end(fd: i32) -> i64 {
+	if close(fd) < 0 { -errno() } else { 0 }
+}
+
+/// One read from a pipe: the count, 0 at its end, or -errno (EAGAIN: it
+/// would block).
+pub fn pipe_read(fd: i32, buf: *u8, n: usize) -> i64 {
+	let r := read(fd, buf, n)
+	if r < 0 { -errno() } else { r }
+}
+
+/// One write to a pipe: the count, or -errno (EAGAIN: it would block). The
+/// parent's ends were marked at their start, so a write with no reader
+/// gives EPIPE and no SIGPIPE.
+pub fn pipe_write(fd: i32, buf: *u8, n: usize) -> i64 {
+	let r := write(fd, buf, n)
+	if r < 0 { -errno() } else { r }
+}

@@ -1,0 +1,1175 @@
+// The runtime's own heap on macOS, Linux and, through heap_windows.mete,
+// Windows (mimalloc's way).
+//
+// Memory comes from the system in *segments* of 4 MiB at addresses that are
+// multiples of 4 MiB, so the segment of a block is its address with the low
+// bits cleared. A segment is cut into 64 slots of 64 KiB; the first holds the
+// segment's header, with a record for every slot. A *page* is a run of slots
+// that holds blocks of one size: one slot for blocks up to 8 KiB, eight for
+// blocks up to 64 KiB. A larger block is a segment of its own (*huge*), mapped
+// as large as it needs; when freed it is kept a while for the next one of about
+// its size.
+//
+// Every thread has a *heap*: per size class the pages it allocates from.
+// Its own allocations and frees touch no lock and no atomic: a pop or a
+// push on the page's free list. A block freed by another thread is
+// pushed on one of the owning heap's atomic `delayed` lists (the freeing
+// thread's own, so that threads freeing into one heap do not fight over
+// one word), which the owner takes whenever a size class runs out. When a thread ends its heap is
+// kept, with everything in it, for the next thread that starts.
+//
+// Blocks are at multiples of 16 and their sizes are the size classes':
+// multiples of 16 up to 128, then four sizes a doubling (160, 192, 224,
+// 256, 320, ...), so at most a quarter of a block is unused.
+
+// On Linux the runtime's own `memcpy` and its kin; nothing elsewhere.
+const bytes := @import("bytes.mete")
+const counts := @import("counts.mete")
+const atomic := @import("std/atomic")
+const aligned := @import("sys/aligned.mete")
+const mem := @import("sys/mem.mete")
+const sys := @import("sys/sys.mete")
+
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn memset(dst: *any, byte: i32, n: usize) -> *any
+// A thread's own slots (libc's until threads are ours); the function is
+// called with the slot's value when a thread ends.
+extern fn pthread_key_create(key: *usize, at_thread_end: extern fn(*any)) -> i32
+extern fn pthread_getspecific(key: usize) -> *any
+extern fn pthread_setspecific(key: usize, value: *any) -> i32
+
+// --- Sizes --------------------------------------------------------------------
+
+const SEGMENT: usize = 4194304
+const SLOT: usize = 65536
+const SLOTS: usize = 64
+// A small page is one slot; a medium page eight.
+const MEDIUM_SLOTS: usize = 8
+// The largest block of a small page, and of a medium one.
+const SMALL_MAX: usize = 8192
+const MEDIUM_MAX: usize = 65536
+const BINS: usize = 44
+// The largest block there can be: 2^47 bytes.
+const HUGE_LIMIT: usize = 140737488355328
+// Where a huge segment's one block starts.
+const HUGE_START: usize = 64
+
+const KIND_PAGES: u32 = 1
+const KIND_HUGE: u32 = 2
+// A huge segment that was freed and is kept.
+const KIND_KEPT: u32 = 3
+
+// A page's place: no page here (a free slot, or a slot inside a medium
+// page), in its bin's list, or out of it because it has no room.
+const NO_PAGE: u32 = 0
+const IN_BIN: u32 = 1
+const FULL: u32 = 2
+
+extern struct Page {
+	// The free blocks, each one's first word the next.
+	free: usize
+	// The first block.
+	start: usize
+	// Blocks in use, blocks carved out of the page so far (they are made
+	// as they are asked for), blocks that fit.
+	used: u32
+	reserved: u32
+	capacity: u32
+	block_size: u32
+	bin: u32
+	state: u32
+	// How many slots it takes (a head's), and how many slots back its
+	// head is (a slot's inside a medium page).
+	slots: u32
+	back: u32
+	// The heap's list of the pages of its bin that have room.
+	next: *Page
+	prev: *Page
+}
+
+extern struct Segment {
+	// The heap it belongs to (atomic: other threads read it to give a
+	// block back); 0 for a huge one.
+	heap: usize
+	kind: u32
+	// Slots that are part of a page.
+	used_slots: u32
+	// A huge segment's mapped bytes.
+	size: usize
+	// The heap's segments.
+	next: *Segment
+	prev: *Segment
+	// Which slots are part of a page, a bit each (the header's not).
+	taken: u64
+	pad: [2]usize
+	pages: [64]Page
+}
+
+extern struct Heap {
+	// Per size class: the pages with room, the first the one in use.
+	bins: [44]*Page
+	segments: *Segment
+	// Segments with no page in them, kept for the next pages (a list by
+	// `next`; see `segment_spare`).
+	cached: *Segment
+	// Blocks other threads freed: `STRIPES` atomic lists, each one's first word
+	// the next, a cache line apart (list `i` is word `i * STRIPE_WORDS`). A
+	// thread pushes on the list its own heap's address picks. With one list,
+	// the workers of a `server` program that end tasks the main thread started
+	// spent their time retrying the push (a program of a million tasks took
+	// 0.77 s, not 0.32).
+	delayed: [128]usize
+	// The heaps of threads that ended, waiting for a thread.
+	next_orphan: *Heap
+}
+
+const STRIPES: usize = 16
+const STRIPE_WORDS: usize = 8
+
+/// The size class of `size` bytes (at most `MEDIUM_MAX`).
+fn bin_of(size: usize) -> usize {
+	if size <= 128 {
+		return if size <= 16 { 0 } else { (size + 15) / 16 - 1 }
+	}
+	// `size` is in (top, 2 * top]: four classes there.
+	let mut top: usize = 128
+	let mut k: usize = 0
+	while size > top * 2 {
+		top *= 2
+		k += 1
+	}
+	8 + k * 4 + (size - top - 1) / (top / 4)
+}
+
+/// The size of the blocks of class `bin`.
+fn bin_size(bin: usize) -> usize {
+	if bin < 8 {
+		return (bin + 1) * 16
+	}
+	let top: usize = (128 as usize) << ((bin - 8) / 4)
+	top + ((bin - 8) % 4 + 1) * (top / 4)
+}
+
+fn round_up(n: usize, to: usize) -> usize {
+	(n + to - 1) & ~(to - 1)
+}
+
+fn segment_of(p: usize) -> *Segment {
+	@ptr(p & ~(SEGMENT - 1))
+}
+
+// The page of the block at `p`, in the segment `s`.
+fn page_of(s: *Segment, p: usize) -> *Page {
+	let slot := (p - @intFromPtr(s)) / SLOT
+	let here := &s.*.pages[slot as i64]
+	&s.*.pages[(slot - here.*.back as usize) as i64]
+}
+
+fn word(at: usize) -> *usize {
+	@inline(true)
+	@ptr(at)
+}
+
+// --- The segments there are ---------------------------------------------------
+//
+// Every segment mapped, in a table by its address: whether an address is
+// in memory of the heap can then be asked of any pointer, without
+// reading what may be nobody's memory (the `--dev` check of a block
+// freed twice gets a pointer before it is known whose it is). An open
+// table of 4096 words, made at the first segment: 0 is free, 1 was used.
+// Segments beyond what fits (16 GiB of them) are simply not in it, and
+// not checked.
+
+const KNOWN: usize = 4096
+// The words after the table's own: the kept segments (below).
+const TABLE_BYTES: usize = (KNOWN + KEPT + 2) * 8
+let known_at := atomic.Atomic[usize].new(0)
+
+fn known_table() -> usize {
+	let at := counts.load_usize(&known_at, atomic.Order.Acquire)
+	if at != 0 {
+		return at
+	}
+	let fresh := mem.pages_map(TABLE_BYTES)
+	if fresh == 0 {
+		return 0
+	}
+	let cell := &known_at as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, fresh, atomic.Order.AcqRel) {
+		return fresh
+	}
+	mem.pages_unmap(fresh, TABLE_BYTES)
+	counts.load_usize(&known_at, atomic.Order.Acquire)
+}
+
+fn segment_known(seg: usize, known: bool) {
+	let table := known_table()
+	if table == 0 {
+		return
+	}
+	let mut i := (seg / SEGMENT) % KNOWN
+	let mut tries: usize = 0
+	while tries < KNOWN {
+		let slot := word(table + i * 8)
+		let v: usize = @intrinsic("atomic_load_at", slot, atomic.Order.Acquire)
+		if known and v <= 1 {
+			if @intrinsic("atomic_cas_at", slot, v, seg, atomic.Order.AcqRel) {
+				return
+			}
+			// Another thread took the slot: look at it again.
+			continue
+		}
+		if not known and v == seg {
+			@intrinsic("atomic_store_at", slot, 1 as usize, atomic.Order.Release)
+			return
+		}
+		if not known and v == 0 {
+			return
+		}
+		i = (i + 1) % KNOWN
+		tries += 1
+	}
+}
+
+fn is_known(seg: usize) -> bool {
+	let table := counts.load_usize(&known_at, atomic.Order.Acquire)
+	if table == 0 or seg == 0 {
+		return false
+	}
+	let mut i := (seg / SEGMENT) % KNOWN
+	let mut tries: usize = 0
+	while tries < KNOWN {
+		let v: usize = @intrinsic("atomic_load_at", word(table + i * 8), atomic.Order.Acquire)
+		if v == seg {
+			return true
+		}
+		if v == 0 {
+			return false
+		}
+		i = (i + 1) % KNOWN
+		tries += 1
+	}
+	false
+}
+
+// Maps a segment (`size` is a multiple of the slot size), at a multiple of
+// 4 MiB, and notes it; gives one back and forgets it.
+fn segment_map(size: usize) -> usize {
+	let at := aligned.map(size, SEGMENT)
+	if at != 0 {
+		segment_known(at, true)
+	}
+	at
+}
+
+fn segment_unmap(at: usize, size: usize) {
+	segment_known(at, false)
+	mem.pages_unmap(at, size)
+}
+
+// --- The huge segments kept ----------------------------------------------------
+//
+// A program that makes and drops big arrays, or a server that builds each
+// answer in one, would map, fault in and unmap the same memory every time (a
+// third of a server's time). So a freed huge segment is kept, its pages with
+// it, for the next block of about its size, as mimalloc's segment cache does.
+// mimalloc gives memory back after a delay; there is no clock here, so what is
+// kept is bounded instead: at most `KEPT` segments and `KEPT_BYTES` in all,
+// whatever the threads, and none larger than `KEPT_MAX`.
+//
+// Any thread may free or ask, so each kept segment is one atomic word: its
+// address, whose low 22 bits are zeros, with its size in slots in them.
+// Who changes the word to another owns the segment it named, and only
+// then touches its memory; that the word may have named another segment
+// in between and this one again does not matter.
+
+const KEPT: usize = 16
+const KEPT_BYTES: usize = 67108864
+const KEPT_MAX: usize = 33554432
+
+// The word of kept segment `i`; `KEPT` is the bytes kept in all, and
+// `KEPT + 1` counts the segments put out for others.
+fn kept_word(table: usize, i: usize) -> *usize {
+	word(table + (KNOWN + i) * 8)
+}
+
+// Whether a segment of `size` bytes serves a block that needs `total`:
+// at most a quarter more, or a slot.
+fn serves(size: usize, total: usize) -> bool {
+	size >= total and (size - total <= total / 4 or size - total <= SLOT)
+}
+
+// What an atomic add takes to subtract `n` (more than 0): its two's
+// complement.
+fn minus(n: usize) -> usize {
+	~n + 1
+}
+
+// The segment a kept word names goes back to the system.
+fn kept_drop(table: usize, v: usize) {
+	let size := (v & (SEGMENT - 1)) * SLOT
+	let _: usize = @intrinsic("atomic_add_at", kept_word(table, KEPT), minus(size), atomic.Order.Relaxed)
+	mem.pages_unmap(v & ~(SEGMENT - 1), size)
+}
+
+// A huge block's segment is free: kept, or given back.
+fn huge_free(s: *Segment) {
+	@inline(false)
+	let at := @intFromPtr(s)
+	let size := s.*.size
+	let table := known_table()
+	if table == 0 or size > KEPT_MAX {
+		segment_unmap(at, size)
+		return
+	}
+	segment_known(at, false)
+	s.*.kind = KIND_KEPT
+	let bytes := kept_word(table, KEPT)
+	let _: usize = @intrinsic("atomic_add_at", bytes, size, atomic.Order.Relaxed)
+	// From here on the segment may be another thread's.
+	let mut mine := at | (size / SLOT)
+	let mut i: usize = 0
+	while i < KEPT and mine != 0 {
+		let cell := kept_word(table, i)
+		let v: usize = @intrinsic("atomic_load_at", cell, atomic.Order.Relaxed)
+		if v == 0 and @intrinsic("atomic_cas_at", cell, 0 as usize, mine, atomic.Order.AcqRel) {
+			mine = 0
+		}
+		i += 1
+	}
+	// No room, or too much kept: others go, in turn, so that a size no
+	// longer asked for does not stay.
+	let mut tries: usize = 0
+	while tries < KEPT * 2 {
+		let kept: usize = @intrinsic("atomic_load_at", bytes, atomic.Order.Relaxed)
+		if mine == 0 and kept <= KEPT_BYTES {
+			return
+		}
+		let turn: usize = @intrinsic("atomic_add_at", kept_word(table, KEPT + 1), 1 as usize, atomic.Order.Relaxed)
+		let cell := kept_word(table, turn % KEPT)
+		let v: usize = @intrinsic("atomic_load_at", cell, atomic.Order.Relaxed)
+		if v != 0 or mine != 0 {
+			if @intrinsic("atomic_cas_at", cell, v, mine, atomic.Order.AcqRel) {
+				mine = 0
+				if v != 0 {
+					kept_drop(table, v)
+				}
+			}
+		}
+		tries += 1
+	}
+	if mine != 0 {
+		kept_drop(table, mine)
+	}
+}
+
+// A kept segment for a block that needs `total` bytes, the smallest that
+// serves; 0 when there is none.
+fn huge_kept(total: usize) -> usize {
+	let table := counts.load_usize(&known_at, atomic.Order.Acquire)
+	if table == 0 or total > KEPT_MAX {
+		return 0
+	}
+	let bytes := kept_word(table, KEPT)
+	let mut tries: usize = 0
+	while tries < KEPT {
+		let mut best: usize = 0
+		let mut best_cell: usize = 0
+		let mut i: usize = 0
+		while i < KEPT {
+			let v: usize = @intrinsic("atomic_load_at", kept_word(table, i), atomic.Order.Relaxed)
+			let slots := v & (SEGMENT - 1)
+			if v != 0 and serves(slots * SLOT, total) and (best == 0 or slots < best & (SEGMENT - 1)) {
+				best = v
+				best_cell = i
+			}
+			i += 1
+		}
+		if best == 0 {
+			return 0
+		}
+		if @intrinsic("atomic_cas_at", kept_word(table, best_cell), best, 0 as usize, atomic.Order.AcqRel) {
+			let size := (best & (SEGMENT - 1)) * SLOT
+			let _: usize = @intrinsic("atomic_add_at", bytes, minus(size), atomic.Order.Relaxed)
+			let at := best & ~(SEGMENT - 1)
+			segment_known(at, true)
+			return at
+		}
+		// Another thread was first: look again.
+		tries += 1
+	}
+	0
+}
+
+// --- A thread's heap ----------------------------------------------------------
+
+// The first thread's heap (made at its first use), the key of the slot a
+// thread keeps its heap in (one more than it; 0 until the first task),
+// and the heaps of ended threads with the lock of their list.
+let main_at := atomic.Atomic[usize].new(0)
+let heap_key := atomic.Atomic[usize].new(0)
+let orphans_at := atomic.Atomic[usize].new(0)
+let orphans_lock := atomic.Atomic[i32].new(0)
+
+fn lock_orphans() {
+	while not counts.cas_i32(&orphans_lock, 0, 1, atomic.Order.Acquire) {
+		sys.sys_yield()
+	}
+}
+
+fn unlock_orphans() {
+	counts.store_i32(&orphans_lock, 0, atomic.Order.Release)
+}
+
+// A heap with nothing in it; null when the system has no memory.
+fn heap_new() -> *Heap {
+	@inline(false)
+	// Fresh from the system: all zeros, which is an empty heap.
+	@ptr(mem.pages_map(round_up(@sizeOf(Heap) as usize, 16384)))
+}
+
+fn main_heap() -> *Heap {
+	// Read by the thread that wrote it (there is one until the first
+	// task): no ordering to ask for, and an ordered load costs on every
+	// allocation where the processor has no cheap one.
+	let at := counts.load_usize(&main_at, atomic.Order.Relaxed)
+	if at != 0 {
+		return @ptr(at)
+	}
+	let fresh := heap_new()
+	// One thread until the first task: nobody to lose to.
+	counts.store_usize(&main_at, @intFromPtr(fresh), atomic.Order.Release)
+	fresh
+}
+
+// A thread that had none gets a heap: one a thread that ended left, with
+// its pages and what was freed into it since, or a new one.
+fn thread_heap(key: usize) -> *Heap {
+	@inline(false)
+	lock_orphans()
+	let mut h: *Heap = @ptr(counts.load_usize(&orphans_at, atomic.Order.Relaxed))
+	if @intFromPtr(h) != 0 {
+		counts.store_usize(&orphans_at, @intFromPtr(h.*.next_orphan), atomic.Order.Relaxed)
+		h.*.next_orphan = @ptr(0)
+	}
+	unlock_orphans()
+	if @intFromPtr(h) == 0 {
+		h = heap_new()
+	}
+	pthread_setspecific(key - 1, h as *any)
+	h
+}
+
+// A thread ends: its heap waits for the next thread. Blocks of it that
+// are still in use stay where they are; freeing them puts them on its
+// `delayed` list, which whoever gets the heap takes. (Until a thread
+// does, the memory of those blocks is not given back: a program whose
+// threads end with live blocks and that never starts another keeps it.)
+extern fn thread_ended(h: *any) {
+	let heap := h as *Heap
+	// What nothing uses goes back to the system now: nobody may ever take
+	// this heap. The blocks other threads freed into it first, then the
+	// pages left empty (the one in use for a class is kept while its
+	// thread runs), then the segments kept for the next ones.
+	take_delayed(heap)
+	let mut bin: usize = 0
+	while bin < BINS {
+		let mut page := heap.*.bins[bin as i64]
+		while @intFromPtr(page) != 0 and page.*.used == 0 {
+			page_retire(heap, segment_of(page.*.start), page)
+			page = heap.*.bins[bin as i64]
+		}
+		bin += 1
+	}
+	while @intFromPtr(heap.*.cached) != 0 {
+		let s := segment_cached(heap)
+		segment_unmap(@intFromPtr(s), SEGMENT)
+	}
+	lock_orphans()
+	heap.*.next_orphan = @ptr(counts.load_usize(&orphans_at, atomic.Order.Relaxed))
+	counts.store_usize(&orphans_at, @intFromPtr(heap), atomic.Order.Relaxed)
+	unlock_orphans()
+}
+
+/// Before the first task (task.mete calls it, on the thread that starts
+/// it, while that is the only one): from now on every thread finds its
+/// heap in a slot of its own, and this thread's is the heap the program
+/// has used so far.
+extern fn mete_heap_threads_ready() {
+	if counts.load_usize(&heap_key, atomic.Order.Acquire) != 0 {
+		return
+	}
+	let mut key: usize = 0
+	if pthread_key_create(&key, thread_ended) != 0 {
+		return
+	}
+	let cell := &heap_key as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, key + 1, atomic.Order.AcqRel) {
+		pthread_setspecific(key, main_heap() as *any)
+	}
+}
+
+// The heap of the running thread; null when a new one cannot be made.
+fn my_heap() -> *Heap {
+	// The key was stored before any other thread was started, which
+	// orders it before everything that thread does.
+	let key := counts.load_usize(&heap_key, atomic.Order.Relaxed)
+	if key == 0 {
+		return main_heap()
+	}
+	let h := pthread_getspecific(key - 1) as *Heap
+	if @intFromPtr(h) != 0 {
+		return h
+	}
+	thread_heap(key)
+}
+
+// --- Pages --------------------------------------------------------------------
+
+fn bin_push(heap: *Heap, page: *Page) {
+	let bin := page.*.bin as i64
+	let first := heap.*.bins[bin]
+	page.*.prev = @ptr(0)
+	page.*.next = first
+	if @intFromPtr(first) != 0 {
+		first.*.prev = page
+	}
+	heap.*.bins[bin] = page
+	page.*.state = IN_BIN
+}
+
+// A page that was full has room again: behind the one in use, which stays it.
+// As the first it would be kept when it empties, and a program that frees many
+// blocks page after page would keep every page.
+fn bin_push_behind(heap: *Heap, page: *Page) {
+	let first := heap.*.bins[page.*.bin as i64]
+	if @intFromPtr(first) == 0 {
+		bin_push(heap, page)
+		return
+	}
+	page.*.prev = first
+	page.*.next = first.*.next
+	if @intFromPtr(first.*.next) != 0 {
+		first.*.next.*.prev = page
+	}
+	first.*.next = page
+	page.*.state = IN_BIN
+}
+
+fn bin_remove(heap: *Heap, page: *Page) {
+	if @intFromPtr(page.*.prev) != 0 {
+		page.*.prev.*.next = page.*.next
+	} else {
+		heap.*.bins[page.*.bin as i64] = page.*.next
+	}
+	if @intFromPtr(page.*.next) != 0 {
+		page.*.next.*.prev = page.*.prev
+	}
+	page.*.next = @ptr(0)
+	page.*.prev = @ptr(0)
+}
+
+// Segments with no page in them that all heaps keep beyond the one each
+// may: a program that frees and makes a lot again and again (a tree a
+// request, a list a round) would map and fault in the same memory every
+// time. Bounded for all threads together, as the huge ones are: 64 MiB.
+const SPARE: usize = 16
+let spare := atomic.Atomic[usize].new(0)
+
+// `s`, with no page in it, is kept by `heap` or goes back to the system.
+fn segment_spare(heap: *Heap, s: *Segment) {
+	if @intFromPtr(heap.*.cached) != 0 {
+		let cell := &spare as *any as *usize
+		let before: usize = @intrinsic("atomic_add_at", cell, 1 as usize, atomic.Order.Relaxed)
+		if before >= SPARE {
+			let _: usize = @intrinsic("atomic_add_at", cell, minus(1), atomic.Order.Relaxed)
+			segment_unmap(@intFromPtr(s), SEGMENT)
+			return
+		}
+	}
+	s.*.next = heap.*.cached
+	heap.*.cached = s
+}
+
+// Takes a segment `heap` keeps (it has one).
+fn segment_cached(heap: *Heap) -> *Segment {
+	let s := heap.*.cached
+	heap.*.cached = s.*.next
+	if @intFromPtr(s.*.next) != 0 {
+		let _: usize = @intrinsic("atomic_add_at", &spare as *any as *usize, minus(1), atomic.Order.Relaxed)
+	}
+	s
+}
+
+// A segment of pages for `heap`, all its slots but the header's free:
+// one the heap kept, or a new one; null when the system has none.
+fn segment_new(heap: *Heap) -> *Segment {
+	let mut s := heap.*.cached
+	if @intFromPtr(s) != 0 {
+		s = segment_cached(heap)
+	} else {
+		s = @ptr(segment_map(SEGMENT))
+		if @intFromPtr(s) == 0 {
+			return s
+		}
+		// Every thread has a segment, and most use little of it: small pages,
+		// or a hundred threads hold 200 MiB for nothing.
+		mem.pages_small(@intFromPtr(s), SEGMENT)
+		s.*.kind = KIND_PAGES
+		@intrinsic("atomic_store_at", &s.*.heap, @intFromPtr(heap), atomic.Order.Release)
+	}
+	s.*.prev = @ptr(0)
+	s.*.next = heap.*.segments
+	if @intFromPtr(s.*.next) != 0 {
+		s.*.next.*.prev = s
+	}
+	heap.*.segments = s
+	s
+}
+
+// The bits of the `n` slots from `first` on in `taken`.
+fn slot_bits(first: usize, n: usize) -> u64 {
+	((1 as u64 << n) - 1) << first
+}
+
+// The first of `n` (1 or `MEDIUM_SLOTS`) free slots in a row of `s`, or 0
+// (the header's slot is never free).
+fn free_run(s: *Segment, n: usize) -> usize {
+	if s.*.used_slots as usize + n > SLOTS - 1 {
+		return 0
+	}
+	// A bit for each slot that is free; then, for a medium page, for each
+	// that begins 2, 4 and 8 free ones in a row.
+	let mut free := ~(s.*.taken | 1)
+	if n == MEDIUM_SLOTS {
+		free &= free >> 1
+		free &= free >> 2
+		free &= free >> 4
+	}
+	if free == 0 { 0 } else { @intrinsic("bits_trailing_zeros", free) as usize }
+}
+
+// A new page for blocks of class `bin`, empty and not in any list; null
+// when the system has no memory.
+fn page_new(heap: *Heap, bin: usize) -> *Page {
+	@inline(false)
+	let size := bin_size(bin)
+	let n: usize = if size <= SMALL_MAX { 1 } else { MEDIUM_SLOTS }
+	let mut s := heap.*.segments
+	let mut first: usize = 0
+	while @intFromPtr(s) != 0 {
+		first = free_run(s, n)
+		if first != 0 {
+			break
+		}
+		s = s.*.next
+	}
+	if first == 0 {
+		s = segment_new(heap)
+		if @intFromPtr(s) == 0 {
+			return @ptr(0)
+		}
+		first = 1
+	}
+	let page := &s.*.pages[first as i64]
+	page.*.free = 0
+	page.*.start = @intFromPtr(s) + first * SLOT
+	page.*.used = 0
+	page.*.reserved = 0
+	page.*.capacity = (n * SLOT / size) as u32
+	page.*.block_size = size as u32
+	page.*.bin = bin as u32
+	page.*.slots = n as u32
+	page.*.back = 0
+	page.*.next = @ptr(0)
+	page.*.prev = @ptr(0)
+	// The other slots of a medium page point back at its head.
+	let mut i: usize = 1
+	while i < n {
+		let inside := &s.*.pages[(first + i) as i64]
+		inside.*.back = i as u32
+		i += 1
+	}
+	s.*.used_slots += n as u32
+	s.*.taken |= slot_bits(first, n)
+	page
+}
+
+// A page with nothing in use goes back to its segment, and a segment
+// with no page to the system, but a few that are kept
+// (`segment_spare`).
+fn page_retire(heap: *Heap, s: *Segment, page: *Page) {
+	@inline(false)
+	bin_remove(heap, page)
+	let n := page.*.slots as usize
+	let first := (page.*.start - @intFromPtr(s)) / SLOT
+	let mut i: usize = 0
+	while i < n {
+		let slot := &s.*.pages[(first + i) as i64]
+		slot.*.state = NO_PAGE
+		slot.*.slots = 0
+		slot.*.back = 0
+		i += 1
+	}
+	s.*.used_slots -= n as u32
+	s.*.taken &= ~slot_bits(first, n)
+	if s.*.used_slots != 0 {
+		return
+	}
+	if @intFromPtr(s.*.prev) != 0 {
+		s.*.prev.*.next = s.*.next
+	} else {
+		heap.*.segments = s.*.next
+	}
+	if @intFromPtr(s.*.next) != 0 {
+		s.*.next.*.prev = s.*.prev
+	}
+	segment_spare(heap, s)
+}
+
+// Carves more blocks out of the page (it has room for them): about a
+// system page's worth, one at least, onto its free list in the order of
+// their addresses.
+fn page_extend(page: *Page) {
+	let size := page.*.block_size as usize
+	let left := (page.*.capacity - page.*.reserved) as usize
+	let want: usize = if size >= 4096 { 1 } else { 4096 / size }
+	let n := if want < left { want } else { left }
+	let first := page.*.start + page.*.reserved as usize * size
+	let mut i: usize = 0
+	while i + 1 < n {
+		word(first + i * size).* = first + (i + 1) * size
+		i += 1
+	}
+	word(first + (n - 1) * size).* = page.*.free
+	page.*.free = first
+	page.*.reserved += n as u32
+}
+
+// --- Freeing ------------------------------------------------------------------
+
+// stats.mete's: not 0 in a `--dev` program (it counts its memory).
+extern fn mete_counting_memory() -> i32
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+
+fn fail(msg: str) -> never {
+	@inline(false)
+	let m := msg.bytes()
+	let at := "the heap".bytes()
+	mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+}
+
+// What a free block's second word holds in a `--dev` program: a mark
+// made of its own address, which no value a program stores is likely to
+// be.
+fn mark_of(p: usize) -> usize {
+	p ^ 0x5EEDF4EEB10CF4EE
+}
+
+// `--dev`: the block at `p` of `page` is about to be freed. A pointer that is
+// no block's start (inside a block, or past what the page has made) is a panic.
+// So is a block that is free already: its mark says "perhaps" (a block in use
+// may hold the same bits by chance, or never have had its second word written),
+// the page's free list says for sure. A block another thread freed is on its
+// heap's list, which only that thread may read: such a second free is not seen
+// here. Nor is a free of a block of another thread's page (`local` false): that
+// page's list is the owner's, changed by it meanwhile (reading it from here
+// followed a word the owner had just written into a block it gave out).
+fn check_free(page: *Page, p: usize, local: bool) {
+	@inline(false)
+	let size := page.*.block_size as usize
+	let off := p - page.*.start
+	if page.*.slots == 0 or p < page.*.start or off % size != 0 or off / size >= page.*.reserved as usize {
+		fail("a pointer that is no block of the heap was freed")
+	}
+	if local and word(p + 8).* == mark_of(p) {
+		let mut q := page.*.free
+		while q != 0 {
+			if q == p {
+				fail("a block of the heap was freed twice")
+			}
+			q = word(q).*
+		}
+	}
+	word(p + 8).* = mark_of(p)
+}
+
+// The block at `p` of `page` (in `s`, which is `heap`'s, on its thread)
+// is free again.
+fn free_local(heap: *Heap, s: *Segment, page: *Page, p: usize) {
+	@inline(true)
+	word(p).* = page.*.free
+	page.*.free = p
+	page.*.used -= 1
+	if page.*.state == FULL {
+		bin_push_behind(heap, page)
+	}
+	// The page in use for its class stays, even empty: the next block of
+	// that size is likely to come.
+	if page.*.used == 0 and @intFromPtr(heap.*.bins[page.*.bin as i64]) != @intFromPtr(page) {
+		page_retire(heap, s, page)
+	}
+}
+
+// The block at `p` belongs to `owner`, another thread's heap: onto the
+// list that heap takes when it next runs out.
+fn free_to(owner: *Heap, from: *Heap, p: usize) {
+	@inline(false)
+	// The freeing thread's list: heaps are blocks of their own, so the
+	// address's middle bits differ between threads.
+	let at := @intFromPtr(from)
+	let stripe := ((at >> 6) ^ (at >> 14) ^ (at >> 22)) & (STRIPES - 1)
+	let list := &owner.*.delayed[(stripe * STRIPE_WORDS) as i64]
+	while true {
+		let head: usize = @intrinsic("atomic_load_at", list, atomic.Order.Relaxed)
+		word(p).* = head
+		if @intrinsic("atomic_cas_at", list, head, p, atomic.Order.Release) {
+			return
+		}
+	}
+}
+
+// Takes the blocks other threads freed into `heap`. One of a segment
+// that is not this heap's (it was given away meanwhile) is passed on.
+fn take_delayed(heap: *Heap) {
+	let mut stripe: usize = 0
+	while stripe < STRIPES {
+		take_list(heap, &heap.*.delayed[(stripe * STRIPE_WORDS) as i64])
+		stripe += 1
+	}
+}
+
+// One of the lists: emptied in one step, then its blocks freed.
+fn take_list(heap: *Heap, list: *usize) {
+	let mut p: usize = @intrinsic("atomic_load_at", list, atomic.Order.Acquire)
+	if p == 0 {
+		return
+	}
+	while not @intrinsic("atomic_cas_at", list, p, 0 as usize, atomic.Order.AcqRel) {
+		p = @intrinsic("atomic_load_at", list, atomic.Order.Acquire)
+	}
+	while p != 0 {
+		let next := word(p).*
+		let s := segment_of(p)
+		let owner: usize = @intrinsic("atomic_load_at", &s.*.heap, atomic.Order.Acquire)
+		if owner == @intFromPtr(heap) {
+			free_local(heap, s, page_of(s, p), p)
+		} else {
+			free_to(@ptr(owner), heap, p)
+		}
+		p = next
+	}
+}
+
+// --- Allocating ---------------------------------------------------------------
+
+// A block of class `bin` when the page in use has none: the delayed
+// frees are taken, then the class's pages are tried (one without room
+// leaves the list), then a new page is made. 0 when memory ran out.
+fn alloc_slow(heap: *Heap, bin: usize) -> usize {
+	@inline(false)
+	take_delayed(heap)
+	while true {
+		let mut page := heap.*.bins[bin as i64]
+		if @intFromPtr(page) == 0 {
+			page = page_new(heap, bin)
+			if @intFromPtr(page) == 0 {
+				return 0
+			}
+			bin_push(heap, page)
+		}
+		if page.*.free == 0 and page.*.reserved < page.*.capacity {
+			page_extend(page)
+		}
+		let p := page.*.free
+		if p != 0 {
+			page.*.free = word(p).*
+			page.*.used += 1
+			return p
+		}
+		bin_remove(heap, page)
+		page.*.state = FULL
+	}
+	0
+}
+
+// A block larger than a page holds: a segment of its own, a kept one or
+// fresh from the system (whose memory is zeros). `zeroed`: the caller
+// needs zeros.
+fn alloc_huge(size: usize, zeroed: bool) -> usize {
+	@inline(false)
+	// More than any machine's address space: no such block (and the
+	// sums below stay in range).
+	if size > HUGE_LIMIT {
+		return 0
+	}
+	let total := round_up(size + HUGE_START, SLOT)
+	let kept := huge_kept(total)
+	if kept != 0 {
+		// Its size stays what it is: the block has that much room.
+		let s: *Segment = @ptr(kept)
+		s.*.kind = KIND_HUGE
+		if zeroed {
+			let block: *any = @ptr(kept + HUGE_START)
+			memset(block, 0, size)
+		}
+		return kept + HUGE_START
+	}
+	let s: *Segment = @ptr(segment_map(total))
+	if @intFromPtr(s) == 0 {
+		return 0
+	}
+	s.*.kind = KIND_HUGE
+	s.*.size = total
+	@intFromPtr(s) + HUGE_START
+}
+
+/// `size` bytes at a multiple of 16; null when the system has no memory.
+extern fn mete_heap_get(size: usize) -> *any {
+	if size > MEDIUM_MAX {
+		return @ptr(alloc_huge(size, false))
+	}
+	let heap := my_heap()
+	if @intFromPtr(heap) == 0 {
+		return @ptr(0)
+	}
+	let bin := bin_of(size)
+	let page := heap.*.bins[bin as i64]
+	if @intFromPtr(page) != 0 {
+		let p := page.*.free
+		if p != 0 {
+			page.*.free = word(p).*
+			page.*.used += 1
+			return @ptr(p)
+		}
+	}
+	@ptr(alloc_slow(heap, bin))
+}
+
+/// Gives the block at `p` (from `mete_heap_get`; null: nothing) back,
+/// from any thread.
+extern fn mete_heap_put(p: *any) {
+	let at := @intFromPtr(p)
+	if at == 0 {
+		return
+	}
+	let s := segment_of(at)
+	if s.*.kind == KIND_HUGE {
+		huge_free(s)
+		return
+	}
+	let owner: usize = @intrinsic("atomic_load_at", &s.*.heap, atomic.Order.Relaxed)
+	let heap := my_heap()
+	let page := page_of(s, at)
+	if mete_counting_memory() != 0 {
+		if s.*.kind == KIND_KEPT {
+			fail("a block of the heap was freed twice")
+		}
+		check_free(page, at, owner == @intFromPtr(heap))
+	}
+	if owner == @intFromPtr(heap) {
+		free_local(heap, s, page, at)
+	} else {
+		free_to(@ptr(owner), heap, at)
+	}
+}
+
+/// `--dev`: whether `p` is the start of a block of the heap that is free
+/// now (1), for whoever is about to read a block's own header to give it
+/// back (alloc.mete): the first free wrote the heap's list over that
+/// header. Any pointer may be asked about. The mark in a free block's
+/// second word says so; a block with a header has its size there while
+/// it is in use, which is never the mark.
+extern fn mete_heap_block_free(p: *any) -> i32 {
+	let at := @intFromPtr(p)
+	let seg := at & ~(SEGMENT - 1)
+	if not is_known(seg) {
+		return 0
+	}
+	let s: *Segment = @ptr(seg)
+	if s.*.kind != KIND_PAGES or at < seg + SLOT {
+		return 0
+	}
+	let page := page_of(s, at)
+	if page.*.slots == 0 or at < page.*.start {
+		return 0
+	}
+	let size := page.*.block_size as usize
+	let off := at - page.*.start
+	if off % size != 0 or off / size >= page.*.reserved as usize {
+		return 0
+	}
+	if word(at + 8).* == mark_of(at) { 1 } else { 0 }
+}
+
+/// The start of the block that holds the address `at` (from `mete_heap_get`, or
+/// inside such a block): C's `free` of a block `aligned_alloc` gave from within
+/// a bigger one (sys/malloc_linux.mete), as mimalloc's `_mi_page_ptr_unalign`.
+pub fn block_start(at: usize) -> usize {
+	let s := segment_of(at)
+	if s.*.kind == KIND_HUGE {
+		return @intFromPtr(s) + HUGE_START
+	}
+	let page := page_of(s, at)
+	let size := page.*.block_size as usize
+	page.*.start + (at - page.*.start) / size * size
+}
+
+/// How many bytes the block at `p` has (its size class's, at least what
+/// was asked for).
+extern fn mete_heap_room(p: *any) -> usize {
+	let at := @intFromPtr(p)
+	let s := segment_of(at)
+	if s.*.kind == KIND_HUGE {
+		return s.*.size - HUGE_START
+	}
+	let page := page_of(s, at)
+	page.*.block_size as usize
+}
+
+/// The block at `p` with room for `size` bytes: `p` itself when it has
+/// it (or, for a huge block, when the system can grow it where it is),
+/// else a new block with the old bytes, the old one given back. Null
+/// when memory ran out: `p` is untouched then.
+extern fn mete_heap_fit(p: *any, size: usize) -> *any {
+	if @intFromPtr(p) == 0 {
+		return mete_heap_get(size)
+	}
+	let room := mete_heap_room(p)
+	let s := segment_of(@intFromPtr(p))
+	if s.*.kind == KIND_HUGE {
+		if size > MEDIUM_MAX and size <= HUGE_LIMIT {
+			let total := round_up(size + HUGE_START, SLOT)
+			if serves(s.*.size, total) {
+				return p
+			}
+			if mem.pages_resize(@intFromPtr(s), s.*.size, total) {
+				s.*.size = total
+				return p
+			}
+		}
+	} else if size <= room and (size > MEDIUM_MAX or bin_size(bin_of(size)) == room) {
+		// The same size class: nothing to do. A smaller class moves, so
+		// that a shrunk block gives its memory back.
+		return p
+	}
+	let fresh := mete_heap_get(size)
+	if @intFromPtr(fresh) == 0 {
+		return fresh
+	}
+	memcpy(fresh, p, if size < room { size } else { room })
+	mete_heap_put(p)
+	fresh
+}
+
+/// `size` bytes of zeros (see `mete_heap_get`).
+extern fn mete_heap_zero(size: usize) -> *any {
+	if size > MEDIUM_MAX {
+		return @ptr(alloc_huge(size, true))
+	}
+	// A block may have been used before.
+	let p := mete_heap_get(size)
+	if @intFromPtr(p) != 0 {
+		memset(p, 0, size)
+	}
+	p
+}
+
+extern fn mete_set_threads_started(v: i32)
+
+// A test's thread: what it runs, with its argument and its result. A thread of
+// the system's, not a task: the heap is under the scheduler, and Windows has it
+// before tasks.
+extern struct Helper {
+	run: extern fn(*any, *any)
+	arg: usize
+	out: usize
+	done: i64
+}
+
+extern fn helper_main(p: *any) -> *any {
+	let h := p as *Helper
+	let run := h.*.run
+	run(&h.*.arg as *any, &h.*.out as *any)
+	@intrinsic("atomic_store_at", &h.*.done, 1 as i64, atomic.Order.Release)
+	@ptr(0)
+}
+
+// Fills the `n` bytes at `p` with a pattern of `seed`, and checks it.
+fn fill(p: *any, n: usize, seed: usize) {
+	let b := p as *u8
+	let mut i: usize = 0
+	while i < n {
+		b.offset(i as i64).* = ((seed * 31 + i * 7) & 0xFF) as u8
+		i += 1
+	}
+}
+
+fn filled(p: *any, n: usize, seed: usize) -> bool {
+	let b := p as *u8
+	let mut i: usize = 0
+	while i < n {
+		if b.offset(i as i64).* != ((seed * 31 + i * 7) & 0xFF) as u8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+// A thread's work: huge blocks of a few sizes, filled, checked, freed.
+extern fn huge_rounds(closure: *any, out: *any) {
+	let seed := (closure as *usize).*
+	let mut good: usize = 1
+	let mut i: usize = 0
+	while i < 300 {
+		let n: usize = 70000 + (i * 7 + seed) % 5 * 60000
+		let p := mete_heap_get(n)
+		let q := mete_heap_get(n)
+		fill(p, 4000, seed + i)
+		fill(q, 4000, seed + i + 1)
+		if @intFromPtr(p) == @intFromPtr(q) or not filled(p, 4000, seed + i) or not filled(q, 4000, seed + i + 1) {
+			good = 0
+		}
+		mete_heap_put(p)
+		mete_heap_put(q)
+		i += 1
+	}
+	let result := out as *usize
+	result.* = good
+}
+
+// A thread's work: frees the blocks listed at the closure's address
+// (their number first), then allocates and frees some of its own.
+extern fn free_listed(closure: *any, out: *any) {
+	let list: *usize = @ptr((closure as *usize).*)
+	let n := list.*
+	let mut i: usize = 1
+	while i <= n {
+		let p: *any = @ptr(list.offset(i as i64).*)
+		mete_heap_put(p)
+		i += 1
+	}
+	let mine := mete_heap_get(200)
+	fill(mine, 200, 9)
+	let result := out as *usize
+	result.* = if filled(mine, 200, 9) { @intFromPtr(mine) } else { 0 }
+}
+
+// A thread's work: makes blocks of many sizes and frees them all.
+extern fn make_and_free(closure: *any, out: *any) {
+	let mut kept: [200]usize = [0; 200]
+	let mut i: usize = 0
+	while i < 200 {
+		kept[i as i64] = @intFromPtr(mete_heap_get(24 + i * 300))
+		i += 1
+	}
+	i = 0
+	while i < 200 {
+		let p: *any = @ptr(kept[i as i64])
+		mete_heap_put(p)
+		i += 1
+	}
+	let result := out as *usize
+	result.* = 1
+}

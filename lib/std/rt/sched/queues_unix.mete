@@ -1,0 +1,393 @@
+// The run queues of the green scheduler.
+//
+// A runnable task is in one of three places, looked at in this order by a
+// worker (Go's `runnext`, `runq` and the global queue):
+//
+//   1. the worker's `next` slot (the scheduler's): a task this worker
+//      wakes or starts runs as soon as the current one parks or ends;
+//   2. the worker's ring of 256, under no lock. The owner pushes at the
+//      tail and pops at the head; thieves take half from the head with
+//      one compare-and-swap;
+//   3. the global queue, under the scheduler's lock: tasks started or
+//      woken by OS threads (`main`, the poller, `task.thread`), and the
+//      overflow of a full ring. Taken in batches.
+//
+// Tasks an OS thread starts go first onto the *inject* list, with one
+// compare-and-swap and no lock (`main` spawning a million tasks); a worker
+// about to look at the global queue moves the whole list there at once.
+//
+// A task is the scheduler's record (`Green` in core_unix.mete); here only
+// the word that links the inject list is touched.
+
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+
+// The system's lock, in eight words (see mutex.mete).
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_trylock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+/// The slots of a worker's ring.
+pub const RING: u32 = 256
+
+/// A worker's ring (core_unix.mete has it in the worker's record). Slots in [head, tail) are published.
+pub extern struct Ring {
+	// Atomic; the owner and the thieves advance it.
+	head: u32
+	// Atomic; only the owner advances it.
+	tail: u32
+	items: [256]usize
+}
+
+// Where a task keeps the next of the inject list (`green.inject_next`:
+// the seventh word of the record; core_unix.mete checks it).
+const INJECT_NEXT: usize = 48
+
+// --- The scheduler's lock, the global queue, the inject list ------------------
+//
+// One block made at the first use (a global holds only atomics): the
+// lock, then the queue (a ring that grows, only touched under the lock),
+// its length again as an atomic copy read without the lock, and the
+// inject list's head.
+
+extern struct Shared {
+	lock: [8]u64
+	items: *usize
+	cap: i64
+	head: i64
+	len: i64
+	// Atomic copy of `len`.
+	len_seen: i64
+	// Atomic: tasks OS threads started, newest first.
+	inject: usize
+}
+
+let shared_at := atomic.Atomic[usize].new(0)
+
+fn shared() -> *Shared {
+	let cell := &shared_at as *any as *usize
+	let at: usize = @intrinsic("atomic_load_at", cell, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	make_shared()
+}
+
+fn make_shared() -> *Shared {
+	@inline(false)
+	let size := @sizeOf(Shared) as usize
+	let fresh := mete_heap_get(size) as *Shared
+	if @intFromPtr(fresh) == 0 {
+		fail("out of memory")
+	}
+	let bytes := fresh as *any as *u8
+	let mut i: i64 = 0
+	while i < size as i64 {
+		bytes.offset(i).* = 0
+		i += 1
+	}
+	let no_attr: *any = @ptr(0)
+	pthread_mutex_init(&fresh.*.lock[0], no_attr)
+	let cell := &shared_at as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(fresh), atomic.Order.AcqRel) {
+		return fresh
+	}
+	// Another thread made it first.
+	mete_heap_put(fresh as *any)
+	@ptr(@intrinsic("atomic_load_at", cell, atomic.Order.Acquire))
+}
+
+fn fail(msg: str) -> never {
+	@inline(false)
+	let m := msg.bytes()
+	let at := "runtime".bytes()
+	mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+}
+
+/// Takes the scheduler's lock (it guards the global queue here and the list of
+/// idle workers there), trying a little first: it is held for a few hundred
+/// nanoseconds at a time, and on macOS a contended mutex waits in the kernel at
+/// once.
+extern fn mete_sched_lock() {
+	let s := shared()
+	let mut spin: i64 = 0
+	while spin < 64 {
+		if pthread_mutex_trylock(&s.*.lock[0]) == 0 {
+			return
+		}
+		@intrinsic("atomic_fence", atomic.Order.Relaxed)
+		spin += 1
+	}
+	pthread_mutex_lock(&s.*.lock[0])
+}
+
+extern fn mete_sched_unlock() {
+	let s := shared()
+	pthread_mutex_unlock(&s.*.lock[0])
+}
+
+/// From an OS thread: `g` goes on the inject list. Sequentially
+/// consistent, like a ring's tail: the waker reads the idle and spinning
+/// counts right after.
+extern fn mete_inject_push(g: usize) {
+	let s := shared()
+	let link: *usize = @ptr(g + INJECT_NEXT)
+	while true {
+		let old: usize = @intrinsic("atomic_load_at", &s.*.inject, atomic.Order.Relaxed)
+		link.* = old
+		if @intrinsic("atomic_cas_at", &s.*.inject, old, g, atomic.Order.SeqCst) {
+			return
+		}
+	}
+}
+
+/// Pushes on the global queue. The lock is held.
+extern fn mete_globalq_push(g: usize) {
+	let s := shared()
+	if s.*.len == s.*.cap {
+		let cap: i64 = if s.*.cap > 0 { s.*.cap * 2 } else { 64 }
+		let items := mete_heap_get((cap * 8) as usize) as *usize
+		if @intFromPtr(items) == 0 {
+			fail("out of memory")
+		}
+		let mut i: i64 = 0
+		while i < s.*.len {
+			items.offset(i).* = s.*.items.offset((s.*.head + i) % s.*.cap).*
+			i += 1
+		}
+		mete_heap_put(s.*.items as *any)
+		s.*.items = items
+		s.*.cap = cap
+		s.*.head = 0
+	}
+	s.*.items.offset((s.*.head + s.*.len) % s.*.cap).* = g
+	s.*.len += 1
+	@intrinsic("atomic_store_at", &s.*.len_seen, s.*.len, atomic.Order.Relaxed)
+}
+
+/// The oldest task of the global queue, or 0. The lock is held.
+extern fn mete_globalq_pop() -> usize {
+	let s := shared()
+	if s.*.len == 0 {
+		return 0
+	}
+	let g := s.*.items.offset(s.*.head).*
+	s.*.head = (s.*.head + 1) % s.*.cap
+	s.*.len -= 1
+	@intrinsic("atomic_store_at", &s.*.len_seen, s.*.len, atomic.Order.Relaxed)
+	g
+}
+
+/// Moves the inject list to the global queue, oldest first. The lock is
+/// held. Taking the whole list at once has no ABA problem: no one removes
+/// a single task from it.
+extern fn mete_inject_drain() {
+	let s := shared()
+	let mut list: usize = @intrinsic("atomic_load_at", &s.*.inject, atomic.Order.Relaxed)
+	if list == 0 {
+		return
+	}
+	while not @intrinsic("atomic_cas_at", &s.*.inject, list, 0 as usize, atomic.Order.AcqRel) {
+		list = @intrinsic("atomic_load_at", &s.*.inject, atomic.Order.Acquire)
+	}
+	// Newest first as it is: turned round.
+	let mut oldest: usize = 0
+	while list != 0 {
+		let link: *usize = @ptr(list + INJECT_NEXT)
+		let next := link.*
+		link.* = oldest
+		oldest = list
+		list = next
+	}
+	while oldest != 0 {
+		let link: *usize = @ptr(oldest + INJECT_NEXT)
+		let next := link.*
+		mete_globalq_push(oldest)
+		oldest = next
+	}
+}
+
+/// How many tasks the global queue holds (its atomic copy; `ordered` not
+/// 0: a sequentially consistent load).
+extern fn mete_globalq_len(ordered: i32) -> i64 {
+	let s := shared()
+	if ordered != 0 {
+		return @intrinsic("atomic_load_at", &s.*.len_seen, atomic.Order.SeqCst)
+	}
+	@intrinsic("atomic_load_at", &s.*.len_seen, atomic.Order.Relaxed)
+}
+
+/// Is anything waiting in the global queue or on its way there? Read
+/// without the lock.
+extern fn mete_global_waiting(ordered: i32) -> i32 {
+	let s := shared()
+	if mete_globalq_len(ordered) > 0 {
+		return 1
+	}
+	let inject: usize = if ordered != 0 {
+		@intrinsic("atomic_load_at", &s.*.inject, atomic.Order.SeqCst)
+	} else {
+		@intrinsic("atomic_load_at", &s.*.inject, atomic.Order.Relaxed)
+	}
+	if inject != 0 { 1 } else { 0 }
+}
+
+// --- A worker's ring ----------------------------------------------------------
+
+fn slot(q: *Ring, i: u32) -> *usize {
+	@inline(true)
+	&q.*.items[(i % RING) as i64]
+}
+
+// Moves the older half of a full ring, and `g` behind it, to the global
+// queue. True when `g` is placed; false when a thief took the half first
+// (the ring has room then, and the caller pushes `g` itself).
+fn put_slow(q: *Ring, g: usize, head: u32, tail: u32) -> bool {
+	@inline(false)
+	let mut batch: [129]usize = [0; 129]
+	let n := (tail - head) / 2
+	let mut i: u32 = 0
+	while i < n {
+		batch[i as i64] = @intrinsic("atomic_load_at", slot(q, head + i), atomic.Order.Relaxed)
+		i += 1
+	}
+	if not @intrinsic("atomic_cas_at", &q.*.head, head, head + n, atomic.Order.AcqRel) {
+		return false
+	}
+	batch[n as i64] = g
+	mete_sched_lock()
+	i = 0
+	while i <= n {
+		mete_globalq_push(batch[i as i64])
+		i += 1
+	}
+	mete_sched_unlock()
+	true
+}
+
+/// Pushes `g` at the tail of the ring; a full ring sends half of it to
+/// the global queue. Only the ring's worker calls this.
+extern fn mete_ring_put(q: *Ring, g: usize) {
+	while true {
+		let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.Acquire)
+		let tail := q.*.tail
+		if tail - head < RING {
+			@intrinsic("atomic_store_at", slot(q, tail), g, atomic.Order.Relaxed)
+			// Sequentially consistent, not just a release: the waker reads the
+			// idle and spinning counts right after this store, and a worker
+			// going to sleep reads this tail right after changing those counts.
+			// One of the two must see the other's write, which a plain release
+			// / acquire pair does not promise.
+			@intrinsic("atomic_store_at", &q.*.tail, tail + 1, atomic.Order.SeqCst)
+			return
+		}
+		if put_slow(q, g, head, tail) {
+			return
+		}
+		// A thief emptied the half first: the ring has room now.
+	}
+}
+
+/// The oldest task of the ring, or 0. Only the ring's worker calls this;
+/// a thief may move the head meanwhile, so the head is claimed with a
+/// compare-and-swap.
+extern fn mete_ring_get(q: *Ring) -> usize {
+	while true {
+		let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.Acquire)
+		let tail := q.*.tail
+		if tail == head {
+			return 0
+		}
+		let g: usize = @intrinsic("atomic_load_at", slot(q, head), atomic.Order.Relaxed)
+		if @intrinsic("atomic_cas_at", &q.*.head, head, head + 1, atomic.Order.AcqRel) {
+			return g
+		}
+	}
+	0
+}
+
+/// Takes half of a victim's ring into `batch` (oldest first; room for
+/// 128) and returns how many. Any worker may call this.
+extern fn mete_ring_grab(q: *Ring, batch: *usize) -> u32 {
+	while true {
+		let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.Acquire)
+		let tail: u32 = @intrinsic("atomic_load_at", &q.*.tail, atomic.Order.Acquire)
+		let all := tail - head
+		let n := all - all / 2
+		if n == 0 {
+			return 0
+		}
+		if n > RING / 2 {
+			// The two loads straddled a change: read again.
+			continue
+		}
+		let mut i: u32 = 0
+		while i < n {
+			batch.offset(i as i64).* = @intrinsic("atomic_load_at", slot(q, head + i), atomic.Order.Relaxed)
+			i += 1
+		}
+		// The swap proves the slots were still published when they were
+		// read: the owner only writes a slot once its head has moved
+		// past.
+		if @intrinsic("atomic_cas_at", &q.*.head, head, head + n, atomic.Order.AcqRel) {
+			return n
+		}
+	}
+	0
+}
+
+/// Whether the ring holds a task, as any thread sees it (`ordered` not 0:
+/// sequentially consistent loads, for a worker's last look before it
+/// sleeps).
+extern fn mete_ring_has(q: *Ring, ordered: i32) -> i32 {
+	if ordered != 0 {
+		let tail: u32 = @intrinsic("atomic_load_at", &q.*.tail, atomic.Order.SeqCst)
+		let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.SeqCst)
+		return if tail != head { 1 } else { 0 }
+	}
+	let tail: u32 = @intrinsic("atomic_load_at", &q.*.tail, atomic.Order.Relaxed)
+	let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.Relaxed)
+	if tail != head { 1 } else { 0 }
+}
+
+/// How many tasks the ring holds, as its owner sees it.
+extern fn mete_ring_len(q: *Ring) -> u32 {
+	let head: u32 = @intrinsic("atomic_load_at", &q.*.head, atomic.Order.Acquire)
+	q.*.tail - head
+}
+
+/// Takes a batch of the global queue into the ring `q` and returns one
+/// task of it to run, or 0. The lock is held. `max` bounds the batch (1
+/// for the 1-in-61 check, so the local queue keeps its order); a fair
+/// share is `len / workers + 1`.
+extern fn mete_globalq_grab(q: *Ring, max: i64, workers: i64) -> usize {
+	mete_inject_drain()
+	let s := shared()
+	let mut n := s.*.len / workers + 1
+	if n > s.*.len {
+		n = s.*.len
+	}
+	// The ring must have room for the rest: a put may not take the lock
+	// again.
+	let room := (RING - mete_ring_len(q)) as i64
+	if n > room {
+		n = room
+	}
+	if n > max {
+		n = max
+	}
+	if n <= 0 {
+		return 0
+	}
+	let g := mete_globalq_pop()
+	let mut i: i64 = 1
+	while i < n {
+		mete_ring_put(q, mete_globalq_pop())
+		i += 1
+	}
+	g
+}

@@ -1,0 +1,411 @@
+// Which packets were lost, and how much may be on
+// its way (RFC 9002, whose appendices A and B this follows). Times are
+// nanoseconds of any clock that only goes forward.
+
+const errors := @import("error.mete")
+const frame := @import("frame.mete")
+const QuicError := errors.QuicError
+const Range := frame.Range
+
+pub const MS: i64 = 1000000
+
+// RFC 9002 §6.1, §6.2.2: a packet is lost when one sent 3 later is there, or
+// when 9/8 of a round trip have passed since.
+const LATER: i64 = 3
+const FIRST_RTT: i64 = 333 * MS
+const LEAST_WAIT: i64 = MS
+
+/// The packet number spaces.
+pub const INITIAL: i64 = 0
+pub const HANDSHAKE: i64 = 1
+pub const DATA: i64 = 2
+
+/// What a packet carried that must reach the other side: sent again when it is
+/// lost, and settled when it is there.
+pub enum Carried {
+	Stream(id: i64, offset: i64, size: i64, end: bool)
+	Crypto(offset: i64, size: i64)
+	/// The largest packet of an ACK: once it is there, those before need not
+	/// be told again.
+	Ack(largest: i64)
+	Reset(id: i64)
+	Stop(id: i64)
+	MaxData
+	MaxStreamData(id: i64)
+	MaxStreams(uni: bool)
+	NewId(seq: i64)
+	RetireId(seq: i64)
+	NewToken
+	Done
+}
+
+/// A packet on its way.
+pub struct Sent {
+	pub pn: i64
+	pub time: i64
+	pub size: i64
+	/// Whether it asks for an ACK; only such packets count as on their way.
+	pub elicits: bool
+	pub carried: [..]Carried
+}
+
+/// How long a round trip takes.
+pub struct Rtt {
+	pub latest: i64 = 0
+	pub smoothed: i64 = FIRST_RTT
+	pub variance: i64 = FIRST_RTT / 2
+	pub least: i64 = 0
+	/// When the first was measured, -1 before.
+	pub since: i64 = -1
+
+	/// A round trip of `took`, in which the other side waited `delay`.
+	pub fn measure(mut self, took: i64, delay: i64, now: i64) {
+		self.latest = took
+		if self.since < 0 {
+			self.since = now
+			self.least = took
+			self.smoothed = took
+			self.variance = took / 2
+			return
+		}
+		if took < self.least {
+			self.least = took
+		}
+		let real := if took >= self.least + delay { took - delay } else { took }
+		let off := if self.smoothed > real { self.smoothed - real } else { real - self.smoothed }
+		self.variance = (3 * self.variance + off) / 4
+		self.smoothed = (7 * self.smoothed + real) / 8
+	}
+
+	/// How long to wait for an ACK before asking (§6.2.1), without the other
+	/// side's own delay.
+	pub fn probe(self) -> i64 {
+		self.smoothed + if 4 * self.variance > LEAST_WAIT { 4 * self.variance } else { LEAST_WAIT }
+	}
+
+	fn loss_wait(self) -> i64 {
+		let r := if self.latest > self.smoothed { self.latest } else { self.smoothed }
+		if 9 * r / 8 > LEAST_WAIT { 9 * r / 8 } else { LEAST_WAIT }
+	}
+}
+
+/// How much may be on its way: NewReno (§7).
+pub struct Congestion {
+	/// The largest datagram sent.
+	datagram: i64
+	pub window: i64
+	pub in_flight: i64 = 0
+	threshold: i64 = 1 << 62
+	// Since when losses are of one and the same event, -1 for none.
+	recovering: i64 = -1
+
+	/// At the start (§7.2).
+	pub fn new(datagram: i64) -> Congestion {
+		let ten := 10 * datagram
+		let least := if 14720 > 2 * datagram { 14720 } else { 2 * datagram }
+		Congestion{datagram: datagram, window: if ten < least { ten } else { least }}
+	}
+
+	/// What may still be sent.
+	pub fn room(self) -> i64 {
+		if self.window > self.in_flight { self.window - self.in_flight } else { 0 }
+	}
+
+	// `full`: the window was what held us back, else it proves nothing.
+	fn acked(mut self, p: Sent, full: bool) {
+		if not p.elicits {
+			return
+		}
+		self.in_flight -= p.size
+		if not full or p.time <= self.recovering {
+			return
+		}
+		if self.window < self.threshold {
+			self.window += p.size
+		} else {
+			// (One byte at least, or a large window would never grow by small
+			// packets.)
+			let more := self.datagram * p.size / self.window
+			self.window += if more > 0 { more } else { 1 }
+		}
+	}
+
+	/// The network is full: a packet sent at `sent` was lost, or marked.
+	pub fn squeeze(mut self, sent: i64, now: i64) {
+		if sent <= self.recovering {
+			return
+		}
+		self.recovering = now
+		self.window = if self.window / 2 > 2 * self.datagram { self.window / 2 } else { 2 * self.datagram }
+		self.threshold = self.window
+	}
+
+	// Nothing came through for long (§7.6).
+	fn collapse(mut self) {
+		self.window = 2 * self.datagram
+		self.recovering = -1
+	}
+
+	/// Datagrams of another size from now on.
+	pub fn resize(mut self, datagram: i64) {
+		self.datagram = datagram
+		if self.window < 2 * datagram {
+			self.window = 2 * datagram
+		}
+	}
+}
+
+// One packet number space.
+struct Space {
+	sent: map[i64]Sent = {}
+	// The packets in `sent` are from here on.
+	first: i64 = 0
+	next: i64 = 0
+	largest_acked: i64 = -1
+	// Packets on their way that ask for an ACK, and when the last went.
+	waiting: i64 = 0
+	last: i64 = 0
+	// When the next packet counts as lost, 0 for none.
+	loss_time: i64 = 0
+	ce: i64 = 0
+
+	// A packet that is not on its way any more.
+	fn take(mut self, pn: i64) -> ?Sent {
+		let p := self.sent.get(pn).clone()
+		self.sent.remove(pn)
+		p
+	}
+}
+
+/// What an ACK, or a wait that ended, tells.
+pub struct Outcome {
+	/// There now.
+	pub acked: [..]Sent = []
+	/// Lost: what they carried goes again.
+	pub lost: [..]Sent = []
+}
+
+/// The packets of one connection on their way.
+pub struct Recovery {
+	spaces: [3]Space
+	pub rtt: Rtt = Rtt{}
+	pub congestion: Congestion
+	/// How often in a row nothing came back.
+	pub probes: i64 = 0
+
+	/// For datagrams of `datagram` bytes.
+	pub fn new(datagram: i64) -> Recovery {
+		Recovery{spaces: [Space{}, Space{}, Space{}], congestion: Congestion.new(datagram)}
+	}
+
+	/// The number the next packet of a space gets.
+	pub fn next_pn(self, space: i64) -> i64 {
+		self.spaces[space].next
+	}
+
+	/// The largest number the other side has, -1 for none.
+	pub fn largest_acked(self, space: i64) -> i64 {
+		self.spaces[space].largest_acked
+	}
+
+	/// Whether packets that ask for an ACK are on their way.
+	pub fn is_waiting(self, space: i64) -> bool {
+		self.spaces[space].waiting > 0
+	}
+
+	/// A packet went out, numbered `next_pn`.
+	pub fn sent(mut self, space: i64, p: own Sent) {
+		if p.pn != self.spaces[space].next {
+			panic("unreachable: packet {p.pn} out of its turn")
+		}
+		self.spaces[space].next += 1
+		if p.elicits {
+			self.spaces[space].waiting += 1
+			self.spaces[space].last = p.time
+			self.congestion.in_flight += p.size
+		}
+		self.spaces[space].sent[p.pn] = p
+	}
+
+	/// An ACK of `ranges`, the largest first. `delay`: how long the other side
+	/// says it waited, no more than it promised to. `full`: whether the window
+	/// was in the way of what we had to send.
+	pub fn acknowledge(mut self, space: i64, ranges: []Range, delay: i64, ce: ?i64, full: bool, now: i64) -> QuicError!Outcome {
+		let largest := ranges[0].high
+		if largest >= self.spaces[space].next {
+			return QuicError.Transport(errors.PROTOCOL_VIOLATION, frame.ACK, "an ACK of packet {largest}, which was never sent")
+		}
+		let mut out := Outcome{}
+		if largest > self.spaces[space].largest_acked {
+			self.spaces[space].largest_acked = largest
+		}
+		let mut asked := false
+		for r in ranges {
+			// (Only what may still be there is looked for: the numbers of an
+			// ACK cost its sender nothing.)
+			let low := if r.low > self.spaces[space].first { r.low } else { self.spaces[space].first }
+			for pn in low..r.high + 1 {
+				let p := self.spaces[space].take(pn) else continue
+				if p.elicits {
+					asked = true
+					self.spaces[space].waiting -= 1
+				}
+				out.acked.append(p)
+			}
+		}
+		if len(out.acked) == 0 {
+			return out
+		}
+		let newest := out.acked[newest_of(out.acked)].clone()
+		if newest.pn == largest and asked {
+			self.rtt.measure(now - newest.time, delay, now)
+		}
+		if let n := ce {
+			if n > self.spaces[space].ce {
+				self.spaces[space].ce = n
+				self.congestion.squeeze(newest.time, now)
+			}
+		}
+		out.lost = self.find_lost(space, now)
+		for p in out.acked {
+			self.congestion.acked(p, full)
+		}
+		self.move_first(space)
+		out
+	}
+
+	// Takes the lost packets of a space out, and notes when the next may be.
+	fn find_lost(mut self, space: i64, now: i64) -> [..]Sent {
+		let mut lost: [..]Sent
+		let wait := self.rtt.loss_wait()
+		let largest := self.spaces[space].largest_acked
+		self.spaces[space].loss_time = 0
+		for pn in self.spaces[space].first..largest + 1 {
+			if not (pn in self.spaces[space].sent) {
+				continue
+			}
+			let time := self.spaces[space].sent[pn].time
+			if time + wait <= now or largest >= pn + LATER {
+				if let p := self.spaces[space].take(pn) {
+					lost.append(p)
+				}
+			} else if self.spaces[space].loss_time == 0 or time + wait < self.spaces[space].loss_time {
+				self.spaces[space].loss_time = time + wait
+			}
+		}
+		// (Those that ask for no ACK are never on their way, §2.)
+		let mut last := -1
+		let mut first_asked := -1
+		let mut last_asked := -1
+		let mut previous := -1
+		let mut whole := true
+		for p in lost {
+			if not p.elicits {
+				continue
+			}
+			self.spaces[space].waiting -= 1
+			self.congestion.in_flight -= p.size
+			last = p.time
+			if self.rtt.since >= 0 and p.time > self.rtt.since {
+				// All between the two must be lost as well (§7.6.2).
+				if previous >= 0 and p.pn != previous + 1 {
+					whole = false
+				}
+				if first_asked < 0 {
+					first_asked = p.time
+				}
+				last_asked = p.time
+				previous = p.pn
+			}
+		}
+		if last >= 0 {
+			self.congestion.squeeze(last, now)
+			if whole and first_asked >= 0 and last_asked - first_asked > 3 * (self.rtt.probe() + 25 * MS) {
+				self.congestion.collapse()
+			}
+		}
+		lost
+	}
+
+	fn move_first(mut self, space: i64) {
+		while self.spaces[space].first < self.spaces[space].next and not (self.spaces[space].first in self.spaces[space].sent) {
+			self.spaces[space].first += 1
+		}
+	}
+
+	/// When to look again: `ack_delay` is the other side's promise,
+	/// `confirmed` whether the handshake is (before that data is not asked
+	/// about). Its space, and whether it is for a loss (else a probe is due);
+	/// none when nothing is on its way.
+	pub fn timer(self, ack_delay: i64, confirmed: bool) -> ?(i64, i64, bool) {
+		let mut at := 0
+		let mut where := 0
+		for i in 0..3 {
+			let t := self.spaces[i].loss_time
+			if t != 0 and (at == 0 or t < at) {
+				at = t
+				where = i
+			}
+		}
+		if at != 0 {
+			return (at, where, true)
+		}
+		for i in 0..3 {
+			if self.spaces[i].waiting == 0 or (i == DATA and not confirmed) {
+				continue
+			}
+			let t := self.spaces[i].last + self.probe_wait(if i == DATA { ack_delay } else { 0 })
+			if at == 0 or t < at {
+				at = t
+				where = i
+			}
+		}
+		if at == 0 { none } else { (at, where, false) }
+	}
+
+	/// The wait before the next probe, which doubles each time.
+	pub fn probe_wait(self, ack_delay: i64) -> i64 {
+		let times := if self.probes > 10 { 10 } else { self.probes }
+		(self.rtt.probe() + ack_delay) << times
+	}
+
+	/// The time for losses of a space has come.
+	pub fn look(mut self, space: i64, now: i64) -> [..]Sent {
+		let lost := self.find_lost(space, now)
+		self.move_first(space)
+		lost
+	}
+
+	/// Takes what the oldest packet on its way that asks for an ACK carried, to
+	/// send it again as a probe: the packet itself may still arrive.
+	pub fn oldest(self, space: i64) -> [..]Carried {
+		for pn in self.spaces[space].first..self.spaces[space].next {
+			if pn in self.spaces[space].sent and self.spaces[space].sent[pn].elicits {
+				return self.spaces[space].sent[pn].carried.clone()
+			}
+		}
+		[]
+	}
+
+	/// The keys of a space are gone, its packets with them (§6.4).
+	pub fn drop_space(mut self, space: i64) {
+		for _, p in self.spaces[space].sent {
+			if p.elicits {
+				self.congestion.in_flight -= p.size
+			}
+		}
+		let next := self.spaces[space].next
+		self.spaces[space] = Space{first: next, next: next, largest_acked: next - 1}
+		self.probes = 0
+	}
+}
+
+fn newest_of(list: []Sent) -> i64 {
+	let mut at := 0
+	for i in 0..len(list) {
+		if list[i].pn > list[at].pn {
+			at = i
+		}
+	}
+	at
+}

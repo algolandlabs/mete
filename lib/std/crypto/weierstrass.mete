@@ -1,0 +1,677 @@
+// The NIST prime curves y² = x³ - 3x + b (P-256, P-384): field arithmetic,
+// points, scalar multiplication, ECDH and ECDSA (FIPS 186-5, RFC 6979
+// deterministic nonces).
+//
+// Field elements (modulo the curve's prime p, and scalars modulo its
+// order n) are little-endian 64-bit limbs in Montgomery form, x·R mod m
+// with R = 2^(64·limbs): a product is one `mont_mul` (CIOS, products in
+// u128) and every result ends with a subtraction kept or not by a mask,
+// so the time never depends on the values.
+//
+// Points are projective (X : Y : Z), x = X/Z, y = Y/Z, (0 : 1 : 0) the
+// point at infinity, added by the complete formulas of Renes, Costello
+// and Batina (2016, algorithm 4 for a = -3): one formula for every pair,
+// doubling and infinity included, so a constant-time ladder has no
+// special case to branch on.
+//
+// Setting a curve up (its constants, R² mod p) uses `big.Int` once; that
+// works on public numbers only.
+
+const algorithm := @import("algorithm.mete")
+const big := @import("std/big")
+const Algorithm := algorithm.Algorithm
+const mac := @import("mac.mete")
+const random := @import("random.mete")
+
+/// What can be wrong with an elliptic-curve input.
+pub error EcError {
+	/// A public key that is not a point of the curve (or is infinity).
+	BadPoint
+	/// A private key out of 1 … n-1, or of the wrong length.
+	BadScalar
+	/// A signature out of range or badly encoded.
+	BadSignature
+}
+
+// --- Montgomery arithmetic modulo an odd m ---
+
+/// A modulus and its Montgomery constants.
+pub struct Modulus {
+	pub m: [..]u64
+	// -m⁻¹ mod 2^64, R² mod m, R mod m (1 in Montgomery form).
+	inv: u64
+	r2: [..]u64
+	one: [..]u64
+
+	/// The modulus of a big-endian hex string.
+	pub fn of_hex(h: str) -> Modulus {
+		let v := big.parse(h, 16) else panic("unreachable: a curve constant parses")
+		let n := (v.bit_len() + 63) / 64
+		let m := limbs_of(v, n)
+		// -m⁻¹ mod 2^64 by Newton's iteration: x = x·(2 - m·x) doubles the
+		// correct low bits each time.
+		let mut x: u64 = 1
+		for _ in 0..6 {
+			x = wmul(x, wsub(2, wmul(m[0], x)))
+		}
+		let r := big.Int.one().shl(64 * n)
+		let r_mod := r.rem(v)
+		let r2 := r.mul(r).rem(v)
+		Modulus{m: m, inv: wsub(0, x), r2: limbs_of(r2, n), one: limbs_of(r_mod, n)}
+	}
+
+	/// How many limbs an element has.
+	pub fn limbs(self) -> i64 {
+		len(self.m)
+	}
+
+	/// a·b·R⁻¹ mod m (Montgomery multiplication, CIOS).
+	pub fn mul(self, a: []u64, b: []u64) -> [..]u64 {
+		let n := len(self.m)
+		let mut t := zeros(n + 2)
+		for i in 0..n {
+			let mut c: u128 = 0
+			for j in 0..n {
+				let s := (t[j] as u128) + (a[j] as u128) * (b[i] as u128) + c
+				t[j] = s as u64
+				c = s >> 64
+			}
+			let s := (t[n] as u128) + c
+			t[n] = s as u64
+			t[n + 1] = (s >> 64) as u64
+			let q := wmul(t[0], self.inv)
+			let s0 := (t[0] as u128) + (q as u128) * (self.m[0] as u128)
+			c = s0 >> 64
+			for j in 1..n {
+				let s2 := (t[j] as u128) + (q as u128) * (self.m[j] as u128) + c
+				t[j - 1] = s2 as u64
+				c = s2 >> 64
+			}
+			let s3 := (t[n] as u128) + c
+			t[n - 1] = s3 as u64
+			t[n] = t[n + 1] + (s3 >> 64) as u64
+		}
+		self.reduce_once(t, n)
+	}
+
+	/// a + b mod m.
+	pub fn add(self, a: []u64, b: []u64) -> [..]u64 {
+		let n := len(self.m)
+		let mut t := zeros(n + 1)
+		let mut c: u128 = 0
+		for i in 0..n {
+			let s := (a[i] as u128) + (b[i] as u128) + c
+			t[i] = s as u64
+			c = s >> 64
+		}
+		t[n] = c as u64
+		self.reduce_once(t, n)
+	}
+
+	/// a - b mod m: the difference, m added back by a mask on a borrow.
+	pub fn sub(self, a: []u64, b: []u64) -> [..]u64 {
+		let n := len(self.m)
+		let mut d := zeros(n)
+		let mut borrow: i128 = 0
+		for i in 0..n {
+			let s := (a[i] as i128) - (b[i] as i128) - borrow
+			d[i] = (s & 0xFFFF_FFFF_FFFF_FFFF) as u64
+			borrow = (s >> 127) & 1
+		}
+		let mask: u64 = 0xFFFF_FFFF_FFFF_FFFF * (borrow as u64)
+		let mut c: u128 = 0
+		for i in 0..n {
+			let s := (d[i] as u128) + ((self.m[i] & mask) as u128) + c
+			d[i] = s as u64
+			c = s >> 64
+		}
+		d
+	}
+
+	/// a^e for a little-endian exponent (public, e.g. m - 2 for an inverse),
+	/// square-and-multiply over all its bits.
+	pub fn pow(self, a: []u64, e: []u64) -> [..]u64 {
+		let mut r := self.one.clone()
+		let mut i := len(e) * 64 - 1
+		while i >= 0 {
+			r = self.mul(r, r)
+			if (e[i / 64] >> (i % 64) as u64) & 1 == 1 {
+				r = self.mul(r, a)
+			}
+			i -= 1
+		}
+		r
+	}
+
+	/// 1/a (a ≠ 0, m prime), as a^(m - 2), in constant time (the exponent is
+	/// public).
+	pub fn invert(self, a: []u64) -> [..]u64 {
+		let mut e := self.m.clone()
+		e[0] -= 2
+		self.pow(a, e)
+	}
+
+	/// A number (little-endian limbs, under m) into Montgomery form.
+	pub fn to_mont(self, a: []u64) -> [..]u64 {
+		self.mul(a, self.r2)
+	}
+
+	/// Back from Montgomery form.
+	pub fn from_mont(self, a: []u64) -> [..]u64 {
+		let mut one := zeros(len(self.m))
+		one[0] = 1
+		self.mul(a, one)
+	}
+
+	/// 1 in Montgomery form; 0.
+	pub fn one_m(self) -> [..]u64 {
+		self.one.clone()
+	}
+	/// 0 (the same in Montgomery form).
+	pub fn zero(self) -> [..]u64 {
+		zeros(len(self.m))
+	}
+
+	/// True when the plain number `a` is under m.
+	pub fn below(self, a: []u64) -> bool {
+		let mut i := len(self.m) - 1
+		while i >= 0 {
+			if a[i] != self.m[i] {
+				return a[i] < self.m[i]
+			}
+			i -= 1
+		}
+		false
+	}
+
+	// t (n + 1 limbs, under 2m) minus m when that does not go below zero, by
+	// a mask.
+	fn reduce_once(self, t: []u64, n: i64) -> [..]u64 {
+		let mut d := zeros(n)
+		let mut borrow: i128 = 0
+		for i in 0..n {
+			let s := (t[i] as i128) - (self.m[i] as i128) - borrow
+			d[i] = (s & 0xFFFF_FFFF_FFFF_FFFF) as u64
+			borrow = (s >> 127) & 1
+		}
+		// Keep t when t < m: a borrow out of the top limb.
+		let s := (t[n] as i128) - borrow
+		let keep_t: u64 = 0xFFFF_FFFF_FFFF_FFFF * (((s >> 127) & 1) as u64)
+		let mut out := zeros(n)
+		for i in 0..n {
+			out[i] = (t[i] & keep_t) | (d[i] & ~keep_t)
+		}
+		out
+	}
+}
+
+// --- the curve ---
+
+/// A point in projective coordinates, each in Montgomery form.
+pub struct Point {
+	pub x: [..]u64
+	pub y: [..]u64
+	pub z: [..]u64
+}
+
+/// NIST P-256 (secp256r1), FIPS 186-5.
+pub fn p256() -> Curve {
+	curve("P-256", "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 32, Algorithm.Sha256)
+}
+
+/// NIST P-384 (secp384r1), FIPS 186-5.
+pub fn p384() -> Curve {
+	curve("P-384", "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", 48, Algorithm.Sha384)
+}
+
+fn curve(name: str, p: str, n: str, b: str, gx: str, gy: str, size: i64, hash: Algorithm) -> Curve {
+	let pm := Modulus.of_hex(p)
+	let nm := Modulus.of_hex(n)
+	let k := pm.limbs()
+	let bm := pm.to_mont(limbs_of(big.parse(b, 16) else panic("b"), k))
+	Curve{name: name, p: pm, n: nm, size: size, b: bm, gx: limbs_of(big.parse(gx, 16) else panic("gx"), k), gy: limbs_of(big.parse(gy, 16) else panic("gy"), k), hash: hash}
+}
+
+/// A curve y² = x³ - 3x + b over the prime p, with base point G of order n.
+pub struct Curve {
+	pub name: str
+	pub p: Modulus
+	pub n: Modulus
+	/// The size of a coordinate or scalar, in bytes.
+	pub size: i64
+	// b in Montgomery form; G's coordinates (plain).
+	b: [..]u64
+	gx: [..]u64
+	gy: [..]u64
+	/// The hash ECDSA uses with it by default.
+	pub hash: Algorithm
+
+	/// The point at infinity.
+	pub fn infinity(self) -> Point {
+		Point{x: self.p.zero(), y: self.p.one_m(), z: self.p.zero()}
+	}
+
+	/// The base point G.
+	pub fn generator(self) -> Point {
+		Point{x: self.p.to_mont(self.gx), y: self.p.to_mont(self.gy), z: self.p.one_m()}
+	}
+
+	/// P + Q, complete (Renes–Costello–Batina 2016, algorithm 4, a = -3).
+	pub fn add(self, a: Point, q: Point) -> Point {
+		let mut t0 := self.p.mul(a.x, q.x)
+		let mut t1 := self.p.mul(a.y, q.y)
+		let mut t2 := self.p.mul(a.z, q.z)
+		let mut t3 := self.p.add(a.x, a.y)
+		let mut t4 := self.p.add(q.x, q.y)
+		t3 = self.p.mul(t3, t4)
+		t4 = self.p.add(t0, t1)
+		t3 = self.p.sub(t3, t4)
+		t4 = self.p.add(a.y, a.z)
+		let mut x3 := self.p.add(q.y, q.z)
+		t4 = self.p.mul(t4, x3)
+		x3 = self.p.add(t1, t2)
+		t4 = self.p.sub(t4, x3)
+		x3 = self.p.add(a.x, a.z)
+		let mut y3 := self.p.add(q.x, q.z)
+		x3 = self.p.mul(x3, y3)
+		y3 = self.p.add(t0, t2)
+		y3 = self.p.sub(x3, y3)
+		let mut z3 := self.p.mul(self.b, t2)
+		x3 = self.p.sub(y3, z3)
+		z3 = self.p.add(x3, x3)
+		x3 = self.p.add(x3, z3)
+		z3 = self.p.sub(t1, x3)
+		x3 = self.p.add(t1, x3)
+		y3 = self.p.mul(self.b, y3)
+		t1 = self.p.add(t2, t2)
+		t2 = self.p.add(t1, t2)
+		y3 = self.p.sub(y3, t2)
+		y3 = self.p.sub(y3, t0)
+		t1 = self.p.add(y3, y3)
+		y3 = self.p.add(t1, y3)
+		t1 = self.p.add(t0, t0)
+		t0 = self.p.add(t1, t0)
+		t0 = self.p.sub(t0, t2)
+		t1 = self.p.mul(t4, y3)
+		t2 = self.p.mul(t0, y3)
+		y3 = self.p.mul(x3, z3)
+		y3 = self.p.add(y3, t2)
+		x3 = self.p.mul(t3, x3)
+		x3 = self.p.sub(x3, t1)
+		z3 = self.p.mul(t4, z3)
+		t1 = self.p.mul(t3, t0)
+		z3 = self.p.add(z3, t1)
+		Point{x: x3, y: y3, z: z3}
+	}
+
+	/// [k]P for a big-endian scalar, in constant time: every bit doubles and
+	/// adds, a mask keeps the sum or not.
+	pub fn mul(self, k: []u8, pt: Point) -> Point {
+		let mut r := self.infinity()
+		for byte in k {
+			let mut bit := 7
+			while bit >= 0 {
+				r = self.add(r, r)
+				let s := self.add(r, pt)
+				let on: u64 = ((byte >> bit as u8) & 1) as u64
+				r = select(on, r, s)
+				bit -= 1
+			}
+		}
+		r
+	}
+
+	/// The affine coordinates of a point (plain big-endian bytes), none for
+	/// infinity.
+	pub fn affine(self, pt: Point) -> ?([..]u8, [..]u8) {
+		if is_zero(self.p.from_mont(pt.z)) {
+			return none
+		}
+		let zi := self.p.invert(pt.z)
+		let x := self.p.from_mont(self.p.mul(pt.x, zi))
+		let y := self.p.from_mont(self.p.mul(pt.y, zi))
+		(be_bytes(x, self.size), be_bytes(y, self.size))
+	}
+
+	/// The point of an encoding (SEC 1 §2.3.4): `04 ‖ X ‖ Y`, or compressed
+	/// `02`/`03 ‖ X`; checked to be on the curve.
+	pub fn decode(self, b: []u8) -> EcError!Point {
+		let s := self.size
+		if len(b) == 1 + 2 * s and b[0] == 4 {
+			let x := limbs_be(b[1..1 + s], self.p.limbs())
+			let y := limbs_be(b[1 + s..1 + 2 * s], self.p.limbs())
+			if not self.p.below(x) or not self.p.below(y) {
+				return EcError.BadPoint
+			}
+			let pt := Point{x: self.p.to_mont(x), y: self.p.to_mont(y), z: self.p.one_m()}
+			if not self.on_curve(pt) {
+				return EcError.BadPoint
+			}
+			return pt
+		}
+		if len(b) == 1 + s and (b[0] == 2 or b[0] == 3) {
+			let x := limbs_be(b[1..1 + s], self.p.limbs())
+			if not self.p.below(x) {
+				return EcError.BadPoint
+			}
+			let xm := self.p.to_mont(x)
+			let rhs := self.rhs(xm)
+			// p ≡ 3 (mod 4) for both curves: y = rhs^((p+1)/4).
+			let y := self.p.pow(rhs, quarter_exp(self.p.m))
+			if not same(self.p.mul(y, y), rhs) {
+				return EcError.BadPoint
+			}
+			let plain := self.p.from_mont(y)
+			let odd := (plain[0] & 1) as u8
+			let yy := if odd == (b[0] & 1) { y } else { self.p.sub(self.p.zero(), y) }
+			return Point{x: xm, y: yy, z: self.p.one_m()}
+		}
+		EcError.BadPoint
+	}
+
+	/// A point's uncompressed encoding `04 ‖ X ‖ Y` (none for infinity).
+	pub fn encode(self, pt: Point) -> ?[..]u8 {
+		let x, y := self.affine(pt) else {
+			return none
+		}
+		let mut out: [..]u8 = [4]
+		out.append_all(x)
+		out.append_all(y)
+		out
+	}
+
+	// x³ - 3x + b (Montgomery form).
+	fn rhs(self, x: []u64) -> [..]u64 {
+		let x3 := self.p.mul(self.p.mul(x, x), x)
+		let three_x := self.p.add(self.p.add(x, x), x)
+		self.p.add(self.p.sub(x3, three_x), self.b)
+	}
+
+	// True for an affine point (Z = 1) on the curve.
+	fn on_curve(self, pt: Point) -> bool {
+		same(self.p.mul(pt.y, pt.y), self.rhs(pt.x))
+	}
+
+	// --- keys ---
+
+	/// A new private key: a scalar in 1 … n-1, big-endian bytes, drawn by
+	/// rejection from the operating system's random bytes.
+	pub fn generate_key(self) -> [..]u8 {
+		loop_key(self)
+	}
+
+	/// The public key (uncompressed encoding) of a private key.
+	pub fn public_key(self, private: []u8) -> EcError![..]u8 {
+		try self.check_scalar(private)
+		self.encode(self.mul(private, self.generator())) else return EcError.BadScalar
+	}
+
+	/// ECDH (SEC 1 §3.3.1): the x-coordinate of private × peer's point, the
+	/// peer's point checked to be on the curve.
+	pub fn ecdh(self, private: []u8, peer: []u8) -> EcError![..]u8 {
+		try self.check_scalar(private)
+		let q := try self.decode(peer)
+		let x, _ := self.affine(self.mul(private, q)) else {
+			return EcError.BadPoint
+		}
+		x
+	}
+
+	// A private key must be `size` bytes and 1 … n-1.
+	fn check_scalar(self, k: []u8) -> EcError! {
+		if len(k) != self.size {
+			return EcError.BadScalar
+		}
+		let v := limbs_be(k, self.n.limbs())
+		if is_zero(v) or not self.n.below(v) {
+			return EcError.BadScalar
+		}
+	}
+
+	// --- ECDSA ---
+
+	/// The ECDSA signature (r, s), each `size` big-endian bytes, of the
+	/// message digest `digest`, the nonce made by RFC 6979 with `hash`.
+	pub fn sign(self, private: []u8, digest: []u8, hash: Algorithm) -> EcError!([..]u8, [..]u8) {
+		try self.check_scalar(private)
+		let e := self.n.to_mont(self.bits2int_mod(digest))
+		let d := self.n.to_mont(limbs_be(private, self.n.limbs()))
+		let mut drbg := Rfc6979.new(self, private, digest, hash)
+		while true {
+			let k_bytes := drbg.next()
+			let k := limbs_be(k_bytes, self.n.limbs())
+			let x, _ := self.affine(self.mul(k_bytes, self.generator())) else {
+				continue
+			}
+			let r_plain := reduce_mod(self.n, limbs_be(x, self.n.limbs()))
+			if is_zero(r_plain) {
+				continue
+			}
+			// s = k⁻¹ (e + r·d) mod self.n.
+			let r := self.n.to_mont(r_plain)
+			let ki := self.n.invert(self.n.to_mont(k))
+			let s := self.n.from_mont(self.n.mul(ki, self.n.add(e, self.n.mul(r, d))))
+			if is_zero(s) {
+				continue
+			}
+			return (be_bytes(r_plain, self.size), be_bytes(s, self.size))
+		}
+		EcError.BadScalar
+	}
+
+	/// True when (r, s) is a valid ECDSA signature of `digest` by `public`
+	/// (an encoded point).
+	pub fn verify(self, public: []u8, digest: []u8, r_bytes: []u8, s_bytes: []u8) -> bool {
+		let q := self.decode(public) else {
+			return false
+		}
+		if len(r_bytes) > self.size or len(s_bytes) > self.size {
+			return false
+		}
+		let r := limbs_be(r_bytes, self.n.limbs())
+		let s := limbs_be(s_bytes, self.n.limbs())
+		if is_zero(r) or is_zero(s) or not self.n.below(r) or not self.n.below(s) {
+			return false
+		}
+		let e := self.n.to_mont(self.bits2int_mod(digest))
+		let w := self.n.invert(self.n.to_mont(s))
+		let u1 := be_bytes(self.n.from_mont(self.n.mul(e, w)), self.size)
+		let u2 := be_bytes(self.n.from_mont(self.n.mul(self.n.to_mont(r), w)), self.size)
+		let pt := self.add(self.mul(u1, self.generator()), self.mul(u2, q))
+		let x, _ := self.affine(pt) else {
+			return false
+		}
+		same(reduce_mod(self.n, limbs_be(x, self.n.limbs())), r)
+	}
+
+	// bits2int (RFC 6979 §2.3.2) then mod n: the digest's leftmost bits as
+	// many as n has.
+	fn bits2int_mod(self, digest: []u8) -> [..]u64 {
+		reduce_mod(self.n, self.bits2int(digest))
+	}
+
+	fn bits2int(self, digest: []u8) -> [..]u64 {
+		let qlen := self.size * 8
+		let mut v := big.from_bytes_be(digest)
+		let dlen := len(digest) * 8
+		if dlen > qlen {
+			v = v.shr(dlen - qlen)
+		}
+		limbs_of(v, self.n.limbs())
+	}
+}
+
+// --- RFC 6979: deterministic nonces (HMAC-DRBG over the hash) ---
+
+struct Rfc6979 {
+	hash: Algorithm
+	k: [..]u8
+	v: [..]u8
+	size: i64
+	curve_n: Modulus
+	first: bool = true
+
+	fn new(c: Curve, private: []u8, digest: []u8, hash: Algorithm) -> Rfc6979 {
+		let hlen := len(hash.sum([]))
+		let mut v: [..]u8
+		v.resize(hlen, 1)
+		let mut k: [..]u8
+		k.resize(hlen, 0)
+		// int2octets(x) ‖ bits2octets(h1).
+		let h1 := be_bytes(reduce_mod(c.n, c.bits2int(digest)), c.size)
+		let mut seed := private.clone()
+		seed.append_all(h1)
+		k = hmac_of(hash, k, cat3(v, [0], seed))
+		v = hmac_of(hash, k, v)
+		k = hmac_of(hash, k, cat3(v, [1], seed))
+		v = hmac_of(hash, k, v)
+		Rfc6979{hash: hash, k: k, v: v, size: c.size, curve_n: c.n.clone()}
+	}
+
+	// The next candidate k in 1 … n-1, big-endian `size` bytes (§3.2 h).
+	fn next(mut self) -> [..]u8 {
+		if not self.first {
+			self.k = hmac_of(self.hash, self.k, cat3(self.v, [0], []))
+			self.v = hmac_of(self.hash, self.k, self.v)
+		}
+		self.first = false
+		while true {
+			let mut t: [..]u8
+			while len(t) < self.size {
+				self.v = hmac_of(self.hash, self.k, self.v)
+				t.append_all(self.v)
+			}
+			let cand := t[0..self.size].clone()
+			let limbs := limbs_be(cand, self.curve_n.limbs())
+			if not is_zero(limbs) and self.curve_n.below(limbs) {
+				return cand
+			}
+			self.k = hmac_of(self.hash, self.k, cat3(self.v, [0], []))
+			self.v = hmac_of(self.hash, self.k, self.v)
+		}
+		[]
+	}
+}
+
+fn hmac_of(hash: Algorithm, key: []u8, data: []u8) -> [..]u8 {
+	@import("mac.mete").hmac(hash, key, data)
+}
+
+fn cat3(a: []u8, b: []u8, c: []u8) -> [..]u8 {
+	let mut out := a.clone()
+	out.append_all(b)
+	out.append_all(c)
+	out
+}
+
+// A private key by rejection: random bytes until one is 1 … n-1.
+fn loop_key(c: Curve) -> [..]u8 {
+	while true {
+		let k := random.bytes(c.size)
+		let v := limbs_be(k, c.n.limbs())
+		if not is_zero(v) and c.n.below(v) {
+			return k
+		}
+	}
+	[]
+}
+
+// --- helpers ---
+
+// `b` when `on` is 1, else `a`: every limb by a mask.
+fn select(on: u64, a: Point, b: Point) -> Point {
+	let m: u64 = 0xFFFF_FFFF_FFFF_FFFF * on
+	let n := len(a.x)
+	let mut out := Point{x: zeros(n), y: zeros(n), z: zeros(n)}
+	for i in 0..n {
+		out.x[i] = (a.x[i] & ~m) | (b.x[i] & m)
+		out.y[i] = (a.y[i] & ~m) | (b.y[i] & m)
+		out.z[i] = (a.z[i] & ~m) | (b.z[i] & m)
+	}
+	out
+}
+
+// A number (plain limbs, under 2^(64·limbs)) reduced mod m; it is under 2m
+// for every use here (a coordinate or a digest's bits against n).
+fn reduce_mod(m: Modulus, a: []u64) -> [..]u64 {
+	if m.below(a) {
+		return a.clone()
+	}
+	m.sub(a, m.m)
+}
+
+// (p + 1) / 4 as limbs.
+fn quarter_exp(p: []u64) -> [..]u64 {
+	let mut e := p.clone()
+	// p + 1 (with its carry, the low limbs being all ones), then >> 2.
+	let mut c: u128 = 1
+	for i in 0..len(e) {
+		let s := (e[i] as u128) + c
+		e[i] = s as u64
+		c = s >> 64
+	}
+	let top := c as u64
+	for i in 0..len(e) {
+		let hi := if i + 1 < len(e) { e[i + 1] } else { top }
+		e[i] = e[i] >> 2 | hi << 62
+	}
+	e
+}
+
+fn same(a: []u64, b: []u64) -> bool {
+	let mut acc: u64 = 0
+	for i in 0..len(a) {
+		acc |= a[i] ^ b[i]
+	}
+	acc == 0
+}
+
+fn is_zero(a: []u64) -> bool {
+	let mut acc: u64 = 0
+	for x in a {
+		acc |= x
+	}
+	acc == 0
+}
+
+fn zeros(n: i64) -> [..]u64 {
+	let mut out: [..]u64
+	out.resize(n, 0)
+	out
+}
+
+// A big.Int (non-negative, fits) as `n` little-endian limbs.
+fn limbs_of(v: big.Int, n: i64) -> [..]u64 {
+	limbs_be(v.to_bytes_be(), n)
+}
+
+// Big-endian bytes as `n` little-endian limbs (extra high bytes dropped).
+fn limbs_be(b: []u8, n: i64) -> [..]u64 {
+	let mut out := zeros(n)
+	let count := len(b)
+	for i in 0..count {
+		let k := count - 1 - i
+		if k / 8 < n {
+			out[k / 8] |= (b[i] as u64) << (8 * (k % 8)) as u64
+		}
+	}
+	out
+}
+
+// Little-endian limbs as `size` big-endian bytes.
+fn be_bytes(a: []u64, size: i64) -> [..]u8 {
+	let mut out: [..]u8
+	out.resize(size, 0)
+	for k in 0..size {
+		out[size - 1 - k] = ((a[k / 8] >> (8 * (k % 8)) as u64) & 0xff) as u8
+	}
+	out
+}
+
+fn wmul(a: u64, b: u64) -> u64 {
+	((a as u128) * (b as u128)) as u64
+}
+
+fn wsub(a: u64, b: u64) -> u64 {
+	(((a as u128) + (1 << 64) - (b as u128)) & 0xFFFF_FFFF_FFFF_FFFF) as u64
+}

@@ -1,0 +1,1630 @@
+// The uniformity analysis (W3C WGSL, "Uniformity").
+//
+// Some builtins must be called by all invocations of a scope together:
+// the barriers and `workgroupUniformLoad` (the workgroup), the
+// derivatives and the implicit-level texture samples (the draw), the
+// subgroup and quad operations (the subgroup). The analysis proves that
+// each such call is in uniform control flow, or reports where it may not
+// be: an error, or the severity a `diagnostic(...)` filter gives the rule
+// `derivative_uniformity` / `subgroup_uniformity`.
+//
+// Input: a `Checked` without errors (the analysis needs the types and the
+// bindings). Output: the same `Checked` with the uniformity diagnostics.
+//
+// How (the specification's algorithm, as Tint implements it, which is
+// what the conformance suite encodes):
+//
+//   * Functions are analyzed callees first. Each gets a directed graph
+//     whose nodes stand for "this point of control flow / this value is
+//     uniform"; an edge X -> Y reads "X needs Y". Special nodes:
+//     RequiredToBeUniform.{error,warning,info} (true) and MayBeNonUniform
+//     (false). A path from RequiredToBeUniform.S to MayBeNonUniform is a
+//     failure of severity S.
+//   * What a function asks of its callers is kept as tags: whether its
+//     call sites must be uniform, whether its result may be non-uniform,
+//     and per parameter whether its value / pointed-to contents must be
+//     uniform and how it feeds the result and the pointed-to contents.
+//   * Function-scope variables are followed through assignments: each
+//     variable has a current value node, joined at the end of `if`,
+//     `switch` and loops.
+//   * With the language extension `subgroup_uniformity` (which this front
+//     end supports) the analysis runs twice: at workgroup scope (barriers,
+//     derivatives) and at subgroup scope (subgroup operations).
+
+const ast := @import("ast.mete")
+const check := @import("check.mete")
+const diag := @import("diag.mete")
+const lex := @import("lex.mete")
+const types := @import("types.mete")
+const validate := @import("validate.mete")
+const ExprId := ast.ExprId
+const StmtId := ast.StmtId
+const Type := types.Type
+const TypeId := types.TypeId
+
+/// A `Checked` under analysis.
+pub const Checked := check.Checked
+
+// The severities, also the numbers of the RequiredToBeUniform nodes.
+const SEV_ERROR := 0
+const SEV_WARNING := 1
+const SEV_INFO := 2
+const SEV_OFF := 3
+const SEV_NONE := -1
+
+// The special nodes of every function's graph.
+const REQUIRED_ERROR := 0
+const MAY_BE_NON_UNIFORM := 3
+const CF_START := 4
+const VALUE_RETURN := 5
+
+// The scopes the analysis runs at.
+const SCOPE_WORKGROUP := 0
+const SCOPE_SUBGROUP := 1
+
+// What a parameter tag requires: nothing, the value, the pointed-to
+// contents.
+const TAG_NONE := 0
+const TAG_VALUE := 1
+const TAG_CONTENTS := 2
+
+/// The key of no variable (variables are keyed by their local
+/// statement's number, parameters by `-(index + 1)`).
+const NO_KEY := -1000000000
+
+// The kinds of a pointer's root.
+const ROOT_NONE := 0
+const ROOT_VAR := 1
+const ROOT_GLOBAL := 2
+
+/// The subgroup operations whose result is uniform at subgroup scope.
+const SUBGROUP_UNIFORM_OPS := ["subgroupAdd", "subgroupAll", "subgroupAnd", "subgroupAny", "subgroupBallot", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupMax", "subgroupMin", "subgroupMul", "subgroupOr", "subgroupXor"]
+
+/// The builtins that compute derivatives (the draw scope's operations,
+/// with `textureSample`, `textureSampleBias`, `textureSampleCompare`).
+const DERIVATIVE_OPS := ["dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine", "fwidth", "fwidthCoarse", "fwidthFine", "textureSample", "textureSampleBias", "textureSampleCompare"]
+
+/// `c` with the uniformity diagnostics added; a module with errors is
+/// left alone (its types and bindings may be incomplete).
+pub fn analyze(c: own Checked) -> Checked {
+	if not c.ok() {
+		return c
+	}
+	let mut a := new_analysis(c)
+	a.run()
+	a.c
+}
+
+/// One node of a function's graph: what it needs, and for messages its
+/// place and what it stands for.
+struct Node {
+	edges: [..]i64
+	start: i64
+	end: i64
+	what: str
+}
+
+/// What a function asks of a parameter (W3C WGSL, "parameter tag",
+/// "parameter return tag", "pointer parameter tag").
+struct ParamInfo {
+	/// The parameter's own requirement: `TAG_*`, its severity and the
+	/// rules that would trigger.
+	direct: i64
+	direct_severity: i64
+	direct_rules: [..]str
+	/// What the result's uniformity needs of the parameter.
+	retval: i64
+	/// For a pointer: whether the call may leave the pointed-to contents
+	/// non-uniform, and the parameters whose value / contents feed them.
+	pointer_non_uniform: bool
+	sources_value: [..]i64
+	sources_contents: [..]i64
+	/// Its nodes while the function is analyzed (-1 when it has none).
+	value: i64
+	input_contents: i64
+	output_contents: i64
+}
+
+/// What a function asks of its callers.
+struct FnInfo {
+	done: bool
+	/// The severity its call sites must be uniform with (`SEV_NONE`), and
+	/// the rules that would trigger.
+	callsite: i64
+	callsite_rules: [..]str
+	/// Whether its result may be non-uniform.
+	returns_non_uniform: bool
+	params: [..]ParamInfo
+}
+
+/// What `break` and `continue` need of the loop or switch around them.
+struct Flow {
+	is_loop: bool
+	/// How many mutable variables were in scope when it began: those
+	/// declared inside do not leave it.
+	outer: i64
+	/// Whether `continue` goes to a continuing block (or a `for` update).
+	has_continuing: bool
+	/// Per variable: its value at the start of an iteration, after the
+	/// construct, and at the start of the continuing block.
+	in_nodes: map[i64]i64
+	exit_nodes: map[i64]i64
+	continuing_nodes: map[i64]i64
+}
+
+/// Where a pointer points: a function-scope variable or parameter (by
+/// key), a module-scope variable, or nothing known.
+struct Root {
+	kind: i64
+	key: i64
+	read_only: bool
+}
+
+fn new_analysis(c: own Checked) -> Analysis {
+	let n_exprs, n_stmts := c.module.size()
+	let _ := n_exprs
+	let mut behaviours: [..]i64 = []
+	for _ in 0..n_stmts {
+		behaviours.append(-1)
+	}
+	Analysis{c: c, scope: SCOPE_WORKGROUP, infos: [], nodes: [], triggers: [], vars: [], mutables: [], flows: [], partial_ptrs: [], filters: [], module_filters: [], behaviours: behaviours, current: -1, failed: false, builtins: lex.word_set(check.BUILTIN_FUNCTIONS)}
+}
+
+struct Analysis {
+	c: Checked
+	scope: i64
+	// Per declaration: what the function asks of its callers.
+	infos: [..]FnInfo
+	// The graph of the function being analyzed, and per severity the
+	// rules that would trigger.
+	nodes: [..]Node
+	triggers: [..][..]str
+	// The current value node of each variable, in nested scopes.
+	vars: [..]map[i64]i64
+	// The mutable variables in scope (pointer parameters' contents too).
+	mutables: [..]i64
+	flows: [..]Flow
+	// The `let` pointers (by statement) that point into part of a variable.
+	partial_ptrs: [..]i64
+	// The `diagnostic` filters around the point analyzed: (rule, severity).
+	filters: [..](str, i64)
+	module_filters: [..](str, i64)
+	behaviours: [..]i64
+	current: i64
+	// Set by an error: Tint stops at the first.
+	failed: bool
+	// The builtin functions, as a set.
+	builtins: map[str]bool
+
+	fn run(mut self) {
+		for d in self.c.module.directives.clone() {
+			match d.kind {
+				Diagnostic(severity, rule) => self.module_filters.append((rule.name, severity_of(severity.name)))
+				_ => {}
+			}
+		}
+		let order := self.function_order()
+		for scope in [SCOPE_WORKGROUP, SCOPE_SUBGROUP] {
+			self.scope = scope
+			self.infos = []
+			for _ in 0..len(self.c.module.decls) {
+				self.infos.append(FnInfo{done: false, callsite: SEV_NONE, callsite_rules: [], returns_non_uniform: false, params: []})
+			}
+			for f in order {
+				self.function(f)
+				if self.failed {
+					return
+				}
+			}
+		}
+	}
+
+	// --- Order -----------------------------------------------------------------------
+
+	/// The functions, each after the functions it calls (recursion was
+	/// rejected by checking).
+	fn function_order(self) -> [..]i64 {
+		let n := len(self.c.module.decls)
+		let mut seen: [..]bool = []
+		for _ in 0..n {
+			seen.append(false)
+		}
+		let mut order: [..]i64 = []
+		for i in 0..n {
+			self.visit(i, seen, order)
+		}
+		order
+	}
+
+	fn visit(self, i: i64, seen: mut [..]bool, order: mut [..]i64) {
+		if seen[i] {
+			return
+		}
+		seen[i] = true
+		let body := match self.c.module.decls[i].kind {
+			Function(_, _, _, b) => b
+			_ => return
+		}
+		let mut callees: [..]i64 = []
+		self.calls_in(body, callees)
+		for g in callees {
+			self.visit(g, seen, order)
+		}
+		order.append(i)
+	}
+
+	fn calls_in(self, s: StmtId, out: mut [..]i64) {
+		let st := self.c.module.stmt(s)
+		for e in ast.stmt_exprs(st.kind) {
+			self.calls_in_expr(e, out)
+		}
+		for x in ast.children(st.kind) {
+			self.calls_in(x, out)
+		}
+	}
+
+	fn calls_in_expr(self, e: ExprId, out: mut [..]i64) {
+		match self.c.module.expr(e).kind {
+			Call(_, _, args) => {
+				if let f := self.callee(e) {
+					out.append(f)
+				}
+				for a in args {
+					self.calls_in_expr(a, out)
+				}
+			}
+			Paren(x) => self.calls_in_expr(x, out)
+			Unary(_, x) => self.calls_in_expr(x, out)
+			Binary(_, l, r) => {
+				self.calls_in_expr(l, out)
+				self.calls_in_expr(r, out)
+			}
+			Index(b, i) => {
+				self.calls_in_expr(b, out)
+				self.calls_in_expr(i, out)
+			}
+			Member(b, _) => self.calls_in_expr(b, out)
+			_ => {}
+		}
+	}
+
+	/// The user function call `e` calls.
+	fn callee(self, e: ExprId) -> ?i64 {
+		match self.c.resolve(e) {
+			Decl(i) => match self.c.module.decls[i].kind {
+				Function(_, _, _, _) => i
+				_ => none
+			}
+			_ => none
+		}
+	}
+
+	// --- The graph -------------------------------------------------------------------
+
+	fn node(mut self, start: i64, end: i64, what: str) -> i64 {
+		self.nodes.append(Node{edges: [], start: start, end: end, what: what})
+		len(self.nodes) - 1
+	}
+
+	/// A node with no place, for joins.
+	fn join(mut self) -> i64 {
+		self.node(-1, -1, "")
+	}
+
+	fn edge(mut self, from: i64, to: i64) {
+		if from >= 0 and to >= 0 {
+			self.nodes[from].edges.append(to)
+		}
+	}
+
+	/// Marks the nodes reachable from `from` in `visited`; `parents`
+	/// records where each was reached from.
+	fn traverse(self, from: i64, visited: mut [..]bool, parents: mut [..]i64) {
+		if visited[from] {
+			return
+		}
+		visited[from] = true
+		let mut stack := [..][from]
+		while len(stack) > 0 {
+			let n := stack.pop()
+			for t in self.nodes[n].edges {
+				if not visited[t] {
+					visited[t] = true
+					parents[t] = n
+					stack.append(t)
+				}
+			}
+		}
+	}
+
+	fn unvisited(self) -> [..]bool {
+		let mut visited: [..]bool = []
+		for _ in 0..len(self.nodes) {
+			visited.append(false)
+		}
+		visited
+	}
+
+	fn no_parents(self) -> [..]i64 {
+		let mut parents: [..]i64 = []
+		for _ in 0..len(self.nodes) {
+			parents.append(-1)
+		}
+		parents
+	}
+
+	/// Adds `rules` to the trigger set of severity `sev`.
+	fn trigger(mut self, sev: i64, rules: [..]str) {
+		for r in rules {
+			if not self.triggers[sev].contains(r) {
+				self.triggers[sev].append(r)
+			}
+		}
+	}
+
+	/// RequiredToBeUniform.`sev` needs `n`, for `rules`.
+	fn require(mut self, sev: i64, n: i64, rules: [..]str) {
+		self.edge(sev, n)
+		self.trigger(sev, rules)
+	}
+
+	// --- Variables -------------------------------------------------------------------
+
+	fn get_var(self, key: i64) -> i64 {
+		let mut k := len(self.vars) - 1
+		while k >= 0 {
+			if let n := self.vars[k].get(key) {
+				return n
+			}
+			k -= 1
+		}
+		-1
+	}
+
+	fn set_var(mut self, key: i64, n: i64) {
+		if key == NO_KEY {
+			return
+		}
+		let top := len(self.vars) - 1
+		self.vars[top][key] = n
+	}
+
+	fn push_vars(mut self) {
+		let empty: map[i64]i64 = {}
+		self.vars.append(empty)
+	}
+
+	fn pop_vars(mut self) -> map[i64]i64 {
+		self.vars.pop()
+	}
+
+	fn forget_mutables(mut self, count: i64) {
+		while len(self.mutables) > count {
+			let _ := self.mutables.pop()
+		}
+	}
+
+	// --- Diagnostic filters ----------------------------------------------------------
+
+	/// The severity of `rule` at the point analyzed: the nearest filter's,
+	/// error without one.
+	fn severity(self, rule: str) -> i64 {
+		let mut k := len(self.filters) - 1
+		while k >= 0 {
+			let r, s := self.filters[k]
+			if r == rule {
+				return s
+			}
+			k -= 1
+		}
+		k = len(self.module_filters) - 1
+		while k >= 0 {
+			let r, s := self.module_filters[k]
+			if r == rule {
+				return s
+			}
+			k -= 1
+		}
+		SEV_ERROR
+	}
+
+	/// Pushes the `@diagnostic` attributes of `attrs`; gives how many.
+	fn push_filters(mut self, attrs: [..]ast.Attribute) -> i64 {
+		let mut n := 0
+		for a in attrs {
+			if a.name == "diagnostic" {
+				self.filters.append((a.rule, severity_of(a.severity)))
+				n += 1
+			}
+		}
+		n
+	}
+
+	fn pop_filters(mut self, n: i64) {
+		for _ in 0..n {
+			let _ := self.filters.pop()
+		}
+	}
+
+	// --- Functions -------------------------------------------------------------------
+
+	/// Builds the graph of function `f`, reports its failures and
+	/// computes its tags.
+	fn function(mut self, f: i64) {
+		let d := self.c.module.decls[f].clone()
+		let params, result, body := match d.kind {
+			Function(ps, r, _, b) => (ps, r, b)
+			_ => return
+		}
+		self.current = f
+		self.nodes = []
+		self.triggers = [[], [], []]
+		self.vars = []
+		self.mutables = []
+		self.flows = []
+		self.partial_ptrs = []
+		self.filters = []
+		self.node(-1, -1, "")
+		self.node(-1, -1, "")
+		self.node(-1, -1, "")
+		self.node(-1, -1, "")
+		self.node(-1, -1, "")
+		self.node(-1, -1, "")
+		self.push_vars()
+		let mut infos: [..]ParamInfo = []
+		for k in 0..len(params) {
+			let p := params[k].clone()
+			let value := self.node(p.name.start, p.name.end, "`{p.name.name}`")
+			let mut info := ParamInfo{direct: TAG_NONE, direct_severity: SEV_NONE, direct_rules: [], retval: TAG_NONE, pointer_non_uniform: false, sources_value: [], sources_contents: [], value: value, input_contents: -1, output_contents: -1}
+			if is_pointer(self.c, self.c.param_type(f, k)) {
+				// The pointed-to contents: as a function-scope variable
+				// initialized from what the caller passes (W3C WGSL,
+				// "Pointer Desugaring").
+				info.input_contents = self.node(p.name.start, p.name.end, "the contents of `{p.name.name}`")
+				info.output_contents = self.join()
+				self.set_var(param_key(k), info.input_contents)
+				self.mutables.append(param_key(k))
+			} else {
+				self.set_var(param_key(k), value)
+			}
+			infos.append(info)
+		}
+		self.infos[f].params = infos
+		let _ := result
+		let pushed := self.push_filters(d.attrs)
+		let stmts := match self.c.module.stmt(body).kind {
+			Compound(ss) => ss
+			_ => []
+		}
+		self.block(CF_START, body, stmts, true)
+		self.pop_filters(pushed)
+		self.tags(f, len(params))
+		self.infos[f].done = true
+	}
+
+	/// The tags of function `f` from its graph; a path to MayBeNonUniform
+	/// from a RequiredToBeUniform node is reported.
+	fn tags(mut self, f: i64, n_params: i64) {
+		let mut visited := self.unvisited()
+		let mut parents := self.no_parents()
+		for sev in [SEV_ERROR, SEV_WARNING, SEV_INFO] {
+			self.traverse(sev, visited, parents)
+			if visited[MAY_BE_NON_UNIFORM] {
+				self.report(sev)
+				if sev == SEV_ERROR {
+					self.failed = true
+					return
+				}
+				break
+			}
+			if visited[CF_START] and self.infos[f].callsite == SEV_NONE {
+				self.infos[f].callsite = sev
+				self.infos[f].callsite_rules = self.triggers[sev].clone()
+			}
+			for k in 0..n_params {
+				if self.infos[f].params[k].direct == TAG_NONE {
+					let tag := self.param_tag(f, k, visited)
+					if tag != TAG_NONE {
+						self.infos[f].params[k].direct = tag
+						self.infos[f].params[k].direct_severity = sev
+						self.infos[f].params[k].direct_rules = self.triggers[sev].clone()
+					}
+				}
+			}
+		}
+		// What the result's uniformity depends on.
+		let mut rv := self.unvisited()
+		let mut rp := self.no_parents()
+		self.traverse(VALUE_RETURN, rv, rp)
+		if rv[MAY_BE_NON_UNIFORM] {
+			self.infos[f].returns_non_uniform = true
+		}
+		for k in 0..n_params {
+			self.infos[f].params[k].retval = self.param_tag(f, k, rv)
+		}
+		// What each pointer parameter's contents depend on at the end.
+		for k in 0..n_params {
+			let out := self.infos[f].params[k].output_contents
+			if out < 0 {
+				continue
+			}
+			let mut pv := self.unvisited()
+			let mut pp := self.no_parents()
+			self.traverse(out, pv, pp)
+			self.infos[f].params[k].pointer_non_uniform = pv[MAY_BE_NON_UNIFORM]
+			for j in 0..n_params {
+				let tag := self.param_tag(f, j, pv)
+				if tag == TAG_CONTENTS {
+					self.infos[f].params[k].sources_contents.append(j)
+				} else if tag == TAG_VALUE {
+					self.infos[f].params[k].sources_value.append(j)
+				}
+			}
+		}
+	}
+
+	/// What reaching the nodes in `visited` asks of parameter `k`.
+	fn param_tag(self, f: i64, k: i64, visited: [..]bool) -> i64 {
+		let p := self.infos[f].params[k].clone()
+		if p.input_contents >= 0 and visited[p.input_contents] {
+			return TAG_CONTENTS
+		}
+		if visited[p.value] {
+			return TAG_VALUE
+		}
+		TAG_NONE
+	}
+
+	/// A diagnostic for a path from RequiredToBeUniform.`sev` to
+	/// MayBeNonUniform: at the requirement on the path (a call, an
+	/// argument), naming the value that may be non-uniform.
+	fn report(mut self, sev: i64) {
+		let mut visited := self.unvisited()
+		let mut parents := self.no_parents()
+		self.traverse(sev, visited, parents)
+		let mut cause := MAY_BE_NON_UNIFORM
+		let mut source := -1
+		let mut n := MAY_BE_NON_UNIFORM
+		while parents[n] >= 0 {
+			if source < 0 and n != MAY_BE_NON_UNIFORM and self.nodes[n].what != "" {
+				source = n
+			}
+			if parents[n] == sev {
+				cause = n
+				break
+			}
+			n = parents[n]
+		}
+		let c := self.nodes[cause].clone()
+		let mut message := if c.what != "" { c.what } else { "uniformity requirement not met" }
+		if source >= 0 and source != cause {
+			message = "{message}: {self.nodes[source].what} may be non-uniform"
+		}
+		let rules := self.triggers[sev].clone()
+		let rule := if len(rules) > 0 { rules[0] } else { "" }
+		let severity := match sev {
+			0 => diag.Severity.Error
+			1 => diag.Severity.Warning
+			_ => diag.Severity.Info
+		}
+		self.c.diagnostics.append(diag.Diagnostic{severity: severity, start: c.start, end: c.end, message: message, rule: rule})
+	}
+
+	// --- Statements ------------------------------------------------------------------
+
+	fn behaviour(mut self, s: StmtId) -> i64 {
+		let n := s.number()
+		if self.behaviours[n] < 0 {
+			self.behaviours[n] = validate.behaviour(self.c.module, s)
+		}
+		self.behaviours[n]
+	}
+
+	/// Statement `s` entered with control flow `cf`; gives the control
+	/// flow after it (W3C WGSL, "Uniformity Rules for Statements").
+	fn stmt(mut self, cf: i64, s: StmtId) -> i64 {
+		let st := self.c.module.stmt(s)
+		let pushed := self.push_filters(st.attrs)
+		let out := self.stmt_inner(cf, s, st.kind)
+		self.pop_filters(pushed)
+		out
+	}
+
+	fn stmt_inner(mut self, cf: i64, s: StmtId, kind: ast.StmtKind) -> i64 {
+		match kind {
+			Compound(stmts) => self.block(cf, s, stmts, false)
+			Assign(target, op, value) => self.assign(cf, target, op, value)
+			Increment(t) => self.increment(cf, t)
+			Decrement(t) => self.increment(cf, t)
+			Local(lk, _, _, _, init) => self.local(cf, s, lk, init)
+			Call(call) => {
+				let _ := self.expr(cf, call, false)
+				cf
+			}
+			Return(value) => self.return_stmt(cf, value)
+			Break => {
+				self.to_exit(self.innermost(false))
+				cf
+			}
+			BreakIf(cond) => self.break_if(cf, cond)
+			Continue => {
+				self.continue_stmt()
+				cf
+			}
+			If(branches, otherwise) => self.if_chain(cf, branches, 0, otherwise)
+			Switch(selector, body_attrs, clauses) => {
+				let pushed := self.push_filters(body_attrs)
+				let out := self.switch_stmt(cf, s, selector, clauses)
+				self.pop_filters(pushed)
+				out
+			}
+			Loop(body_attrs, body, continuing) => {
+				let pushed := self.push_filters(body_attrs)
+				let out := self.loop_stmt(cf, s, body, continuing)
+				self.pop_filters(pushed)
+				out
+			}
+			For(init, cond, update, body) => self.for_stmt(cf, init, cond, update, body)
+			While(cond, body) => self.while_stmt(cf, s, cond, body)
+			_ => cf
+		}
+	}
+
+	/// `{ stmts }`: a scope for assignments, which reach the scope around
+	/// only when the block goes on (behaviour Next). At the end of the
+	/// function body, the pointer parameters' contents are what they are.
+	fn block(mut self, cf: i64, s: StmtId, stmts: [..]StmtId, function_body: bool) -> i64 {
+		self.push_vars()
+		let count := len(self.mutables)
+		let mut out := cf
+		for x in stmts {
+			out = self.stmt(out, x)
+			if self.behaviour(x) & validate.NEXT == 0 {
+				break
+			}
+		}
+		if function_body {
+			self.pointer_outputs()
+		}
+		let top := self.pop_vars()
+		if self.behaviour(s) & validate.NEXT != 0 {
+			for k, v in top {
+				self.set_var(k, v)
+			}
+		}
+		self.forget_mutables(count)
+		out
+	}
+
+	/// Each pointer parameter's contents on return need its current value.
+	fn pointer_outputs(mut self) {
+		let f := self.current
+		for k in 0..len(self.infos[f].params) {
+			let out := self.infos[f].params[k].output_contents
+			if out >= 0 {
+				self.edge(out, self.get_var(param_key(k)))
+			}
+		}
+	}
+
+	fn local(mut self, cf: i64, s: StmtId, kind: ast.LocalKind, init: ?ExprId) -> i64 {
+		let mut n := cf
+		if let e := init {
+			n = self.value(cf, e)
+			if is_pointer(self.c, self.c.type_of(e)) and self.is_partial_pointer(e) {
+				self.partial_ptrs.append(s.number())
+			}
+		}
+		self.set_var(s.number(), n)
+		if kind == ast.LocalKind.Var {
+			self.mutables.append(s.number())
+		}
+		cf
+	}
+
+	fn assign(mut self, cf: i64, target: ?ExprId, op: ast.AssignOp, value: ExprId) -> i64 {
+		let t := target else {
+			// `_ = e`
+			let _ := self.value(cf, value)
+			return cf
+		}
+		let l, key := self.lvalue(cf, t, false, false)
+		match op {
+			Plain => {
+				let r := self.value(cf, value)
+				self.edge(l, r)
+			}
+			Compound(_) => {
+				// `a += b` is `a = a + b`: the old value counts.
+				let old := if key == NO_KEY { -1 } else { self.get_var(key) }
+				let r := self.value(cf, value)
+				let result := self.join()
+				self.edge(result, r)
+				self.edge(result, old)
+				self.edge(l, result)
+			}
+		}
+		self.set_var(key, l)
+		cf
+	}
+
+	/// `a++` and `a--`: `a = a + 1`.
+	fn increment(mut self, cf: i64, target: ExprId) -> i64 {
+		let l, key := self.lvalue(cf, target, false, false)
+		let old := if key == NO_KEY { -1 } else { self.get_var(key) }
+		let result := self.join()
+		self.edge(result, cf)
+		self.edge(result, old)
+		self.edge(l, result)
+		self.set_var(key, l)
+		cf
+	}
+
+	fn return_stmt(mut self, cf: i64, value: ?ExprId) -> i64 {
+		if let e := value {
+			let v := self.value(cf, e)
+			self.edge(VALUE_RETURN, v)
+		}
+		self.pointer_outputs()
+		cf
+	}
+
+	/// The innermost loop (or switch, unless `loops_only`) around.
+	fn innermost(self, loops_only: bool) -> i64 {
+		let mut k := len(self.flows) - 1
+		while k >= 0 {
+			if self.flows[k].is_loop or not loops_only {
+				return k
+			}
+			k -= 1
+		}
+		-1
+	}
+
+	/// Leaving flow `fi` (a `break`): the values of the variables from
+	/// before it reach its end.
+	fn to_exit(mut self, fi: i64) {
+		if fi < 0 {
+			return
+		}
+		let outer := self.flows[fi].outer
+		for x in 0..outer {
+			self.exit_edge(fi, self.mutables[x])
+		}
+	}
+
+	fn exit_edge(mut self, fi: i64, v: i64) {
+		let n := if let e := self.flows[fi].exit_nodes.get(v) {
+			e
+		} else {
+			let j := self.join()
+			self.flows[fi].exit_nodes[v] = j
+			j
+		}
+		self.edge(n, self.get_var(v))
+	}
+
+	fn break_if(mut self, cf: i64, cond: ExprId) -> i64 {
+		let v := self.value(cf, cond)
+		let n := self.join()
+		self.edge(n, v)
+		self.to_exit(self.innermost(true))
+		// `break if` may leave and may go on: control flow after it is as
+		// uniform as the condition.
+		let end := self.join()
+		self.edge(end, n)
+		end
+	}
+
+	fn continue_stmt(mut self) {
+		let fi := self.innermost(true)
+		if fi < 0 {
+			return
+		}
+		if self.flows[fi].has_continuing {
+			for x in 0..len(self.mutables) {
+				let v := self.mutables[x]
+				let n := if let e := self.flows[fi].continuing_nodes.get(v) {
+					e
+				} else {
+					let j := self.join()
+					self.flows[fi].continuing_nodes[v] = j
+					j
+				}
+				self.edge(n, self.get_var(v))
+			}
+		} else {
+			self.back_edges(fi)
+		}
+	}
+
+	/// The values at the end of an iteration reach the next one's start.
+	fn back_edges(mut self, fi: i64) {
+		for k, in_node in self.flows[fi].in_nodes.clone() {
+			let out := self.get_var(k)
+			if out != in_node {
+				self.edge(in_node, out)
+			}
+		}
+	}
+
+	/// Starts a loop or a switch; a loop gets a value node per variable
+	/// for the start of an iteration.
+	fn push_flow(mut self, is_loop: bool, has_continuing: bool, outer: i64) -> i64 {
+		let none_map: map[i64]i64 = {}
+		self.flows.append(Flow{is_loop: is_loop, outer: outer, has_continuing: has_continuing, in_nodes: none_map.clone(), exit_nodes: none_map.clone(), continuing_nodes: none_map})
+		let fi := len(self.flows) - 1
+		if is_loop {
+			for x in 0..len(self.mutables) {
+				let v := self.mutables[x]
+				let n := self.join()
+				self.edge(n, self.get_var(v))
+				self.flows[fi].in_nodes[v] = n
+				self.set_var(v, n)
+			}
+		}
+		fi
+	}
+
+	/// Ends flow `fi`: the variables' values after it are its exit nodes.
+	fn pop_flow(mut self, fi: i64) {
+		for k, n in self.flows[fi].exit_nodes.clone() {
+			self.set_var(k, n)
+		}
+		let _ := self.flows.pop()
+	}
+
+	/// `if` with `branches[k..]` and `otherwise`: an `else if` is an `if`
+	/// inside the `else`. Control flow is uniform again after it when it
+	/// only goes on (behaviour {Next}).
+	fn if_chain(mut self, cf: i64, branches: [..]ast.IfBranch, k: i64, otherwise: ?StmtId) -> i64 {
+		let b := branches[k].clone()
+		let cond := self.value(cf, b.cond)
+		let v := self.node(self.c.module.expr_start(b.cond), self.c.module.expr_end(b.cond), "")
+		self.edge(v, cond)
+		self.push_vars()
+		let cf1 := self.stmt(v, b.body)
+		let true_vars := self.pop_vars()
+		let true_next := self.behaviour(b.body) & validate.NEXT != 0
+		let mut false_next := true
+		let mut false_behaviour := validate.NEXT
+		let mut cf2 := -1
+		let mut false_vars: map[i64]i64 = {}
+		if k + 1 < len(branches) {
+			self.push_vars()
+			cf2 = self.if_chain(v, branches, k + 1, otherwise)
+			false_vars = self.pop_vars()
+			false_behaviour = self.chain_behaviour(branches, k + 1, otherwise)
+		} else if let o := otherwise {
+			self.push_vars()
+			cf2 = self.stmt(v, o)
+			false_vars = self.pop_vars()
+			false_behaviour = self.behaviour(o)
+		}
+		false_next = false_behaviour & validate.NEXT != 0
+		for x in 0..len(self.mutables) {
+			let var := self.mutables[x]
+			let in_true := var in true_vars
+			let in_false := var in false_vars
+			if not in_true and not in_false {
+				continue
+			}
+			let out := self.join()
+			if true_next {
+				self.edge(out, if in_true { true_vars[var] } else { self.get_var(var) })
+			}
+			if false_next {
+				self.edge(out, if in_false { false_vars[var] } else { self.get_var(var) })
+			}
+			self.set_var(var, out)
+		}
+		let whole := self.behaviour(b.body) | false_behaviour
+		if whole != validate.NEXT {
+			let end := self.join()
+			self.edge(end, cf1)
+			self.edge(end, cf2)
+			return end
+		}
+		cf
+	}
+
+	fn chain_behaviour(mut self, branches: [..]ast.IfBranch, k: i64, otherwise: ?StmtId) -> i64 {
+		let mut b := 0
+		for x in k..len(branches) {
+			b = b | self.behaviour(branches[x].body)
+		}
+		b | (if let o := otherwise { self.behaviour(o) } else { validate.NEXT })
+	}
+
+	fn switch_stmt(mut self, cf: i64, s: StmtId, selector: ExprId, clauses: [..]ast.Clause) -> i64 {
+		let cond := self.value(cf, selector)
+		let v := self.node(self.c.module.expr_start(selector), self.c.module.expr_end(selector), "")
+		self.edge(v, cond)
+		let end := if self.behaviour(s) != validate.NEXT { self.join() } else { -1 }
+		let fi := self.push_flow(false, false, len(self.mutables))
+		for cl in clauses {
+			self.push_vars()
+			let out := self.stmt(v, cl.body)
+			self.edge(end, out)
+			if self.behaviour(cl.body) & validate.NEXT != 0 {
+				self.to_exit(fi)
+			}
+			let _ := self.pop_vars()
+		}
+		self.pop_flow(fi)
+		if end >= 0 { end } else { cf }
+	}
+
+	fn loop_stmt(mut self, cf: i64, s: StmtId, body: StmtId, continuing: ?StmtId) -> i64 {
+		let start := self.join()
+		let has_continuing := if let c := continuing { not self.empty_block(c) } else { false }
+		let fi := self.push_flow(true, has_continuing, len(self.mutables))
+		let cf1 := self.loop_body(start, body, continuing, fi)
+		if self.behaviour(body) & (validate.NEXT | validate.CONTINUE) != 0 {
+			// The end of an iteration reaches the start of the next.
+			self.edge(start, cf1)
+		}
+		self.edge(start, cf)
+		self.pop_flow(fi)
+		if self.behaviour(s) & validate.RETURN != 0 { cf1 } else { cf }
+	}
+
+	fn empty_block(self, s: StmtId) -> bool {
+		match self.c.module.stmt(s).kind {
+			Compound(stmts) => len(stmts) == 0
+			_ => false
+		}
+	}
+
+	/// A loop's body, with its continuing block inside the body's scope
+	/// (it sees the body's variables).
+	fn loop_body(mut self, cf: i64, body: StmtId, continuing: ?StmtId, fi: i64) -> i64 {
+		let st := self.c.module.stmt(body)
+		let pushed := self.push_filters(st.attrs)
+		let stmts := match st.kind {
+			Compound(ss) => ss
+			_ => []
+		}
+		self.push_vars()
+		let count := len(self.mutables)
+		let mut out := cf
+		for x in stmts {
+			out = self.stmt(out, x)
+			if self.behaviour(x) & validate.NEXT == 0 {
+				break
+			}
+		}
+		let b := self.behaviour(body)
+		if b & (validate.NEXT | validate.CONTINUE) != 0 {
+			if let c := continuing {
+				self.enter_continuing(fi, b)
+				out = self.stmt(out, c)
+			}
+			self.back_edges(fi)
+		}
+		let top := self.pop_vars()
+		if b & validate.NEXT != 0 {
+			for k, v in top {
+				self.set_var(k, v)
+			}
+		}
+		self.forget_mutables(count)
+		self.pop_filters(pushed)
+		out
+	}
+
+	/// The continuing block starts from the values every `continue` and
+	/// the end of the body bring.
+	fn enter_continuing(mut self, fi: i64, body_behaviour: i64) {
+		for k, n in self.flows[fi].continuing_nodes.clone() {
+			if body_behaviour & validate.NEXT != 0 {
+				self.edge(n, self.get_var(k))
+			}
+			self.set_var(k, n)
+		}
+	}
+
+	/// `for (init; cond; update) body`: a loop whose body starts with
+	/// `if !cond { break; }` and whose continuing block is `update`.
+	fn for_stmt(mut self, cf: i64, init: ?StmtId, cond: ?ExprId, update: ?StmtId, body: StmtId) -> i64 {
+		let start := self.join()
+		let count := len(self.mutables)
+		let mut init_end := cf
+		if let i := init {
+			init_end = self.stmt(cf, i)
+		}
+		let fi := self.push_flow(true, update != none, count)
+		let mut body_start := start
+		if let e := cond {
+			let v := self.value(start, e)
+			let c := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "")
+			self.edge(c, v)
+			body_start = c
+			for x in 0..len(self.mutables) {
+				self.exit_edge(fi, self.mutables[x])
+			}
+		}
+		let cf1 := self.stmt(body_start, body)
+		let b := self.behaviour(body)
+		let goes_on := b & (validate.NEXT | validate.CONTINUE) != 0
+		let mut end_of_iteration := cf1
+		if let u := update {
+			if goes_on {
+				self.enter_continuing(fi, b)
+				end_of_iteration = self.stmt(cf1, u)
+			}
+		}
+		if goes_on {
+			self.edge(start, end_of_iteration)
+		}
+		self.edge(start, init_end)
+		self.back_edges(fi)
+		self.pop_flow(fi)
+		self.forget_mutables(count)
+		if b & validate.RETURN != 0 {
+			return if goes_on { start } else { cf1 }
+		}
+		cf
+	}
+
+	/// `while cond body`: a loop whose body starts with `if !cond { break; }`.
+	fn while_stmt(mut self, cf: i64, s: StmtId, cond: ExprId, body: StmtId) -> i64 {
+		let start := self.join()
+		let fi := self.push_flow(true, false, len(self.mutables))
+		let v := self.value(start, cond)
+		let c := self.node(self.c.module.expr_start(cond), self.c.module.expr_end(cond), "")
+		self.edge(c, v)
+		for x in 0..len(self.mutables) {
+			self.exit_edge(fi, self.mutables[x])
+		}
+		let cf1 := self.stmt(c, body)
+		self.edge(start, cf1)
+		self.edge(start, cf)
+		self.back_edges(fi)
+		self.pop_flow(fi)
+		if self.behaviour(s) == validate.NEXT { cf } else { start }
+	}
+
+	// --- Expressions -----------------------------------------------------------------
+
+	/// The value node of `e` used as a value (W3C WGSL, "Uniformity Rules
+	/// for Expressions"): a memory view is loaded.
+	fn value(mut self, cf: i64, e: ExprId) -> i64 {
+		self.expr(cf, e, self.is_ref(e))
+	}
+
+	/// `load`: the load rule applies to the memory view `e` is part of.
+	fn expr(mut self, cf: i64, e: ExprId, load: bool) -> i64 {
+		match self.c.module.expr(e).kind {
+			Literal(_, _) => cf
+			Name(_, _) => self.ident(cf, e, load)
+			Call(name, _, args) => self.call(cf, e, name, args)
+			Paren(x) => self.expr(cf, x, load)
+			Unary(op, x) => match op {
+				Address => self.expr(cf, x, load)
+				Indirection => self.expr(cf, x, load)
+				_ => self.value(cf, x)
+			}
+			Binary(op, l, r) => {
+				if op == ast.BinaryOp.LogicalAnd or op == ast.BinaryOp.LogicalOr {
+					return self.short_circuit(cf, e, l, r)
+				}
+				let v1 := self.value(cf, l)
+				let v2 := self.value(cf, r)
+				let result := self.join()
+				self.edge(result, v1)
+				self.edge(result, v2)
+				result
+			}
+			Index(b, i) => {
+				let v1 := self.value(cf, i)
+				let v2 := self.expr(cf, b, self.base_load(e, b, load))
+				let result := self.join()
+				self.edge(result, v1)
+				self.edge(result, v2)
+				result
+			}
+			Member(b, _) => self.expr(cf, b, self.base_load(e, b, load))
+		}
+	}
+
+	/// Whether the base of an access is loaded: when the access is, or
+	/// when the access gives a value of a memory view or of a pointer (a
+	/// swizzle: `v.xy`, `(&v).yw`).
+	fn base_load(self, access: ExprId, base: ExprId, load: bool) -> bool {
+		load or ((self.is_ref(base) or is_pointer(self.c, self.c.type_of(base))) and not self.is_ref(access))
+	}
+
+	/// `l && r`, `l || r`: `r` runs only for some invocations when `l` is
+	/// non-uniform; what it assigns (through pointers) joins the old value.
+	fn short_circuit(mut self, cf: i64, e: ExprId, l: ExprId, r: ExprId) -> i64 {
+		let v1 := self.value(cf, l)
+		let c := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "")
+		self.edge(c, v1)
+		self.push_vars()
+		let v2 := self.value(c, r)
+		let rhs := self.pop_vars()
+		for x in 0..len(self.mutables) {
+			let var := self.mutables[x]
+			let n := rhs.get(var) else continue
+			let out := self.join()
+			self.edge(out, n)
+			self.edge(out, self.get_var(var))
+			self.set_var(var, out)
+		}
+		v2
+	}
+
+	/// A name used in an expression.
+	fn ident(mut self, cf: i64, e: ExprId, load: bool) -> i64 {
+		let name := match self.c.module.expr(e).kind {
+			Name(n, _) => n
+			_ => ""
+		}
+		let n := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}`")
+		match self.c.resolve(e) {
+			Param(f, k) => self.param_ident(cf, n, f, k, load)
+			Decl(i) => {
+				// A module-scope variable that may be written holds a
+				// value that may be non-uniform; constants, overrides and
+				// read-only variables are uniform.
+				let writable := match self.c.module.decls[i].kind {
+					Var(_, _, _) => is_writable_ref(self.c, self.c.type_of(e))
+					_ => false
+				}
+				self.edge(n, if writable and load { MAY_BE_NON_UNIFORM } else { cf })
+			}
+			Local(s) => self.local_ident(cf, n, e, s, load)
+			_ => self.edge(n, cf)
+		}
+		n
+	}
+
+	fn param_ident(mut self, cf: i64, n: i64, f: i64, k: i64, load: bool) {
+		if is_entry_point(self.c.module.decls[f].attrs) {
+			// An entry point's inputs: uniform only for the builtins
+			// that are the same for the whole scope.
+			self.edge(n, if self.uniform_input(f, k) { cf } else { MAY_BE_NON_UNIFORM })
+			return
+		}
+		self.edge(n, cf)
+		let t := self.c.param_type(f, k)
+		match self.c.type(t) {
+			Ptr(space, _, access) => {
+				if not load {
+					self.edge(n, self.infos[f].params[k].value)
+				} else if space == types.AddressSpace.Function or access == types.Access.Read {
+					self.edge(n, self.get_var(param_key(k)))
+				} else {
+					self.edge(n, MAY_BE_NON_UNIFORM)
+				}
+			}
+			_ => self.edge(n, self.get_var(param_key(k)))
+		}
+	}
+
+	fn local_ident(mut self, cf: i64, n: i64, e: ExprId, s: i64, load: bool) {
+		self.edge(n, cf)
+		let value := self.get_var(s)
+		let t := self.c.type_of(e)
+		match self.c.type(t) {
+			Ptr(_, _, _) => {
+				if load {
+					// Through a `let` pointer: the contents of what it
+					// points into, and the pointer itself.
+					let r := self.root(e)
+					if r.kind == ROOT_GLOBAL {
+						if not r.read_only {
+							self.edge(n, MAY_BE_NON_UNIFORM)
+						}
+					} else if r.kind == ROOT_VAR {
+						self.edge(n, self.get_var(r.key))
+					}
+				}
+				self.edge(n, value)
+			}
+			Ref(_, _, _) => if load {
+				self.edge(n, value)
+			}
+			_ => self.edge(n, value)
+		}
+	}
+
+	/// Whether input `k` of entry point `f` is uniform: a builtin that is
+	/// the same for the whole scope in a compute shader (a structure: all
+	/// its members).
+	fn uniform_input(self, f: i64, k: i64) -> bool {
+		let d := self.c.module.decls[f].clone()
+		if stage_of(d.attrs) != "compute" {
+			return false
+		}
+		let params := match d.kind {
+			Function(ps, _, _, _) => ps
+			_ => return false
+		}
+		let t := self.c.param_type(f, k)
+		match self.c.type(t) {
+			Struct(_, _, _, _) => {
+				let members := self.struct_members(t)
+				if len(members) == 0 {
+					return false
+				}
+				for m in members {
+					if not self.uniform_builtin(m.attrs) {
+						return false
+					}
+				}
+				true
+			}
+			_ => self.uniform_builtin(params[k].attrs)
+		}
+	}
+
+	fn uniform_builtin(self, attrs: [..]ast.Attribute) -> bool {
+		for a in attrs {
+			if a.name == "builtin" and len(a.args) == 1 {
+				let name := match self.c.module.expr(a.args[0]).kind {
+					Name(n, _) => n
+					_ => ""
+				}
+				return match name {
+					"num_subgroups", "num_workgroups", "subgroup_size", "workgroup_id" => true
+					"subgroup_id" => self.scope == SCOPE_SUBGROUP
+					_ => false
+				}
+			}
+		}
+		false
+	}
+
+	fn struct_members(self, t: TypeId) -> [..]ast.Member {
+		for i in 0..len(self.c.module.decls) {
+			match self.c.module.decls[i].kind {
+				Struct(members) => if self.c.decl_type(i).number() == t.number() {
+					return members
+				}
+				_ => {}
+			}
+		}
+		[]
+	}
+
+	// --- Pointers and assignment targets ---------------------------------------------
+
+	/// What pointer or memory view `e` points into.
+	fn root(self, e: ExprId) -> Root {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Local(s) => {
+					match self.c.module.stmt(self.c.module.stmt_id(s)).kind {
+						Local(kind, _, _, _, init) => if kind == ast.LocalKind.Let {
+							if let x := init {
+								return self.root(x)
+							}
+							Root{kind: ROOT_NONE, key: NO_KEY, read_only: false}
+						} else {
+							Root{kind: ROOT_VAR, key: s, read_only: false}
+						}
+						_ => Root{kind: ROOT_NONE, key: NO_KEY, read_only: false}
+					}
+				}
+				Param(_, k) => Root{kind: ROOT_VAR, key: param_key(k), read_only: false}
+				Decl(_) => Root{kind: ROOT_GLOBAL, key: NO_KEY, read_only: not is_writable_ref(self.c, self.c.type_of(e))}
+				_ => Root{kind: ROOT_NONE, key: NO_KEY, read_only: false}
+			}
+			Paren(x) => self.root(x)
+			Unary(_, x) => self.root(x)
+			Index(b, _) => self.root(b)
+			Member(b, _) => self.root(b)
+			_ => Root{kind: ROOT_NONE, key: NO_KEY, read_only: false}
+		}
+	}
+
+	/// Whether pointer `e` points into part of a variable (an element, a
+	/// member), which an assignment through it does not replace whole.
+	fn is_partial_pointer(self, e: ExprId) -> bool {
+		let mut x := e
+		while true {
+			match self.c.module.expr(x).kind {
+				Unary(op, inner) => if op == ast.UnaryOp.Address or op == ast.UnaryOp.Indirection {
+					x = inner
+				} else {
+					return false
+				}
+				Paren(inner) => x = inner
+				Name(_, _) => return match self.c.resolve(x) {
+					Local(s) => self.partial_ptrs.contains(s)
+					_ => false
+				}
+				Index(_, _) => return true
+				Member(_, _) => return true
+				_ => return false
+			}
+		}
+		false
+	}
+
+	/// The node of the value an assignment target gets, and the variable
+	/// it belongs to (`NO_KEY`: none followed). A partial assignment keeps
+	/// the old value in.
+	fn lvalue(mut self, cf: i64, e: ExprId, deref: bool, partial: bool) -> (i64, i64) {
+		match self.c.module.expr(e).kind {
+			Name(name, _) => {
+				let n, key := match self.c.resolve(e) {
+					Decl(_) => (MAY_BE_NON_UNIFORM, NO_KEY)
+					Local(s) => if deref {
+						// `*p` with `let p = &v...`: the contents of `v`.
+						let r := self.root(e)
+						let n := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}`")
+						self.edge(n, self.get_var(s))
+						(n, if r.kind == ROOT_VAR { r.key } else { NO_KEY })
+					} else {
+						(self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}`"), s)
+					}
+					Param(_, k) => {
+						let n := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}`")
+						self.edge(n, self.infos[self.current].params[k].value)
+						(n, param_key(k))
+					}
+					_ => (self.join(), NO_KEY)
+				}
+				if partial and key != NO_KEY {
+					self.edge(n, self.get_var(key))
+				}
+				(n, key)
+			}
+			Index(b, i) => {
+				let d := deref or is_pointer(self.c, self.c.type_of(b))
+				let v1 := self.value(cf, i)
+				let l, key := self.lvalue(cf, b, d, true)
+				self.edge(l, v1)
+				(l, key)
+			}
+			Member(b, name) => {
+				let d := deref or is_pointer(self.c, self.c.type_of(b))
+				let full := self.full_swizzle(b, name)
+				self.lvalue(cf, b, d, partial or not full)
+			}
+			Unary(op, x) => if op == ast.UnaryOp.Indirection {
+				self.lvalue(cf, x, true, partial or self.is_partial_pointer(e))
+			} else {
+				self.lvalue(cf, x, false, partial)
+			}
+			Paren(x) => self.lvalue(cf, x, deref, partial)
+			_ => (self.join(), NO_KEY)
+		}
+	}
+
+	/// Whether `.name` on `base` names every component of a vector: an
+	/// assignment through it replaces the vector whole.
+	fn full_swizzle(self, base: ExprId, name: str) -> bool {
+		let t := self.c.type_of(base)
+		let store := match self.c.type(t) {
+			Ref(_, s, _) => s
+			Ptr(_, s, _) => s
+			_ => t
+		}
+		match self.c.type(store) {
+			Vector(n, _) => len(name) == n
+			_ => false
+		}
+	}
+
+	// --- Calls -----------------------------------------------------------------------
+
+	/// A call (W3C WGSL, "Uniformity Rules for Function Calls"): the
+	/// callee's tags become edges here.
+	fn call(mut self, cf: i64, e: ExprId, name: str, args: [..]ExprId) -> i64 {
+		let mut arg_nodes: [..]i64 = []
+		let mut contents: [..]i64 = []
+		for i in 0..len(args) {
+			let a := args[i]
+			let v := self.value(cf, a)
+			let n := self.node(self.c.module.expr_start(a), self.c.module.expr_end(a), "")
+			self.edge(n, v)
+			arg_nodes.append(n)
+			if is_pointer(self.c, self.c.type_of(a)) {
+				// What the pointer points to before the call.
+				let c := self.join()
+				let r := self.root(a)
+				if r.kind == ROOT_GLOBAL {
+					if not r.read_only {
+						self.edge(c, MAY_BE_NON_UNIFORM)
+					}
+				} else if r.kind == ROOT_VAR {
+					self.edge(c, self.get_var(r.key))
+				}
+				self.edge(c, n)
+				contents.append(c)
+			} else {
+				contents.append(-1)
+			}
+		}
+		let call_node := self.node(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}` must only be called from uniform control flow")
+		self.edge(call_node, cf)
+		let result := self.join()
+		match self.callee(e) {
+			some(f) => self.user_call(call_node, result, f, name, args, arg_nodes, contents)
+			none => self.builtin_call(call_node, result, e, name, args, arg_nodes)
+		}
+		result
+	}
+
+	fn user_call(mut self, call_node: i64, result: i64, f: i64, name: str, args: [..]ExprId, arg_nodes: [..]i64, contents: [..]i64) {
+		let info := self.infos[f].clone()
+		if info.returns_non_uniform {
+			self.edge(result, MAY_BE_NON_UNIFORM)
+		}
+		self.edge(result, call_node)
+		let params := match self.c.module.decls[f].kind {
+			Function(ps, _, _, _) => ps
+			_ => []
+		}
+		let mut updated: [..]i64 = []
+		for i in 0..len(args) {
+			if i >= len(info.params) {
+				break
+			}
+			let p := info.params[i].clone()
+			let pname := if i < len(params) { params[i].name.name } else { "" }
+			if p.direct == TAG_VALUE {
+				self.nodes[arg_nodes[i]].what = "the argument for `{pname}` of `{name}` must be uniform"
+				self.require(p.direct_severity, arg_nodes[i], p.direct_rules)
+			} else if p.direct == TAG_CONTENTS {
+				self.nodes[contents[i]].what = "what the argument for `{pname}` of `{name}` points to must be uniform"
+				self.nodes[contents[i]].start = self.c.module.expr_start(args[i])
+				self.nodes[contents[i]].end = self.c.module.expr_end(args[i])
+				self.require(p.direct_severity, contents[i], p.direct_rules)
+			}
+			if p.retval == TAG_VALUE {
+				self.edge(result, arg_nodes[i])
+			} else if p.retval == TAG_CONTENTS {
+				self.edge(result, contents[i])
+			}
+			if contents[i] < 0 {
+				continue
+			}
+			// What the callee leaves in what the pointer points to.
+			let r := self.root(args[i])
+			let key := if r.kind == ROOT_VAR { r.key } else { NO_KEY }
+			let old := if key == NO_KEY { -1 } else { self.get_var(key) }
+			let after := self.join()
+			if updated.contains(key) or self.is_partial_pointer(args[i]) {
+				self.edge(after, old)
+			}
+			updated.append(key)
+			if p.pointer_non_uniform {
+				self.edge(after, MAY_BE_NON_UNIFORM)
+			} else {
+				self.edge(after, call_node)
+				for j in p.sources_value {
+					self.edge(after, arg_nodes[j])
+				}
+				for j in p.sources_contents {
+					self.edge(after, contents[j])
+				}
+			}
+			self.set_var(key, after)
+		}
+		if info.callsite != SEV_NONE {
+			self.require(info.callsite, call_node, info.callsite_rules)
+		}
+	}
+
+	fn builtin_call(mut self, call_node: i64, result: i64, e: ExprId, name: str, args: [..]ExprId, arg_nodes: [..]i64) {
+		let mut callsite := SEV_NONE
+		let mut rules: [..]str = []
+		let mut non_uniform := false
+		let builtin := match self.c.resolve(e) {
+			Predeclared(_) => name in self.builtins
+			_ => false
+		}
+		let subgroup := builtin and (name.starts_with("subgroup") or name.starts_with("quad"))
+		if not builtin {
+			// A value constructor or conversion: uniform when its
+			// arguments are.
+		} else if name == "workgroupBarrier" or name == "storageBarrier" or name == "textureBarrier" or name == "workgroupUniformLoad" {
+			if self.scope != SCOPE_SUBGROUP {
+				callsite = SEV_ERROR
+				rules.append("")
+			}
+		} else if DERIVATIVE_OPS.contains(name) {
+			let sev := self.severity("derivative_uniformity")
+			if sev != SEV_OFF and self.scope != SCOPE_SUBGROUP {
+				callsite = sev
+				rules.append("derivative_uniformity")
+			}
+			non_uniform = true
+		} else if name.starts_with("atomic") {
+			non_uniform = true
+		} else if name == "textureLoad" {
+			non_uniform = len(args) > 0 and is_read_write_storage_texture(self.c, self.c.type_of(args[0]))
+		} else if subgroup {
+			let sev := self.severity("subgroup_uniformity")
+			if sev != SEV_OFF and self.scope != SCOPE_WORKGROUP {
+				callsite = sev
+				rules.append("subgroup_uniformity")
+			}
+			non_uniform = not (self.scope == SCOPE_SUBGROUP and SUBGROUP_UNIFORM_OPS.contains(name))
+		}
+		if non_uniform {
+			self.edge(result, MAY_BE_NON_UNIFORM)
+		}
+		self.edge(result, call_node)
+		for i in 0..len(args) {
+			if name == "workgroupUniformLoad" and builtin and self.scope != SCOPE_SUBGROUP {
+				self.nodes[arg_nodes[i]].what = "the pointer passed to `workgroupUniformLoad` must be uniform"
+				self.require(SEV_ERROR, arg_nodes[i], [""])
+			} else if subgroup and i == 1 and (name == "subgroupShuffleUp" or name == "subgroupShuffleDown" or name == "subgroupShuffleXor") {
+				let sev := self.severity("subgroup_uniformity")
+				if sev != SEV_OFF and self.scope != SCOPE_WORKGROUP {
+					self.nodes[arg_nodes[i]].what = "the second argument of `{name}` must be uniform"
+					self.require(sev, arg_nodes[i], ["subgroup_uniformity"])
+				}
+			} else {
+				self.edge(result, arg_nodes[i])
+			}
+		}
+		if callsite != SEV_NONE {
+			self.require(callsite, call_node, rules)
+		}
+	}
+
+	// --- Types -----------------------------------------------------------------------
+
+	fn is_ref(self, e: ExprId) -> bool {
+		match self.c.type(self.c.type_of(e)) {
+			Ref(_, _, _) => true
+			_ => false
+		}
+	}
+}
+
+fn param_key(k: i64) -> i64 {
+	-(k + 1)
+}
+
+fn severity_of(name: str) -> i64 {
+	match name {
+		"error" => SEV_ERROR
+		"warning" => SEV_WARNING
+		"info" => SEV_INFO
+		_ => SEV_OFF
+	}
+}
+
+fn is_pointer(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Ptr(_, _, _) => true
+		_ => false
+	}
+}
+
+/// A memory view that may be written (not `read`): its contents may be
+/// non-uniform.
+fn is_writable_ref(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Ref(_, _, access) => access != types.Access.Read
+		_ => false
+	}
+}
+
+fn is_read_write_storage_texture(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Texture(kind, _, _, _, access) => kind == types.TextureKind.Storage and access == types.Access.ReadWrite
+		_ => false
+	}
+}
+
+fn is_entry_point(attrs: [..]ast.Attribute) -> bool {
+	stage_of(attrs) != ""
+}
+
+fn stage_of(attrs: [..]ast.Attribute) -> str {
+	for a in attrs {
+		if a.name == "compute" or a.name == "vertex" or a.name == "fragment" {
+			return a.name
+		}
+	}
+	""
+}

@@ -1,0 +1,536 @@
+// A TrueType / OpenType font: its table directory, the tables every font has
+// (head, hhea, maxp, hmtx, cmap, name) and the lookups built on them.
+//
+// Input: the bytes of a .ttf, .otf or one font of a .ttc collection.
+// Output: a `Font` that maps characters to glyphs and gives their metrics,
+// or a `FontError` saying which table is missing or broken. The bytes are
+// kept (outlines, kerning and subsets read them later); every offset taken
+// from the file is checked before it is used.
+
+const files := @import("file.mete")
+const read := @import("read.mete")
+const fmt := @import("std/fmt")
+const fs := @import("std/fs")
+
+/// Why a font could not be read.
+pub error FontError {
+	/// The bytes do not start like a font or a collection.
+	NotAFont
+	/// A table every font needs is absent ("head", "cmap", ...).
+	Missing(table: str)
+	/// A table is shorter than its fields or points outside the file.
+	Broken(table: str, why: str)
+	/// A valid font this library does not read (bitmap-only, ...).
+	Unsupported(what: str)
+}
+
+/// A line for a message.
+pub fn describe(e: FontError) -> str {
+	match e {
+		NotAFont => "not a TrueType or OpenType font"
+		Missing(table) => "the font has no `{table}` table"
+		Broken(table, why) => "the `{table}` table is broken: {why}"
+		Unsupported(what) => "not supported: {what}"
+	}
+}
+
+/// A parsed font.
+pub struct Font {
+	data: [..]u8
+	// The table directory: tag, offset and length of each table.
+	tags: [..]str
+	offsets: [..]i64
+	lengths: [..]i64
+	/// Font units in one em: coordinates and widths are in these.
+	pub units_per_em: i64
+	/// The highest and lowest extent of the design, and the extra gap,
+	/// from `hhea` (descender is negative).
+	pub ascender: i64
+	pub descender: i64
+	pub line_gap: i64
+	/// How many glyphs the font has.
+	pub glyph_count: i64
+	/// The family and style names ("Noto Sans", "Bold").
+	pub family: str
+	pub style: str
+	/// Whether outlines are CFF (cubic) rather than TrueType (quadratic).
+	pub cff: bool
+	// `loca` holds 32-bit offsets (head.indexToLocFormat 1).
+	long_loca: bool
+	// How many glyphs have their own advance in `hmtx`.
+	hmetrics: i64
+	// The chosen cmap subtable (absolute offset) and its format, 4 or 12.
+	cmap_at: i64
+	cmap_format: i64
+	/// The file it was opened from (`open_file`), "" for one parsed from
+	/// bytes.
+	pub file: str = ""
+	// Its tables left in that file (bitmaps: `far_table`).
+	far: [..]files.Table = []
+
+	/// Where table `tag` is in the font's file when it was left there
+	/// (`open_file`'s large bitmap tables): its offset and length there.
+	pub fn far_table(self, tag: str) -> ?(i64, i64) {
+		for t in self.far {
+			if t.tag == tag {
+				return (t.offset, t.length)
+			}
+		}
+		none
+	}
+
+	/// The bytes of the font file.
+	pub fn bytes(self) -> []u8 {
+		self.data[0..len(self.data)]
+	}
+
+	/// Where table `tag` is: its offset and length, or `none`.
+	pub fn table(self, tag: str) -> ?(i64, i64) {
+		for i in 0..len(self.tags) {
+			if self.tags[i] == tag {
+				return (self.offsets[i], self.lengths[i])
+			}
+		}
+		none
+	}
+
+	/// Whether the font has table `tag`.
+	pub fn has(self, tag: str) -> bool {
+		if let _ := self.table(tag) {
+			return true
+		}
+		false
+	}
+
+	/// The glyph of character `c` (a Unicode code point), `none` when the
+	/// font does not have one (glyph 0 is the "missing" box).
+	pub fn glyph(self, c: i64) -> ?i64 {
+		let g := if self.cmap_format == 12 { self.cmap12(c) } else { self.cmap4(c) }
+		if g <= 0 or g >= self.glyph_count {
+			return none
+		}
+		g
+	}
+
+	/// How far glyph `g` moves the pen, in font units.
+	pub fn advance(self, g: i64) -> i64 {
+		let hmtx, _ := self.table("hmtx") else {
+			return 0
+		}
+		let i := if g < self.hmetrics { g } else { self.hmetrics - 1 }
+		read.u16(self.data, hmtx + 4 * i)
+	}
+
+	/// The space left of glyph `g`'s outline, in font units.
+	pub fn left_side_bearing(self, g: i64) -> i64 {
+		let hmtx, _ := self.table("hmtx") else {
+			return 0
+		}
+		if g < self.hmetrics {
+			return read.i16(self.data, hmtx + 4 * g + 2)
+		}
+		read.i16(self.data, hmtx + 4 * self.hmetrics + 2 * (g - self.hmetrics))
+	}
+
+	/// Where glyph `g`'s TrueType outline is in the file and how long, from
+	/// `loca`; length 0 is a glyph with no outline (a space).
+	pub fn glyf_range(self, g: i64) -> (i64, i64) {
+		let loca, _ := self.table("loca") else {
+			return (0, 0)
+		}
+		let glyf, glyf_len := self.table("glyf") else {
+			return (0, 0)
+		}
+		let a, b := if self.long_loca {
+			(read.u32(self.data, loca + 4 * g), read.u32(self.data, loca + 4 * g + 4))
+		} else {
+			(read.u16(self.data, loca + 2 * g) * 2, read.u16(self.data, loca + 2 * g + 2) * 2)
+		}
+		if b < a or b > glyf_len {
+			return (0, 0)
+		}
+		(glyf + a, b - a)
+	}
+
+	// Format 4: segments of consecutive codes, each with a delta or an
+	// index into the glyph array (§cmap, "Segment mapping to delta values").
+	fn cmap4(self, c: i64) -> i64 {
+		if c > 0xFFFF {
+			return 0
+		}
+		let d := self.data[0..len(self.data)]
+		let at := self.cmap_at
+		let segs := read.u16(d, at + 6) / 2
+		let ends := at + 14
+		let starts := ends + 2 * segs + 2
+		let deltas := starts + 2 * segs
+		let ranges := deltas + 2 * segs
+		// Binary search for the first segment whose end is >= c.
+		let mut lo := 0
+		let mut hi := segs
+		while lo < hi {
+			let mid := (lo + hi) / 2
+			if read.u16(d, ends + 2 * mid) < c {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo >= segs {
+			return 0
+		}
+		let start := read.u16(d, starts + 2 * lo)
+		if c < start {
+			return 0
+		}
+		let delta := read.u16(d, deltas + 2 * lo)
+		let range := read.u16(d, ranges + 2 * lo)
+		if range == 0 {
+			return (c + delta) & 0xFFFF
+		}
+		// The offset is from the idRangeOffset entry itself.
+		let g := read.u16(d, ranges + 2 * lo + range + 2 * (c - start))
+		if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+	}
+
+	// Format 12: groups of consecutive codes mapping to consecutive glyphs.
+	fn cmap12(self, c: i64) -> i64 {
+		let d := self.data[0..len(self.data)]
+		let at := self.cmap_at
+		let n := read.u32(d, at + 12)
+		let mut lo := 0
+		let mut hi := n
+		while lo < hi {
+			let mid := (lo + hi) / 2
+			let g := at + 16 + 12 * mid
+			if read.u32(d, g + 4) < c {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo >= n {
+			return 0
+		}
+		let g := at + 16 + 12 * lo
+		let start := read.u32(d, g)
+		if c < start {
+			return 0
+		}
+		read.u32(d, g + 8) + (c - start)
+	}
+}
+
+/// The font in `bytes` (the first one of a collection).
+pub fn parse(bytes: []u8) -> FontError!Font {
+	parse_at(bytes, 0)
+}
+
+/// Font `index` of a collection (.ttc), or the font itself for index 0 of
+/// a single font file.
+pub fn parse_at(bytes: []u8, index: i64) -> FontError!Font {
+	let mut start := 0
+	if read.tag(bytes, 0) == "ttcf" {
+		let n := read.u32(bytes, 8)
+		if index < 0 or index >= n {
+			return FontError.Broken("ttcf", "no font {index} in a collection of {n}")
+		}
+		start = read.u32(bytes, 12 + 4 * index)
+	} else if index != 0 {
+		return FontError.Broken("ttcf", "font {index} asked of a single font")
+	}
+	let version := read.u32(bytes, start)
+	// 0x00010000 and "true" are TrueType, "OTTO" is CFF.
+	if version != 0x00010000 and version != 0x74727565 and version != 0x4F54544F {
+		return FontError.NotAFont
+	}
+	let mut f := Font{data: bytes.clone(), tags: [], offsets: [], lengths: [], units_per_em: 0, ascender: 0, descender: 0, line_gap: 0, glyph_count: 0, family: "", style: "", cff: false, long_loca: false, hmetrics: 0, cmap_at: 0, cmap_format: 0}
+	try directory(f, start)
+	try head(f)
+	try hhea_maxp(f)
+	try cmap(f)
+	names(f)
+	f.cff = f.has("CFF ")
+	// A colour emoji face may have no outlines, only its pictures (Noto
+	// Color Emoji: CBDT).
+	let pictures := f.has("CBDT") or f.has("sbix")
+	if not f.cff and not (f.has("glyf") and f.has("loca")) and not pictures {
+		return FontError.Unsupported("a font with neither TrueType nor CFF outlines")
+	}
+	f
+}
+
+// A font of only some tables (`open_file`'s `keep`): its metrics and
+// characters, no outlines asked for.
+fn parse_tables(bytes: []u8) -> FontError!Font {
+	let mut f := Font{data: bytes.clone(), tags: [], offsets: [], lengths: [], units_per_em: 0, ascender: 0, descender: 0, line_gap: 0, glyph_count: 0, family: "", style: "", cff: false, long_loca: false, hmetrics: 0, cmap_at: 0, cmap_format: 0}
+	try directory(f, 0)
+	try head(f)
+	try hhea_maxp(f)
+	try cmap(f)
+	names(f)
+	f.cff = f.has("CFF ")
+	f
+}
+
+// The tables `open_file` leaves in the file: colour bitmaps, read one
+// glyph at a time.
+const FAR := ["sbix", "CBDT", "EBDT", "bdat"]
+
+/// Face `index` of font file `path` (a collection's, or 0), read table by
+/// table: its bitmap tables (sbix, CBDT) stay in the file, read a glyph
+/// at a time when one is drawn. `keep`, when given, are the only tables
+/// read (a face looked at for its characters: "cmap" and what `parse`
+/// needs), its outlines not asked for.
+pub fn open_file(path: str, index: i64 = 0, keep: []str = []) -> FontError!Font {
+	let mut file := fs.open(path) else {
+		return FontError.Broken("file", "{path} cannot be read")
+	}
+	defer file.close() else {}
+	let all := files.tables(file, index) else {
+		return FontError.NotAFont
+	}
+	let mut near: [..]files.Table
+	let mut far: [..]files.Table
+	for t in all {
+		let wanted := if len(keep) > 0 { t.tag in keep } else { true }
+		if not wanted {
+			continue
+		}
+		if t.tag in FAR {
+			far.append(t.clone())
+		} else {
+			near.append(t.clone())
+		}
+	}
+	let version := if has_tag(near, "CFF ") or has_tag(near, "CFF2") { "OTTO".bytes() } else { "\0\u{1}\0\0".bytes() }
+	let bytes := files.gather(file, near[..], version[..]) else {
+		return FontError.Broken("file", "{path}'s tables cannot be read")
+	}
+	// (Its pictures, left in the file, are what it draws when it has no
+	// outlines.)
+	let outlined := has_tag(near, "CFF ") or (has_tag(near, "glyf") and has_tag(near, "loca"))
+	if len(keep) == 0 and not outlined and len(far) == 0 {
+		return FontError.Unsupported("a font with neither TrueType nor CFF outlines")
+	}
+	let mut f := try parse_tables(bytes[..])
+	f.file = path
+	f.far = far
+	f
+}
+
+// Whether `ts` has table `tag`.
+fn has_tag(ts: []files.Table, tag: str) -> bool {
+	for t in ts {
+		if t.tag == tag {
+			return true
+		}
+	}
+	false
+}
+
+// The table directory: tag, checksum, offset, length per table, each table
+// checked to lie inside the file.
+fn directory(f: mut Font, start: i64) -> FontError! {
+	let d := f.data[0..len(f.data)]
+	let n := read.u16(d, start + 4)
+	if not read.fits(d, start + 12, 16 * n) {
+		return FontError.Broken("directory", "{n} tables do not fit in the file")
+	}
+	for i in 0..n {
+		let rec := start + 12 + 16 * i
+		let off := read.u32(d, rec + 8)
+		let length := read.u32(d, rec + 12)
+		let t := read.tag(d, rec)
+		if not read.fits(d, off, length) {
+			return FontError.Broken(t, "offset {off} and length {length} run past the end")
+		}
+		f.tags.append(t)
+		f.offsets.append(off)
+		f.lengths.append(length)
+	}
+}
+
+// Returns the table's offset after checking it holds `min` bytes.
+fn need(f: Font, tag: str, min: i64) -> FontError!i64 {
+	let off, length := f.table(tag) else {
+		return FontError.Missing(tag)
+	}
+	if length < min {
+		return FontError.Broken(tag, "{length} bytes, at least {min} needed")
+	}
+	off
+}
+
+fn head(f: mut Font) -> FontError! {
+	let at := try need(f, "head", 54)
+	let d := f.data[0..len(f.data)]
+	f.units_per_em = read.u16(d, at + 18)
+	if f.units_per_em < 16 or f.units_per_em > 16384 {
+		return FontError.Broken("head", "{f.units_per_em} units per em")
+	}
+	f.long_loca = read.i16(d, at + 50) == 1
+}
+
+fn hhea_maxp(f: mut Font) -> FontError! {
+	let hh := try need(f, "hhea", 36)
+	let mp := try need(f, "maxp", 6)
+	let d := f.data[0..len(f.data)]
+	f.ascender = read.i16(d, hh + 4)
+	f.descender = read.i16(d, hh + 6)
+	f.line_gap = read.i16(d, hh + 8)
+	f.hmetrics = read.u16(d, hh + 34)
+	f.glyph_count = read.u16(d, mp + 4)
+	if f.glyph_count == 0 {
+		return FontError.Broken("maxp", "no glyphs")
+	}
+	if f.hmetrics == 0 or f.hmetrics > f.glyph_count {
+		return FontError.Broken("hhea", "{f.hmetrics} horizontal metrics for {f.glyph_count} glyphs")
+	}
+	let hm := try need(f, "hmtx", 4 * f.hmetrics + 2 * (f.glyph_count - f.hmetrics))
+	if hm < 0 {
+		return FontError.Broken("hmtx", "bad offset")
+	}
+	// `loca` must cover every glyph and one end entry, or glyph lookups
+	// read garbage.
+	if f.has("loca") {
+		let entry := if f.long_loca { 4 } else { 2 }
+		let _ := try need(f, "loca", entry * (f.glyph_count + 1))
+	}
+}
+
+// Chooses the cmap subtable: full Unicode (format 12) first, then the
+// Basic Multilingual Plane (format 4), Windows or Unicode platform.
+fn cmap(f: mut Font) -> FontError! {
+	let at := try need(f, "cmap", 4)
+	let _, length := f.table("cmap") else {
+		return FontError.Missing("cmap")
+	}
+	let d := f.data[0..len(f.data)]
+	let n := read.u16(d, at + 2)
+	if not read.fits(d, at + 4, 8 * n) or 4 + 8 * n > length {
+		return FontError.Broken("cmap", "{n} encoding records do not fit")
+	}
+	let mut best := -1
+	let mut best_format := 0
+	let mut best_rank := 0
+	for i in 0..n {
+		let rec := at + 4 + 8 * i
+		let platform := read.u16(d, rec)
+		let encoding := read.u16(d, rec + 2)
+		let sub := at + read.u32(d, rec + 4)
+		let format := read.u16(d, sub)
+		let unicode := platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10))
+		let rank := if not unicode { 0 } else if format == 12 { 2 } else if format == 4 { 1 } else { 0 }
+		if rank > best_rank {
+			best = sub
+			best_format = format
+			best_rank = rank
+		}
+	}
+	if best < 0 {
+		return FontError.Unsupported("no Unicode cmap of format 4 or 12")
+	}
+	// The subtable's own length must fit, so lookups stay inside it.
+	let sub_len := if best_format == 12 { read.u32(d, best + 4) } else { read.u16(d, best + 2) }
+	if not read.fits(d, best, sub_len) {
+		return FontError.Broken("cmap", "a subtable of {sub_len} bytes runs past the end")
+	}
+	f.cmap_at = best
+	f.cmap_format = best_format
+}
+
+// The family and style names: typographic ones (16, 17) when present,
+// else 1 and 2; Windows UTF-16 records first, then Macintosh Roman.
+/// Name `id` of the font's `name` table (Windows or Unicode platform,
+/// else Macintosh Roman), "" when it has none.
+pub fn name_string(f: Font, id: i64) -> str {
+	let at, _ := f.table("name") else {
+		return ""
+	}
+	let d := f.data[0..len(f.data)]
+	let n := read.u16(d, at + 2)
+	let strings := at + read.u16(d, at + 4)
+	let mut mac := ""
+	for i in 0..n {
+		let rec := at + 6 + 12 * i
+		let platform := read.u16(d, rec)
+		let length := read.u16(d, rec + 8)
+		let off := strings + read.u16(d, rec + 10)
+		if read.u16(d, rec + 6) != id or not read.fits(d, off, length) {
+			continue
+		}
+		if platform == 3 or platform == 0 {
+			return utf16(d[off..off + length])
+		}
+		if platform == 1 and mac == "" {
+			mac = latin(d[off..off + length])
+		}
+	}
+	mac
+}
+
+fn names(f: mut Font) {
+	let at, _ := f.table("name") else {
+		return
+	}
+	let d := f.data[0..len(f.data)]
+	let n := read.u16(d, at + 2)
+	let strings := at + read.u16(d, at + 4)
+	let mut found: [4]str = ["", "", "", ""]
+	for i in 0..n {
+		let rec := at + 6 + 12 * i
+		let platform := read.u16(d, rec)
+		let id := read.u16(d, rec + 6)
+		let length := read.u16(d, rec + 8)
+		let off := strings + read.u16(d, rec + 10)
+		let slot := match id {
+			1 => 0
+			2 => 1
+			16 => 2
+			17 => 3
+			_ => -1
+		}
+		if slot < 0 or found[slot] != "" or not read.fits(d, off, length) {
+			continue
+		}
+		if platform == 3 or platform == 0 {
+			found[slot] = utf16(d[off..off + length])
+		} else if platform == 1 {
+			found[slot] = latin(d[off..off + length])
+		}
+	}
+	f.family = if found[2] != "" { found[2] } else { found[0] }
+	f.style = if found[3] != "" { found[3] } else { found[1] }
+}
+
+// UTF-16BE text as a string; a broken surrogate becomes U+FFFD.
+fn utf16(b: []u8) -> str {
+	let mut out := fmt.Builder.new()
+	let mut i := 0
+	while i + 1 < len(b) {
+		let mut v := (b[i] as u32) << 8 | b[i + 1] as u32
+		i += 2
+		if v >= 0xD800 and v < 0xDC00 and i + 1 < len(b) {
+			let lo := (b[i] as u32) << 8 | b[i + 1] as u32
+			if lo >= 0xDC00 and lo < 0xE000 {
+				v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+				i += 2
+			}
+		}
+		if v >= 0xD800 and v < 0xE000 {
+			v = 0xFFFD
+		}
+		out.write_char(v as char)
+	}
+	out.done()
+}
+
+// Macintosh Roman names: their ASCII part is all fonts use.
+fn latin(b: []u8) -> str {
+	let mut out := fmt.Builder.new()
+	for c in b {
+		out.write_char(if c < 0x80 { c as char } else { '?' })
+	}
+	out.done()
+}

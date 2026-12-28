@@ -1,0 +1,399 @@
+// Signals on macOS and Linux: who wants which signal, the handler, and what
+// each signal does. The last step into the system is `sigsys.mete`'s.
+//
+// A subscriber (`os.notify`) is a pipe: the handler writes the signal's
+// index into the pipe of every subscriber whose mask has it (a `write` is
+// one of the few things a handler may do), and the subscriber reads it in
+// its own time. A slot keeps its pipe for ever and is reused: the handler,
+// which takes no lock, never sees a closed descriptor. `active` and `mask`
+// are read there with acquire loads and written under the lock with
+// release stores.
+
+const counts := @import("../counts.mete")
+const sigsys := @import("sigsys.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+// The scheduler's: a wait for `fd`; the second until a time (0 when it came
+// first); the poller forgets a closed descriptor.
+extern fn mete_wait_fd(fd: i32, write: i32)
+extern fn mete_wait_fd_until(fd: i32, write: i32, deadline: i64) -> i32
+extern fn mete_fd_forget(fd: i32)
+// The terminal session's part of a signal (`std.term`): what it does when one
+// comes, and whether it guards the signal with index `idx` (the handler then
+// stays, to put the terminal back before the signal's default ends or stops the
+// program).
+extern fn mete_term_on_signal(number: i32, idx: i32, delivered: i32)
+extern fn mete_term_guards(idx: i32) -> i32
+
+/// How many signals `std.os.Signal` has.
+pub const COUNT: i64 = 14
+// The last two cannot be caught: KILL, STOP.
+const CATCHABLE: i64 = 12
+const SLOTS: i64 = 64
+
+// What a signal does (`sigsys.set_action`).
+const DEFAULT: usize = 0
+const IGNORE: usize = 1
+
+extern struct Slot {
+	active: i32
+	mask: u32
+	// The pipe exists.
+	made: i32
+	rfd: i32
+	wfd: i32
+}
+
+// Per signal: how many active subscribers want it, whether our handler
+// is installed, and whether `os.ignore` turned it off.
+extern struct State {
+	slots: [64]Slot
+	wanted: [14]i32
+	handled: [14]i32
+	ignored: [14]i32
+}
+
+// The state (made at its first use: a global cannot hold it) and its lock.
+let state_at := atomic.Atomic[usize].new(0)
+let lock_word := atomic.Atomic[i32].new(0)
+
+// Null when memory ran out.
+fn state() -> *State {
+	let at := counts.load_usize(&state_at, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	let s := mete_heap_zero(@sizeOf(State) as usize) as *State
+	if @intFromPtr(s) == 0 {
+		return s
+	}
+	let cell := &state_at as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(s), atomic.Order.AcqRel) {
+		return s
+	}
+	// Another thread made it first.
+	mete_heap_put(s as *any)
+	@ptr(counts.load_usize(&state_at, atomic.Order.Acquire))
+}
+
+fn lock() {
+	while not counts.cas_i32(&lock_word, 0, 1, atomic.Order.Acquire) {
+		sys.sys_yield()
+	}
+}
+
+fn unlock() {
+	counts.store_i32(&lock_word, 0, atomic.Order.Release)
+}
+
+fn slot(s: *State, i: i64) -> *Slot {
+	&s.*.slots[i]
+}
+
+/// The system's number of the signal with index `idx`, or -1.
+pub fn number_of(idx: i32) -> i32 {
+	if idx >= 0 and (idx as i64) < COUNT { sigsys.NUMBERS[idx as i64] } else { -1 }
+}
+
+/// The index of the system's signal `number`, or -1.
+pub fn index_of(number: i32) -> i32 {
+	let mut i: i64 = 0
+	while i < COUNT {
+		if sigsys.NUMBERS[i] == number {
+			return i as i32
+		}
+		i += 1
+	}
+	-1
+}
+
+fn catchable(idx: i32) -> bool {
+	idx >= 0 and (idx as i64) < CATCHABLE
+}
+
+// --- The handler --------------------------------------------------------------
+
+/// What the system calls when a signal we handle comes. Only what a
+/// handler may do: atomic reads, `write`, and the terminal's own part
+/// (which keeps to the same rule).
+extern fn mete_signal_handler(number: i32) {
+	let saved := sigsys.errno_save()
+	let idx := index_of(number)
+	let at := counts.load_usize(&state_at, atomic.Order.Acquire)
+	if idx >= 0 and at != 0 {
+		let s: *State = @ptr(at)
+		let bit: u32 = 1 << (idx as u32)
+		let mut byte: [1]u8 = [idx as u8]
+		let mut delivered: i32 = 0
+		let mut i: i64 = 0
+		while i < SLOTS {
+			let sl := slot(s, i)
+			let active: i32 = @intrinsic("atomic_load_at", &sl.*.active, atomic.Order.Acquire)
+			let mask: u32 = @intrinsic("atomic_load_at", &sl.*.mask, atomic.Order.Acquire)
+			if active != 0 and mask & bit != 0 {
+				// A full pipe drops the signal, as Go drops it when the
+				// channel is full.
+				sys.sys_write(sl.*.wfd, &byte[0], 1)
+				delivered = 1
+			}
+			i += 1
+		}
+		mete_term_on_signal(number, idx, delivered)
+	}
+	sigsys.errno_restore(saved)
+}
+
+// The handler's address.
+fn handler() -> usize {
+	let f: extern fn(i32) = mete_signal_handler
+	let mut cell: usize = 0
+	let at := &cell as *any as *extern fn(i32)
+	at.* = f
+	cell
+}
+
+// Under the lock: what the signal should do now, from what was asked. The
+// handler also stays while a terminal session guards the signal.
+fn apply(s: *State, idx: i64) -> i64 {
+	let number := sigsys.NUMBERS[idx]
+	if s.*.wanted[idx] > 0 or mete_term_guards(idx as i32) != 0 {
+		if s.*.handled[idx] == 0 {
+			let r := sigsys.set_action(number, handler(), true)
+			if r != 0 {
+				return r
+			}
+			s.*.handled[idx] = 1
+		}
+		return 0
+	}
+	if s.*.handled[idx] != 0 {
+		s.*.handled[idx] = 0
+		return sigsys.set_action(number, if s.*.ignored[idx] != 0 { IGNORE } else { DEFAULT }, false)
+	}
+	0
+}
+
+// --- Subscribers --------------------------------------------------------------
+
+// Under the lock: one subscriber more (`by` 1) or less (-1) for each
+// signal of `mask`. The first error, or 0.
+fn want(s: *State, mask: u32, by: i32) -> i64 {
+	let mut r: i64 = 0
+	let mut i: i64 = 0
+	while i < COUNT {
+		if mask & (1 << (i as u32)) != 0 {
+			s.*.wanted[i] += by
+			let e := apply(s, i)
+			if e != 0 and r == 0 {
+				r = e
+			}
+		}
+		i += 1
+	}
+	r
+}
+
+/// Subscribes to the signals with the indexes `idx[0..n]`: the descriptor
+/// to read indexes from (`next`), or -errno (EINVAL for an index that is
+/// not a signal or cannot be caught, EAGAIN when all slots are taken).
+pub fn subscribe(idx: *i32, n: i64) -> i64 {
+	let mut mask: u32 = 0
+	let mut k: i64 = 0
+	while k < n {
+		let one := idx.offset(k).*
+		if not catchable(one) {
+			return -sys.EINVAL
+		}
+		mask |= 1 << (one as u32)
+		k += 1
+	}
+	let s := state()
+	if @intFromPtr(s) == 0 {
+		return -sys.ENOMEM
+	}
+	lock()
+	let mut r := -sys.EAGAIN
+	let mut i: i64 = 0
+	while i < SLOTS {
+		let sl := slot(s, i)
+		i += 1
+		if sl.*.active != 0 {
+			continue
+		}
+		if sl.*.made == 0 {
+			let mut ends: [2]i32 = [-1, -1]
+			r = sigsys.pipe_pair(&ends[0])
+			if r != 0 {
+				break
+			}
+			sl.*.rfd = ends[0]
+			sl.*.wfd = ends[1]
+			sl.*.made = 1
+		} else {
+			// A slot used before: what the old subscriber left unread goes.
+			let mut junk: [64]u8 = [0; 64]
+			while sys.sys_read(sl.*.rfd, &junk[0], 64) > 0 {
+			}
+		}
+		@intrinsic("atomic_store_at", &sl.*.mask, mask, atomic.Order.Release)
+		@intrinsic("atomic_store_at", &sl.*.active, 1 as i32, atomic.Order.Release)
+		r = want(s, mask, 1)
+		if r != 0 {
+			// Not subscribed after all.
+			@intrinsic("atomic_store_at", &sl.*.active, 0 as i32, atomic.Order.Release)
+			want(s, mask, -1)
+		} else {
+			r = sl.*.rfd as i64
+		}
+		break
+	}
+	unlock()
+	r
+}
+
+/// Ends the subscription read through `rfd`: signals nobody wants any
+/// more go back to their default (or to being ignored).
+pub fn unsubscribe(rfd: i32) -> i64 {
+	let s := state()
+	if @intFromPtr(s) == 0 {
+		return -sys.ENOMEM
+	}
+	lock()
+	// EBADF: no subscription reads through `rfd`.
+	let mut r := -sys.EBADF
+	let mut i: i64 = 0
+	while i < SLOTS {
+		let sl := slot(s, i)
+		i += 1
+		if sl.*.active == 0 or sl.*.rfd != rfd {
+			continue
+		}
+		@intrinsic("atomic_store_at", &sl.*.active, 0 as i32, atomic.Order.Release)
+		r = want(s, sl.*.mask, -1)
+		break
+	}
+	unlock()
+	mete_fd_forget(rfd)
+	r
+}
+
+/// The next signal's index from `rfd`. `wait` 0: do not wait (-EAGAIN
+/// when none came); 1: wait for one; 2: wait until `deadline` (monotonic
+/// ns, -ETIMEDOUT when it came first).
+pub fn next(rfd: i32, wait: i32, deadline: i64) -> i64 {
+	let mut byte: [1]u8 = [0]
+	while true {
+		let r := sys.sys_read(rfd, &byte[0], 1)
+		if r == 1 {
+			return byte[0] as i64
+		}
+		if r == 0 {
+			return -sys.EBADF
+		}
+		if r == -sys.EINTR {
+			continue
+		}
+		if r != -sys.EAGAIN {
+			return r
+		}
+		if wait == 0 {
+			return -sys.EAGAIN
+		}
+		if wait == 2 {
+			if mete_wait_fd_until(rfd, 0, deadline) == 0 {
+				return -sys.ETIMEDOUT
+			}
+		} else {
+			mete_wait_fd(rfd, 0)
+		}
+	}
+	0
+}
+
+// --- What a signal does -------------------------------------------------------
+
+// `os.ignore` (`off`) and `os.reset`: the signal does nothing to this
+// process, or its default again; a subscriber still gets it (the handler
+// stays while one exists).
+fn set_ignored(idx: i32, off: bool) -> i64 {
+	if not catchable(idx) {
+		return -sys.EINVAL
+	}
+	let s := state()
+	if @intFromPtr(s) == 0 {
+		return -sys.ENOMEM
+	}
+	lock()
+	s.*.ignored[idx as i64] = if off { 1 } else { 0 }
+	let mut r: i64 = 0
+	if s.*.handled[idx as i64] == 0 {
+		r = sigsys.set_action(sigsys.NUMBERS[idx as i64], if off { IGNORE } else { DEFAULT }, false)
+	}
+	unlock()
+	r
+}
+
+pub fn ignore(idx: i32) -> i64 {
+	set_ignored(idx, true)
+}
+
+pub fn reset(idx: i32) -> i64 {
+	set_ignored(idx, false)
+}
+
+/// Sends the signal with index `idx` to the process `pid`.
+pub fn send(pid: i64, idx: i32) -> i64 {
+	if idx < 0 or (idx as i64) >= COUNT {
+		return -sys.EINVAL
+	}
+	sigsys.kill_process(pid, sigsys.NUMBERS[idx as i64])
+}
+
+/// Before the program's `main`: a write to a closed pipe (`| head`) stops the
+/// program silently, as in C. Under `mete run` the program runs inside the
+/// compiler, which ignores SIGPIPE: the default again (index 6).
+pub fn main_begin() {
+	sigsys.set_action(sigsys.NUMBERS[6], DEFAULT, false)
+}
+
+// --- For the terminal session ---------------------------------
+
+/// After a session began or ended: the handler goes onto, or off, the
+/// signals a session guards (INT, TERM, HUP, QUIT, WINCH, CONT, TSTP; one
+/// a subscriber wants keeps it either way).
+extern fn mete_signal_guards_changed() {
+	let s := state()
+	if @intFromPtr(s) == 0 {
+		return
+	}
+	let guarded: [7]i64 = [0, 1, 2, 3, 9, 10, 11]
+	lock()
+	let mut i: i64 = 0
+	while i < 7 {
+		apply(s, guarded[i])
+		i += 1
+	}
+	unlock()
+}
+
+/// Whether `os.ignore` turned the signal with index `idx` off (read in
+/// the handler: no lock).
+extern fn mete_signal_ignored(idx: i32) -> i32 {
+	let at := counts.load_usize(&state_at, atomic.Order.Acquire)
+	if at == 0 or idx < 0 or (idx as i64) >= COUNT {
+		return 0
+	}
+	let s: *State = @ptr(at)
+	s.*.ignored[idx as i64]
+}
+
+/// The handler on the signal with index `idx` again (the session set it
+/// to its default to let a stop happen; called in the handler: no lock).
+extern fn mete_signal_handle_again(idx: i32) {
+	if catchable(idx) {
+		sigsys.set_action(sigsys.NUMBERS[idx as i64], handler(), true)
+	}
+}

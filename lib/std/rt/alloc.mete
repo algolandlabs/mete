@@ -1,0 +1,1011 @@
+// The allocators (layer 2), the runtime's in Mete.
+//
+// Every heap value of a program (string buffers, dynamic arrays, maps,
+// closure environments) comes from `context.allocator`: `mete_alloc` asks
+// the current allocator. Each block starts with a header (`Block`) naming
+// the allocator that made it and its size, so it is resized and freed by
+// that allocator, whatever `context.allocator` is by then.
+//
+// An allocator is a table of three C functions (`Allocator`). One written in
+// Mete (the prelude's `Allocator` interface) gets a table from the compiler
+// whose functions call its `alloc` / `free`; its `resize` is null. A task's
+// record holds its temp arena.
+
+const counts := @import("counts.mete")
+const float := @import("float.mete")
+const fmt := @import("fmt.mete")
+const atomic := @import("std/atomic")
+const str_ := @import("str.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn memset(dst: *any, c: i32, n: usize) -> *any
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn mete_rc_inc(count: *i64)
+extern fn mete_rc_dec(count: *i64) -> i32
+extern fn mete_count_alloc(size: i64)
+extern fn mete_count_free(size: i64)
+extern fn mete_count_buffer(delta: i64)
+extern fn mete_count_raw(blocks: i64, bytes: i64)
+extern fn mete_counting_memory() -> i32
+// The current task's `context.allocator`.
+extern fn mete_context_allocator() -> i64
+extern fn mete_stream(s: i32) -> *fmt.MeteOut
+// For the tests (task.mete's): the current allocator set, the temp one.
+extern fn mete_set_allocator(a: i64)
+extern fn mete_temp_allocator() -> i64
+extern fn mete_free_temp()
+extern fn mete_count_memory()
+extern fn mete_str_live_buffers() -> i64
+
+/// An allocator: a block of `size` bytes (aligned to 16) or null; a block
+/// given back with its size; and, when it can, a block made another size
+/// in place or moved (null: it cannot, the block is untouched). `resize`
+/// null: never can (`mete_allocator`).
+pub extern struct Allocator {
+	alloc: extern fn(*Allocator, usize) -> *any
+	free: extern fn(*Allocator, *any, usize)
+	resize: ?extern fn(*Allocator, *any, usize, usize) -> *any
+}
+
+// The header before every block of `mete_alloc` (`mete_block`).
+extern struct Block {
+	allocator: *Allocator
+	size: usize
+}
+
+const HEADER: usize = 16
+
+// The panics stay out of line: inlined, they made `mete_box_new` too big to
+// inline into the program (a binary trees program took 8% longer).
+fn out_of_memory() -> never {
+	@inline(false)
+	panic_text("out of memory")
+}
+
+fn panic_text(msg: str) -> never {
+	@inline(false)
+	let m := msg.bytes()
+	let at := "runtime".bytes()
+	mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+}
+
+fn call_alloc(a: *Allocator, size: usize) -> *any {
+	let f := a.*.alloc
+	f(a, size)
+}
+
+fn call_free(a: *Allocator, p: *any, size: usize) {
+	let f := a.*.free
+	f(a, p, size)
+}
+
+fn same_fn(a: *any, b: *any) -> bool {
+	@intFromPtr(a) == @intFromPtr(b)
+}
+
+// --- The heap -----------------------------------------------------------------
+
+// The default allocator: the runtime's own heap (heap.mete, the C library's
+// `malloc` where the runtime has none, on WebAssembly).
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_heap_fit(p: *any, size: usize) -> *any
+extern fn mete_heap_block_free(p: *any) -> i32
+
+extern fn mete_heap_alloc(me: *Allocator, size: usize) -> *any {
+	mete_heap_get(size)
+}
+
+extern fn mete_heap_free(me: *Allocator, p: *any, size: usize) {
+	mete_heap_put(p)
+}
+
+// A block grows where it is when it has the room (its size class's, or, for a
+// huge one, when the system can), and moves otherwise: never the old and the
+// new block side by side for long, as alloc + copy + free (a program of array
+// pushes: a peak of 206 MiB against 79).
+extern fn mete_heap_resize(me: *Allocator, p: *any, old_size: usize, new_size: usize) -> *any {
+	mete_heap_fit(p, new_size)
+}
+
+// The default allocator's table, these three: data, so that the main
+// task's record can name it before anything runs. Its address is the one
+// heap allocator everyone compares with.
+let heap_table := Allocator{alloc: mete_heap_alloc, free: mete_heap_free, resize: mete_heap_resize}
+
+extern fn mete_heap_allocator() -> *Allocator {
+	&heap_table
+}
+
+// --- Arenas -------------------------------------------------------------------
+//
+// An arena: allocation bumps a pointer inside the current chunk; freeing a
+// block gives no memory back; `arena.free()` gives back every chunk at once.
+//
+// "At once" must not take the memory of a value that is still alive (one moved
+// out of the block whose allocator the arena was). So an arena's memory lives
+// in an *epoch*, which counts references: one held by the arena, one by every
+// block with a header (`mete_alloc`, boxes) allocated from it. A block's header
+// names its epoch, not the arena. `arena.free()`, `mem.free_temp()` and the end
+// of a task drop the arena's reference; the chunks go back to the C heap when
+// the last reference goes, and the arena starts a new epoch with its next
+// block.
+//
+// Raw blocks (`Allocator.alloc`, an allocator that wraps the arena) are not
+// counted: manual memory is the programmer's.
+
+extern struct Chunk {
+	next: *Chunk
+	cap: usize
+	used: usize
+}
+
+// Where a chunk's bytes start: after its three words.
+const CHUNK_DATA: usize = 24
+
+fn chunk_data(c: *Chunk) -> usize {
+	@intFromPtr(c) + CHUNK_DATA
+}
+
+// One life of an arena's memory. `base` is what a block's header names: it
+// frees and resizes the blocks of this epoch.
+extern struct Epoch {
+	base: Allocator
+	chunks: *Chunk
+	chunk_size: usize
+	// The arena's reference and one per counted block (atomic once threads
+	// run: a value may die in another task than the one that made it).
+	refs: i64
+	// The arena let go of this epoch: its blocks no longer grow in place.
+	closed: i32
+}
+
+/// What `context.allocator` and a `mem.Arena` name (`mete_arena`). It
+/// outlives its epochs; `epoch` is null until the first block after a
+/// `free`.
+pub extern struct Arena {
+	base: Allocator
+	epoch: *Epoch
+	chunk_size: usize
+	// `arena.free()` was called (never set for a task's temp arena).
+	freed: i32
+	// `mem.free_temp()` found values alive: the epoch is given up at the
+	// next allocation (`settle`).
+	stale: i32
+	// The next record of the pool of freed ones (`mete_arena_free`).
+	next_free: *Arena
+	// --dev already said that this arena's memory outlived a `free`.
+	warned: i32
+}
+
+fn align16(n: usize) -> usize {
+	(n + 15) & ~(15 as usize)
+}
+
+// Where a chunk's first block starts: its bytes at a multiple of 16.
+fn chunk_start(c: *Chunk) -> usize {
+	(16 - (chunk_data(c) & 15)) & 15
+}
+
+// `size` bytes from the newest chunk of `*chunks`, or from a new chunk.
+fn chunks_alloc(chunks: **Chunk, chunk_size: usize, size: usize) -> *any {
+	let n := align16(size)
+	let mut c := chunks.*
+	if @intFromPtr(c) == 0 or c.*.used + n > c.*.cap {
+		let cap := if n > chunk_size { n } else { chunk_size }
+		let fresh := mete_heap_get(CHUNK_DATA + cap + 16) as *Chunk
+		if @intFromPtr(fresh) == 0 {
+			return @ptr(0)
+		}
+		fresh.*.next = c
+		fresh.*.cap = cap
+		fresh.*.used = chunk_start(fresh)
+		chunks.* = fresh
+		c = fresh
+	}
+	let p := chunk_data(c) + c.*.used
+	c.*.used += n
+	@ptr(p)
+}
+
+// The most recent block of the newest chunk `c` grows (or shrinks) in
+// place while the chunk has room; any other block cannot.
+fn chunks_resize(c: *Chunk, p: *any, old_size: usize, new_size: usize) -> *any {
+	if @intFromPtr(c) == 0 {
+		return @ptr(0)
+	}
+	let at := @intFromPtr(p)
+	let data := chunk_data(c)
+	if at < data or at >= data + c.*.cap {
+		// An older chunk's block.
+		return @ptr(0)
+	}
+	let old_end := at - data + align16(old_size)
+	if old_end != c.*.used {
+		// Not the most recent block.
+		return @ptr(0)
+	}
+	let start := old_end - align16(old_size)
+	if start + align16(new_size) > c.*.cap {
+		return @ptr(0)
+	}
+	c.*.used = start + align16(new_size)
+	p
+}
+
+fn free_chunks(first: *Chunk) {
+	let mut c := first
+	while @intFromPtr(c) != 0 {
+		let next := c.*.next
+		mete_heap_put(c as *any)
+		c = next
+	}
+}
+
+// One reference to the epoch goes; the last one takes its memory.
+fn epoch_drop(e: *Epoch) {
+	if mete_rc_dec(&e.*.refs) == 0 {
+		return
+	}
+	free_chunks(e.*.chunks)
+	mete_heap_put(e as *any)
+}
+
+// A counted block: it holds a reference to its epoch until it is freed.
+extern fn mete_epoch_alloc(me: *Allocator, size: usize) -> *any {
+	let e := me as *any as *Epoch
+	let p := chunks_alloc(&e.*.chunks, e.*.chunk_size, size)
+	if @intFromPtr(p) != 0 {
+		mete_rc_inc(&e.*.refs)
+	}
+	p
+}
+
+extern fn mete_epoch_free_block(me: *Allocator, p: *any, size: usize) {
+	epoch_drop(me as *any as *Epoch)
+}
+
+fn is_closed(e: *Epoch) -> bool {
+	let closed: i32 = @intrinsic("atomic_load_at", &e.*.closed, atomic.Order.Acquire)
+	closed != 0
+}
+
+// In place while the arena still uses this epoch. Afterwards the block
+// moves (`mete_resize`): the task that made the chunks may have ended, and
+// nothing may bump them from another one.
+extern fn mete_epoch_resize(me: *Allocator, p: *any, old_size: usize, new_size: usize) -> *any {
+	let e := me as *any as *Epoch
+	if is_closed(e) {
+		return @ptr(0)
+	}
+	chunks_resize(e.*.chunks, p, old_size, new_size)
+}
+
+// Empties an epoch no value is alive in; its first chunk stays for the
+// blocks to come.
+fn epoch_empty(e: *Epoch) {
+	let mut c := e.*.chunks
+	while @intFromPtr(c) != 0 and @intFromPtr(c.*.next) != 0 {
+		let next := c.*.next
+		mete_heap_put(c as *any)
+		c = next
+	}
+	e.*.chunks = c
+	if @intFromPtr(c) != 0 {
+		c.*.used = chunk_start(c)
+	}
+}
+
+fn refs_now(e: *Epoch) -> i64 {
+	@intrinsic("atomic_load_at", &e.*.refs, atomic.Order.Acquire)
+}
+
+// --dev: says, once for an arena, that blocks allocated from it are alive
+// past `what` (the call and whose memory it is) and how much they keep.
+// The program is correct; the memory it expected back is not back, which
+// is worth knowing. Blocks, not values: an array is two (its header and
+// its items).
+fn warn_kept(a: *Arena, e: *Epoch, what: *u8, what_len: i64) {
+	// Rare: kept out of the code that closes an epoch.
+	@inline(false)
+	let alive := refs_now(e) - 1
+	if mete_counting_memory() == 0 or a.*.warned != 0 or alive <= 0 {
+		return
+	}
+	a.*.warned = 1
+	let mut bytes: u64 = 0
+	let mut c := e.*.chunks
+	while @intFromPtr(c) != 0 {
+		bytes += c.*.cap as u64
+		c = c.*.next
+	}
+	let o := mete_stream(2)
+	write(o, "warning: ")
+	write_count(o, alive as u64)
+	write(o, if alive == 1 { " allocation is" } else { " allocations are" })
+	write(o, " still alive after ")
+	fmt.mete_out_bytes(o, what, what_len as usize)
+	write(o, ": ")
+	write_count(o, bytes)
+	write(o, " bytes stay until ")
+	write(o, if alive == 1 { "it is" } else { "they are" })
+	write(o, " freed\n")
+}
+
+// A count in decimal, by the panics' small writer (str.mete), not the
+// formatter's (`mete_write_int64`: widths, bases, the pairs table): every
+// program has this warning, and with the formatter it had 1.7 KB of formatting
+// it might never use.
+fn write_count(o: *fmt.MeteOut, v: u64) {
+	@inline(false)
+	let mut m := str_.msg_new()
+	str_.put_int(&m, v as i64)
+	fmt.mete_out_bytes(o, str_.msg_data(&m), str_.msg_len(&m) as usize)
+}
+
+fn write(o: *fmt.MeteOut, text: str) {
+	// Out of line: a message is many pieces, and each piece inlined was
+	// the whole writer again.
+	@inline(false)
+	let b := text.bytes()
+	if len(b) > 0 {
+		fmt.mete_out_bytes(o, &b[0] as *u8, len(b) as usize)
+	}
+}
+
+// The arena drops its reference to its epoch: the memory goes now, or when
+// the last value allocated from it dies. `what` names the call, for the
+// --dev warning.
+fn close_epoch(a: *Arena, what: *u8, what_len: i64) {
+	let e := a.*.epoch
+	a.*.epoch = @ptr(0)
+	a.*.stale = 0
+	if @intFromPtr(e) != 0 {
+		warn_kept(a, e, what, what_len)
+		@intrinsic("atomic_store_at", &e.*.closed, 1 as i32, atomic.Order.Release)
+		epoch_drop(e)
+	}
+}
+
+// Finishes a `mem.free_temp()` that found values alive, before the next
+// block is allocated. By now they are usually dead (11's frame loop frees
+// while `scratch` is alive, and `scratch` dies at the end of the frame):
+// the epoch is emptied and its chunk used again, as if nothing had been
+// alive. Closing it at the `free_temp()` made every frame of that loop take
+// a new chunk from the C heap: 147 ns a frame instead of 35.
+fn settle(a: *Arena) {
+	a.*.stale = 0
+	if @intFromPtr(a.*.epoch) == 0 {
+		return
+	}
+	if refs_now(a.*.epoch) == 1 {
+		epoch_empty(a.*.epoch)
+	} else {
+		let what := "`mem.free_temp()`, of the temp allocator's memory".bytes()
+		close_epoch(a, &what[0] as *u8, len(what))
+	}
+}
+
+// The arena's current epoch, made when it has none. A freed arena has no
+// memory to give: a panic, where the record's old memory was used.
+fn epoch_of(a: *Arena) -> *Epoch {
+	if a.*.freed != 0 {
+		panic_text("allocation from an arena after its `free()`")
+	}
+	if a.*.stale != 0 {
+		settle(a)
+	}
+	if @intFromPtr(a.*.epoch) == 0 {
+		let e := mete_heap_get(@sizeOf(Epoch) as usize) as *Epoch
+		if @intFromPtr(e) == 0 {
+			out_of_memory()
+		}
+		e.*.base = Allocator{alloc: mete_epoch_alloc, free: mete_epoch_free_block, resize: mete_epoch_resize}
+		e.*.chunks = @ptr(0)
+		e.*.chunk_size = a.*.chunk_size
+		e.*.refs = 1
+		e.*.closed = 0
+		a.*.epoch = e
+	}
+	a.*.epoch
+}
+
+// The arena as an allocator called directly (`Allocator.alloc`, the parent
+// of a tracker): raw blocks of the current epoch, not counted.
+extern fn mete_arena_alloc(me: *Allocator, size: usize) -> *any {
+	let e := epoch_of(me as *any as *Arena)
+	chunks_alloc(&e.*.chunks, e.*.chunk_size, size)
+}
+
+extern fn mete_arena_resize(me: *Allocator, p: *any, old_size: usize, new_size: usize) -> *any {
+	let a := me as *any as *Arena
+	if @intFromPtr(a.*.epoch) == 0 {
+		return @ptr(0)
+	}
+	chunks_resize(a.*.epoch.*.chunks, p, old_size, new_size)
+}
+
+extern fn mete_arena_free_block(me: *Allocator, p: *any, size: usize) {
+}
+
+fn is_arena(a: *Allocator) -> bool {
+	same_fn(a.*.alloc as *any, mete_arena_alloc as *any)
+}
+
+// The allocator a block with a header is made by and names: for an arena
+// its current epoch, which counts the block; any other allocator itself.
+fn counted(a: *Allocator) -> *Allocator {
+	if is_arena(a) {
+		let e := epoch_of(a as *any as *Arena)
+		return &e.*.base
+	}
+	a
+}
+
+/// `counted` for boxes.
+extern fn mete_counted_allocator(a: *Allocator) -> *Allocator {
+	counted(a)
+}
+
+/// An arena record with chunks of `chunk_size` bytes and no memory yet (a
+/// task's temp arena lives in its record).
+extern fn mete_arena_init(a: *Arena, chunk_size: i64) {
+	a.*.base = Allocator{alloc: mete_arena_alloc, free: mete_arena_free_block, resize: mete_arena_resize}
+	a.*.epoch = @ptr(0)
+	a.*.chunk_size = if chunk_size > 0 { chunk_size as usize } else { 4096 }
+	a.*.freed = 0
+	a.*.stale = 0
+	a.*.next_free = @ptr(0)
+	a.*.warned = 0
+}
+
+/// The arena gives up what it allocated. `keep` (`mem.free_temp()`): with
+/// no value alive the epoch is emptied and keeps its first chunk; with
+/// values alive, nothing yet: the next allocation decides (`settle`).
+/// Otherwise (`arena.free()`, the end of a task) the arena drops its
+/// reference at once. `what` (`what_len` bytes) names the call for the
+/// --dev warning: bytes, not a `str`, since nothing here may allocate
+/// (the allocator being let go may be `context.allocator`).
+extern fn mete_arena_let_go(a: *Arena, keep: i32, what: *u8, what_len: i64) {
+	if @intFromPtr(a.*.epoch) == 0 {
+		return
+	}
+	if keep == 0 {
+		close_epoch(a, what, what_len)
+	} else if refs_now(a.*.epoch) == 1 {
+		a.*.stale = 0
+		epoch_empty(a.*.epoch)
+	} else {
+		a.*.stale = 1
+	}
+}
+
+// Arena records are recycled only as arena records: after `arena.free()`,
+// `context.allocator` or a copy of the `mem.Arena` may still name the record.
+// Such a late use finds a freed arena (a panic) or one in use again, never
+// memory that became something else. The pool's lock is held for two pointer
+// moves: a spin.
+let pool_lock := atomic.Atomic[i32].new(0)
+let pool := atomic.Atomic[usize].new(0)
+
+fn lock_pool() {
+	while not counts.cas_i32(&pool_lock, 0, 1, atomic.Order.Acquire) {
+	}
+}
+
+fn unlock_pool() {
+	counts.store_i32(&pool_lock, 0, atomic.Order.Release)
+}
+
+/// `mem.Arena.new(chunk_size)`: a record from the pool, or a new one.
+extern fn mete_arena_new(chunk_size: i64) -> i64 {
+	lock_pool()
+	let mut a: *Arena = @ptr(counts.load_usize(&pool, atomic.Order.Relaxed))
+	if @intFromPtr(a) != 0 {
+		counts.store_usize(&pool, @intFromPtr(a.*.next_free), atomic.Order.Relaxed)
+	}
+	unlock_pool()
+	if @intFromPtr(a) == 0 {
+		a = mete_heap_get(@sizeOf(Arena) as usize) as *Arena
+		if @intFromPtr(a) == 0 {
+			out_of_memory()
+		}
+	}
+	mete_arena_init(a, chunk_size)
+	@intFromPtr(a) as i64
+}
+
+/// `arena.free()`: its memory goes (or when the last value from it dies),
+/// and the record back to the pool. A second `free()` does nothing.
+extern fn mete_arena_free(arena: i64) {
+	let a: *Arena = @ptr(arena as usize)
+	if a.*.freed != 0 {
+		return
+	}
+	let what := "`arena.free()`, of the arena's memory".bytes()
+	mete_arena_let_go(a, 0, &what[0] as *u8, len(what))
+	a.*.freed = 1
+	lock_pool()
+	a.*.next_free = @ptr(counts.load_usize(&pool, atomic.Order.Relaxed))
+	counts.store_usize(&pool, @intFromPtr(a), atomic.Order.Relaxed)
+	unlock_pool()
+}
+
+// --- Trackers -----------------------------------------------------------------
+
+// A tracker counts what goes through it, then asks its parent
+// (`mem.Tracker`, `mete_tracker`).
+extern struct Tracker {
+	base: Allocator
+	parent: *Allocator
+	allocs: i64
+	frees: i64
+	live: i64
+	peak: i64
+}
+
+// A tracker over an arena hands out blocks that count in the arena's epoch,
+// like the blocks allocated from the arena itself: a value allocated through
+// the tracker keeps the arena's memory while it lives. The block cannot name
+// its epoch in its header (that names the tracker), so the epoch stands in the
+// 16 bytes before the block.
+const TRACKED_PREFIX: usize = 16
+
+fn over_arena(t: *Tracker) -> bool {
+	is_arena(t.*.parent)
+}
+
+fn tracked_arena_alloc(t: *Tracker, size: usize) -> *any {
+	let epoch := counted(t.*.parent)
+	let p := call_alloc(epoch, size + TRACKED_PREFIX)
+	if @intFromPtr(p) == 0 {
+		return @ptr(0)
+	}
+	let slot := p as *usize
+	slot.* = @intFromPtr(epoch)
+	@ptr(@intFromPtr(p) + TRACKED_PREFIX)
+}
+
+// The epoch a block from `tracked_arena_alloc` counts in.
+fn tracked_epoch(p: *any) -> *Allocator {
+	let at: *usize = @ptr(@intFromPtr(p) - TRACKED_PREFIX)
+	@ptr(at.*)
+}
+
+fn note_alloc(t: *Tracker, size: usize) {
+	t.*.allocs += 1
+	t.*.live += size as i64
+	if t.*.live > t.*.peak {
+		t.*.peak = t.*.live
+	}
+}
+
+extern fn mete_tracker_alloc(me: *Allocator, size: usize) -> *any {
+	let t := me as *any as *Tracker
+	let p := if over_arena(t) { tracked_arena_alloc(t, size) } else { call_alloc(t.*.parent, size) }
+	if @intFromPtr(p) != 0 {
+		note_alloc(t, size)
+	}
+	p
+}
+
+extern fn mete_tracker_free(me: *Allocator, p: *any, size: usize) {
+	let t := me as *any as *Tracker
+	if over_arena(t) {
+		let epoch := tracked_epoch(p)
+		call_free(epoch, @ptr(@intFromPtr(p) - TRACKED_PREFIX), size + TRACKED_PREFIX)
+	} else {
+		call_free(t.*.parent, p, size)
+	}
+	t.*.frees += 1
+	t.*.live -= size as i64
+}
+
+// Asks the parent to resize. A resize counts as an allocation and a free,
+// as the copy it replaces did, so the counts do not depend on where the
+// parent found room; the peak sees only the new size (11: a tracker over a
+// growing array peaks at the array).
+extern fn mete_tracker_resize(me: *Allocator, p: *any, old_size: usize, new_size: usize) -> *any {
+	let t := me as *any as *Tracker
+	let parent_resize := t.*.parent.*.resize else {
+		return @ptr(0)
+	}
+	let mut q: *any = @ptr(0)
+	if over_arena(t) {
+		// In place in its epoch (the prefix stays where it is), or not.
+		let epoch := tracked_epoch(p)
+		let resize := epoch.*.resize else {
+			return @ptr(0)
+		}
+		let moved := resize(epoch, @ptr(@intFromPtr(p) - TRACKED_PREFIX), old_size + TRACKED_PREFIX, new_size + TRACKED_PREFIX)
+		q = if @intFromPtr(moved) == 0 { @ptr(0) } else { p }
+	} else {
+		q = parent_resize(t.*.parent, p, old_size, new_size)
+	}
+	if @intFromPtr(q) != 0 {
+		t.*.allocs += 1
+		t.*.frees += 1
+		t.*.live += new_size as i64 - old_size as i64
+		if t.*.live > t.*.peak {
+			t.*.peak = t.*.live
+		}
+	}
+	q
+}
+
+/// `mem.Tracker.new(parent)`.
+extern fn mete_tracker_new(parent: i64) -> i64 {
+	let t := mete_heap_zero(@sizeOf(Tracker) as usize) as *Tracker
+	if @intFromPtr(t) == 0 {
+		out_of_memory()
+	}
+	t.*.base = Allocator{alloc: mete_tracker_alloc, free: mete_tracker_free, resize: mete_tracker_resize}
+	t.*.parent = @ptr(parent as usize)
+	@intFromPtr(t) as i64
+}
+
+/// A byte count as `0 B`, `12.5 KB`, `8.0 MB` (1024 a step).
+pub fn write_bytes(o: *fmt.MeteOut, n: i64) {
+	if n < 1024 {
+		fmt.mete_write_int64(o, n as u64, 64, 1, 0, -1)
+		write(o, " B")
+		return
+	}
+	let units: [4]str = ["KB", "MB", "GB", "TB"]
+	let mut v := n as f64 / 1024.0
+	let mut u: i64 = 0
+	while v >= 1024.0 and u < 3 {
+		v /= 1024.0
+		u += 1
+	}
+	float.mete_write_float(o, v, 64, 0, -1, 1)
+	write(o, " ")
+	write(o, units[u])
+}
+
+/// `{t}` of a `mem.Tracker` (11, layer 2): its counts.
+extern fn mete_write_tracker(o: *fmt.MeteOut, tracker: i64) {
+	let t: *Tracker = @ptr(tracker as usize)
+	write(o, "Tracker\{allocs: ")
+	fmt.mete_write_int64(o, t.*.allocs as u64, 64, 1, 0, -1)
+	write(o, ", frees: ")
+	fmt.mete_write_int64(o, t.*.frees as u64, 64, 1, 0, -1)
+	write(o, ", peak: ")
+	write_bytes(o, t.*.peak)
+	write(o, ", live: ")
+	write_bytes(o, t.*.live)
+	write(o, "\}")
+}
+
+// Whether the block `p` of allocator `a` lives in an epoch its arena let
+// go of: such a block does not grow there, and its allocator may have no
+// arena left to ask (`mete_resize` moves it to `context.allocator`).
+fn block_arena_is_gone(a: *Allocator, p: *any) -> bool {
+	if same_fn(a.*.free as *any, mete_epoch_free_block as *any) {
+		return is_closed(a as *any as *Epoch)
+	}
+	if not same_fn(a.*.alloc as *any, mete_tracker_alloc as *any) {
+		return false
+	}
+	let t := a as *any as *Tracker
+	if over_arena(t) { block_arena_is_gone(tracked_epoch(p), p) } else { block_arena_is_gone(t.*.parent, p) }
+}
+
+// --- Blocks with a header -----------------------------------------------------
+//
+// The entry points stay out of line: the runtime inlines into the program, and
+// every release and free site would otherwise carry the whole path (statistics,
+// the allocator's table): the std.http server grew from 281 to 362 KB and
+// compiled 40 % slower. The fast paths around these calls (null and inline
+// checks, reference counts) still inline.
+
+fn context_allocator() -> *Allocator {
+	@ptr(mete_context_allocator() as usize)
+}
+
+fn header_of(p: *any) -> *Block {
+	@ptr(@intFromPtr(p) - HEADER)
+}
+
+fn data_of(b: *Block) -> *any {
+	@ptr(@intFromPtr(b) + HEADER)
+}
+
+// A block of `size` bytes from `a` (counted), its header filled.
+fn block_from(a: *Allocator, size: usize) -> *any {
+	let b := call_alloc(a, size + HEADER) as *Block
+	if @intFromPtr(b) == 0 {
+		out_of_memory()
+	}
+	b.*.allocator = a
+	b.*.size = size
+	mete_count_alloc(size as i64)
+	data_of(b)
+}
+
+// A block of `size` bytes from `context.allocator`.
+fn alloc(size: usize) -> *any {
+	@inline(false)
+	block_from(counted(context_allocator()), size)
+}
+
+// Gives a block back to the allocator that made it.
+fn dealloc(p: *any) {
+	@inline(false)
+	if @intFromPtr(p) == 0 {
+		return
+	}
+	let b := header_of(p)
+	// --dev: a block given back twice. Its header is gone by now (the
+	// heap's list of free blocks lies over it), so the heap is asked
+	// before the header is read: without this the allocator named there
+	// was called at whatever address the list had put in its place.
+	if mete_counting_memory() != 0 and mete_heap_block_free(b as *any) != 0 {
+		panic_text("a block of the heap was freed twice")
+	}
+	mete_count_free(b.*.size as i64)
+	call_free(b.*.allocator, b as *any, b.*.size + HEADER)
+}
+
+// A block of `size` bytes with the contents of `p` (null: a new block),
+// from the allocator that made `p` (a block of an arena freed since: from
+// `context.allocator`).
+fn resize(p: *any, size: usize) -> *any {
+	@inline(false)
+	if @intFromPtr(p) == 0 {
+		return alloc(size)
+	}
+	let old := header_of(p)
+	let a := old.*.allocator
+	let old_size := old.*.size
+	// In place (or moved by the allocator itself) where it can: the header
+	// moves with the data. The live count drops the old size before it
+	// takes the new one, so the peak is what is live at once.
+	let b := resize_in(a, old, old_size + HEADER, size + HEADER)
+	if @intFromPtr(b) != 0 {
+		b.*.size = size
+		mete_count_free(old_size as i64)
+		mete_count_alloc(size as i64)
+		return data_of(b)
+	}
+	// A block of an arena that was freed since moves to `context.allocator`;
+	// its old place goes back to its epoch.
+	let to := if block_arena_is_gone(a, old as *any) { counted(context_allocator()) } else { a }
+	let q := block_from(to, size)
+	memcpy(q, p, (if old_size < size { old_size } else { size }))
+	mete_count_free(old_size as i64)
+	call_free(a, old as *any, old_size + HEADER)
+	q
+}
+
+// `b` made `new_size` bytes by its allocator, or null when it cannot.
+fn resize_in(a: *Allocator, b: *Block, old_size: usize, new_size: usize) -> *Block {
+	let r := a.*.resize else {
+		return @ptr(0)
+	}
+	r(a, b as *any, old_size, new_size) as *Block
+}
+
+fn size_of(n: i64) -> usize {
+	if n > 0 { n as usize } else { 0 }
+}
+
+/// A block from `context.allocator` (the runtime written in Mete: the prelude's
+/// `rt_*`, the C half).
+extern fn mete_mem_alloc(size: i64) -> *any {
+	alloc(size_of(size))
+}
+
+extern fn mete_mem_resize(p: *any, size: i64) -> *any {
+	resize(p, size_of(size))
+}
+
+extern fn mete_mem_free(p: *any) {
+	dealloc(p)
+}
+
+/// A block that is a heap buffer of its own (an array's or a map's
+/// header), counted for the --dev leak report.
+extern fn mete_buffer_alloc(size: i64) -> *any {
+	mete_count_buffer(1)
+	alloc(size_of(size))
+}
+
+extern fn mete_buffer_free(p: *any) {
+	mete_count_buffer(-1)
+	dealloc(p)
+}
+
+/// `mem.alloc(T, n)`: raw memory from `context.allocator`, zeroed; --dev
+/// reports what is never freed.
+extern fn mete_raw_alloc(bytes: i64) -> *any {
+	let n := size_of(bytes)
+	let p := alloc(n)
+	memset(p, 0, n)
+	mete_count_raw(1, n as i64)
+	p
+}
+
+/// `mem.free(buf)`.
+extern fn mete_raw_free(p: *any) {
+	if @intFromPtr(p) == 0 {
+		return
+	}
+	mete_count_raw(-1, -(header_of(p).*.size as i64))
+	dealloc(p)
+}
+
+/// `a.alloc(size)` of an allocator value: straight to it.
+extern fn mete_allocator_alloc(a: i64, size: i64) -> *any {
+	call_alloc(@ptr(a as usize), size as usize)
+}
+
+extern fn mete_allocator_free(a: i64, p: *any, size: i64) {
+	call_free(@ptr(a as usize), p, size as usize)
+}
+
+// --- Boxes --------------------------------------------------------------------
+//
+// A box (`mem.Box[T]`, 12) is allocated straight from the allocator, with no
+// `Block` before it: a binary trees program's 16-byte node takes 32 bytes, not
+// 48. The default heap is called directly, without the allocator's table. The
+// value sits 16 bytes after the start on every target (a 32-bit target pads the
+// allocator's pointer).
+
+/// A box's header (`mete_box`).
+pub extern struct Box {
+	refs: i64
+	allocator: *Allocator
+}
+
+const BOX_ITEM: usize = 16
+
+fn is_heap(a: *Allocator) -> bool {
+	@intFromPtr(a) == @intFromPtr(mete_heap_allocator())
+}
+
+/// A box for a value of `size` bytes, one reference. The heap's path is small
+/// enough to inline into the program (a binary trees program makes 160 M
+/// boxes); any other allocator's is a call.
+extern fn mete_box_new(size: i64) -> *Box {
+	@inline(true)
+	let a := context_allocator()
+	let n := BOX_ITEM + size as usize
+	if not is_heap(a) {
+		return box_from(a, n)
+	}
+	let b := mete_heap_get(n) as *Box
+	if @intFromPtr(b) == 0 {
+		out_of_memory()
+	}
+	box_made(b, a, n)
+}
+
+// A box of `n` bytes from `a`, not the heap. A box in an arena is counted like
+// a block with a header: it names the arena's epoch.
+fn box_from(a: *Allocator, n: usize) -> *Box {
+	@inline(false)
+	let by := counted(a)
+	let b := call_alloc(by, n) as *Box
+	if @intFromPtr(b) == 0 {
+		out_of_memory()
+	}
+	box_made(b, by, n)
+}
+
+fn box_made(b: *Box, a: *Allocator, n: usize) -> *Box {
+	@inline(true)
+	b.*.refs = 1
+	b.*.allocator = a
+	mete_count_alloc(n as i64)
+	mete_count_buffer(1)
+	b
+}
+
+extern fn mete_box_retain(b: *Box) {
+	@inline(true)
+	if @intFromPtr(b) != 0 {
+		mete_rc_inc(&b.*.refs)
+	}
+}
+
+/// One reference less; true (1) when it was the last.
+extern fn mete_box_release(b: *Box) -> i32 {
+	@inline(true)
+	(@intFromPtr(b) != 0 and mete_rc_dec(&b.*.refs) != 0) as i32
+}
+
+/// Frees a box whose last reference went; `size` is its value's, as given
+/// to `mete_box_new`: the allocator and the statistics get the block's
+/// size back without a header.
+extern fn mete_box_free(b: *Box, size: i64) {
+	@inline(true)
+	// A box that never leaves its function is a slot of the frame (the compiler
+	// `stack_box_header`), marked by having no allocator: there is nothing to
+	// give back and nothing was counted.
+	let a := b.*.allocator
+	if @intFromPtr(a) == 0 {
+		return
+	}
+	let n := BOX_ITEM + size as usize
+	mete_count_free(n as i64)
+	if is_heap(a) {
+		mete_heap_put(b as *any)
+	} else {
+		call_free(a, b as *any, n)
+	}
+	mete_count_buffer(-1)
+}
+
+/// Whether a new box may take `b`'s place (a rewrite that reuses it). One
+/// reference: the caller's, so no other thread can change the count and a plain
+/// read is enough. A box in a frame (no allocator) or from another allocator
+/// than new boxes come from now (an arena that ended, the heap inside an
+/// arena's block) must not stand in for a new one, which would then live and
+/// die with the wrong memory.
+extern fn mete_box_reusable(b: *Box) -> i32 {
+	(@intFromPtr(b) != 0 and b.*.refs == 1 and @intFromPtr(b.*.allocator) == @intFromPtr(counted(context_allocator()))) as i32
+}
+
+/// A new box with a copy of `b`'s value (null: null).
+extern fn mete_box_copy(b: *Box, size: i64) -> *Box {
+	if @intFromPtr(b) == 0 {
+		return @ptr(0)
+	}
+	let copy := mete_box_new(size)
+	memcpy(@ptr(@intFromPtr(copy) + BOX_ITEM), @ptr(@intFromPtr(b) + BOX_ITEM), size as usize)
+	copy
+}
+
+// --- The leak check and the report -------------------------------------------
+
+extern fn mete_stat(which: i32) -> i64
+// Tasks still running: their values are alive.
+extern fn mete_unfinished_tasks() -> i64
+// Writes out what `print` buffered, so the report comes after it.
+extern fn mete_probe_begin()
+
+const STAT_LIVE_BUFFERS: i32 = 0
+const STAT_TOTAL_ALLOCS: i32 = 1
+const STAT_PEAK_BYTES: i32 = 3
+const STAT_RAW_BLOCKS: i32 = 4
+const STAT_RAW_BYTES: i32 = 5
+
+/// --dev only: every value is released when its function returns, so after
+/// `main` no heap buffer may be left. A leftover one is a compiler bug: said so
+/// instead of failing silently.
+extern fn mete_check_leaks() {
+	let live := mete_stat(STAT_LIVE_BUFFERS)
+	if mete_unfinished_tasks() != 0 or live == 0 {
+		return
+	}
+	mete_probe_begin()
+	let o := mete_stream(2)
+	write(o, "mete: ")
+	fmt.mete_write_int64(o, live as u64, 64, 1, 0, -1)
+	write(o, " heap buffer(s) leaked (compiler bug)\n")
+}
+
+/// The end of `main`: with `always` (`--report-alloc`) the allocations and
+/// their peak; raw memory never freed in --dev; then the leak check.
+extern fn mete_alloc_report(always: i32) {
+	let raw := mete_stat(STAT_RAW_BLOCKS)
+	if always != 0 or raw != 0 {
+		mete_probe_begin()
+		let o := mete_stream(2)
+		write(o, "mete: memory: ")
+		fmt.mete_write_int64(o, mete_stat(STAT_TOTAL_ALLOCS) as u64, 64, 1, 0, -1)
+		write(o, " allocation(s), peak ")
+		write_bytes(o, mete_stat(STAT_PEAK_BYTES))
+		write(o, "\n")
+		if raw != 0 {
+			write(o, "mete: leak: ")
+			fmt.mete_write_int64(o, raw as u64, 64, 1, 0, -1)
+			write(o, " block(s) of raw memory (")
+			write_bytes(o, mete_stat(STAT_RAW_BYTES))
+			write(o, ") never freed: `mem.alloc` without `mem.free`\n")
+		}
+	}
+	mete_check_leaks()
+}

@@ -1,0 +1,204 @@
+// A panic unwinds, by the runtime's own unwinder, on macOS, Linux and Windows.
+//
+// `mete_panic` prints its message and then calls `mete_panic_unwind`, here.
+// Every frame of Mete code that owns a value or holds a `defer` has a landing
+// pad, listed in the function's table (lsda_unix.mete); the frames that end a
+// panic (a task's entry, `task.catch`, the C `main`) have a pad that *catches*.
+// Unwinding is two walks up the stack, frame by frame (frames_<os>.mete):
+//
+//  1. the search: is there a frame that catches? Nothing runs. If none
+//     does (a thread that runs no Mete entry; a frame with no unwind
+//     information on the way) the panic ends the task as it did before
+//     there was unwinding, without the drops;
+//  2. the cleanup: the first frame with a pad for the call it is in is
+//     entered at the pad, with its registers as they were at that call.
+//     The pad drops what the frame owns, runs its `defer`s, and ends
+//     with `mete_unwind_resume`, which goes on from there to the next
+//     pad; the pad that catches does not resume.
+//
+// Only frames whose personality is Mete's are asked for pads. A frame of C code
+// between Mete frames is passed by its frame information; its own cleanups (C++
+// destructors) do not run.
+//
+// The state of an unwinding is the task's (`mete_task_unwinds`): a panic
+// while a task unwinds ends the program at once (task.mete).
+
+const sys := @import("../sys/sys.mete")
+const cfi := @import("cfi_unix.mete")
+const foreign := @import("foreign.mete")
+const frames := @import("frames.mete")
+const lsda := @import("lsda_unix.mete")
+
+extern fn mete_regs_take(regs: *usize)
+extern fn mete_regs_enter(regs: *usize) -> never
+extern fn mete_eh_personality(version: i32, actions: i32, class: u64, exc: *any, ctx: *any) -> i32
+extern fn mete_task_unwinds(on: i32, exc: *any)
+extern fn mete_panic_end() -> never
+extern fn mete_drop_take(exc: **any) -> i32
+extern fn mete_stderr_unlock()
+// The C library's: the exception's block is freed by the task's code
+// (task.mete, one `free` for every target).
+extern fn calloc(n: usize, size: usize) -> *any
+extern fn free(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+
+/// `METE\0PNC`: the class of a Mete panic's exception.
+pub const CLASS: u64 = 0x4d45544500504e43
+
+// The exception a panic raises: the head of the system unwinders'
+// `_Unwind_Exception` (a class, a cleanup function, two words of the
+// unwinder's own), so that a pad is handed the same thing whoever
+// unwinds. Ours uses the class alone.
+extern struct Exception {
+	class: u64
+	cleanup: usize
+	private_1: usize
+	private_2: usize
+}
+
+// The address Mete's frames name as their personality.
+fn ours() -> usize {
+	let f: extern fn(i32, i32, u64, *any, *any) -> i32 = mete_eh_personality
+	@intFromPtr(f as *any)
+}
+
+// What the frame `f.*`, looked up by `pc`, has for the call it is in:
+// `lsda.NOTHING`, `CLEANUP` or `CATCH` with the pad in `pad.*`, or
+// `UNKNOWN`. A frame that is not Mete's has nothing.
+fn pad_of(f: *frames.Frame, pc: usize, pad: *usize) -> i32 {
+	if f.*.lsda == 0 or f.*.personality != ours() {
+		return lsda.NOTHING
+	}
+	lsda.find(f.*.lsda, f.*.start, pc, pad)
+}
+
+// How many frames a walk passes at most: a stack deeper than this is
+// not unwound (8 MiB of the smallest frames is fewer).
+const FRAMES_MAX: i64 = 1000000
+
+/// The search: whether a frame above the one `from.*` is in (that frame
+/// included) catches. `from.*` is not changed.
+pub fn catches(from: *cfi.Regs) -> bool {
+	let mut regs := cfi.Regs{r: [0; 97], pc: 0}
+	memcpy(&regs as *any, from as *any, @sizeOf(cfi.Regs) as usize)
+	let mut f := frames.Frame{start: 0, lsda: 0, personality: 0, fde: 0, encoding: 0}
+	let mut n: i64 = 0
+	while regs.pc != 0 and n < FRAMES_MAX {
+		// A return address: looked up inside its call.
+		let pc := regs.pc - 1
+		if not frames.frame_of(pc, &f) {
+			return false
+		}
+		let mut pad: usize = 0
+		let found := pad_of(&f, pc, &pad)
+		if found == lsda.CATCH {
+			return true
+		}
+		if found == lsda.UNKNOWN or not frames.leave(&f, pc, &regs) {
+			return false
+		}
+		n += 1
+	}
+	false
+}
+
+/// The cleanup: walks up from the frame `regs.*` is in and enters the
+/// first pad it finds, with `exc` (and whether the pad catches) in the
+/// two registers a pad is handed. Returns only when no frame has a pad
+/// (the walk reached the stack's first frame, or a frame it cannot
+/// leave).
+pub fn to_next_pad(regs: *cfi.Regs, exc: *any) {
+	let mut f := frames.Frame{start: 0, lsda: 0, personality: 0, fde: 0, encoding: 0}
+	let mut n: i64 = 0
+	while regs.*.pc != 0 and n < FRAMES_MAX {
+		let pc := regs.*.pc - 1
+		if not frames.frame_of(pc, &f) {
+			return
+		}
+		let mut pad: usize = 0
+		let found := pad_of(&f, pc, &pad)
+		if found == lsda.CLEANUP or found == lsda.CATCH {
+			regs.*.r[0] = @intFromPtr(exc)
+			regs.*.r[1] = if found == lsda.CATCH { 1 } else { 0 }
+			regs.*.pc = pad
+			mete_regs_enter(&regs.*.r[0])
+		}
+		if found == lsda.UNKNOWN or not frames.leave(&f, pc, regs) {
+			return
+		}
+		n += 1
+	}
+}
+
+// Unwinds the panicking task's frames. Returns only when no frame
+// catches: the caller then ends the task the old way.
+fn raise(exc: *any) {
+	@inline(false)
+	let mut regs := cfi.Regs{r: [0; 97], pc: 0}
+	mete_regs_take(&regs.r[0])
+	if not catches(&regs) {
+		return
+	}
+	to_next_pad(&regs, exc)
+}
+
+/// The second half of a panic (after `mete_panic_begin` and, for a
+/// failed `assert`, the values it prints): unwinds, then ends the task.
+extern fn mete_panic_unwind() -> never {
+	// The report on stderr is complete: the `defer`s that run now may
+	// print too.
+	mete_stderr_unlock()
+	let exc := calloc(1, @sizeOf(Exception) as usize) as *Exception
+	if @intFromPtr(exc) != 0 {
+		exc.*.class = CLASS
+		mete_task_unwinds(1, exc as *any)
+		raise(exc as *any)
+		// Nothing catches it: it ends without the drops.
+		let nothing: *any = @ptr(0)
+		mete_task_unwinds(0, nothing)
+		free(exc as *any)
+	}
+	mete_panic_end()
+}
+
+/// After a statement that ran destructors: the panic of one, if it waits
+/// (`mete_drop_hold`), goes on from the caller's frame.
+extern fn mete_drop_go_on() {
+	let mut exc: *any = @ptr(0)
+	if mete_drop_take(&exc) == 0 {
+		return
+	}
+	raise(exc)
+	let nothing: *any = @ptr(0)
+	mete_task_unwinds(0, nothing)
+	free(exc)
+	mete_panic_end()
+}
+
+/// The end of a cleanup pad (the compiler calls it where the compiler would
+/// `resume`): the unwinding goes on from the pad's frame to the next pad. Never
+/// returns: the search found a frame that catches before any pad ran.
+extern fn mete_unwind_resume(exc: *any) -> never {
+	let e := exc as *Exception
+	if e.*.class != CLASS {
+		// A foreign exception's unwinding, which its own unwinder runs.
+		foreign.resume(exc)
+	}
+	let mut regs := cfi.Regs{r: [0; 97], pc: 0}
+	mete_regs_take(&regs.r[0])
+	to_next_pad(&regs, exc)
+	// The frame that catches was there in the search and is not now:
+	// the stack or the tables changed under the unwinding.
+	let msg := "panic: the unwinding of a panic lost its way\n".bytes()
+	sys.sys_write(2, &msg[0] as *u8, len(msg) as usize)
+	sys.sys_abort()
+}
+
+extern fn raise_test_search(out: *i32) -> i64 {
+	@inline(false)
+	let mut regs := cfi.Regs{r: [0; 97], pc: 0}
+	mete_regs_take(&regs.r[0])
+	out.* = if catches(&regs) { 1 } else { 0 }
+	// The registers searched from are as they were.
+	if regs.pc != 0 { 1 } else { 0 }
+}

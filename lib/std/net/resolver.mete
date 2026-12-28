@@ -1,0 +1,793 @@
+// Names to addresses and back.
+//
+//     let ips := try net.lookup_host("example.com")     // [93.184.216.34, 2606:2800:220:1:...]
+//     let r := net.Resolver.system()                    // keep one: it caches
+//     let mx := try r.lookup_mx("gmail.com")
+//
+// Two modes. `Pure` (the default, as Go's on Linux) reads /etc/hosts and
+// /etc/resolv.conf and speaks DNS itself: over UDP through the poller
+// (a `server` task parks, no worker blocks), over TCP when an answer is
+// truncated, with EDNS0, a cache that keeps answers for their TTL and
+// failures for the zone's negative TTL (RFC 2308), `search` / `ndots`,
+// and IDNA for names that are not ASCII. `System` asks the system's own
+// resolver (macOS and Windows: `getaddrinfo`, for mDNS, VPN resolvers) through
+// `task.blocking`; it covers `lookup_host` and `lookup_addr`, the other
+// lookups stay pure. On Linux there is no system resolver for a program
+// without a C library: `System` is `Pure` there, as in Go.
+//
+// `localhost` and names under it are the loopback addresses (RFC 6761)
+// unless /etc/hosts says otherwise; they are never sent to a server.
+
+const task := @import("std/task")
+const time := @import("std/time")
+const random := @import("std/crypto").random
+const punycode := @import("std/unicode").punycode
+const addr := @import("addr.mete")
+const config := @import("config.mete")
+const dns := @import("dns.mete")
+const sock := @import("sock.mete")
+const tcp := @import("tcp.mete")
+const udp := @import("udp.mete")
+const NetError := @import("error.mete").NetError
+
+/// How a resolver looks names up: `Pure` asks DNS servers itself,
+/// `System` asks the operating system.
+pub enum ResolverMode {
+	Pure
+	System
+}
+
+/// One line of /etc/hosts: an address and its names.
+pub struct HostEntry {
+	pub ip: addr.IpAddr
+	pub names: [..]str
+}
+
+/// An MX record: where mail for a domain goes, lowest preference first.
+pub struct Mx {
+	pub host: str
+	pub preference: i64
+}
+
+/// An SRV record (RFC 2782): a service's host and port.
+pub struct Srv {
+	pub target: str
+	pub port: i64
+	pub priority: i64
+	pub weight: i64
+}
+
+// A cached answer or failure, until `expires` (monotonic ns).
+struct CacheEntry {
+	msg: dns.Message
+	expires: i64
+	negative: bool
+}
+
+struct Cache {
+	entries: map[str]CacheEntry
+}
+
+const CACHE_LIMIT := 1024
+// A failure without a SOA to say how long: kept this long (seconds).
+const DEFAULT_NEGATIVE_TTL := 30
+
+/// How names are resolved; copies share the cache and the counters.
+pub struct Resolver {
+	pub mode: ResolverMode
+	/// The servers asked, in order (`rotate`: starting at a different one
+	/// each time).
+	pub servers: [..]addr.SocketAddr
+	/// Domains tried after a name with fewer than `ndots` dots.
+	pub search: [..]str
+	pub ndots: i64
+	/// Per try, and the number of rounds over the servers.
+	pub timeout: time.Duration
+	pub attempts: i64
+	pub rotate: bool
+	pub edns: bool
+	/// Always TCP (resolv.conf `use-vc`).
+	pub tcp_only: bool
+	pub hosts: [..]HostEntry
+	cache: task.Mutex[Cache]
+	// `task.Atomic`: a handle, so copies count together.
+	sent: task.Atomic[i64]
+	hits: task.Atomic[i64]
+
+	/// A pure resolver asking `servers`, with no hosts entries and no
+	/// search domains.
+	pub fn new(servers: own [..]addr.SocketAddr) -> Resolver {
+		let search: [..]str = []
+		let hosts: [..]HostEntry = []
+		let entries: map[str]CacheEntry = {}
+		Resolver{mode: ResolverMode.Pure, servers: servers, search: search, ndots: 1, timeout: time.SECOND * 5, attempts: 2, rotate: false, edns: true, tcp_only: false, hosts: hosts, cache: task.Mutex[Cache].new(Cache{entries: entries}), sent: task.Atomic[i64].new(0), hits: task.Atomic[i64].new(0)}
+	}
+
+	/// The system's configuration: /etc/resolv.conf and /etc/hosts (each
+	/// missing file means its defaults: the servers 127.0.0.1 and ::1, no
+	/// entries). On Windows the servers of the network interfaces and the
+	/// hosts file in the system's folder.
+	pub fn system() -> Resolver {
+		Resolver.from_config(config.resolv_conf(), config.hosts())
+	}
+
+	/// A resolver from the text of a resolv.conf and of a hosts file.
+	pub fn from_config(resolv_conf: str, hosts_text: str) -> Resolver {
+		let servers: [..]addr.SocketAddr = []
+		let mut r := Resolver.new(servers)
+		apply_resolv_conf(r, resolv_conf)
+		r.hosts = parse_hosts(hosts_text)
+		r
+	}
+
+	/// The same configuration asking the C library instead.
+	pub fn with_mode(self, mode: ResolverMode) -> Resolver {
+		let mut r := self.clone()
+		r.mode = mode
+		r
+	}
+
+	/// Queries sent to servers, and answers that came from the cache.
+	pub fn queries_sent(self) -> i64 {
+		self.sent.load()
+	}
+
+	/// How many lookups the cache answered.
+	pub fn cache_hits(self) -> i64 {
+		self.hits.load()
+	}
+
+	/// Forgets every cached answer.
+	pub fn clear_cache(self) {
+		let mut g := self.cache.lock()
+		g.entries = {}
+	}
+
+	// --- Lookups --------------------------------------------------------------------------
+
+	/// The addresses of `name`: IPv4 first, then IPv6.
+	pub fn lookup_host(self, name: str) -> NetError![..]addr.IpAddr {
+		let host := if name.ends_with(".") { name[0..len(name) - 1] } else { name }
+		if len(host) == 0 {
+			return NetError.InvalidAddress(name, "an empty name")
+		}
+		if let ip := addr.IpAddr.parse(host) {
+			let mut one: [..]addr.IpAddr
+			one.append(ip)
+			return one
+		}
+		let from_hosts := self.hosts_lookup(host)
+		if len(from_hosts) > 0 {
+			return from_hosts
+		}
+		if is_localhost(host) {
+			let mut both: [..]addr.IpAddr
+			both.append(addr.IpAddr.localhost_v4())
+			both.append(addr.IpAddr.localhost_v6())
+			return both
+		}
+		if self.mode == ResolverMode.System {
+			// Where the system has no resolver of its own for us (Linux:
+			// `getaddrinfo` is the C library's), `System` is this
+			// resolver, as Go's is there.
+			match system_lookup(host) {
+				ok(found) => return found
+				err(e) => {
+					if not is_unsupported(e) {
+						return e
+					}
+				}
+			}
+		}
+		let mut found: [..]addr.IpAddr
+		let mut last := NetError.NotFound(host)
+		for candidate in try self.candidates(host) {
+			let mut any_answer := false
+			for qtype in [dns.TYPE_A, dns.TYPE_AAAA] {
+				match self.query(candidate, qtype) {
+					ok(m) => {
+						any_answer = true
+						for r in m.answers_for(candidate, qtype) {
+							match r.data {
+								A(ip) => found.append(addr.IpAddr.V4(ip))
+								AAAA(ip) => found.append(addr.IpAddr.V6(ip))
+								_ => {}
+							}
+						}
+					}
+					err(e) => last = worse(last, e)
+				}
+			}
+			if len(found) > 0 {
+				return found
+			}
+			let _ := any_answer
+		}
+		return if is_not_found(last) { NetError.NotFound(host) } else { last }
+	}
+
+	/// The names of `ip` (PTR records, or /etc/hosts), without final dots.
+	pub fn lookup_addr(self, ip: addr.IpAddr) -> NetError![..]str {
+		let mut names: [..]str
+		for e in self.hosts {
+			if e.ip == ip {
+				for n in e.names {
+					names.append(n)
+				}
+			}
+		}
+		if len(names) > 0 {
+			return names
+		}
+		if self.mode == ResolverMode.System {
+			match system_reverse(ip) {
+				ok(found) => return found
+				err(e) => {
+					if not is_unsupported(e) {
+						return e
+					}
+				}
+			}
+		}
+		let rev := reverse_name(ip)
+		let m := try self.query(rev, dns.TYPE_PTR)
+		for r in m.answers_for(rev, dns.TYPE_PTR) {
+			if let PTR(n) := r.data {
+				names.append(n)
+			}
+		}
+		if len(names) == 0 {
+			return NetError.NotFound("{ip}")
+		}
+		names
+	}
+
+	/// Mail servers, lowest preference first (and by name among equals).
+	pub fn lookup_mx(self, name: str) -> NetError![..]Mx {
+		let mut out: [..]Mx
+		for r in try self.records(name, dns.TYPE_MX) {
+			if let MX(p, h) := r.data {
+				out.append(Mx{host: h, preference: p})
+			}
+		}
+		out.sort_by(fn(a: Mx, b: Mx) -> Order {
+			if a.preference != b.preference { a.preference.cmp(b.preference) } else { a.host.cmp(b.host) }
+		})
+		out
+	}
+
+	/// Each TXT record's strings joined (an SPF or DKIM record is split
+	/// into 255-byte strings).
+	pub fn lookup_txt(self, name: str) -> NetError![..]str {
+		let mut out: [..]str
+		for r in try self.records(name, dns.TYPE_TXT) {
+			if let TXT(parts) := r.data {
+				out.append(parts.join(""))
+			}
+		}
+		out
+	}
+
+	/// `_service._proto.name` (`lookup_srv("xmpp-server", "tcp",
+	/// "example.com")`): by priority, then the higher weight first.
+	pub fn lookup_srv(self, service: str, proto: str, name: str) -> NetError![..]Srv {
+		let full := if len(service) == 0 and len(proto) == 0 { name } else { "_{service}._{proto}.{name}" }
+		let mut out: [..]Srv
+		for r in try self.records(full, dns.TYPE_SRV) {
+			if let SRV(p, w, port, t) := r.data {
+				out.append(Srv{target: t, port: port, priority: p, weight: w})
+			}
+		}
+		out.sort_by(fn(a: Srv, b: Srv) -> Order {
+			if a.priority != b.priority { a.priority.cmp(b.priority) } else { b.weight.cmp(a.weight) }
+		})
+		out
+	}
+
+	/// The canonical name: the end of the CNAME chain (the name itself
+	/// when it has none).
+	pub fn lookup_cname(self, name: str) -> NetError!str {
+		let mut current := if name.ends_with(".") { name[0..len(name) - 1] } else { name }
+		for _ in 0..16 {
+			let m := try self.query(current, dns.TYPE_CNAME)
+			let mut next := ""
+			for r in m.answers {
+				if let CNAME(t) := r.data {
+					if lower(r.name) == lower(current) {
+						next = t
+					}
+				}
+			}
+			if len(next) == 0 {
+				return current
+			}
+			current = next
+		}
+		NetError.Dns(name, "a CNAME chain longer than 16")
+	}
+
+	/// The name servers of `name` (its NS records).
+	pub fn lookup_ns(self, name: str) -> NetError![..]str {
+		let mut out: [..]str
+		for r in try self.records(name, dns.TYPE_NS) {
+			if let NS(h) := r.data {
+				out.append(h)
+			}
+		}
+		out
+	}
+
+	// The records of `qtype` for `name`, through the search list.
+	fn records(self, name: str, qtype: i64) -> NetError![..]dns.Record {
+		let host := if name.ends_with(".") { name[0..len(name) - 1] } else { name }
+		let mut last := NetError.NotFound(host)
+		for candidate in try self.candidates(host) {
+			match self.query(candidate, qtype) {
+				ok(m) => {
+					let found := m.answers_for(candidate, qtype)
+					if len(found) > 0 {
+						return found
+					}
+				}
+				err(e) => last = worse(last, e)
+			}
+		}
+		return if is_not_found(last) { NetError.NotFound(host) } else { last }
+	}
+
+	// The names to try for `host`, in ASCII: as it is first when it has
+	// `ndots` dots (or ended with one), else the search domains first.
+	fn candidates(self, host: str) -> NetError![..]str {
+		let ascii := match punycode.to_ascii(host) {
+			ok(v) => v
+			err(_) => return NetError.InvalidAddress(host, "not a valid domain name")
+		}
+		let mut out: [..]str
+		let dots := len(ascii.split(".")) - 1
+		if dots >= self.ndots {
+			out.append(ascii)
+		}
+		for d in self.search {
+			out.append("{ascii}.{d}")
+		}
+		if dots < self.ndots {
+			out.append(ascii)
+		}
+		out
+	}
+
+	fn hosts_lookup(self, host: str) -> [..]addr.IpAddr {
+		let key := lower(host)
+		let mut v4: [..]addr.IpAddr
+		let mut v6: [..]addr.IpAddr
+		for e in self.hosts {
+			for n in e.names {
+				if lower(n) == key {
+					if e.ip.is_ipv4() { v4.append(e.ip.clone()) } else { v6.append(e.ip.clone()) }
+				}
+			}
+		}
+		for ip in v6 {
+			v4.append(ip)
+		}
+		v4
+	}
+
+	// --- Asking the servers ------------------------------------------------------------------
+
+	/// The answer for `name` / `qtype`: from the cache, else from the
+	/// servers. A name error (NXDOMAIN) is `NotFound`, and is cached too.
+	pub fn query(self, name: str, qtype: i64) -> NetError!dns.Message {
+		let key := "{qtype} {lower(name)}"
+		{
+			let g := self.cache.lock()
+			if let e := g.entries.get(key) {
+				if e.expires > time.now() {
+					self.hits.add(1)
+					if e.negative {
+						return NetError.NotFound(name)
+					}
+					return e.msg
+				}
+			}
+		}
+		if len(self.servers) == 0 {
+			return NetError.Dns(name, "no name servers configured")
+		}
+		let mut last := NetError.TimedOut
+		let start := if self.rotate { random.int(len(self.servers)) } else { 0 }
+		for _ in 0..(if self.attempts < 1 { 1 } else { self.attempts }) {
+			for k in 0..len(self.servers) {
+				let server := self.servers[(start + k) % len(self.servers)]
+				match self.exchange(server, name, qtype, self.edns) {
+					ok(m) => {
+						if m.rcode == dns.RCODE_NAME_ERROR {
+							self.remember(key, m, true)
+							return NetError.NotFound(name)
+						}
+						if m.rcode == dns.RCODE_OK {
+							self.remember(key, m.clone(), false)
+							return m
+						}
+						last = NetError.Dns(name, rcode_text(m.rcode))
+					}
+					err(e) => last = e
+				}
+			}
+		}
+		last
+	}
+
+	// One question to one server: UDP, then TCP when the answer is cut; an
+	// old server that refuses EDNS (FORMERR) is asked again without it.
+	fn exchange(self, server: addr.SocketAddr, name: str, qtype: i64, edns: bool) -> NetError!dns.Message {
+		let id := random.int(65536)
+		let q := dns.Message.query(id, name, qtype, edns)
+		let wire := try q.encode()
+		self.sent.add(1)
+		let mut m := if self.tcp_only { try self.over_tcp(server, wire) } else { try self.over_udp(server, wire, id, name, qtype) }
+		if m.truncated and not self.tcp_only {
+			self.sent.add(1)
+			m = try self.over_tcp(server, wire)
+		}
+		if m.id != id or not m.response {
+			return NetError.Dns(name, "an answer to another question")
+		}
+		if m.rcode == dns.RCODE_FORMAT_ERROR and edns {
+			return self.exchange(server, name, qtype, false)
+		}
+		m
+	}
+
+	fn over_udp(self, server: addr.SocketAddr, wire: []u8, id: i64, name: str, qtype: i64) -> NetError!dns.Message {
+		let local := if server.ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
+		let s := try udp.UdpSocket.bind(local)
+		try s.connect_addr(server)
+		s.set_read_timeout(self.timeout)
+		let _ := try s.send(wire)
+		let mut buf: [..]u8
+		for _ in 0..65535 {
+			buf.append(0)
+		}
+		// Datagrams that are not the answer (a late one to an earlier try,
+		// a spoof) are skipped until the time runs out.
+		let deadline := time.Instant.now().add(self.timeout)
+		while true {
+			s.set_read_deadline(deadline)
+			let n := try s.recv(buf)
+			let m := dns.Message.parse(buf[0..n]) else {
+				continue
+			}
+			if m.id == id and m.response and len(m.questions) == 1 and lower(m.questions[0].name) == lower(name) and m.questions[0].qtype == qtype {
+				s.close()
+				return m
+			}
+		}
+		NetError.TimedOut
+	}
+
+	fn over_tcp(self, server: addr.SocketAddr, wire: []u8) -> NetError!dns.Message {
+		let c := try tcp.connect_timeout("{server}", self.timeout)
+		c.set_timeout(self.timeout)
+		let mut framed: [..]u8
+		framed.append(((len(wire) >> 8) & 0xFF) as u8)
+		framed.append((len(wire) & 0xFF) as u8)
+		for b in wire {
+			framed.append(b)
+		}
+		let _ := try c.write(framed)
+		let head := try read_exactly(c, 2)
+		let size := ((head[0] as i64) << 8) | (head[1] as i64)
+		let body := try read_exactly(c, size)
+		c.close()
+		dns.Message.parse(body)
+	}
+
+	fn remember(self, key: str, m: own dns.Message, negative: bool) {
+		let ttl := if negative { negative_ttl(m) } else { min_ttl(m) }
+		if ttl <= 0 {
+			return
+		}
+		let mut g := self.cache.lock()
+		if len(g.entries) >= CACHE_LIMIT {
+			g.entries = {}
+		}
+		g.entries[key] = CacheEntry{msg: m, expires: time.now() + ttl * 1000000000, negative: negative}
+	}
+}
+
+// Of two failures over the search list, the one to report: a name that
+// does not exist under one suffix says nothing about a server that failed
+// or did not answer under another (as Go reports it).
+fn worse(kept: NetError, new: NetError) -> NetError {
+	if is_not_found(kept) { new } else { kept }
+}
+
+fn is_not_found(e: NetError) -> bool {
+	match e {
+		NotFound(_) => true
+		_ => false
+	}
+}
+
+// "The system has no resolver of its own for us" (the runtime's answer on
+// Linux): `System` then goes on as `Pure`.
+fn is_unsupported(e: NetError) -> bool {
+	match e {
+		Unsupported(_) => true
+		_ => false
+	}
+}
+
+fn rcode_text(code: i64) -> str {
+	match code {
+		1 => "FORMERR (the server could not read the question)"
+		2 => "SERVFAIL (the server failed)"
+		4 => "NOTIMP (the server does not do this)"
+		5 => "REFUSED (the server will not answer)"
+		_ => "response code {code}"
+	}
+}
+
+fn read_exactly(c: tcp.Conn, n: i64) -> NetError![..]u8 {
+	let mut out: [..]u8
+	for _ in 0..n {
+		out.append(0)
+	}
+	let mut at := 0
+	while at < n {
+		let got := try c.read(out[at..n])
+		if got == 0 {
+			return NetError.ReadFailed
+		}
+		at += got
+	}
+	out
+}
+
+// The smallest TTL of the answers (what the cache may keep them for);
+// an answer with no records (NODATA) uses the negative TTL.
+fn min_ttl(m: dns.Message) -> i64 {
+	if len(m.answers) == 0 {
+		return negative_ttl(m)
+	}
+	let mut t := 0x7FFFFFFF
+	for r in m.answers {
+		if r.ttl < t {
+			t = r.ttl
+		}
+	}
+	t
+}
+
+// RFC 2308 5: the SOA's TTL or its minimum field, the smaller.
+fn negative_ttl(m: dns.Message) -> i64 {
+	for r in m.authority {
+		if let SOA(_, _, _, _, _, _, minimum) := r.data {
+			return if r.ttl < minimum { r.ttl } else { minimum }
+		}
+	}
+	DEFAULT_NEGATIVE_TTL
+}
+
+fn lower(s: str) -> str {
+	let mut b: [..]u8
+	for c in s.bytes() {
+		b.append(if c >= 65 and c <= 90 { c + 32 } else { c })
+	}
+	str.from_utf8(b) else { s }
+}
+
+fn is_localhost(host: str) -> bool {
+	let h := lower(host)
+	h == "localhost" or h.ends_with(".localhost")
+}
+
+/// `4.3.2.1.in-addr.arpa`, or the 32 nibbles of an IPv6 address
+/// backwards under `ip6.arpa`.
+pub fn reverse_name(ip: addr.IpAddr) -> str {
+	let o := ip.unmap().octets()
+	let mut parts: [..]str
+	let digits := "0123456789abcdef".bytes()
+	let mut i := len(o)
+	while i > 0 {
+		i -= 1
+		if len(o) == 4 {
+			parts.append("{o[i]}")
+		} else {
+			let lo: [1]u8 = [digits[(o[i] & 15) as i64]]
+			let hi: [1]u8 = [digits[(o[i] >> 4) as i64]]
+			parts.append(str.from_utf8(lo) else { "" })
+			parts.append(str.from_utf8(hi) else { "" })
+		}
+	}
+	"{parts.join(".")}.{if len(o) == 4 { "in-addr.arpa" } else { "ip6.arpa" }}"
+}
+
+// --- Configuration files --------------------------------------------------------------------
+
+/// The entries of a hosts file: `address name aliases...`, `#` comments.
+pub fn parse_hosts(text: str) -> [..]HostEntry {
+	let mut out: [..]HostEntry
+	for raw in text.split("\n") {
+		let line := if let at := raw.find("#") { raw[0..at] } else { raw }
+		let fields := words(line)
+		if len(fields) < 2 {
+			continue
+		}
+		let ip := addr.IpAddr.parse(fields[0]) else {
+			continue
+		}
+		let mut names: [..]str
+		for k in 1..len(fields) {
+			names.append(fields[k])
+		}
+		out.append(HostEntry{ip: ip, names: names})
+	}
+	out
+}
+
+fn words(line: str) -> [..]str {
+	let mut out: [..]str
+	for part in line.replace("\t", " ").replace("\r", " ").split(" ") {
+		if len(part) > 0 {
+			out.append(part)
+		}
+	}
+	out
+}
+
+// resolv.conf: `nameserver`, `search` / `domain`, and the `options`
+// ndots:N, timeout:N, attempts:N, rotate, edns0, use-vc. Without a
+// nameserver line, 127.0.0.1 and ::1 (as glibc and Go).
+fn apply_resolv_conf(r: mut Resolver, text: str) {
+	let mut servers: [..]addr.SocketAddr
+	for raw in text.split("\n") {
+		let fields := words(raw)
+		if len(fields) == 0 or fields[0].starts_with("#") or fields[0].starts_with(";") {
+			continue
+		}
+		let key := fields[0]
+		if key == "nameserver" and len(fields) > 1 {
+			if let ip := addr.IpAddr.parse(fields[1]) {
+				servers.append(addr.SocketAddr{ip: ip, port: 53})
+			}
+		} else if key == "search" or key == "domain" {
+			let mut list: [..]str
+			for k in 1..len(fields) {
+				// `search .` (systemd-resolved writes it) is the root: the
+				// name itself, which is asked for anyway (BE-E).
+				if fields[k] == "." { continue }
+				list.append(if fields[k].ends_with(".") { fields[k][0..len(fields[k]) - 1] } else { fields[k] })
+			}
+			r.search = list
+		} else if key == "options" {
+			for k in 1..len(fields) {
+				let o := fields[k]
+				if o.starts_with("ndots:") {
+					r.ndots = clamp(o[6..len(o)].parse_int() else { 1 }, 0, 15)
+				} else if o.starts_with("timeout:") {
+					r.timeout = time.SECOND * clamp(o[8..len(o)].parse_int() else { 5 }, 1, 30)
+				} else if o.starts_with("attempts:") {
+					r.attempts = clamp(o[9..len(o)].parse_int() else { 2 }, 1, 5)
+				} else if o == "rotate" {
+					r.rotate = true
+				} else if o == "edns0" {
+					r.edns = true
+				} else if o == "use-vc" or o == "usevc" or o == "tcp" {
+					r.tcp_only = true
+				}
+			}
+		}
+	}
+	if len(servers) == 0 {
+		servers.append(addr.SocketAddr{ip: addr.IpAddr.localhost_v4(), port: 53})
+		servers.append(addr.SocketAddr{ip: addr.IpAddr.localhost_v6(), port: 53})
+	}
+	r.servers = servers
+}
+
+fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+	if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// --- The C library ------------------------------------------------------------------------
+
+fn system_lookup(host: str) -> NetError![..]addr.IpAddr {
+	let h := host.clone()
+	let result := task.blocking(fn() -> (i64, [..]u8) {
+		let mut buf: [..]u8
+		for _ in 0..(64 * 24) {
+			buf.append(0)
+		}
+		let n := sock.mete_sock_getaddrinfo(h.c_str(), len(h) as u64, 0, &buf[0], 64)
+		(n, buf)
+	})
+	let n, buf := result
+	if n < 0 {
+		// No resolver of the system's for us (Linux): the caller's own.
+		if (-n) & 0xFF == sock.E_UNSUPPORTED {
+			return NetError.Unsupported("the system's resolver")
+		}
+		return if (-n) & 0xFF == sock.E_NOT_FOUND { NetError.NotFound(host) } else { NetError.Dns(host, "getaddrinfo failed (EAI {(-n) >> 8})") }
+	}
+	// IPv4 first, then IPv6, each once.
+	let mut v4: [..]addr.IpAddr
+	let mut v6: [..]addr.IpAddr
+	for i in 0..n {
+		if let sa := sock.decode(buf[24 * i..24 * i + 24]) {
+			let list := if sa.ip.is_ipv4() { v4.clone() } else { v6.clone() }
+			let mut seen := false
+			for x in list {
+				if x == sa.ip {
+					seen = true
+				}
+			}
+			if not seen {
+				if sa.ip.is_ipv4() { v4.append(sa.ip) } else { v6.append(sa.ip) }
+			}
+		}
+	}
+	for ip in v6 {
+		v4.append(ip)
+	}
+	if len(v4) == 0 {
+		return NetError.NotFound(host)
+	}
+	v4
+}
+
+fn system_reverse(ip: addr.IpAddr) -> NetError![..]str {
+	let a := sock.encode(addr.SocketAddr{ip: ip.clone(), port: 0})
+	let result := task.blocking(fn() -> (i64, [..]u8) {
+		let mut out: [..]u8
+		for _ in 0..1025 {
+			out.append(0)
+		}
+		let n := sock.mete_sock_getnameinfo(&a[0], &out[0], 1025)
+		(n, out)
+	})
+	let n, out := result
+	if n < 0 {
+		if (-n) & 0xFF == sock.E_UNSUPPORTED {
+			return NetError.Unsupported("the system's resolver")
+		}
+		return NetError.NotFound("{ip}")
+	}
+	let mut names: [..]str
+	names.append(str.from_utf8(out[0..n]) else { "" })
+	names
+}
+
+// --- With the system's configuration ---------------------------------------------------------
+
+/// `Resolver.system().lookup_host(name)`: reads the configuration on every
+/// call and caches nothing; keep a `Resolver` for many lookups.
+pub fn lookup_host(name: str) -> NetError![..]addr.IpAddr {
+	Resolver.system().lookup_host(name)
+}
+
+/// The names of `ip` (reverse lookup), with the system resolver.
+pub fn lookup_addr(ip: addr.IpAddr) -> NetError![..]str {
+	Resolver.system().lookup_addr(ip)
+}
+
+/// The mail exchangers of `name`, with the system resolver.
+pub fn lookup_mx(name: str) -> NetError![..]Mx {
+	Resolver.system().lookup_mx(name)
+}
+
+/// The TXT records of `name`, with the system resolver.
+pub fn lookup_txt(name: str) -> NetError![..]str {
+	Resolver.system().lookup_txt(name)
+}
+
+/// The SRV records of `_service._proto.name`, with the system resolver.
+pub fn lookup_srv(service: str, proto: str, name: str) -> NetError![..]Srv {
+	Resolver.system().lookup_srv(service, proto, name)
+}
+
+/// The canonical name of `name`, with the system resolver.
+pub fn lookup_cname(name: str) -> NetError!str {
+	Resolver.system().lookup_cname(name)
+}

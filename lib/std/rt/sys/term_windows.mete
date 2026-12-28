@@ -1,0 +1,457 @@
+// The console's modes for `std.term` on Windows. See term_unix.mete for what a
+// session is.
+//
+// The console is put into its virtual-terminal modes both ways: it takes
+// the escapes `std.term` writes, and gives keys as a terminal sends them
+// (conkeys_windows.mete does what is left). Input is read as events
+// (`ReadConsoleInputW`), as only those say that the size changed.
+//
+// A session is undone on every way out the program sees: `exit`,
+// `os.exit`, a panic, and Ctrl+C, Ctrl+Break and the end of the console
+// when the program does not take them (signal_windows.mete). There is no
+// stop (Ctrl+Z) on Windows, so nothing to enter again.
+
+const counts := @import("../counts.mete")
+const conkeys := @import("conkeys_windows.mete")
+const console := @import("console_windows.mete")
+const e := @import("errno_windows.mete")
+const files := @import("files_windows.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys_windows.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn mete_stdout_flush()
+extern fn mete_time_now_ns() -> i64
+extern fn mete_term_at_exit()
+extern fn GetConsoleMode(h: usize, mode: *u32) -> i32
+extern fn SetConsoleMode(h: usize, mode: u32) -> i32
+extern fn GetConsoleScreenBufferInfo(h: usize, out: *any) -> i32
+extern fn GetNumberOfConsoleInputEvents(h: usize, n: *u32) -> i32
+extern fn ReadConsoleInputW(h: usize, records: *any, n: u32, done: *u32) -> i32
+extern fn CreateFileW(path: *u16, access: u32, share: u32, security: *any, how: u32, flags: u32, like: usize) -> usize
+extern fn CloseHandle(h: usize) -> i32
+extern fn CreateEventW(security: *any, manual: i32, set: i32, name: *u16) -> usize
+extern fn SetEvent(h: usize) -> i32
+extern fn WaitForSingleObject(h: usize, ms: u32) -> u32
+extern fn WaitForMultipleObjects(n: u32, handles: *usize, all: i32, ms: u32) -> u32
+
+// Input modes.
+const PROCESSED_INPUT: u32 = 0x1
+const WINDOW_INPUT: u32 = 0x8
+// Without QUICK_EDIT beside it: a click must not stop the program.
+const EXTENDED_FLAGS: u32 = 0x80
+const VT_INPUT: u32 = 0x200
+// Output modes.
+const PROCESSED_OUTPUT: u32 = 0x1
+const WRAP: u32 = 0x2
+const VT_OUTPUT: u32 = 0x4
+const NO_AUTO_RETURN: u32 = 0x8
+
+const NONE: usize = ~(0 as usize)
+const FOREVER: u32 = 0xFFFFFFFF
+const TIMED_OUT: u32 = 258
+
+/// The descriptor `mete_term_open` gives: the console itself, both ways.
+/// No handle has this number (they are multiples of 4).
+const CONSOLE: i32 = 0x7FFFFFFD
+
+// The longest escapes kept.
+const ESC_MAX: i64 = 512
+// Bytes of input that wait to be read, and events read at once.
+const ROOM: i64 = 4096
+const EVENTS: i64 = 32
+
+extern struct State {
+	// The session's console and the modes it had before.
+	in_h: usize
+	out_h: usize
+	in_was: u32
+	out_was: u32
+	fd: i32
+	at_exit_done: i32
+	// The console opened by its name (`mete_term_open`); 0: not open.
+	con_in: usize
+	con_out: usize
+	// Which of the two copies of `undo` is in use (atomic): the writer fills
+	// the other one, so a way out never reads one half written.
+	esc_copy: i32
+	resized: i32
+	undo: [1024]u8
+	undo_len: [2]i64
+	// An event `mete_term_wake` sets.
+	wake: usize
+	// The input read and not yet asked for: `n` bytes from `first` on.
+	first: i64
+	n: i64
+	half: u32
+	waiting: [4096]u8
+}
+
+// A session is active; and its state, made at the first use.
+let on := atomic.Atomic[i32].new(0)
+let state_at := atomic.Atomic[usize].new(0)
+
+fn is_on() -> bool {
+	counts.load_i32(&on, atomic.Order.Acquire) != 0
+}
+
+fn state() -> *State {
+	@ptr(counts.load_usize(&state_at, atomic.Order.Acquire))
+}
+
+// The state, made when there is none yet; null when memory ran out.
+fn state_made() -> *State {
+	let s := state()
+	if @intFromPtr(s) != 0 {
+		return s
+	}
+	let fresh := mete_heap_zero(@sizeOf(State) as usize) as *State
+	if @intFromPtr(fresh) != 0 {
+		// It stays set until a wait has seen it.
+		fresh.*.wake = CreateEventW(@ptr(0), 0, 0, @ptr(0))
+		counts.store_usize(&state_at, @intFromPtr(fresh), atomic.Order.Release)
+	}
+	fresh
+}
+
+// The console's handle to read from, or to write to, that `fd` means.
+fn handle(fd: i32, write: bool) -> usize {
+	if fd != CONSOLE {
+		return files.handle_of(fd)
+	}
+	let s := state()
+	if @intFromPtr(s) == 0 { 0 } else if write { s.*.con_out } else { s.*.con_in }
+}
+
+fn is_console(h: usize) -> bool {
+	let mut mode: u32 = 0
+	GetConsoleMode(h, &mode) != 0
+}
+
+// --- The session --------------------------------------------------------------
+
+/// What every way out of the program calls: puts the console back once,
+/// when a session is active; nothing otherwise.
+extern fn mete_term_emergency_restore() {
+	let cell := &on as *any as *i32
+	let was: i32 = @intrinsic("atomic_load_at", cell, atomic.Order.Acquire)
+	if was != 0 and @intrinsic("atomic_cas_at", cell, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		mete_stdout_flush()
+		let s := state()
+		let copy: i32 = @intrinsic("atomic_load_at", &s.*.esc_copy, atomic.Order.Acquire)
+		console.write(s.*.out_h, false, &s.*.undo[copy as i64 * ESC_MAX], s.*.undo_len[copy as i64])
+		put_modes_back(s)
+	}
+}
+
+fn put_modes_back(s: *State) -> i64 {
+	SetConsoleMode(s.*.out_h, s.*.out_was)
+	if SetConsoleMode(s.*.in_h, s.*.in_was) == 0 { e.failed() } else { 0 }
+}
+
+// The console by its name, `CONIN$` or `CONOUT$`: 0 when there is none.
+fn open_named(name: str) -> usize {
+	let mut w: [8]u16 = [0; 8]
+	let b := name.bytes()
+	for i in 0..len(b) {
+		w[i] = b[i] as u16
+	}
+	// Read and written, shared, as it is there.
+	let h := CreateFileW(&w[0], 0xC0000000, 3, @ptr(0), 3, 0, 0)
+	if h == NONE { 0 } else { h }
+}
+
+/// Opens the program's console, whatever its streams are: a descriptor for
+/// reading and writing, or -error when the program has none.
+extern fn mete_term_open() -> i32 {
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return -(e.ENOMEM as i32)
+	}
+	if s.*.con_in == 0 {
+		s.*.con_in = open_named("CONIN$")
+		if s.*.con_in == 0 {
+			return e.failed() as i32
+		}
+		s.*.con_out = open_named("CONOUT$")
+		if s.*.con_out == 0 {
+			let why := e.failed()
+			CloseHandle(s.*.con_in)
+			s.*.con_in = 0
+			return why as i32
+		}
+	}
+	CONSOLE
+}
+
+extern fn mete_term_close(fd: i32) -> i32 {
+	let s := state()
+	if fd != CONSOLE or @intFromPtr(s) == 0 or s.*.con_in == 0 {
+		return -(e.EBADF as i32)
+	}
+	CloseHandle(s.*.con_in)
+	CloseHandle(s.*.con_out)
+	s.*.con_in = 0
+	s.*.con_out = 0
+	0
+}
+
+extern fn mete_term_active() -> i32 {
+	if is_on() { 1 } else { 0 }
+}
+
+/// Sets the mode of the console: 1 raw, 2 cbreak, 0 the modes from before
+/// the session. -ENOTTY when `fd` or `out_fd` is no console, -EACCES for a
+/// second one while a session is active, or what the system says of a
+/// console that knows no escapes (before Windows 10).
+extern fn mete_term_set_mode(fd: i32, out_fd: i32, mode: i32) -> i32 {
+	if mode == 0 {
+		if not is_on() {
+			return 0
+		}
+		let r := put_modes_back(state())
+		counts.store_i32(&on, 0, atomic.Order.Release)
+		return r as i32
+	}
+	if mode != 1 and mode != 2 {
+		return -(e.EINVAL as i32)
+	}
+	let in_h := handle(fd, false)
+	let out_h := handle(out_fd, true)
+	let mut in_was: u32 = 0
+	let mut out_was: u32 = 0
+	if GetConsoleMode(in_h, &in_was) == 0 or GetConsoleMode(out_h, &out_was) == 0 {
+		return -(e.ENOTTY as i32)
+	}
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return -(e.ENOMEM as i32)
+	}
+	let active := is_on()
+	if active and fd != s.*.fd {
+		return -(e.EACCES as i32)
+	}
+	if not active {
+		s.*.in_was = in_was
+		s.*.out_was = out_was
+		if s.*.at_exit_done == 0 {
+			s.*.at_exit_done = 1
+			mete_term_at_exit()
+		}
+	}
+	s.*.fd = fd
+	s.*.in_h = in_h
+	s.*.out_h = out_h
+	// Raw: Ctrl+C is a key, `\n` only moves down.
+	let raw := mode == 1
+	let to_in := VT_INPUT | WINDOW_INPUT | EXTENDED_FLAGS | (if raw { 0 } else { PROCESSED_INPUT })
+	let to_out := PROCESSED_OUTPUT | WRAP | VT_OUTPUT | (if raw { NO_AUTO_RETURN } else { 0 })
+	if SetConsoleMode(out_h, to_out) == 0 or SetConsoleMode(in_h, to_in) == 0 {
+		let why := e.failed()
+		put_modes_back(s)
+		counts.store_i32(&on, 0, atomic.Order.Release)
+		return why as i32
+	}
+	counts.store_i32(&on, 1, atomic.Order.Release)
+	0
+}
+
+/// The escapes an emergency restore writes (`undo`), cut at 512 bytes.
+/// `redo` is for a stop, which Windows has not.
+extern fn mete_term_set_undo(undo: *u8, undo_len: u64, redo: *u8, redo_len: u64) {
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return
+	}
+	let now: i32 = @intrinsic("atomic_load_at", &s.*.esc_copy, atomic.Order.Acquire)
+	let next: i64 = 1 - now as i64
+	let n: i64 = if (undo_len as i64) < ESC_MAX { undo_len as i64 } else { ESC_MAX }
+	if n > 0 {
+		memcpy(&s.*.undo[next * ESC_MAX] as *any, undo as *any, n as usize)
+	}
+	s.*.undo_len[next] = n
+	@intrinsic("atomic_store_at", &s.*.esc_copy, next as i32, atomic.Order.Release)
+}
+
+/// The size of the console's window: `out[0..4]` = columns, rows, and 0, 0
+/// (it does not say its pixels).
+extern fn mete_term_size(fd: i32, out: *i64) -> i32 {
+	// `CONSOLE_SCREEN_BUFFER_INFO`, 16-bit numbers: the buffer's size (0, 1),
+	// the cursor (2, 3), the colours (4), the window's left, top, right and
+	// bottom (5 to 8), the largest window (9, 10).
+	let mut info: [12]i16 = [0; 12]
+	if GetConsoleScreenBufferInfo(handle(fd, true), &info[0] as *any) == 0 {
+		return e.failed() as i32
+	}
+	out.* = info[7] as i64 - info[5] as i64 + 1
+	out.offset(1).* = info[8] as i64 - info[6] as i64 + 1
+	out.offset(2).* = 0
+	out.offset(3).* = 0
+	0
+}
+
+// --- Waiting, reading, writing ------------------------------------------------
+
+// `INPUT_RECORD`, as 32-bit words. A key: its type (1) in the first, 1 in
+// the second when it goes down, then how often | the key's code << 16, the
+// place on the keyboard | the UTF-16 unit << 16, the keys held.
+const RECORD: i64 = 5
+const KEY_EVENT: u32 = 1
+const SIZE_EVENT: u32 = 4
+
+// The events that wait at `h`, as bytes into the state's empty room, and
+// whether the size changed: until there is input or, with `or_size`, a
+// new size, or no event more. 0, or -error.
+fn take_events(s: *State, h: usize, or_size: bool) -> i64 {
+	let mut there: u32 = 0
+	if GetNumberOfConsoleInputEvents(h, &there) == 0 {
+		return e.failed()
+	}
+	s.*.first = 0
+	s.*.n = 0
+	while there > 0 and s.*.n == 0 and not (or_size and s.*.resized != 0) {
+		let mut records: [160]u32 = [0; 160]
+		let mut got: u32 = 0
+		if ReadConsoleInputW(h, &records[0] as *any, EVENTS as u32, &got) == 0 {
+			return e.failed()
+		}
+		for i in 0..got as i64 {
+			let r := &records[i * RECORD]
+			let kind := r.* & 0xFFFF
+			if kind == SIZE_EVENT {
+				s.*.resized = 1
+			} else if kind == KEY_EVENT {
+				take_key(s, r)
+			}
+		}
+		if GetNumberOfConsoleInputEvents(h, &there) == 0 {
+			return e.failed()
+		}
+	}
+	0
+}
+
+fn take_key(s: *State, r: *u32) {
+	let what := r.offset(2).*
+	let mut one: [16]u8 = [0; 16]
+	let n := conkeys.bytes_of(r.offset(1).* != 0, what >> 16, r.offset(3).* >> 16, r.offset(4).*, &s.*.half, &one[0])
+	// A key held while the program was busy comes once with a count. Room
+	// is left for the other events read with it: the rest of a count that
+	// does not fit is dropped.
+	let mut times := what & 0xFFFF
+	while times > 0 and n > 0 and s.*.n + n <= ROOM {
+		memcpy(&s.*.waiting[s.*.n] as *any, &one[0] as *any, n as usize)
+		s.*.n += n
+		times -= 1
+		if s.*.n > ROOM - EVENTS * conkeys.MOST {
+			break
+		}
+	}
+}
+
+// Ends a `mete_term_wait` of another thread, or the next one (its result is
+// 4). Nothing without a session.
+extern fn mete_term_wake() {
+	let s := state()
+	if @intFromPtr(s) != 0 {
+		SetEvent(s.*.wake)
+	}
+}
+
+/// Waits until the console `fd` has input or `timeout_ms` passed (-1: no
+/// limit): 1 input, 0 timeout, 2 the window has another size, 4 a wake-up,
+/// or -error. A blocking wait, as elsewhere.
+extern fn mete_term_wait(fd: i32, timeout_ms: i64) -> i32 {
+	let h := handle(fd, false)
+	if not is_console(h) {
+		return -(e.ENOTTY as i32)
+	}
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return -(e.ENOMEM as i32)
+	}
+	let deadline := mete_time_now_ns() / 1000000 + timeout_ms
+	while true {
+		let mut ms := FOREVER
+		if timeout_ms >= 0 {
+			let left := deadline - mete_time_now_ns() / 1000000
+			ms = if left <= 0 { 0 } else if left > 0x7FFFFFFF { 0x7FFFFFFF } else { left as u32 }
+		}
+		if s.*.n > 0 or s.*.resized != 0 {
+			// Only a look at the wake-up.
+			ms = 0
+		}
+		// The first that is ready is told: a wake-up before input.
+		let mut both: [2]usize = [s.*.wake, h]
+		let r := WaitForMultipleObjects(2, &both[0], 0, ms)
+		if r == 0 {
+			return 4
+		}
+		if r == 1 and s.*.n == 0 {
+			let got := take_events(s, h, true)
+			if got < 0 {
+				return got as i32
+			}
+		} else if r != 1 and r != TIMED_OUT {
+			return e.failed() as i32
+		}
+		if s.*.resized != 0 {
+			s.*.resized = 0
+			return 2
+		}
+		if s.*.n > 0 {
+			return 1
+		}
+		if r == TIMED_OUT and ms != 0x7FFFFFFF {
+			return 0
+		}
+	}
+	0
+}
+
+/// Reads what the console has (at least one byte; waits for it when there
+/// is none): the count, or -error.
+extern fn mete_term_read(fd: i32, buf: *u8, n: u64) -> i64 {
+	let s := state_made()
+	if @intFromPtr(s) == 0 {
+		return -e.ENOMEM
+	}
+	let h := handle(fd, false)
+	while s.*.n == 0 {
+		// (A new size seen meanwhile is told by the next wait.)
+		if WaitForSingleObject(h, FOREVER) != 0 {
+			return e.failed()
+		}
+		let r := take_events(s, h, false)
+		if r < 0 {
+			return r
+		}
+	}
+	let count := if s.*.n < n as i64 { s.*.n } else { n as i64 }
+	memcpy(buf as *any, &s.*.waiting[s.*.first] as *any, count as usize)
+	s.*.first += count
+	s.*.n -= count
+	count
+}
+
+/// Writes all of `buf` to the console: `n`, or -error. Output that `print`
+/// left in its buffer goes first, so the two keep their order.
+extern fn mete_term_write(fd: i32, buf: *u8, n: u64) -> i64 {
+	mete_stdout_flush()
+	if fd == CONSOLE {
+		let r := console.write(handle(fd, true), false, buf, n as i64)
+		return if r < 0 { -e.known(-r) } else { r }
+	}
+	let mut done: i64 = 0
+	while done < n as i64 {
+		let r := sys.sys_write(fd, buf.offset(done), (n as i64 - done) as usize)
+		if r < 0 {
+			return r
+		}
+		done += r
+	}
+	done
+}
+
+extern fn WriteConsoleInputW(h: usize, records: *any, n: u32, done: *u32) -> i32

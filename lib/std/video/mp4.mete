@@ -1,0 +1,526 @@
+// MP4 files (ISO/IEC 14496-12 and -14), written and their structure read.
+//
+// One H.264 video track and an optional AAC audio track, or an AAC track alone
+// (`create_audio`: an `.m4a`). Samples are written as they come to a file
+// beside the output (a long video never sits in memory); `finish` writes the
+// output with its `moov` before the `mdat` ("faststart": a player or a browser
+// starts before it has the whole file), then copies the samples after it.
+//
+//   ftyp   isom, iso2, avc1, mp41
+//   moov   mvhd; a trak per track: tkhd, edts / elst (the audio's edit
+//          list skips the AAC encoder's delay, so sound and picture start
+//          together), mdia (mdhd, hdlr, minf: vmhd / smhd, dinf, stbl:
+//          stsd (avc1 with avcC, colr BT.709, pasp; or mp4a with esds),
+//          stts, stss (the video's keyframes), stsc, stsz, stco / co64;
+//          the audio's sgpd / sbgp "roll" group)
+//   mdat   the samples, in the order they were added; a run of one
+//          track's samples is a chunk
+//
+// Video samples are given as H.264 NAL units in Annex B form (start
+// codes): they are stored with 4-byte lengths, without the SPS and PPS,
+// which go into the avcC.
+
+const fs := @import("std/fs")
+const io := @import("std/io")
+
+/// What is wrong with an MP4 file.
+pub error Mp4Error {
+	Corrupt(what: str)
+}
+
+/// The video track: its size, frame rate and H.264 parameter sets (NAL
+/// units without start codes).
+pub struct Video {
+	pub w: i64
+	pub h: i64
+	pub fps: i64
+	pub sps: [..]u8
+	pub pps: [..]u8
+}
+
+/// The audio track: AAC, its AudioSpecificConfig, the encoder's delay in
+/// samples (1024 for std.audio.aac) and its bit rate (for the esds).
+pub struct Audio {
+	pub rate: i64
+	pub channels: i64
+	pub config: [..]u8
+	pub delay: i64 = 1024
+	pub bitrate: i64 = 160000
+}
+
+// A sample in the mdat: its track (0 video, 1 audio), size, keyframe.
+struct Sample {
+	track: i64
+	size: i64
+	key: bool
+}
+
+/// An MP4 file being written.
+pub struct Writer {
+	path: str
+	tmp: str
+	file: fs.File
+	// None for an audio-only file.
+	video: ?Video
+	audio: ?Audio
+	samples: [..]Sample = []
+	at: i64 = 0
+	videos: i64 = 0
+
+	/// How many video frames were added.
+	pub fn frames(self) -> i64 {
+		self.videos
+	}
+
+	/// Adds a video frame: its NAL units in Annex B form; `key` for an IDR
+	/// frame. SPS and PPS units in it are left out (they are in the avcC).
+	pub fn add_video(mut self, annexb: []u8, key: bool) -> io.IoError! {
+		let mut data: [..]u8
+		for n in nal_units(annexb) {
+			let kind := (n[0] & 31) as i64
+			if kind == 7 or kind == 8 {
+				continue
+			}
+			data.append_all(be32(len(n)))
+			data.append_all(n)
+		}
+		try self.put(data)
+		self.samples.append(Sample{track: 0, size: len(data), key: key})
+		self.videos += 1
+	}
+
+	/// Adds an AAC frame (a raw_data_block).
+	pub fn add_audio(mut self, frame: []u8) -> io.IoError! {
+		try self.put(frame)
+		self.samples.append(Sample{track: 1, size: len(frame), key: true})
+	}
+
+	fn put(mut self, data: []u8) -> io.IoError! {
+		let mut done := 0
+		while done < len(data) {
+			let n := try self.file.write(data[done..len(data)])
+			if n <= 0 {
+				return io.IoError.InvalidData("the MP4's samples took no more bytes")
+			}
+			done += n
+		}
+		self.at += len(data)
+	}
+
+	/// Writes the file: ftyp, moov, then the mdat with the samples.
+	pub fn finish(own self) -> io.IoError! {
+		let mut w := self
+		// The samples' file is unbuffered: every byte is on the disk
+		// already; it closes when the writer goes.
+		let large := w.at > 4000000000
+		let head := ftyp(w.video == none)
+		// The mdat's header: 8 bytes, or 16 with a 64-bit size.
+		let mdat_head := if large { 16 } else { 8 }
+		// The moov's size does not depend on the offsets in it.
+		let trial := w.moov(0, large)
+		let base := len(head) + len(trial) + mdat_head
+		let moov := w.moov(base, large)
+		let mut out := try fs.create(w.path)
+		try write_all(out, head)
+		try write_all(out, moov)
+		if large {
+			let mut h: [..]u8 = be32(1)
+			h.append_all("mdat".bytes())
+			h.append_all(be64(w.at + 16))
+			try write_all(out, h)
+		} else {
+			let mut h: [..]u8 = be32(w.at + 8)
+			h.append_all("mdat".bytes())
+			try write_all(out, h)
+		}
+		// The samples, copied a megabyte at a time.
+		let mut src := try fs.open(w.tmp)
+		let mut buf: [..]u8
+		buf.resize(1 << 20, 0)
+		while true {
+			let n := try src.read(buf)
+			if n <= 0 {
+				break
+			}
+			try write_all(out, buf[0..n])
+		}
+		try src.close()
+		try out.close()
+		try fs.remove_file(w.tmp)
+	}
+
+	// The moov, its chunk offsets counted from `base` (the mdat's data).
+	fn moov(self, base: i64, large: bool) -> [..]u8 {
+		let vcount := self.count(0)
+		let acount := self.count(1)
+		// The movie's time: milliseconds — the video's, or for sound alone
+		// the AAC frames' less the encoder's delay.
+		let mut vdur := 0
+		let mut tracks := 0
+		if let v := self.video {
+			vdur = vcount * 1000 / v.fps
+			tracks += 1
+		} else if let a := self.audio {
+			vdur = max_i(acount * 1024 - a.delay, 0) * 1000 / a.rate
+		}
+		if self.audio != none {
+			tracks += 1
+		}
+		let mut body: [..]u8
+		body.append_all(mvhd(vdur, tracks + 1))
+		if self.video != none {
+			body.append_all(self.trak_video(base, large, vdur))
+		}
+		if let a := self.audio {
+			body.append_all(self.trak_audio(a, base, large, vdur, acount, if self.video != none { 2 } else { 1 }))
+		}
+		boxed("moov", body)
+	}
+
+	fn count(self, track: i64) -> i64 {
+		let mut n := 0
+		for s in self.samples {
+			if s.track == track {
+				n += 1
+			}
+		}
+		n
+	}
+
+	fn trak_video(self, base: i64, large: bool, dur: i64) -> [..]u8 {
+		let v := self.video.clone() else panic("unreachable: a video track is written only when there is one")
+		let n := self.count(0)
+		let mut stbl: [..]u8
+		stbl.append_all(boxed("stsd", full(0, 0, cat([be32(1), avc1(v)]))))
+		stbl.append_all(boxed("stts", full(0, 0, cat([be32(1), be32(n), be32(1)]))))
+		let mut keys: [..]u8
+		let mut nkeys := 0
+		let mut i := 0
+		for s in self.samples {
+			if s.track == 0 {
+				i += 1
+				if s.key {
+					keys.append_all(be32(i))
+					nkeys += 1
+				}
+			}
+		}
+		stbl.append_all(boxed("stss", full(0, 0, cat([be32(nkeys), keys]))))
+		stbl.append_all(self.chunks(0, base, large))
+		let minf := cat([boxed("vmhd", full(0, 1, cat([be16(0), be16(0), be16(0), be16(0)]))), dinf(), boxed("stbl", stbl)])
+		let mdia := cat([mdhd(v.fps, n), hdlr("vide", "VideoHandler"), boxed("minf", minf)])
+		let edts := boxed("edts", elst(dur, 0))
+		boxed("trak", cat([tkhd(1, dur, false, v.w, v.h), edts, boxed("mdia", mdia)]))
+	}
+
+	fn trak_audio(self, a: Audio, base: i64, large: bool, dur: i64, n: i64, id: i64) -> [..]u8 {
+		let mut stbl: [..]u8
+		stbl.append_all(boxed("stsd", full(0, 0, cat([be32(1), mp4a(a)]))))
+		stbl.append_all(boxed("stts", full(0, 0, cat([be32(1), be32(n), be32(1024)]))))
+		stbl.append_all(self.chunks(1, base, large))
+		// Every AAC frame needs the one before it decoded first: a "roll"
+		// group of −1 over all samples. Apple's players read the edit
+		// list's media time as the whole delay only with it; without it
+		// they take off 2112 samples more (measured with AVFoundation).
+		stbl.append_all(boxed("sgpd", full(1, 0, cat(["roll".bytes().clone(), be32(2), be32(1), be16(0xffff)]))))
+		stbl.append_all(boxed("sbgp", full(0, 0, cat(["roll".bytes().clone(), be32(1), be32(n), be32(1)]))))
+		let minf := cat([boxed("smhd", full(0, 0, cat([be16(0), be16(0)]))), dinf(), boxed("stbl", stbl)])
+		let mdia := cat([mdhd(a.rate, n * 1024), hdlr("soun", "SoundHandler"), boxed("minf", minf)])
+		// The edit list: from the encoder's delay on, as long as the video.
+		let edts := boxed("edts", elst(dur, a.delay))
+		boxed("trak", cat([tkhd(id, dur, true, 0, 0), edts, boxed("mdia", mdia)]))
+	}
+
+	// stsc, stsz and stco / co64 of a track: its samples' sizes, and its
+	// chunks (runs of its samples in the mdat) with their offsets.
+	fn chunks(self, track: i64, base: i64, large: bool) -> [..]u8 {
+		let mut sizes: [..]u8
+		let mut n := 0
+		let mut offsets: [..]i64
+		let mut per: [..]i64
+		let mut at := base
+		let mut prev := -1
+		for s in self.samples {
+			if s.track == track {
+				sizes.append_all(be32(s.size))
+				n += 1
+				if prev != track {
+					offsets.append(at)
+					per.append(0)
+				}
+				per[len(per) - 1] += 1
+			}
+			prev = s.track
+			at += s.size
+		}
+		// stsc: a new entry where the samples per chunk change.
+		let mut stsc: [..]u8
+		let mut entries := 0
+		for c in 0..len(per) {
+			if c == 0 or per[c] != per[c - 1] {
+				stsc.append_all(cat([be32(c + 1), be32(per[c]), be32(1)]))
+				entries += 1
+			}
+		}
+		let mut co: [..]u8
+		for o in offsets {
+			let word := if large { be64(o) } else { be32(o) }
+			co.append_all(word)
+		}
+		cat([boxed("stsc", full(0, 0, cat([be32(entries), stsc]))), boxed("stsz", full(0, 0, cat([be32(0), be32(n), sizes]))), boxed(if large { "co64" } else { "stco" }, full(0, 0, cat([be32(len(offsets)), co])))])
+	}
+}
+
+/// Starts an MP4 file at `path` with `video` and, when given, `audio`.
+pub fn create(path: str, video: Video, audio: ?Audio = none) -> io.IoError!Writer {
+	let tmp := "{path}.samples"
+	let f := try fs.create(tmp)
+	Writer{path: path, tmp: tmp, file: f, video: video.clone(), audio: audio.clone()}
+}
+
+/// Starts an audio-only MP4 (an `.m4a`) at `path`: AAC frames go in with
+/// `add_audio`.
+pub fn create_audio(path: str, audio: Audio) -> io.IoError!Writer {
+	let tmp := "{path}.samples"
+	let f := try fs.create(tmp)
+	Writer{path: path, tmp: tmp, file: f, video: none, audio: audio.clone()}
+}
+
+// --- boxes ---
+
+fn boxed(kind: str, body: []u8) -> [..]u8 {
+	let mut out: [..]u8 = be32(len(body) + 8)
+	out.append_all(kind.bytes())
+	out.append_all(body)
+	out
+}
+
+// A full box's version and flags before its body.
+fn full(version: i64, flags: i64, body: []u8) -> [..]u8 {
+	let mut out: [..]u8 = be32((version << 24) | flags)
+	out.append_all(body)
+	out
+}
+
+fn cat(parts: [..][..]u8) -> [..]u8 {
+	let mut out: [..]u8
+	for p in parts {
+		out.append_all(p)
+	}
+	out
+}
+
+// The file type: a video file's brands, or for sound alone `M4A ` (what
+// iTunes and QuickTime take for music).
+fn ftyp(audio_only: bool) -> [..]u8 {
+	if audio_only {
+		let mut b: [..]u8 = "M4A ".bytes().clone()
+		b.append_all(be32(0))
+		for c in ["M4A ", "mp42", "isom"] {
+			b.append_all(c.bytes())
+		}
+		return boxed("ftyp", b)
+	}
+	let mut b: [..]u8 = "isom".bytes().clone()
+	b.append_all(be32(512))
+	for c in ["isom", "iso2", "avc1", "mp41"] {
+		b.append_all(c.bytes())
+	}
+	boxed("ftyp", b)
+}
+
+// The identity matrix of mvhd / tkhd.
+fn matrix() -> [..]u8 {
+	cat([be32(0x10000), be32(0), be32(0), be32(0), be32(0x10000), be32(0), be32(0), be32(0), be32(0x40000000)])
+}
+
+fn mvhd(dur: i64, next: i64) -> [..]u8 {
+	let mut z: [..]u8
+	z.resize(10, 0)
+	let mut pre: [..]u8
+	pre.resize(24, 0)
+	boxed("mvhd", full(0, 0, cat([be32(0), be32(0), be32(1000), be32(dur), be32(0x10000), be16(0x100), z, matrix(), pre, be32(next)])))
+}
+
+fn tkhd(id: i64, dur: i64, sound: bool, w: i64, h: i64) -> [..]u8 {
+	boxed("tkhd", full(0, 3, cat([be32(0), be32(0), be32(id), be32(0), be32(dur), be32(0), be32(0), be16(0), be16(0), be16(if sound { 0x100 } else { 0 }), be16(0), matrix(), be32(w << 16), be32(h << 16)])))
+}
+
+// An edit list of one segment: `dur` (movie time) from media time `from`.
+fn elst(dur: i64, from: i64) -> [..]u8 {
+	boxed("elst", full(0, 0, cat([be32(1), be32(dur), be32(from), be32(0x10000)])))
+}
+
+fn mdhd(timescale: i64, dur: i64) -> [..]u8 {
+	// Language "und" packed in three 5-bit letters.
+	boxed("mdhd", full(0, 0, cat([be32(0), be32(0), be32(timescale), be32(dur), be16(0x55c4), be16(0)])))
+}
+
+fn hdlr(kind: str, name: str) -> [..]u8 {
+	let mut n: [..]u8 = name.bytes().clone()
+	n.append(0)
+	boxed("hdlr", full(0, 0, cat([be32(0), kind.bytes().clone(), be32(0), be32(0), be32(0), n])))
+}
+
+fn dinf() -> [..]u8 {
+	boxed("dinf", boxed("dref", full(0, 0, cat([be32(1), boxed("url ", full(0, 1, []))]))))
+}
+
+// The avc1 sample entry: size, then the avcC (profile, level, the 4-byte
+// lengths, the SPS and PPS), colr (BT.709, limited range) and pasp
+// (square pixels).
+fn avc1(v: Video) -> [..]u8 {
+	let mut z6: [..]u8
+	z6.resize(6, 0)
+	let mut name: [..]u8
+	name.resize(32, 0)
+	let avcc := boxed("avcC", cat([[1 as u8, v.sps[1], v.sps[2], v.sps[3], 0xff, 0xe1], be16(len(v.sps)), v.sps.clone(), [1 as u8], be16(len(v.pps)), v.pps.clone()]))
+	let colr := boxed("colr", cat(["nclx".bytes().clone(), be16(1), be16(1), be16(1), [0 as u8]]))
+	let pasp := boxed("pasp", cat([be32(1), be32(1)]))
+	boxed("avc1", cat([z6, be16(1), be16(0), be16(0), be32(0), be32(0), be32(0), be16(v.w), be16(v.h), be32(0x480000), be32(0x480000), be32(0), be16(1), name, be16(0x18), be16(0xffff), avcc, colr, pasp]))
+}
+
+// The mp4a sample entry and its esds (ES, decoder config: AAC (0x40),
+// audio stream; the AudioSpecificConfig; SL config).
+fn mp4a(a: Audio) -> [..]u8 {
+	let mut z6: [..]u8
+	z6.resize(6, 0)
+	let dsi := cat([[5 as u8, len(a.config) as u8], a.config.clone()])
+	let dcd_body := cat([[0x40 as u8, 0x15, 0, 0x18, 0], be32(a.bitrate), be32(a.bitrate), dsi])
+	let dcd := cat([[4 as u8, len(dcd_body) as u8], dcd_body])
+	let es_body := cat([be16(2), [0 as u8], dcd, [6 as u8, 1, 2]])
+	let es := cat([[3 as u8, len(es_body) as u8], es_body])
+	let esds := boxed("esds", full(0, 0, es))
+	boxed("mp4a", cat([z6, be16(1), be32(0), be32(0), be16(a.channels), be16(16), be16(0), be16(0), be32(a.rate << 16), esds]))
+}
+
+fn be16(v: i64) -> [..]u8 {
+	[((v >> 8) & 0xff) as u8, (v & 0xff) as u8]
+}
+
+fn be32(v: i64) -> [..]u8 {
+	[((v >> 24) & 0xff) as u8, ((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8]
+}
+
+fn be64(v: i64) -> [..]u8 {
+	let mut out := be32((v >> 32) & 0xffffffff)
+	out.append_all(be32(v & 0xffffffff))
+	out
+}
+
+fn write_all(f: mut fs.File, data: []u8) -> io.IoError! {
+	let mut done := 0
+	while done < len(data) {
+		let n := try f.write(data[done..len(data)])
+		if n <= 0 {
+			return io.IoError.InvalidData("the MP4 took no more bytes")
+		}
+		done += n
+	}
+}
+
+/// The NAL units of an Annex B stream (each without its start code).
+pub fn nal_units(b: []u8) -> [..][..]u8 {
+	let mut out: [..][..]u8
+	let mut starts: [..]i64
+	let mut i := 0
+	while i + 3 <= len(b) {
+		if b[i] == 0 and b[i + 1] == 0 and b[i + 2] == 1 {
+			starts.append(i + 3)
+			i += 3
+			continue
+		}
+		i += 1
+	}
+	for k in 0..len(starts) {
+		let mut end := if k + 1 < len(starts) { starts[k + 1] - 3 } else { len(b) }
+		// A 4-byte start code's leading zero belongs to it.
+		if k + 1 < len(starts) and end > starts[k] and b[end - 1] == 0 {
+			end -= 1
+		}
+		out.append(b[starts[k]..end].clone())
+	}
+	out
+}
+
+// --- reading the structure ---
+
+/// What an MP4 file's boxes say, for tests: the top-level boxes in order,
+/// and per track its handler, timescale, samples, keyframes and the edit
+/// list's media time.
+pub struct Info {
+	pub top: [..]str = []
+	pub tracks: [..]Track = []
+}
+
+/// One track's numbers: its handler, timescale, samples, keyframes
+/// (-1: no sync sample table, all are) and the edit list's media time.
+pub struct Track {
+	pub handler: str = ""
+	pub timescale: i64 = 0
+	pub samples: i64 = 0
+	pub keyframes: i64 = -1
+	pub skip: i64 = 0
+}
+
+fn r32(b: []u8, at: i64) -> i64 {
+	(b[at] as i64) << 24 | (b[at + 1] as i64) << 16 | (b[at + 2] as i64) << 8 | (b[at + 3] as i64)
+}
+
+fn tag(b: []u8, at: i64) -> str {
+	str.from_utf8(b[at..at + 4]) else "????"
+}
+
+/// The structure of an MP4 file's bytes.
+pub fn read(b: []u8) -> Mp4Error!Info {
+	let mut info := Info{}
+	let mut at := 0
+	while at + 8 <= len(b) {
+		let size := r32(b, at)
+		let kind := tag(b, at + 4)
+		let n := if size == 1 { r32(b, at + 12) } else { size }
+		if n < 8 or at + n > len(b) {
+			return Mp4Error.Corrupt("box `{kind}` runs past the file")
+		}
+		info.top.append(kind)
+		if kind == "moov" {
+			try walk(b, at + 8, at + n, info)
+		}
+		at += n
+	}
+	info
+}
+
+// The boxes between `from` and `to` that matter for `Info`.
+fn walk(b: []u8, from: i64, to: i64, info: mut Info) -> Mp4Error! {
+	let mut at := from
+	while at + 8 <= to {
+		let n := r32(b, at)
+		let kind := tag(b, at + 4)
+		if n < 8 or at + n > to {
+			return Mp4Error.Corrupt("box `{kind}` runs past its parent")
+		}
+		let body := at + 8
+		match kind {
+			"trak" => {
+				info.tracks.append(Track{})
+				try walk(b, body, at + n, info)
+			}
+			"mdia" => try walk(b, body, at + n, info)
+			"minf" => try walk(b, body, at + n, info)
+			"stbl" => try walk(b, body, at + n, info)
+			"edts" => try walk(b, body, at + n, info)
+			"elst" => info.tracks[len(info.tracks) - 1].skip = r32(b, body + 12)
+			"mdhd" => info.tracks[len(info.tracks) - 1].timescale = r32(b, body + 12)
+			"hdlr" => info.tracks[len(info.tracks) - 1].handler = tag(b, body + 8)
+			"stsz" => info.tracks[len(info.tracks) - 1].samples = r32(b, body + 8)
+			"stss" => info.tracks[len(info.tracks) - 1].keyframes = r32(b, body + 4)
+			_ => {}
+		}
+		at += n
+	}
+}
+
+fn max_i(a: i64, b: i64) -> i64 {
+	if a > b { a } else { b }
+}

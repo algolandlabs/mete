@@ -1,0 +1,119 @@
+// The stacks of green tasks: 8 MiB each, as large as an OS thread's, so
+// recursion goes as deep in both; mapped from the system and only as real as
+// the task makes them. The lowest 256 KiB are a guard: a fault there is a stack
+// overflow, which the scheduler's handler turns into a panic of the task. (A
+// frame larger than the guard could step over it; 256 KiB covers any frame a
+// program is likely to have.)
+//
+// Stacks of finished tasks are kept for the next ones: mapping and
+// unmapping cost more than the task itself when many short tasks come
+// and go. Each worker keeps a few of its own (the scheduler's, no lock);
+// the rest go through the cache here.
+
+const counts := @import("../counts.mete")
+const mem := @import("../sys/mem.mete")
+const sys := @import("../sys/sys.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+
+/// A stack's bytes and its guard's (the scheduler's `GREEN_STACK` and
+/// `GREEN_GUARD`, which it checks against these).
+pub const STACK: usize = 8388608
+pub const GUARD: usize = 262144
+
+// How many stacks the cache keeps.
+const KEPT: usize = 256
+
+// The cache: its lock, how many it holds, and the block of their
+// addresses (made at the first stack kept).
+let lock := atomic.Atomic[i32].new(0)
+let held := atomic.Atomic[i64].new(0)
+let table_at := atomic.Atomic[usize].new(0)
+
+fn take_lock() {
+	while not counts.cas_i32(&lock, 0, 1, atomic.Order.Acquire) {
+		sys.sys_yield()
+	}
+}
+
+fn drop_lock() {
+	counts.store_i32(&lock, 0, atomic.Order.Release)
+}
+
+// The cache's table (the lock is held); 0 when it cannot be made.
+fn table() -> usize {
+	let at := counts.load_usize(&table_at, atomic.Order.Relaxed)
+	if at != 0 {
+		return at
+	}
+	let fresh := mem.pages_map(KEPT * 8)
+	counts.store_usize(&table_at, fresh, atomic.Order.Relaxed)
+	fresh
+}
+
+fn slot(t: usize, i: i64) -> *usize {
+	@ptr(t + (i as usize) * 8)
+}
+
+/// A stack: one a finished task left, or a new mapping. No memory for
+/// one is a panic.
+extern fn mete_stack_get() -> *any {
+	take_lock()
+	let n := counts.load_i64(&held, atomic.Order.Relaxed)
+	let mut stack: usize = 0
+	if n > 0 {
+		stack = slot(table(), n - 1).*
+		counts.store_i64(&held, n - 1, atomic.Order.Relaxed)
+	}
+	drop_lock()
+	if stack != 0 {
+		return @ptr(stack)
+	}
+	stack = mem.stack_map(STACK, GUARD)
+	if stack == 0 {
+		let m := "cannot start a task: no memory for its stack".bytes()
+		let at := "runtime".bytes()
+		mete_panic(&m[0] as *u8, len(m), &at[0] as *u8, len(at))
+	}
+	@ptr(stack)
+}
+
+/// A finished task's stack: kept for the next task, or given back when
+/// enough are kept.
+extern fn mete_stack_put(p: *any) {
+	let stack := @intFromPtr(p)
+	// Only a kept stack is worth releasing its pages (that walks the
+	// whole mapping): 10 000 tasks ending at once spent 80 ms on the ones
+	// that were unmapped right after. So the cache is asked first whether
+	// it has room.
+	take_lock()
+	let room := counts.load_i64(&held, atomic.Order.Relaxed) < KEPT as i64 and table() != 0
+	drop_lock()
+	if not room {
+		mem.pages_unmap(stack, STACK)
+		return
+	}
+	// A stack in the cache may wait long: its touched pages go back to the
+	// system (the mapping stays, and faults them in again on reuse), so
+	// that finished tasks do not hold memory.
+	//
+	// They are given back while the stack is still ours alone, before the cache
+	// (and so any worker) can hand it out. Released after it was in the cache,
+	// the pages of a stack another worker had already taken and prepared for a
+	// new task were zeroed under it (Linux drops them at once): the task's
+	// first switch "returned" to address 0.
+	mem.stack_release(stack, STACK, GUARD)
+	take_lock()
+	let n := counts.load_i64(&held, atomic.Order.Relaxed)
+	let kept := n < KEPT as i64
+	if kept {
+		slot(table(), n).* = stack
+		counts.store_i64(&held, n + 1, atomic.Order.Relaxed)
+	}
+	drop_lock()
+	// The cache filled up meanwhile.
+	if not kept {
+		mem.pages_unmap(stack, STACK)
+	}
+}

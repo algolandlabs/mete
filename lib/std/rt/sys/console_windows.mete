@@ -1,0 +1,180 @@
+// Reading and writing a Windows console: a console takes and gives UTF-16
+// (`WriteConsoleW`, `ReadConsoleW`), so text is right whatever its code page
+// is, and the code page, which the shell keeps after the program, is left
+// alone. A file or a pipe gets the program's bytes as they are
+// (sys_windows.mete).
+//
+// A write may end inside a character (a buffer that was full): its first
+// bytes wait here for the next write. One thread writes a stream at a time
+// (the lock of stdio.mete).
+
+const counts := @import("../counts.mete")
+const atomic := @import("std/atomic")
+const utf16 := @import("utf16.mete")
+
+extern fn WriteConsoleW(console: usize, units: *u16, n: u32, done: *u32, reserved: *any) -> i32
+extern fn ReadConsoleW(console: usize, units: *u16, n: u32, done: *u32, control: *any) -> i32
+extern fn GetLastError() -> u32
+
+// Units a call of the system gets at once.
+const UNITS: i64 = 1024
+
+// The first bytes of a character whose others have not been written yet
+// (stdout's and stderr's), and the bytes read that did not fit the
+// reader's buffer: how many in the top byte, the bytes from the lowest up.
+let out_waits := atomic.Atomic[u64].new(0)
+let err_waits := atomic.Atomic[u64].new(0)
+let in_waits := atomic.Atomic[u64].new(0)
+// The first half of a surrogate pair whose second half was not read yet.
+let in_half := atomic.Atomic[u32].new(0)
+
+// The `n` (at most 7) bytes at `p` in one word, and out of it again.
+fn pack(p: *u8, n: i64) -> u64 {
+	let mut w := n as u64 << 56
+	for i in 0..n {
+		w |= p.offset(i).* as u64 << (i * 8) as u64
+	}
+	w
+}
+
+fn unpack(w: u64, p: *u8) -> i64 {
+	let n := (w >> 56) as i64
+	for i in 0..n {
+		p.offset(i).* = (w >> (i * 8) as u64 & 0xFF) as u8
+	}
+	n
+}
+
+// All of the text at `p` to the console `h`: 0, or the system's error,
+// negative.
+fn write_text(h: usize, p: *u8, n: i64) -> i64 {
+	let mut units: [1024]u16 = [0; 1024]
+	let mut at: i64 = 0
+	while at < n {
+		let mut used: i64 = 0
+		let count := utf16.from_utf8(p.offset(at), n - at, &units[0], UNITS, &used)
+		let mut sent: i64 = 0
+		while sent < count {
+			let mut done: u32 = 0
+			if WriteConsoleW(h, &units[sent], (count - sent) as u32, &done, @ptr(0)) == 0 {
+				return -(GetLastError() as i64)
+			}
+			sent += done as i64
+		}
+		at += used
+	}
+	0
+}
+
+/// Writes the `n` bytes at `p` to the console `h`, stderr's when `err`:
+/// `n`, or the system's error, negative.
+pub fn write(h: usize, err: bool, p: *u8, n: i64) -> i64 {
+	let waits := if err { &err_waits } else { &out_waits }
+	let mut from: i64 = 0
+	let begun := counts.load_u64(waits, atomic.Order.Relaxed)
+	if begun != 0 {
+		// The character begun before, with the bytes that end it.
+		let mut c: [4]u8 = [0; 4]
+		let mut have := unpack(begun, &c[0])
+		while from < n and have < 4 and utf16.whole_len(&c[0], have) < have {
+			c[have] = p.offset(from).*
+			have += 1
+			from += 1
+		}
+		if utf16.whole_len(&c[0], have) < have {
+			counts.store_u64(waits, pack(&c[0], have), atomic.Order.Relaxed)
+			return n
+		}
+		counts.store_u64(waits, 0, atomic.Order.Relaxed)
+		let r := write_text(h, &c[0], have)
+		if r < 0 {
+			return r
+		}
+	}
+	let whole := utf16.whole_len(p.offset(from), n - from)
+	let r := write_text(h, p.offset(from), whole)
+	if r < 0 {
+		return r
+	}
+	let left := n - from - whole
+	if left > 0 {
+		counts.store_u64(waits, pack(p.offset(from + whole), left), atomic.Order.Relaxed)
+	}
+	n
+}
+
+// A unit that begins a surrogate pair.
+fn is_high(unit: u16) -> bool {
+	unit >= 0xD800 and unit <= 0xDBFF
+}
+
+/// Reads what was typed into the console `h`, at most `cap` bytes, into
+/// `buf`: how many, 0 at the end of the input (Ctrl+Z at the start of a
+/// line), or the system's error, negative.
+pub fn read(h: usize, buf: *u8, cap: i64) -> i64 {
+	if cap <= 0 {
+		return 0
+	}
+	let waiting := counts.load_u64(&in_waits, atomic.Order.Relaxed)
+	if waiting != 0 {
+		return give(waiting, buf, cap)
+	}
+	let mut units: [1024]u16 = [0; 1024]
+	// The half of a pair read before comes first.
+	let mut count: i64 = 0
+	let half := counts.load_u32(&in_half, atomic.Order.Relaxed)
+	if half != 0 {
+		units[0] = half as u16
+		count = 1
+		counts.store_u32(&in_half, 0, atomic.Order.Relaxed)
+	}
+	// 3 bytes a unit at most; a buffer too small for one unit gets its
+	// bytes in several reads.
+	let mut want := cap / 3 - count
+	if want > UNITS - count {
+		want = UNITS - count
+	}
+	if want < 1 {
+		want = 1
+	}
+	let mut done: u32 = 0
+	if ReadConsoleW(h, &units[count], want as u32, &done, @ptr(0)) == 0 {
+		return -(GetLastError() as i64)
+	}
+	if done == 0 or (count == 0 and units[0] == 0x1A) {
+		return 0
+	}
+	count += done as i64
+	if is_high(units[count - 1]) {
+		if count == 1 {
+			// Its other half is there already: both were typed at once.
+			if ReadConsoleW(h, &units[1], 1, &done, @ptr(0)) == 0 {
+				return -(GetLastError() as i64)
+			}
+			count += done as i64
+		} else {
+			count -= 1
+			counts.store_u32(&in_half, units[count] as u32, atomic.Order.Relaxed)
+		}
+	}
+	if count * 3 <= cap {
+		return utf16.to_utf8(&units[0], count, buf)
+	}
+	// At most 2 units here: 6 bytes.
+	let mut few: [8]u8 = [0; 8]
+	let n := utf16.to_utf8(&units[0], count, &few[0])
+	give(pack(&few[0], n), buf, cap)
+}
+
+// The first `cap` of the bytes in `w` into `buf`; the rest wait.
+fn give(w: u64, buf: *u8, cap: i64) -> i64 {
+	let mut few: [8]u8 = [0; 8]
+	let have := unpack(w, &few[0])
+	let n := if have < cap { have } else { cap }
+	for i in 0..n {
+		buf.offset(i).* = few[i]
+	}
+	let rest: u64 = if n < have { pack(&few[n], have - n) } else { 0 }
+	counts.store_u64(&in_waits, rest, atomic.Order.Relaxed)
+	n
+}

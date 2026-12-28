@@ -1,0 +1,615 @@
+// The terminal itself: `Tty` switches its modes,
+// reads its events, writes to it, and asks it questions.
+//
+//     let mut tty := try term.Tty.open()
+//     try tty.enable_raw_mode()
+//     try tty.enter_alt_screen()
+//     while true {
+//         let ev := try tty.read_event()
+//         if let Key(k) := ev { if k.is_char('q') { break } }
+//     }
+//
+// The terminal comes back when the `Tty` ends (its `drop`, also while a panic
+// unwinds); `restore` and `close` do it earlier and report an error. Every
+// other way out (an `os.exit`, a panic in `main`, a signal that ends the
+// program, a stop with Ctrl-Z) is covered by the runtime: `Tty` tells it which
+// escapes undo the modes it turned on (`mete_term_set_undo`).
+//
+// Input is read from stdin when it is a terminal, otherwise from the
+// controlling terminal (`/dev/tty`; on Windows the console by its name), so
+// `ls | prog` still reads keys; output goes to stdout when it is a terminal,
+// otherwise to `/dev/tty` too. Writes are buffered until `flush`.
+
+const ansi := @import("ansi.mete")
+const event := @import("event.mete")
+const parser := @import("parser.mete")
+const io := @import("std/io")
+const mem := @import("std/mem")
+const os := @import("std/os")
+const time := @import("std/time")
+const style := @import("style.mete")
+const sys := @import("sys.mete")
+
+const Event := event.Event
+const Reply := event.Reply
+const Size := event.Size
+const Parser := parser.Parser
+const MouseMode := ansi.MouseMode
+
+/// Which termios mode.
+pub enum Mode {
+	// What the terminal had before: lines, echo, signals.
+	Normal
+	// Every key as it is pressed, no echo, no signals from keys, no output
+	// processing (`\n` only moves down: write `\r\n`).
+	Raw
+	// Keys as they are pressed and no echo, but Ctrl-C still stops the
+	// program and output is processed.
+	Cbreak
+}
+
+/// The modes of a terminal session, to turn on in one go (`Tty.begin`,
+/// `Backend.begin`): what a full-screen program usually wants by default.
+pub struct Session {
+	pub mode: Mode = Mode.Raw
+	pub alt_screen: bool = true
+	pub hide_cursor: bool = true
+	pub mouse: ?MouseMode = none
+	pub paste: bool = false
+	pub focus: bool = false
+	/// Kitty keyboard flags (`ansi.KittyFlags`), 0 for none.
+	pub keyboard_flags: i64 = 0
+}
+
+/// The escapes that turn on the screen modes of `s` (not the termios mode).
+pub fn session_on(s: Session) -> str {
+	let mut out := ""
+	if s.alt_screen {
+		out = "{out}{ansi.ENTER_ALT_SCREEN}"
+	}
+	if s.hide_cursor {
+		out = "{out}{ansi.HIDE_CURSOR}"
+	}
+	if let m := s.mouse {
+		out = "{out}{ansi.enable_mouse(m)}"
+	}
+	if s.paste {
+		out = "{out}{ansi.ENABLE_PASTE}"
+	}
+	if s.focus {
+		out = "{out}{ansi.ENABLE_FOCUS}"
+	}
+	if s.keyboard_flags != 0 {
+		out = "{out}{ansi.push_keyboard_flags(s.keyboard_flags)}"
+	}
+	out
+}
+
+/// The escapes that turn them off again, in the reverse order, ending with
+/// the default style and cursor shape (a frame may have changed them).
+pub fn session_off(s: Session) -> str {
+	let mut out := ansi.END_SYNC
+	if s.keyboard_flags != 0 {
+		out = "{out}{ansi.pop_keyboard_flags(1)}"
+	}
+	if s.focus {
+		out = "{out}{ansi.DISABLE_FOCUS}"
+	}
+	if s.paste {
+		out = "{out}{ansi.DISABLE_PASTE}"
+	}
+	if s.mouse != none {
+		out = "{out}{ansi.DISABLE_MOUSE}"
+	}
+	if s.hide_cursor {
+		out = "{out}{ansi.SHOW_CURSOR}"
+	}
+	if s.alt_screen {
+		out = "{out}{ansi.LEAVE_ALT_SCREEN}"
+	}
+	// The default style, and the terminal's own cursor shape (a program may
+	// have changed it: `tui.Frame.set_cursor_shape`).
+	"{out}{ansi.RESET_STYLE}{ansi.cursor_shape(ansi.CursorShape.Default)}"
+}
+
+// The state of nothing turned on.
+fn plain_session() -> Session {
+	Session{mode: Mode.Normal, alt_screen: false, hide_cursor: false}
+}
+
+/// How long a lone ESC waits for the rest of a sequence before it is the Esc
+/// key: long enough for a slow ssh link, short enough not to be felt (vim's
+/// `ttimeoutlen` default is 100 ms, crossterm's and tcell's 50 ms).
+pub const ESC_TIMEOUT := time.Duration{ns: 50000000}
+
+/// How long a query waits for the terminal's answer by default.
+pub const QUERY_TIMEOUT := time.Duration{ns: 200000000}
+
+/// Ends the `poll_event` another task waits in, at once (or the next one):
+/// it gives none. For a program whose tasks have results to show: they put
+/// them in a channel and call this.
+pub fn wake() {
+	sys.mete_term_wake()
+}
+
+/// The terminal the program runs in.
+pub struct Tty {
+	in_fd: i32
+	out_fd: i32
+	// `/dev/tty` when it was opened (closed by `close`), else -1.
+	own_fd: i32
+	parser: Parser
+	// Written and not yet flushed.
+	out: [..]u8
+	// What is turned on now.
+	state: Session
+	last_size: Size
+	// When the parser started waiting for the rest of a sequence (ns of the
+	// monotonic clock), 0 when it is not waiting.
+	pending_at: i64 = 0
+	/// See `ESC_TIMEOUT`.
+	pub esc_timeout: time.Duration = time.Duration{ns: 50000000}
+	// Where it was opened (`@caller()`; "" in --release), for the --dev
+	// warning of a restore that failed in `drop`.
+	made_at: str = ""
+
+	/// The terminal: stdin and stdout when they are one, `/dev/tty` for the
+	/// side that is redirected. `NotFound`-like errors (ENXIO) when the
+	/// program has no terminal at all.
+	pub fn open(made_at: str = @caller()) -> io.IoError!Tty {
+		let in_tty := sys.mete_io_is_tty(0) == 1
+		let out_tty := sys.mete_io_is_tty(1) == 1
+		let mut tty_fd: i32 = -1
+		if not in_tty or not out_tty {
+			tty_fd = try sys.check(sys.mete_term_open() as i64) as i32
+		}
+		let in_fd: i32 = if in_tty { 0 } else { tty_fd }
+		let out_fd: i32 = if out_tty { 1 } else { tty_fd }
+		let mut t := Tty{
+			in_fd: in_fd,
+			out_fd: out_fd,
+			own_fd: tty_fd,
+			parser: Parser.new(),
+			out: [],
+			state: plain_session(),
+			last_size: Size{cols: 0, rows: 0},
+			made_at: made_at,
+		}
+		t.last_size = t.size() else Size{cols: 80, rows: 24}
+		t
+	}
+
+	// --- modes ------------------------------------------------------------------------
+
+	/// Raw mode: every key as it is pressed, no echo, no signals from keys.
+	pub fn enable_raw_mode(mut self) -> io.IoError! {
+		try self.set_mode(Mode.Raw)
+	}
+
+	/// Cbreak mode: keys as they are pressed and no echo, Ctrl-C still works.
+	pub fn enable_cbreak_mode(mut self) -> io.IoError! {
+		try self.set_mode(Mode.Cbreak)
+	}
+
+	/// Back to the mode the terminal had (the screen modes stay).
+	pub fn disable_raw_mode(mut self) -> io.IoError! {
+		try self.set_mode(Mode.Normal)
+	}
+
+	/// The mode the terminal is in now.
+	pub fn mode(self) -> Mode {
+		self.state.mode
+	}
+
+	/// Puts the terminal in mode `m`; fails when the terminal refuses.
+	pub fn set_mode(mut self, m: Mode) -> io.IoError! {
+		let code: i32 = match m {
+			Normal => 0
+			Raw => 1
+			Cbreak => 2
+		}
+		try sys.check(sys.mete_term_set_mode(self.in_fd, self.out_fd, code) as i64)
+		self.state.mode = m
+		self.sync_undo()
+	}
+
+	/// Turns on every mode of `s` (and the termios mode).
+	pub fn begin(mut self, s: Session) -> io.IoError! {
+		try self.set_mode(s.mode)
+		let on := session_on(s)
+		self.write_str(on)
+		self.state = s
+		self.sync_undo()
+		try self.flush()
+	}
+
+	/// Turns everything off that was turned on and gives the terminal its
+	/// mode back, then flushes. Safe to call twice, and after the runtime
+	/// already restored the terminal (a panic in progress).
+	pub fn restore(mut self) -> io.IoError! {
+		// Nothing to undo when nothing is on (a second `restore`), or when
+		// the runtime already put the terminal back (a panic in progress).
+		let was_on := sys.mete_term_active() == 1
+		let anything_on := self.state != plain_session()
+		if anything_on and (was_on or self.state.mode == Mode.Normal) {
+			self.write_str(session_off(self.state))
+		}
+		self.state = plain_session()
+		let empty := ""
+		sys.mete_term_set_undo(empty.c_str(), 0, empty.c_str(), 0)
+		try self.flush()
+		try sys.check(sys.mete_term_set_mode(self.in_fd, self.out_fd, 0) as i64)
+	}
+
+	/// Restores the terminal and closes `/dev/tty` when `open` opened it;
+	/// the `Tty` is gone either way.
+	pub fn close(own self) -> io.IoError! {
+		let mut t := self
+		try t.shut()
+	}
+
+	// `restore`, then `/dev/tty` closes (once).
+	fn shut(mut self) -> io.IoError! {
+		let restored := self.restore()
+		if self.own_fd >= 0 {
+			let _ := sys.mete_term_close(self.own_fd)
+			self.own_fd = -1
+		}
+		try restored
+	}
+
+	// The `Tty` ends: the terminal comes back, as `close` would do it; an error
+	// is only a --dev warning.
+	fn drop(mut self) {
+		self.shut() else |e| io.lost_in_drop("term.Tty", self.made_at, io.describe(e))
+	}
+
+	/// Switches to the alternate screen (undone at exit).
+	pub fn enter_alt_screen(mut self) {
+		self.toggle(ansi.ENTER_ALT_SCREEN)
+		self.state.alt_screen = true
+		self.sync_undo()
+	}
+
+	/// Back to the main screen.
+	pub fn leave_alt_screen(mut self) {
+		self.toggle(ansi.LEAVE_ALT_SCREEN)
+		self.state.alt_screen = false
+		self.sync_undo()
+	}
+
+	/// Hides the cursor (shown again at exit).
+	pub fn hide_cursor(mut self) {
+		self.toggle(ansi.HIDE_CURSOR)
+		self.state.hide_cursor = true
+		self.sync_undo()
+	}
+
+	/// Shows the cursor.
+	pub fn show_cursor(mut self) {
+		self.toggle(ansi.SHOW_CURSOR)
+		self.state.hide_cursor = false
+		self.sync_undo()
+	}
+
+	/// Turns mouse reports on in mode `m` (turned off at exit).
+	pub fn enable_mouse(mut self, m: MouseMode) {
+		self.toggle(ansi.enable_mouse(m))
+		self.state.mouse = m
+		self.sync_undo()
+	}
+
+	/// Turns mouse reports off.
+	pub fn disable_mouse(mut self) {
+		self.toggle(ansi.DISABLE_MOUSE)
+		self.state.mouse = none
+		self.sync_undo()
+	}
+
+	/// Turns bracketed paste on (turned off at exit).
+	pub fn enable_paste(mut self) {
+		self.toggle(ansi.ENABLE_PASTE)
+		self.state.paste = true
+		self.sync_undo()
+	}
+
+	/// Turns bracketed paste off.
+	pub fn disable_paste(mut self) {
+		self.toggle(ansi.DISABLE_PASTE)
+		self.state.paste = false
+		self.sync_undo()
+	}
+
+	/// Turns focus reports on (turned off at exit).
+	pub fn enable_focus(mut self) {
+		self.toggle(ansi.ENABLE_FOCUS)
+		self.state.focus = true
+		self.sync_undo()
+	}
+
+	/// Turns focus reports off.
+	pub fn disable_focus(mut self) {
+		self.toggle(ansi.DISABLE_FOCUS)
+		self.state.focus = false
+		self.sync_undo()
+	}
+
+	/// The kitty keyboard protocol with `flags` (`ansi.KittyFlags`); 0 turns
+	/// it off. Terminals without the protocol ignore it
+	/// (`keyboard_flags` asks whether it is there).
+	pub fn set_keyboard_flags(mut self, flags: i64) {
+		if self.state.keyboard_flags != 0 {
+			self.toggle(ansi.pop_keyboard_flags(1))
+		}
+		if flags != 0 {
+			self.toggle(ansi.push_keyboard_flags(flags))
+		}
+		self.state.keyboard_flags = flags
+		self.sync_undo()
+	}
+
+	/// The modes turned on now.
+	pub fn session(self) -> Session {
+		self.state
+	}
+
+	// --- output -----------------------------------------------------------------------
+
+	/// Takes all of `data` into the buffer (`flush` writes it).
+	pub fn write(mut self, data: []u8) -> io.IoError!i64 {
+		for b in data {
+			self.out.append(b)
+		}
+		len(data)
+	}
+
+	/// Adds the bytes of `s` to the buffer (`flush` writes them).
+	pub fn write_str(mut self, s: str) {
+		for b in s.bytes() {
+			self.out.append(b)
+		}
+	}
+
+	/// Writes the buffer to the terminal in one go.
+	pub fn flush(mut self) -> io.IoError! {
+		if len(self.out) == 0 {
+			return
+		}
+		let r := sys.mete_term_write(self.out_fd, &self.out[0], len(self.out) as u64)
+		self.out.clear()
+		try sys.check(r)
+	}
+
+	/// The size in cells. Falls back to `COLUMNS` / `LINES`, then 80x24, when
+	/// the terminal does not say (some serial lines).
+	pub fn size(mut self) -> io.IoError!Size {
+		let mut v: [4]i64 = [0, 0, 0, 0]
+		try sys.check(sys.mete_term_size(self.out_fd, &v[0]) as i64)
+		if v[0] > 0 and v[1] > 0 {
+			return Size{cols: v[0], rows: v[1]}
+		}
+		Size{cols: env_number("COLUMNS", 80), rows: env_number("LINES", 24)}
+	}
+
+	/// The size in pixels (width, height), 0, 0 when the terminal does not
+	/// say (for drawing images).
+	pub fn pixel_size(mut self) -> io.IoError!(i64, i64) {
+		let mut v: [4]i64 = [0, 0, 0, 0]
+		try sys.check(sys.mete_term_size(self.out_fd, &v[0]) as i64)
+		(v[2], v[3])
+	}
+
+	// --- input ------------------------------------------------------------------------
+
+	/// The next event, waiting as long as it takes. `UnexpectedEof` when the
+	/// terminal is gone.
+	pub fn read_event(mut self) -> io.IoError!Event {
+		while true {
+			if let e := try self.poll_event(time.Duration.secs(3600)) {
+				return e
+			}
+		}
+		panic("read_event left its loop")
+	}
+
+	/// The next event, waiting at most `timeout` (`Duration.zero()`: only
+	/// what is already there); none when nothing came, or `wake` was called.
+	pub fn poll_event(mut self, timeout: time.Duration) -> io.IoError!?Event {
+		let deadline := sys.mete_time_now_ns() + timeout.ns
+		while true {
+			if let e := self.parser.next_event() {
+				return e
+			}
+			let now := sys.mete_time_now_ns()
+			// What waits in the parser becomes keys once the ESC timeout
+			// has passed since it started waiting.
+			if self.parser.has_pending() {
+				if self.pending_at == 0 {
+					self.pending_at = now
+				}
+				if now - self.pending_at >= self.esc_timeout.ns {
+					self.parser.timeout()
+					self.pending_at = 0
+					continue
+				}
+			} else {
+				self.pending_at = 0
+			}
+			let mut wait := deadline - now
+			if self.parser.has_pending() {
+				let esc_left := self.pending_at + self.esc_timeout.ns - now
+				if esc_left < wait {
+					wait = esc_left
+				}
+			}
+			if wait < 0 {
+				wait = 0
+			}
+			let r := try sys.check(sys.mete_term_wait(self.in_fd, (wait + 999999) / 1000000) as i64)
+			if r == 1 {
+				try self.read_input()
+			} else if r == 2 or r == 3 {
+				// A resize (2), or back from a stop (3): then the screen must
+				// be drawn again even when the size is the same.
+				let s := try self.size()
+				if r == 3 or s != self.last_size {
+					self.last_size = s
+					return Event.Resize(s.cols, s.rows)
+				}
+			} else if r == 4 {
+				// Woken by `wake`: the program has something to look at.
+				return none
+			} else if sys.mete_time_now_ns() >= deadline and not self.parser.has_pending() {
+				return none
+			}
+		}
+		none
+	}
+
+	// Reads what the terminal has into the parser.
+	fn read_input(mut self) -> io.IoError! {
+		let mut buf := mem.uninit_array[u8](1024)
+		let n := try sys.check(sys.mete_term_read(self.in_fd, &buf[0], 1024))
+		if n == 0 {
+			return io.IoError.UnexpectedEof
+		}
+		self.parser.feed(buf[0..n])
+	}
+
+	// --- queries ----------------------------------------------------------------------
+
+	/// The cursor's cell (`CSI 6n`), or none when the terminal did not answer
+	/// within `timeout`. Needs raw or cbreak mode (the answer is input).
+	pub fn cursor_position(mut self, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?(i64, i64) {
+		self.parser.expect_cursor_report()
+		let r := try self.query(ansi.QUERY_CURSOR, timeout)
+		let rep := r else return none
+		if let CursorPos(c, row) := rep {
+			return (c, row)
+		}
+		none
+	}
+
+	/// The terminal's default background colour (OSC 11): how a program
+	/// picks a light or dark theme. None when the terminal does not say.
+	pub fn background_color(mut self, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?style.Color {
+		let r := try self.query(ansi.QUERY_BACKGROUND, timeout)
+		let rep := r else return none
+		if let Background(red, g, b) := rep {
+			return style.Color.Rgb(red, g, b)
+		}
+		none
+	}
+
+	/// The default foreground colour (OSC 10).
+	pub fn foreground_color(mut self, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?style.Color {
+		let r := try self.query(ansi.QUERY_FOREGROUND, timeout)
+		let rep := r else return none
+		if let Foreground(red, g, b) := rep {
+			return style.Color.Rgb(red, g, b)
+		}
+		none
+	}
+
+	/// Palette colour `n` as the terminal's theme shows it (OSC 4).
+	pub fn palette_color(mut self, n: i64, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?style.Color {
+		let r := try self.query(ansi.query_palette(n), timeout)
+		let rep := r else return none
+		if let Palette(_, red, g, b) := rep {
+			return style.Color.Rgb(red, g, b)
+		}
+		none
+	}
+
+	/// The kitty keyboard flags in effect, or none when the terminal does not
+	/// speak the protocol.
+	pub fn keyboard_flags(mut self, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?i64 {
+		let r := try self.query(ansi.QUERY_KEYBOARD_FLAGS, timeout)
+		let rep := r else return none
+		if let KittyFlags(f) := rep {
+			return f
+		}
+		none
+	}
+
+	/// Whether the private mode `mode` is known (DECRQM): 1 or 3 set, 2 or 4
+	/// reset, 0 or none unknown. `mode_value(2026)` tells whether
+	/// synchronized output is there.
+	pub fn mode_value(mut self, mode: i64, timeout: time.Duration = QUERY_TIMEOUT) -> io.IoError!?i64 {
+		let r := try self.query(ansi.query_mode(mode), timeout)
+		let rep := r else return none
+		if let Mode(m, v) := rep {
+			if m == mode {
+				return v
+			}
+		}
+		none
+	}
+
+	// Sends `q` and then the device attributes query, which every terminal
+	// answers: the reply to `q` comes first or not at all. Events that
+	// arrive meanwhile stay queued for `read_event`. None when the terminal
+	// answered nothing within `timeout`.
+	fn query(mut self, q: str, timeout: time.Duration) -> io.IoError!?Reply {
+		self.write_str(q)
+		self.write_str(ansi.QUERY_DEVICE_ATTRS)
+		try self.flush()
+		let deadline := sys.mete_time_now_ns() + timeout.ns
+		let mut answer: ?Reply = none
+		while true {
+			while true {
+				let r := self.parser.next_reply() else break
+				if let DeviceAttrs(_) := r {
+					return answer
+				}
+				if answer == none {
+					answer = r
+				}
+			}
+			let left := deadline - sys.mete_time_now_ns()
+			if left <= 0 {
+				return answer
+			}
+			let w := try sys.check(sys.mete_term_wait(self.in_fd, (left + 999999) / 1000000) as i64)
+			if w == 1 {
+				try self.read_input()
+			}
+		}
+		answer
+	}
+
+	// A mode switch: written at once (its effect matters before the next
+	// frame).
+	fn toggle(mut self, esc: str) {
+		self.write_str(esc)
+		self.flush() else {}
+	}
+
+	// Tells the runtime what undoes the modes on now (and what turns them on
+	// again after a stop).
+	fn sync_undo(mut self) {
+		let undo := session_off(self.state)
+		let redo := session_on(self.state)
+		sys.mete_term_set_undo(undo.c_str(), len(undo) as u64, redo.c_str(), len(redo) as u64)
+	}
+}
+
+// A number from the environment, or `default`.
+fn env_number(name: str, default: i64) -> i64 {
+	let v := os.env(name) else return default
+	let n := v.trim().parse_int() else return default
+	if n > 0 { n } else { default }
+}
+
+/// The size of the terminal on the descriptor `fd` (1 stdout, 2 stderr),
+/// none when it is not a terminal: how wide to print (`tui.print`).
+pub fn terminal_size(fd: i64) -> ?Size {
+	if sys.mete_io_is_tty(fd as i32) != 1 {
+		return none
+	}
+	let mut v: [4]i64 = [0, 0, 0, 0]
+	if sys.mete_term_size(fd as i32, &v[0]) < 0 or v[0] <= 0 {
+		return none
+	}
+	Size{cols: v[0], rows: v[1]}
+}

@@ -1,0 +1,283 @@
+// MIDI out through CoreMIDI. CoreMIDI and CoreFoundation are opened when MIDI
+// is first asked for, not linked (a framework in a std manifest would be linked
+// into every program; std.gpu opens Metal the same way).
+//
+// A destination (a synthesizer, the IAC bus, a DAW's input) gets packet
+// lists through an output port (MIDISend); a virtual source (seen by DAWs
+// as an input named by the program) through MIDIReceived. Packets carry
+// host time stamps (mach_absolute_time units): sent ahead, they are
+// played on time by the system.
+
+const align := @import("align.mete")
+
+extern fn dlopen(path: *u8, mode: i32) -> ?*any
+extern fn dlsym(handle: *any, name: *u8) -> ?*any
+extern fn mach_absolute_time() -> u64
+extern fn mach_timebase_info(info: *Timebase) -> i32
+
+extern struct Timebase {
+	numer: u32
+	denom: u32
+}
+
+// `RTLD_LAZY | RTLD_GLOBAL`.
+const OPEN_MODE: i32 = 0x1 | 0x8
+// kCFStringEncodingUTF8.
+const UTF8: u32 = 0x08000100
+
+// The functions used, looked up once per port.
+struct Lib {
+	cf_string: *any
+	cf_get_string: *any
+	cf_release: *any
+	client_create: *any
+	port_create: *any
+	source_create: *any
+	destinations: *any
+	destination: *any
+	string_property: *any
+	// The address of kMIDIPropertyName, a variable CoreMIDI sets when the
+	// process's first client is made: read at each use, not at load
+	// (read before, it is NULL and every name lookup fails with -50).
+	name_key_at: *any
+	send: *any
+	received: *any
+	dispose: *any
+
+	fn load() -> ?Lib {
+		let cf := dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".c_str(), OPEN_MODE) else {
+			return none
+		}
+		let mm := dlopen("/System/Library/Frameworks/CoreMIDI.framework/CoreMIDI".c_str(), OPEN_MODE) else {
+			return none
+		}
+		// kMIDIPropertyName is a variable holding a CFString.
+		let key_at := sym(mm, "kMIDIPropertyName") else {
+			return none
+		}
+		let cf_string := sym(cf, "CFStringCreateWithCString") else {
+			return none
+		}
+		let cf_get_string := sym(cf, "CFStringGetCString") else {
+			return none
+		}
+		let cf_release := sym(cf, "CFRelease") else {
+			return none
+		}
+		let client_create := sym(mm, "MIDIClientCreate") else {
+			return none
+		}
+		let port_create := sym(mm, "MIDIOutputPortCreate") else {
+			return none
+		}
+		let source_create := sym(mm, "MIDISourceCreate") else {
+			return none
+		}
+		let destinations := sym(mm, "MIDIGetNumberOfDestinations") else {
+			return none
+		}
+		let destination := sym(mm, "MIDIGetDestination") else {
+			return none
+		}
+		let string_property := sym(mm, "MIDIObjectGetStringProperty") else {
+			return none
+		}
+		let send := sym(mm, "MIDISend") else {
+			return none
+		}
+		let received := sym(mm, "MIDIReceived") else {
+			return none
+		}
+		let dispose := sym(mm, "MIDIClientDispose") else {
+			return none
+		}
+		Lib{cf_string: cf_string, cf_get_string: cf_get_string, cf_release: cf_release, client_create: client_create, port_create: port_create, source_create: source_create, destinations: destinations, destination: destination, string_property: string_property, send: send, received: received, dispose: dispose, name_key_at: key_at}
+	}
+
+	// A CFString of `s` (the caller releases it).
+	fn cf(self, s: str) -> *any {
+		let make := self.cf_string as extern fn(?*any, *u8, u32) -> *any
+		make(none, s.c_str(), UTF8)
+	}
+
+	fn release(self, o: *any) {
+		let f := self.cf_release as extern fn(*any)
+		f(o)
+	}
+
+	// An endpoint's name ("" when it has none).
+	fn name_of(self, endpoint: u32) -> str {
+		let get := self.string_property as extern fn(u32, *any, *?*any) -> i32
+		let mut s: ?*any = none
+		let key := (self.name_key_at as **any).*
+		if get(endpoint, key, &s) != 0 {
+			return ""
+		}
+		let cfs := s else {
+			return ""
+		}
+		let mut buf: [256]u8
+		let to_c := self.cf_get_string as extern fn(*any, *u8, i64, u32) -> bool
+		let ok := to_c(cfs, &buf[0], 256, UTF8)
+		self.release(cfs)
+		if not ok {
+			return ""
+		}
+		let mut n := 0
+		while n < 256 and buf[n] != 0 {
+			n += 1
+		}
+		str.from_utf8(buf[0..n]) else ""
+	}
+
+	// The destinations: (endpoint, name).
+	fn list(self) -> [..](u32, str) {
+		let count := self.destinations as extern fn() -> u64
+		let get := self.destination as extern fn(u64) -> u32
+		let mut out: [..](u32, str)
+		for i in 0..count() as i64 {
+			let e := get(i as u64)
+			out.append((e, self.name_of(e)))
+		}
+		out
+	}
+
+	// A client named `name`.
+	fn client(self, name: str) -> ?u32 {
+		let make := self.client_create as extern fn(*any, ?*any, ?*any, *u32) -> i32
+		let n := self.cf(name)
+		let mut c: u32 = 0
+		let status := make(n, none, none, &c)
+		self.release(n)
+		if status != 0 { none } else { c }
+	}
+}
+
+// A symbol, `none` when missing.
+fn sym(lib: *any, name: str) -> ?*any {
+	dlsym(lib, name.c_str())
+}
+
+/// A CoreMIDI output: a port to one destination, or a virtual source.
+pub struct Port {
+	/// Packets are 4-byte aligned on arm64.
+	pub align4: bool
+	lib: Lib
+	client: u32
+	// The output port and destination; or the virtual source (port 0).
+	port: u32
+	endpoint: u32
+	ticks: f64
+
+	/// The destinations' names.
+	pub fn names() -> [..]str {
+		let lib := Lib.load() else {
+			return []
+		}
+		// A client first: CoreMIDI sets its property names (and connects
+		// to the MIDI server) when the process's first client is made.
+		let client := lib.client("Mete") else {
+			return []
+		}
+		let mut out: [..]str
+		for d in lib.list() {
+			out.append(d.1)
+		}
+		let dispose := lib.dispose as extern fn(u32) -> i32
+		let _ := dispose(client)
+		out
+	}
+
+	/// The destination named `name` (exactly, else the first whose name
+	/// contains it), with an output port; `none` when there is none.
+	pub fn open(name: str) -> ?Port {
+		let lib := Lib.load() else {
+			return none
+		}
+		// The client before the list (see `names`).
+		let client := lib.client("Mete") else {
+			return none
+		}
+		let mut found: ?u32 = none
+		for d in lib.list() {
+			if d.1 == name {
+				found = d.0
+				break
+			}
+		}
+		if found == none {
+			for d in lib.list() {
+				if found == none and d.1.contains(name) {
+					found = d.0
+				}
+			}
+		}
+		let dest := found else {
+			return none
+		}
+		let make := lib.port_create as extern fn(u32, *any, *u32) -> i32
+		let pn := lib.cf("out")
+		let mut port: u32 = 0
+		let status := make(client, pn, &port)
+		lib.release(pn)
+		if status != 0 {
+			return none
+		}
+		Port{align4: align.ALIGN4, lib: lib, client: client, port: port, endpoint: dest, ticks: ticks_per_second()}
+	}
+
+	/// A virtual source named `name` that DAWs list as a MIDI input.
+	pub fn virtual(name: str) -> ?Port {
+		let lib := Lib.load() else {
+			return none
+		}
+		let client := lib.client(name) else {
+			return none
+		}
+		let make := lib.source_create as extern fn(u32, *any, *u32) -> i32
+		let n := lib.cf(name)
+		let mut src: u32 = 0
+		let status := make(client, n, &src)
+		lib.release(n)
+		if status != 0 {
+			return none
+		}
+		Port{align4: align.ALIGN4, lib: lib, client: client, port: 0, endpoint: src, ticks: ticks_per_second()}
+	}
+
+	/// Host time now (packet time stamps' units).
+	pub fn host_now(self) -> u64 {
+		mach_absolute_time()
+	}
+
+	/// Host time units a second.
+	pub fn ticks_per_second(self) -> f64 {
+		self.ticks
+	}
+
+	/// Sends a packet list (built by `messages.packet_list`).
+	pub fn send(self, list: []u8) -> bool {
+		if len(list) == 0 {
+			return true
+		}
+		if self.port == 0 {
+			let f := self.lib.received as extern fn(u32, *u8) -> i32
+			return f(self.endpoint, &list[0]) == 0
+		}
+		let f := self.lib.send as extern fn(u32, u32, *u8) -> i32
+		f(self.port, self.endpoint, &list[0]) == 0
+	}
+
+	/// Frees the client (its port or source with it).
+	pub fn close(mut self) {
+		let f := self.lib.dispose as extern fn(u32) -> i32
+		let _ := f(self.client)
+	}
+}
+
+// Host time units a second: 10^9 · denom / numer.
+fn ticks_per_second() -> f64 {
+	let mut tb := Timebase{numer: 1, denom: 1}
+	let _ := mach_timebase_info(&tb)
+	1.0e9 * tb.denom as f64 / tb.numer as f64
+}

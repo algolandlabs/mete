@@ -1,0 +1,603 @@
+// The kernels of `nd.GpuArray` (`#ndarray.gpu`).
+//
+// Hot loops here run under `@checks(false)`: `nd` checks shapes and buffer
+// sizes on the CPU before it queues a kernel, so the indexes these loops
+// compute from them are in range, and a check per item costs about a third of a
+// matmul. (A program's own kernels keep every check.)
+//
+// Generic `@gpu fn`s, one WGSL text for each item type they are run with
+// (`f32`, `i32`, `u32`). They work on flat buffers and know nothing of shapes:
+// `nd.mete` checks shapes before it queues them.
+
+const gpu := @import("./gpu")
+const vec := @import("./vec")
+const math := @import("math.mete")
+
+/// Every item of `out` becomes `value`.
+pub @gpu fn fill[T: Number](id: gpu.GlobalId, value: T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		out[id.x] = value
+	}
+}
+
+/// `out[i] = start + i * step`.
+pub @gpu fn arange[T: Number](id: gpu.GlobalId, start: T, step: T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		out[id.x] = start + (id.x as T) * step
+	}
+}
+
+// --- Element-wise -----------------------------------------------------------
+
+/// The operators of `zip` and friends, as `nd.mete` numbers them.
+pub const ADD: u32 = 0
+pub const SUB: u32 = 1
+pub const MUL: u32 = 2
+pub const DIV: u32 = 3
+
+/// The most axes a broadcast takes on the GPU.
+pub const AXES := 6
+
+/// One axis of a broadcast: its size and the stride of each operand
+/// along it, 0 when it is broadcast along. 16 bytes: a uniform's arrays
+/// need items 16 bytes apart.
+pub struct Axis {
+	pub size: u32
+	pub sa: u32
+	pub sb: u32
+	pub pad: u32
+}
+
+/// How the items of a broadcast are found: the last `rank` of `axes`
+/// are used (row-major, innermost last); `pad1` and `pad2` are where
+/// `a`'s and `b`'s items start (views). `axes` first: at byte 0
+/// it is where both sides put it; the size is a multiple of 16, as a
+/// uniform's is.
+pub struct Broadcast {
+	pub axes: [6]Axis
+	pub rank: u32
+	pub pad1: u32
+	pub pad2: u32
+	pub pad3: u32
+}
+
+// `x op y`. Spec: #ndarray.elementwise — the CPU's operators, item by item.
+fn apply[T: Number](op: u32, x: T, y: T) -> T {
+	if op == ADD {
+		return x + y
+	} else if op == SUB {
+		return x - y
+	} else if op == MUL {
+		return x * y
+	}
+	x / y
+}
+
+/// `out[i] = a[i] op b[i]`: the same shape, both contiguous.
+pub @gpu fn zip[T: Number](id: gpu.GlobalId, op: u32, a: []T, b: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		out[id.x] = apply(op, a[id.x], b[id.x])
+	}
+}
+
+/// `out[i] = a[..] op b[..]` through the strides of `s` (broadcasting).
+pub @gpu fn zip_bcast[T: Number](id: gpu.GlobalId, op: u32, s: Broadcast, a: []T, b: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		// The result's flat index split into its axes, innermost first.
+		let mut rest := id.x
+		let mut pa := s.pad1
+		let mut pb := s.pad2
+		let mut k: u32 = 0
+		while k < s.rank {
+			let axis := s.axes[5 - k]
+			let i := rest % axis.size
+			rest = rest / axis.size
+			pa += i * axis.sa
+			pb += i * axis.sb
+			k += 1
+		}
+		out[id.x] = apply(op, a[pa], b[pb])
+	}
+}
+
+/// `out[i] = a[i] op x`, or `x op a[i]` when `reversed` is 1.
+pub @gpu fn with_scalar[T: Number](id: gpu.GlobalId, op: u32, x: T, reversed: u32, a: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		if reversed == 1 {
+			out[id.x] = apply(op, x, a[id.x])
+		} else {
+			out[id.x] = apply(op, a[id.x], x)
+		}
+	}
+}
+
+/// The functions of `unary_float` / `unary_int`.
+pub const EXP: u32 = 0
+pub const LOG: u32 = 1
+pub const TANH: u32 = 2
+pub const SQRT: u32 = 3
+pub const ABS: u32 = 4
+pub const RELU: u32 = 5
+
+/// `out[i] = f(a[i])` for a float function `f` chosen by `op`.
+pub @gpu fn unary_float[T: Float](id: gpu.GlobalId, op: u32, a: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let x := a[id.x]
+		let mut y := x
+		if op == EXP {
+			y = math.exp(x)
+		} else if op == LOG {
+			y = math.log(x)
+		} else if op == TANH {
+			// 1 - 2 / (e^2x + 1): +-1 at the ends, no inf / inf.
+			y = 1 as T - 2 as T / (math.exp(2 as T * x) + 1 as T)
+		} else if op == SQRT {
+			y = math.sqrt(x)
+		} else if op == ABS {
+			y = math.abs(x)
+		} else if x < 0 as T {
+			y = 0 as T
+		}
+		out[id.x] = y
+	}
+}
+
+/// `|x|` and `max(x, 0)` of integers.
+pub @gpu fn unary_int[T: Integer](id: gpu.GlobalId, op: u32, a: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let x := a[id.x]
+		let mut y := x
+		if x < 0 as T {
+			y = if op == ABS { 0 as T - x } else { 0 as T }
+		}
+		out[id.x] = y
+	}
+}
+
+// --- Reductions -------------------------------------------------------------
+
+/// The reductions of `reduce_all` / `reduce_axis`.
+pub const SUM: u32 = 0
+pub const MAX: u32 = 1
+pub const MIN: u32 = 2
+
+/// The items one workgroup of `reduce_all` folds.
+pub const GROUP := 256
+
+// `x` and `y` folded by reduction `op`.
+fn fold[T: Number](op: u32, x: T, y: T) -> T {
+	if op == SUM {
+		return x + y
+	} else if op == MAX {
+		return if y > x { y } else { x }
+	}
+	if y < x { y } else { x }
+}
+
+/// One step of a reduction over all items: each workgroup folds 256
+/// items of `a` (the first `n`) into one item of `out`, a tree in
+/// workgroup memory. Run again on `out` until one item is left.
+pub @gpu(workgroup: 256) fn reduce_all[T: Number](
+	id: gpu.GlobalId,
+	local: gpu.LocalId,
+	group: gpu.WorkgroupId,
+	op: u32,
+	n: u32,
+	a: []T,
+	out: []mut T,
+	part: gpu.Workgroup[[256]T],
+) {
+	// Past the end: the sum's 0, or the group's first item, which leaves
+	// a max or a min as it is (a group has at least one item).
+	let first := group.x * 256
+	let mut x := if op == SUM { 0 as T } else { a[first] }
+	if id.x < n {
+		x = a[id.x]
+	}
+	part[local.x] = x
+	gpu.barrier()
+	let mut width: u32 = 128
+	while width > 0 {
+		if local.x < width {
+			part[local.x] = fold(op, part[local.x], part[local.x + width])
+		}
+		gpu.barrier()
+		width = width / 2
+	}
+	if local.x == 0 {
+		out[group.x] = part[0]
+	}
+}
+
+/// A reduction along one axis: `a` seen as `[outer, along, inner]`, one
+/// call for each of the `outer * inner` results, folding `along` items.
+pub @gpu fn reduce_axis[T: Number](id: gpu.GlobalId, op: u32, along: u32, inner: u32, a: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let o := id.x / inner
+		let i := id.x % inner
+		let base := o * along * inner + i
+		let mut acc := a[base]
+		let mut k: u32 = 1
+		while k < along {
+			acc = fold(op, acc, a[base + k * inner])
+			k += 1
+		}
+		out[id.x] = acc
+	}
+}
+
+// --- Views and matmul -------------------------------------------------------
+
+/// `out[i]` = the `i`-th item of the view `a` in row-major order: its
+/// strides in `s.axes[..].sa`, where it starts in `s.pad1`.
+pub @gpu fn gather[T: Number](id: gpu.GlobalId, s: Broadcast, a: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let mut rest := id.x
+		let mut pa := s.pad1
+		let mut k: u32 = 0
+		while k < s.rank {
+			let axis := s.axes[5 - k]
+			pa += (rest % axis.size) * axis.sa
+			rest = rest / axis.size
+			k += 1
+		}
+		out[id.x] = a[pa]
+	}
+}
+
+/// A matrix product's shapes: `out` is `rows x cols`, `inner` the summed
+/// size; item `[i, k]` of `a` is at `a_off + i * a_row + k * a_k`, item
+/// `[k, j]` of `b` at `b_off + k * b_k + j * b_col` (a transpose is
+/// other strides, not a copy). 48 bytes, as a uniform wants.
+pub struct MatShape {
+	pub rows: u32
+	pub inner: u32
+	pub cols: u32
+	pub a_row: u32
+	pub a_k: u32
+	pub a_off: u32
+	pub b_k: u32
+	pub b_col: u32
+	pub b_off: u32
+	/// Batched (`bmm`, `id.z`): how far apart the matrices of `a`, `b`
+	/// and `out` are; 0 for one product.
+	pub a_batch: u32
+	pub b_batch: u32
+	pub o_batch: u32
+}
+
+/// `out = a @ b` for a short inner size (up to a few hundred): one call
+/// per result, four sums side by side, read straight from the buffers.
+/// With so few items a row, tiles and their barriers cost more than
+/// they save (measured: 545 against 434 GFLOP/s at an inner size of 128;
+/// equal from ~500 on, where `matmul` is used).
+pub @gpu(workgroup: (8, 8)) fn matmul_short[T: Number](id: gpu.GlobalId, s: MatShape, a: []T, b: []T, out: []mut T) {
+	if id.x < s.cols and id.y < s.rows {
+		// Shapes and strides were checked by `gpu_matmul` / `gpu_bmm`.
+		@checks(false)
+		let ra := s.a_off + id.z * s.a_batch + id.y * s.a_row
+		let cb := s.b_off + id.z * s.b_batch + id.x * s.b_col
+		let mut s0 := 0 as T
+		let mut s1 := 0 as T
+		let mut s2 := 0 as T
+		let mut s3 := 0 as T
+		let mut k: u32 = 0
+		while k + 3 < s.inner {
+			s0 += a[ra + k * s.a_k] * b[cb + k * s.b_k]
+			s1 += a[ra + (k + 1) * s.a_k] * b[cb + (k + 1) * s.b_k]
+			s2 += a[ra + (k + 2) * s.a_k] * b[cb + (k + 2) * s.b_k]
+			s3 += a[ra + (k + 3) * s.a_k] * b[cb + (k + 3) * s.b_k]
+			k += 4
+		}
+		while k < s.inner {
+			s0 += a[ra + k * s.a_k] * b[cb + k * s.b_k]
+			k += 1
+		}
+		out[id.z * s.o_batch + id.y * s.cols + id.x] = (s0 + s1) + (s2 + s3)
+	}
+}
+
+/// The inner size up to which `matmul_short` is the faster kernel.
+pub const SHORT_INNER := 256
+
+/// `out = a @ b` for `f32`, 4 rows x 8 columns of results a call: each
+/// turn loads four items of `a` and eight of `b` for 32 products (the
+/// other kernels load two per product), so it is two to three times as
+/// fast (1000-1400 GFLOP/s against ~500) when there are enough results
+/// to keep the GPU's calls busy (`BLOCK_RESULTS`). At an edge the last
+/// row or column is read again and not written.
+pub @gpu(workgroup: (8, 8)) fn matmul_block(id: gpu.GlobalId, s: MatShape, a: []f32, b: []f32, out: []mut f32) {
+	let r0 := id.y * 4
+	let c0 := id.x * 8
+	if c0 < s.cols and r0 < s.rows {
+		// Shapes and strides were checked by `gpu_matmul` / `gpu_bmm`.
+		@checks(false)
+		let last_r := s.rows - 1
+		let last_c := s.cols - 1
+		let za := s.a_off + id.z * s.a_batch
+		let zb := s.b_off + id.z * s.b_batch
+		let a0 := za + math.min(r0 + 0, last_r) * s.a_row
+		let a1 := za + math.min(r0 + 1, last_r) * s.a_row
+		let a2 := za + math.min(r0 + 2, last_r) * s.a_row
+		let a3 := za + math.min(r0 + 3, last_r) * s.a_row
+		let b0 := zb + math.min(c0 + 0, last_c) * s.b_col
+		let b1 := zb + math.min(c0 + 1, last_c) * s.b_col
+		let b2 := zb + math.min(c0 + 2, last_c) * s.b_col
+		let b3 := zb + math.min(c0 + 3, last_c) * s.b_col
+		let b4 := zb + math.min(c0 + 4, last_c) * s.b_col
+		let b5 := zb + math.min(c0 + 5, last_c) * s.b_col
+		let b6 := zb + math.min(c0 + 6, last_c) * s.b_col
+		let b7 := zb + math.min(c0 + 7, last_c) * s.b_col
+		let mut s0 := vec.Vec4.zero()
+		let mut t0 := vec.Vec4.zero()
+		let mut s1 := vec.Vec4.zero()
+		let mut t1 := vec.Vec4.zero()
+		let mut s2 := vec.Vec4.zero()
+		let mut t2 := vec.Vec4.zero()
+		let mut s3 := vec.Vec4.zero()
+		let mut t3 := vec.Vec4.zero()
+		let mut k: u32 = 0
+		while k < s.inner {
+			let ka := k * s.a_k
+			let kb := k * s.b_k
+			let bv := vec.Vec4{x: b[b0 + kb], y: b[b1 + kb], z: b[b2 + kb], w: b[b3 + kb]}
+			let bw := vec.Vec4{x: b[b4 + kb], y: b[b5 + kb], z: b[b6 + kb], w: b[b7 + kb]}
+			let x0 := a[a0 + ka]
+			let x1 := a[a1 + ka]
+			let x2 := a[a2 + ka]
+			let x3 := a[a3 + ka]
+			s0 = s0 + bv * x0
+			t0 = t0 + bw * x0
+			s1 = s1 + bv * x1
+			t1 = t1 + bw * x1
+			s2 = s2 + bv * x2
+			t2 = t2 + bw * x2
+			s3 = s3 + bv * x3
+			t3 = t3 + bw * x3
+			k += 1
+		}
+		let zo := id.z * s.o_batch
+		if r0 + 0 < s.rows {
+			let o := zo + (r0 + 0) * s.cols + c0
+			out[o] = s0.x
+			if c0 + 1 < s.cols {
+				out[o + 1] = s0.y
+			}
+			if c0 + 2 < s.cols {
+				out[o + 2] = s0.z
+			}
+			if c0 + 3 < s.cols {
+				out[o + 3] = s0.w
+			}
+			if c0 + 4 < s.cols {
+				out[o + 4] = t0.x
+			}
+			if c0 + 5 < s.cols {
+				out[o + 5] = t0.y
+			}
+			if c0 + 6 < s.cols {
+				out[o + 6] = t0.z
+			}
+			if c0 + 7 < s.cols {
+				out[o + 7] = t0.w
+			}
+		}
+		if r0 + 1 < s.rows {
+			let o := zo + (r0 + 1) * s.cols + c0
+			out[o] = s1.x
+			if c0 + 1 < s.cols {
+				out[o + 1] = s1.y
+			}
+			if c0 + 2 < s.cols {
+				out[o + 2] = s1.z
+			}
+			if c0 + 3 < s.cols {
+				out[o + 3] = s1.w
+			}
+			if c0 + 4 < s.cols {
+				out[o + 4] = t1.x
+			}
+			if c0 + 5 < s.cols {
+				out[o + 5] = t1.y
+			}
+			if c0 + 6 < s.cols {
+				out[o + 6] = t1.z
+			}
+			if c0 + 7 < s.cols {
+				out[o + 7] = t1.w
+			}
+		}
+		if r0 + 2 < s.rows {
+			let o := zo + (r0 + 2) * s.cols + c0
+			out[o] = s2.x
+			if c0 + 1 < s.cols {
+				out[o + 1] = s2.y
+			}
+			if c0 + 2 < s.cols {
+				out[o + 2] = s2.z
+			}
+			if c0 + 3 < s.cols {
+				out[o + 3] = s2.w
+			}
+			if c0 + 4 < s.cols {
+				out[o + 4] = t2.x
+			}
+			if c0 + 5 < s.cols {
+				out[o + 5] = t2.y
+			}
+			if c0 + 6 < s.cols {
+				out[o + 6] = t2.z
+			}
+			if c0 + 7 < s.cols {
+				out[o + 7] = t2.w
+			}
+		}
+		if r0 + 3 < s.rows {
+			let o := zo + (r0 + 3) * s.cols + c0
+			out[o] = s3.x
+			if c0 + 1 < s.cols {
+				out[o + 1] = s3.y
+			}
+			if c0 + 2 < s.cols {
+				out[o + 2] = s3.z
+			}
+			if c0 + 3 < s.cols {
+				out[o + 3] = s3.w
+			}
+			if c0 + 4 < s.cols {
+				out[o + 4] = t3.x
+			}
+			if c0 + 5 < s.cols {
+				out[o + 5] = t3.y
+			}
+			if c0 + 6 < s.cols {
+				out[o + 6] = t3.z
+			}
+			if c0 + 7 < s.cols {
+				out[o + 7] = t3.w
+			}
+		}
+	}
+}
+
+/// From how many results on `matmul_block` is the kernel to use.
+pub const BLOCK_RESULTS := 262144
+
+/// From which inner size on a product with fewer results than
+/// `BLOCK_RESULTS` is split into chunks of its inner range (`nd.mete`,
+/// `gpu_matmul`): a batch for `matmul_block`, then the chunks summed.
+pub const LONG_INNER := 1024
+
+/// `out = a @ b`, 16 x 16 results a workgroup: tiles of `a` and `b` are
+/// read into workgroup memory once and used 16 times each.
+pub @gpu(workgroup: (16, 16)) fn matmul[T: Number](
+	id: gpu.GlobalId,
+	l: gpu.LocalId,
+	s: MatShape,
+	ta: gpu.Workgroup[[256]T],
+	tb: gpu.Workgroup[[256]T],
+	a: []T,
+	b: []T,
+	out: []mut T,
+) {
+	let mut sum := 0 as T
+	// What does not change from tile to tile is computed (and checked)
+	// once: this call's row of `a`, its column of `b`, its place in the
+	// tiles. (Each turn then checks two products and two sums, not ten.)
+	let in_rows := id.y < s.rows
+	let in_cols := id.x < s.cols
+	let a_base := if in_rows { s.a_off + id.z * s.a_batch + id.y * s.a_row } else { 0 }
+	let b_base := if in_cols { s.b_off + id.z * s.b_batch + id.x * s.b_col } else { 0 }
+	let mine := l.y * 16 + l.x
+	let row := l.y * 16
+	let mut t: u32 = 0
+	while t < s.inner {
+		// Shapes and strides were checked by `gpu_matmul` / `gpu_bmm`.
+		@checks(false)
+		let ak := t + l.x
+		let bk := t + l.y
+		ta[mine] = if in_rows and ak < s.inner { a[a_base + ak * s.a_k] } else { 0 as T }
+		tb[mine] = if bk < s.inner and in_cols { b[b_base + bk * s.b_k] } else { 0 as T }
+		gpu.barrier()
+		for k in 0 as u32..16 {
+			sum += ta[row + k] * tb[k * 16 + l.x]
+		}
+		gpu.barrier()
+		t += 16
+	}
+	if id.x < s.cols and id.y < s.rows {
+		out[id.z * s.o_batch + id.y * s.cols + id.x] = sum
+	}
+}
+
+/// A reduction along one long axis: one workgroup per result, its 256
+/// calls each folding every 256th item of the lane, then a tree in
+/// workgroup memory. For lanes of hundreds of items or more (a bias's
+/// gradient over 2048 rows): `reduce_axis` folds a lane in one call.
+pub @gpu(workgroup: 256) fn reduce_lanes[T: Number](
+	local: gpu.LocalId,
+	group: gpu.WorkgroupId,
+	op: u32,
+	results: u32,
+	along: u32,
+	inner: u32,
+	a: []T,
+	out: []mut T,
+	part: gpu.Workgroup[[256]T],
+) {
+	// Result `group.x` of the `results`; a workgroup past them folds the
+	// last lane again and writes nothing.
+	let r := if group.x < results { group.x } else { results - 1 }
+	let base := (r / inner) * along * inner + r % inner
+	// Calls past the lane's end take its first item: a sum adds 0 for
+	// them below, a max or min is not changed by a repeat.
+	let mut acc := if op == SUM { 0 as T } else { a[base] }
+	// The same number of turns in every call (a barrier follows: its
+	// control flow must not depend on the call); the last may be short.
+	let turns := (along + 255) / 256
+	let mut t: u32 = 0
+	while t < turns {
+		@checks(false)
+		let k := local.x + t * 256
+		if k < along {
+			acc = fold(op, acc, a[base + k * inner])
+		}
+		t += 1
+	}
+	part[local.x] = acc
+	gpu.barrier()
+	let mut width: u32 = 128
+	while width > 0 {
+		if local.x < width {
+			part[local.x] = fold(op, part[local.x], part[local.x + width])
+		}
+		gpu.barrier()
+		width = width / 2
+	}
+	if local.x == 0 and group.x < results {
+		out[group.x] = part[0]
+	}
+}
+
+// --- Gradients --------------------------------------------------------------
+
+/// `out[i] = s[0]`: a number on the GPU spread over an array (the
+/// gradient of a whole sum), with no wait for the CPU.
+pub @gpu fn spread[T: Number](id: gpu.GlobalId, scale: T, s: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		out[id.x] = s[0] * scale
+	}
+}
+
+/// `out` seen as `[outer, along, inner]` gets `src[outer, inner]` along
+/// the middle axis (the gradient of a sum along an axis), times `scale`.
+pub @gpu fn expand_axis[T: Number](id: gpu.GlobalId, along: u32, inner: u32, scale: T, src: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let i := id.x % inner
+		let o := id.x / (along * inner)
+		out[id.x] = src[o * inner + i] * scale
+	}
+}
+
+/// The gradient of a function of one item: `dy * f'(x)`, from the item
+/// `x` or the result `y` (whichever the derivative is simpler in).
+pub @gpu fn unary_back[T: Float](id: gpu.GlobalId, op: u32, x: []T, y: []T, dy: []T, out: []mut T) {
+	if id.x < len(out) as u32 {
+		let d := dy[id.x]
+		let mut g := d
+		if op == EXP {
+			g = d * y[id.x]
+		} else if op == LOG {
+			g = d / x[id.x]
+		} else if op == TANH {
+			g = d * (1 as T - y[id.x] * y[id.x])
+		} else if op == SQRT {
+			g = d * 0.5 as T / y[id.x]
+		} else if op == ABS {
+			g = if x[id.x] < 0 as T { 0 as T - d } else { d }
+		} else if x[id.x] <= 0 as T {
+			g = 0 as T
+		}
+		out[id.x] = g
+	}
+}

@@ -1,0 +1,460 @@
+// RSA (RFC 8017): keys, PKCS#1 v1.5 and PSS signatures, OAEP encryption.
+//
+//     const rsa := @import("std").crypto.rsa
+//     const Algorithm := @import("std").crypto.Algorithm
+//
+//     let key := try rsa.PrivateKey.generate(2048)
+//     let digest := Algorithm.Sha256.sum(message)
+//     let sig := try key.sign_pss(Algorithm.Sha256, digest)
+//     try key.public().verify_pss(Algorithm.Sha256, digest, sig)
+//
+//     let sealed := try key.public().encrypt_oaep(Algorithm.Sha256, secret, [])
+//     let back := try key.decrypt_oaep(Algorithm.Sha256, sealed, [])
+//
+// Numbers are `big.Int`. big.Int's arithmetic takes time that depends on its
+// values, so every private-key operation is blinded: the input is multiplied by
+// r^e for a fresh random r before it meets the secret exponent, and by r⁻¹
+// after, so the time says nothing about the secret; the result is checked
+// against the public key, so a faulty computation never leaks a factor (the
+// Bellcore attack). The private operation uses the CRT (p, q, d mod p-1, d mod
+// q-1, q⁻¹ mod p).
+//
+// PKCS#1 v1.5 *encryption* is left out on purpose: it is broken by padding
+// oracles (Bleichenbacher); OAEP is the encryption here.
+
+const big := @import("std/big")
+const Int := big.Int
+const algorithm := @import("algorithm.mete")
+const Algorithm := algorithm.Algorithm
+const mac := @import("mac.mete")
+const random := @import("random.mete")
+
+/// What can go wrong with RSA.
+pub error RsaError {
+	/// A key size under 1024 bits or not a multiple of 8; a bad exponent.
+	BadKey(why: str)
+	/// The message does not fit the key (too long for OAEP, a digest too
+	/// long for the padding).
+	TooLong
+	/// A signature that does not verify.
+	Verification
+	/// A ciphertext that does not decrypt (one error for every reason, so
+	/// it tells an attacker nothing).
+	Decryption
+	/// A private operation whose result failed its check (a fault).
+	Fault
+}
+
+/// A public key (n, e).
+pub struct PublicKey {
+	pub n: Int
+	pub e: Int
+
+	/// The modulus's size in bytes.
+	pub fn size(self) -> i64 {
+		(self.n.bit_len() + 7) / 8
+	}
+
+	// m^e mod n.
+	fn raw(self, m: Int) -> Int {
+		m.pow_mod(self.e, self.n)
+	}
+
+	/// Checks a PKCS#1 v1.5 signature of `digest` (made with `hash`).
+	pub fn verify_pkcs1v15(self, hash: Algorithm, digest: []u8, sig: []u8) -> RsaError! {
+		let k := self.size()
+		if len(sig) != k {
+			return RsaError.Verification
+		}
+		let s := big.from_bytes_be(sig)
+		if s.cmp(self.n) != Order.Less {
+			return RsaError.Verification
+		}
+		let em := pad(self.raw(s).to_bytes_be(), k)
+		let want := emsa_pkcs1v15(hash, digest, k) else {
+			return RsaError.Verification
+		}
+		if not mac.constant_time_eq(em, want) {
+			return RsaError.Verification
+		}
+	}
+
+	/// Checks a PSS signature of `digest` (made with `hash`, MGF1 with the
+	/// same hash); `salt` is the salt length, -1 to accept any.
+	pub fn verify_pss(self, hash: Algorithm, digest: []u8, sig: []u8, salt: i64 = -1) -> RsaError! {
+		let k := self.size()
+		if len(sig) != k {
+			return RsaError.Verification
+		}
+		let s := big.from_bytes_be(sig)
+		if s.cmp(self.n) != Order.Less {
+			return RsaError.Verification
+		}
+		let em_bits := self.n.bit_len() - 1
+		let em_len := (em_bits + 7) / 8
+		let m := self.raw(s)
+		if m.bit_len() > em_bits {
+			return RsaError.Verification
+		}
+		if not pss_verify(hash, digest, pad(m.to_bytes_be(), em_len), em_bits, salt) {
+			return RsaError.Verification
+		}
+	}
+
+	/// `message` encrypted with OAEP (`hash` and MGF1 with it; `label`
+	/// usually empty).
+	pub fn encrypt_oaep(self, hash: Algorithm, message: []u8, label: []u8) -> RsaError![..]u8 {
+		let k := self.size()
+		let h := hash.sum(label)
+		let hl := len(h)
+		if len(message) > k - 2 * hl - 2 {
+			return RsaError.TooLong
+		}
+		let mut db := h.clone()
+		for _ in 0..k - len(message) - 2 * hl - 2 {
+			db.append(0)
+		}
+		db.append(1)
+		db.append_all(message)
+		let seed := random.bytes(hl)
+		let masked_db := xor(db, mgf1(hash, seed, k - hl - 1))
+		let masked_seed := xor(seed, mgf1(hash, masked_db, hl))
+		let mut em: [..]u8 = [0]
+		em.append_all(masked_seed)
+		em.append_all(masked_db)
+		pad(self.raw(big.from_bytes_be(em)).to_bytes_be(), k)
+	}
+}
+
+/// A private key with its CRT values.
+pub struct PrivateKey {
+	pub n: Int
+	pub e: Int
+	pub d: Int
+	pub p: Int
+	pub q: Int
+	pub dp: Int
+	pub dq: Int
+	pub qinv: Int
+
+	/// A new key of `bits` bits (2048 or more recommended; at least 1024)
+	/// with e = 65537: two random primes of half the size each, their top
+	/// two bits set so n has exactly `bits` bits.
+	pub fn generate(bits: i64) -> RsaError!PrivateKey {
+		if bits < 1024 or bits % 8 != 0 {
+			return RsaError.BadKey("a key of {bits} bits: at least 1024, a multiple of 8")
+		}
+		let e := Int.from(65537)
+		while true {
+			let p := prime(bits / 2, e)
+			let q := prime(bits - bits / 2, e)
+			if p.eq(q) {
+				continue
+			}
+			let k := PrivateKey.from_primes(p, q, e) else {
+				continue
+			}
+			if k.n.bit_len() == bits {
+				return k
+			}
+		}
+		RsaError.BadKey("unreachable")
+	}
+
+	/// The key of two primes and e (d = e⁻¹ mod lcm(p-1, q-1)).
+	pub fn from_primes(p: Int, q: Int, e: Int) -> RsaError!PrivateKey {
+		let one := Int.one()
+		let p1 := p.sub(one)
+		let q1 := q.sub(one)
+		let lambda := p1.lcm(q1)
+		let d := e.mod_inverse(lambda) else {
+			return RsaError.BadKey("e has no inverse modulo lcm(p-1, q-1)")
+		}
+		let qinv := q.mod_inverse(p) else {
+			return RsaError.BadKey("q has no inverse modulo p")
+		}
+		PrivateKey{n: p.mul(q), e: e.clone(), d: d.clone(), p: p.clone(), q: q.clone(), dp: d.rem(p1), dq: d.rem(q1), qinv: qinv}
+	}
+
+	/// The public half.
+	pub fn public(self) -> PublicKey {
+		PublicKey{n: self.n.clone(), e: self.e.clone()}
+	}
+
+	/// Checks the key's numbers agree (for a key read from a file): n = p·q,
+	/// e·d ≡ 1 mod p-1 and q-1, the CRT values, p and q probably prime.
+	pub fn validate(self) -> RsaError! {
+		let one := Int.one()
+		if not self.p.mul(self.q).eq(self.n) {
+			return RsaError.BadKey("n is not p·q")
+		}
+		if not big.is_probable_prime(self.p) or not big.is_probable_prime(self.q) {
+			return RsaError.BadKey("p or q is not prime")
+		}
+		let p1 := self.p.sub(one)
+		let q1 := self.q.sub(one)
+		if not self.e.mul(self.d).rem(p1).eq(one) or not self.e.mul(self.d).rem(q1).eq(one) {
+			return RsaError.BadKey("d is not e's inverse")
+		}
+		if not self.dp.eq(self.d.rem(p1)) or not self.dq.eq(self.d.rem(q1)) or not self.qinv.mul(self.q).rem(self.p).eq(one) {
+			return RsaError.BadKey("the CRT values do not match")
+		}
+	}
+
+	/// The PKCS#1 v1.5 signature of `digest` (made with `hash`).
+	pub fn sign_pkcs1v15(self, hash: Algorithm, digest: []u8) -> RsaError![..]u8 {
+		let k := (self.n.bit_len() + 7) / 8
+		let em := emsa_pkcs1v15(hash, digest, k) else {
+			return RsaError.TooLong
+		}
+		let s := try self.private_op(big.from_bytes_be(em))
+		pad(s.to_bytes_be(), k)
+	}
+
+	/// The PSS signature of `digest` (made with `hash`, MGF1 with it), the
+	/// salt as long as the digest (RFC 8017's recommendation, TLS 1.3's).
+	pub fn sign_pss(self, hash: Algorithm, digest: []u8) -> RsaError![..]u8 {
+		let k := (self.n.bit_len() + 7) / 8
+		let em_bits := self.n.bit_len() - 1
+		let em := pss_encode(hash, digest, em_bits, random.bytes(len(digest))) else {
+			return RsaError.TooLong
+		}
+		let s := try self.private_op(big.from_bytes_be(em))
+		pad(s.to_bytes_be(), k)
+	}
+
+	/// `ciphertext` decrypted (OAEP with `hash` and `label`). Every failure
+	/// is the same error, after the same work.
+	pub fn decrypt_oaep(self, hash: Algorithm, ciphertext: []u8, label: []u8) -> RsaError![..]u8 {
+		let k := (self.n.bit_len() + 7) / 8
+		let h := hash.sum(label)
+		let hl := len(h)
+		if len(ciphertext) != k or k < 2 * hl + 2 {
+			return RsaError.Decryption
+		}
+		let c := big.from_bytes_be(ciphertext)
+		if c.cmp(self.n) != Order.Less {
+			return RsaError.Decryption
+		}
+		let m := self.private_op(c) else {
+			return RsaError.Decryption
+		}
+		let em := pad(m.to_bytes_be(), k)
+		let masked_seed := em[1..1 + hl].clone()
+		let masked_db := em[1 + hl..k].clone()
+		let seed := xor(masked_seed, mgf1(hash, masked_db, hl))
+		let db := xor(masked_db, mgf1(hash, seed, k - hl - 1))
+		// Scan without branching on secrets: the first 0x01 after the zeros.
+		let mut good: u64 = if mac.constant_time_eq(db[0..hl], h) { 1 } else { 0 }
+		good &= if em[0] == 0 { 1 } else { 0 }
+		let mut found: u64 = 0
+		let mut at: i64 = 0
+		let mut bad_pad: u64 = 0
+		for i in hl..len(db) {
+			let is_one: u64 = if db[i] == 1 { 1 } else { 0 }
+			let is_zero: u64 = if db[i] == 0 { 1 } else { 0 }
+			let first := is_one & (1 - found)
+			at = at + (i - at) * (first as i64)
+			found |= is_one
+			bad_pad |= (1 - found) & (1 - is_zero)
+		}
+		if good & found & (1 - bad_pad) != 1 {
+			return RsaError.Decryption
+		}
+		db[at + 1..len(db)].clone()
+	}
+
+	// c^d mod n by the CRT, blinded and checked (see the file's comment).
+	fn private_op(self, c: Int) -> RsaError!Int {
+		let r := random_unit(self.n)
+		let rinv := r.mod_inverse(self.n) else {
+			return RsaError.Fault
+		}
+		let blinded := c.mul(r.pow_mod(self.e, self.n)).rem(self.n)
+		let m1 := blinded.pow_mod(self.dp, self.p)
+		let m2 := blinded.pow_mod(self.dq, self.q)
+		let h := self.qinv.mul(m1.sub(m2)).mod_floor(self.p)
+		let mb := m2.add(h.mul(self.q))
+		let m := mb.mul(rinv).rem(self.n)
+		if not m.pow_mod(self.e, self.n).eq(c) {
+			return RsaError.Fault
+		}
+		m
+	}
+}
+
+// --- encodings (RFC 8017 §9) ---
+
+// EMSA-PKCS1-v1_5: 00 01 FF … FF 00 ‖ DigestInfo(digest), `k` bytes.
+fn emsa_pkcs1v15(hash: Algorithm, digest: []u8, k: i64) -> ?[..]u8 {
+	let prefix := digest_info(hash) else {
+		return none
+	}
+	let t_len := len(prefix) + len(digest)
+	if k < t_len + 11 {
+		return none
+	}
+	let mut em: [..]u8 = [0, 1]
+	for _ in 0..k - t_len - 3 {
+		em.append(0xff)
+	}
+	em.append(0)
+	em.append_all(prefix)
+	em.append_all(digest)
+	em
+}
+
+// The DER DigestInfo prefix of each hash (RFC 8017 §9.2, note 1).
+fn digest_info(hash: Algorithm) -> ?[..]u8 {
+	let h := match hash {
+		Sha1 => "3021300906052b0e03021a05000414"
+		Sha224 => "302d300d06096086480165030402040500041c"
+		Sha256 => "3031300d060960864801650304020105000420"
+		Sha384 => "3041300d060960864801650304020205000430"
+		Sha512 => "3051300d060960864801650304020305000440"
+		_ => return none
+	}
+	unhex(h)
+}
+
+// EMSA-PSS-ENCODE (§9.1.1) with the given salt.
+fn pss_encode(hash: Algorithm, digest: []u8, em_bits: i64, salt: []u8) -> ?[..]u8 {
+	let em_len := (em_bits + 7) / 8
+	let hl := len(digest)
+	if em_len < hl + len(salt) + 2 {
+		return none
+	}
+	let mut m: [..]u8
+	m.resize(8, 0)
+	m.append_all(digest)
+	m.append_all(salt)
+	let h := hash.sum(m)
+	let mut db: [..]u8
+	db.resize(em_len - len(salt) - hl - 2, 0)
+	db.append(1)
+	db.append_all(salt)
+	let mut masked := xor(db, mgf1(hash, h, em_len - hl - 1))
+	masked[0] &= (0xff >> (8 * em_len - em_bits) as u8) as u8
+	masked.append_all(h)
+	masked.append(0xbc)
+	masked
+}
+
+// EMSA-PSS-VERIFY (§9.1.2); `salt` -1 accepts any length.
+fn pss_verify(hash: Algorithm, digest: []u8, em: []u8, em_bits: i64, salt: i64) -> bool {
+	let em_len := len(em)
+	let hl := len(digest)
+	if em_len < hl + 2 or em[em_len - 1] != 0xbc {
+		return false
+	}
+	let top_mask := (0xff >> (8 * em_len - em_bits) as u8) as u8
+	if em[0] & ~top_mask != 0 {
+		return false
+	}
+	let masked := em[0..em_len - hl - 1].clone()
+	let h := em[em_len - hl - 1..em_len - 1].clone()
+	let mut db := xor(masked, mgf1(hash, h, em_len - hl - 1))
+	db[0] &= top_mask
+	// Zeros, then 01, then the salt.
+	let mut i := 0
+	while i < len(db) and db[i] == 0 {
+		i += 1
+	}
+	if i >= len(db) or db[i] != 1 {
+		return false
+	}
+	let s := db[i + 1..len(db)].clone()
+	if salt >= 0 and len(s) != salt {
+		return false
+	}
+	let mut m: [..]u8
+	m.resize(8, 0)
+	m.append_all(digest)
+	m.append_all(s)
+	mac.constant_time_eq(hash.sum(m), h)
+}
+
+// MGF1 (§B.2.1): hash(seed ‖ counter) for counters 0, 1, … cut to `len`.
+fn mgf1(hash: Algorithm, seed: []u8, n: i64) -> [..]u8 {
+	let mut out: [..]u8
+	let mut counter: u32 = 0
+	while len(out) < n {
+		let mut block := seed.clone()
+		block.append((counter >> 24) as u8)
+		block.append((counter >> 16) as u8)
+		block.append((counter >> 8) as u8)
+		block.append(counter as u8)
+		out.append_all(hash.sum(block))
+		counter += 1
+	}
+	out[0..n].clone()
+}
+
+// --- numbers ---
+
+// A random prime of exactly `bits` bits, its top two bits set, with
+// gcd(p - 1, e) = 1.
+fn prime(bits: i64, e: Int) -> Int {
+	let one := Int.one()
+	while true {
+		let mut b := random.bytes((bits + 7) / 8)
+		// Exactly `bits` bits, the top two set, odd.
+		let extra := 8 * len(b) - bits
+		b[0] &= (0xff >> extra as u8) as u8
+		b[0] |= (0xc0 >> extra as u8) as u8
+		if extra == 7 {
+			b[1] |= 0x80
+		}
+		b[len(b) - 1] |= 1
+		let p := big.from_bytes_be(b)
+		if big.is_probable_prime(p, rounds: 40) and p.sub(one).gcd(e).eq(one) {
+			return p
+		}
+	}
+	Int.zero()
+}
+
+// A random number in 1 … n-1 with an inverse mod n.
+fn random_unit(n: Int) -> Int {
+	let one := Int.one()
+	while true {
+		let r := big.from_bytes_be(random.bytes((n.bit_len() + 7) / 8 + 8)).rem(n)
+		if not r.is_zero() and r.gcd(n).eq(one) {
+			return r
+		}
+	}
+	Int.zero()
+}
+
+// `b` left-padded with zeros to `k` bytes.
+fn pad(b: []u8, k: i64) -> [..]u8 {
+	let mut out: [..]u8
+	for _ in 0..k - len(b) {
+		out.append(0)
+	}
+	out.append_all(b)
+	out
+}
+
+fn xor(a: []u8, b: []u8) -> [..]u8 {
+	let mut out: [..]u8
+	for i in 0..len(a) {
+		out.append(a[i] ^ b[i])
+	}
+	out
+}
+
+fn unhex(s: str) -> [..]u8 {
+	let b := s.bytes()
+	let mut out: [..]u8
+	let mut i := 0
+	while i + 1 < len(b) {
+		out.append(nib(b[i]) << 4 | nib(b[i + 1]))
+		i += 2
+	}
+	out
+}
+
+fn nib(c: u8) -> u8 {
+	if c >= 97 { c - 87 } else { c - 48 }
+}

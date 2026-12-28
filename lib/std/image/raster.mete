@@ -1,0 +1,1549 @@
+// Filling outlines into pixels with exact area-coverage anti-aliasing: glyphs,
+// plots, any vector shape.
+//
+// Input: a `font.Path` (moves, lines, quadratic and cubic curves), a
+// transform from its coordinates to pixels, a fill rule and a colour.
+// Output: the pixels of an `Image`, each blended by how much of its area
+// the shape covers.
+//
+// The method is signed-area accumulation (as in font-rs and stb_truetype):
+// every edge adds, to the cells it crosses, the area between it and the
+// cell's right side, signed by its direction; a running sum along each row
+// then gives the winding-weighted coverage of each pixel. It is exact for
+// shapes whose contours do not overlap inside a pixel; where they do, the
+// non-zero rule saturates at full and the even-odd rule folds the sum, so
+// edges are off by at most the overlap within that one pixel. Curves are
+// flattened into lines within 0.02 pixel of the true curve.
+
+const im := @import("image.mete")
+const font := @import("std/font")
+const paths := font.path
+const jpeg := @import("jpeg.mete")
+const png := @import("png.mete")
+const graphics := @import("std/graphics")
+
+/// How overlapping or nested contours fill.
+pub enum FillRule {
+	/// Filled where the contours wind around a point (fonts use this).
+	NonZero
+	/// Filled where a ray from the point crosses an odd number of edges.
+	EvenOdd
+}
+
+/// The coverage of each pixel of a `width` × `height` canvas by `path`,
+/// mapped to pixels by [a b c d e f] ((x, y) → (a·x + c·y + e,
+/// b·x + d·y + f), y going down in pixels): one value in 0 ..= 1 per pixel,
+/// rows top to bottom.
+pub fn coverage(path: paths.Path, width: i64, height: i64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, rule: FillRule) -> [..]f32 {
+	let box := covered(path, width, height, a, b, c, d, e, f, rule)
+	let mut out: [..]f32
+	out.resize(width * height, 0.0)
+	for y in 0..box.h {
+		let from := y * box.w
+		let to := (box.y + y) * width + box.x
+		for x in 0..box.w {
+			out[to + x] = box.cov[from + x]
+		}
+	}
+	out
+}
+
+/// The pixels a path covers: a box of the canvas, its top left
+/// (`x`, `y`) and size, and the coverage inside it, rows top to bottom;
+/// none covered outside it. Work and memory follow the box, not the
+/// canvas: a glyph on a big canvas costs a glyph's pixels.
+pub struct Cover {
+	pub x: i64
+	pub y: i64
+	pub w: i64
+	pub h: i64
+	pub cov: [..]f32
+}
+
+/// `path`'s coverage (as `coverage` gives it) in the box of the canvas
+/// its points fall in: a curve stays inside its control points, so their
+/// box, in whole pixels and cut to the canvas, holds all its ink.
+pub fn covered(path: paths.Path, width: i64, height: i64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, rule: FillRule) -> Cover {
+	let mut bx := Bounds{a: a, b: b, c: c, d: d, e: e, f: f}
+	for seg in path.segments {
+		match seg {
+			Move(px, py) => bx.grow(px, py)
+			Line(px, py) => bx.grow(px, py)
+			Quad(cx, cy, px, py) => {
+				bx.grow(cx, cy)
+				bx.grow(px, py)
+			}
+			Cubic(c1x, c1y, c2x, c2y, px, py) => {
+				bx.grow(c1x, c1y)
+				bx.grow(c2x, c2y)
+				bx.grow(px, py)
+			}
+			Close => {}
+		}
+	}
+	let any := bx.any
+	let x0 := bx.x0
+	let y0 := bx.y0
+	let x1 := bx.x1
+	let y1 := bx.y1
+	// Whole pixels, cut to the canvas: ink left of it counts at its left
+	// edge (as the accumulator does at the canvas's), so the box starts at
+	// 0 there.
+	let bx0 := if not any { 0 } else { clamp_i(floor_i(x0), 0, width) }
+	let by0 := if not any { 0 } else { clamp_i(floor_i(y0), 0, height) }
+	let bx1 := if not any { 0 } else { clamp_i(ceil_i(x1), 0, width) }
+	let by1 := if not any { 0 } else { clamp_i(ceil_i(y1), 0, height) }
+	if bx1 <= bx0 or by1 <= by0 {
+		return Cover{x: 0, y: 0, w: 0, h: 0, cov: []}
+	}
+	let cov := accumulate(path, bx0, by0, bx1 - bx0, by1 - by0, a, b, c, d, e, f, rule)
+	Cover{x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0, cov: cov}
+}
+
+// The box a path's points fall in, in pixels (through the transform).
+struct Bounds {
+	a: f64
+	b: f64
+	c: f64
+	d: f64
+	e: f64
+	f: f64
+	x0: f64 = 0.0
+	y0: f64 = 0.0
+	x1: f64 = 0.0
+	y1: f64 = 0.0
+	any: bool = false
+
+	fn grow(mut self, px: f64, py: f64) {
+		let x := self.a * px + self.c * py + self.e
+		let y := self.b * px + self.d * py + self.f
+		if not (finite(x) and finite(y)) {
+			return
+		}
+		if not self.any {
+			self.x0 = x
+			self.x1 = x
+			self.y0 = y
+			self.y1 = y
+			self.any = true
+		} else {
+			self.x0 = min_f(self.x0, x)
+			self.x1 = max_f(self.x1, x)
+			self.y0 = min_f(self.y0, y)
+			self.y1 = max_f(self.y1, y)
+		}
+	}
+}
+
+// The coverage of a `w` x `h` box of the canvas whose top left is the
+// canvas's pixel (`ox`, `oy`): the edges' points mapped to pixels as over
+// the whole canvas, then moved by the box's corner.
+fn accumulate(path: paths.Path, ox: i64, oy: i64, width: i64, height: i64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, rule: FillRule) -> [..]f32 {
+	let mut acc := Accumulator.new(width, height)
+	acc.ox = ox as f64
+	acc.oy = oy as f64
+	let mut sx := 0.0
+	let mut sy := 0.0
+	let mut x := 0.0
+	let mut y := 0.0
+	let mut open := false
+	for seg in path.segments {
+		match seg {
+			Move(px, py) => {
+				if open {
+					acc.line(x, y, sx, sy)
+				}
+				x = a * px + c * py + e
+				y = b * px + d * py + f
+				sx = x
+				sy = y
+				open = true
+			}
+			Line(px, py) => {
+				let nx := a * px + c * py + e
+				let ny := b * px + d * py + f
+				acc.line(x, y, nx, ny)
+				x = nx
+				y = ny
+			}
+			Quad(cx, cy, px, py) => {
+				let qx := a * cx + c * cy + e
+				let qy := b * cx + d * cy + f
+				let nx := a * px + c * py + e
+				let ny := b * px + d * py + f
+				acc.quad(x, y, qx, qy, nx, ny)
+				x = nx
+				y = ny
+			}
+			Cubic(c1x, c1y, c2x, c2y, px, py) => {
+				let ax := a * c1x + c * c1y + e
+				let ay := b * c1x + d * c1y + f
+				let bx := a * c2x + c * c2y + e
+				let by := b * c2x + d * c2y + f
+				let nx := a * px + c * py + e
+				let ny := b * px + d * py + f
+				acc.cubic(x, y, ax, ay, bx, by, nx, ny)
+				x = nx
+				y = ny
+			}
+			Close => {
+				if open {
+					acc.line(x, y, sx, sy)
+					x = sx
+					y = sy
+					open = false
+				}
+			}
+		}
+	}
+	// A contour left open is closed, as every fill rule assumes.
+	if open {
+		acc.line(x, y, sx, sy)
+	}
+	acc.finish(rule)
+}
+
+/// Fills `path` into `img` in the colour (r, g, b) with opacity `alpha`
+/// (0 ..= 1), blended over what is there by coverage. Works on images of
+/// 1 to 4 channels (grey uses the colour's luma; alpha channels gain the
+/// covered opacity).
+pub fn fill(img: mut im.Image, path: paths.Path, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, r: u8, g: u8, bl: u8, alpha: f64, rule: FillRule) {
+	// A rectangle through a scale and a move (a background, a bar): its
+	// rows filled straight, its edges by how much of each pixel they hold.
+	if let rect := axis_rect(path, a, b, c, d, e, f) {
+		fill_rect(img, rect, r, g, bl, alpha)
+		return
+	}
+	let box := covered(path, img.w, img.h, a, b, c, d, e, f, rule)
+	let grey := im.luma(r, g, bl)
+	for y in 0..box.h {
+		let row := (box.y + y) * img.w + box.x
+		for x in 0..box.w {
+			let k := box.cov[y * box.w + x] as f64 * alpha
+			if k >= 1.0 {
+				// Covered whole by an opaque colour: the colour itself (what
+				// blending by 1 gives), without the arithmetic.
+				put(img, row + x, r, g, bl, grey)
+			} else if k > 0.0 {
+				blend(img, row + x, r, g, bl, k)
+			}
+		}
+	}
+}
+
+// The pixel box (x0, y0, x1, y1) of `path` when it is a rectangle with
+// sides along the axes and the transform only scales and moves it; none
+// for any other shape.
+fn axis_rect(path: paths.Path, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> ?Rect4 {
+	if b != 0.0 or c != 0.0 or a <= 0.0 or d <= 0.0 {
+		return none
+	}
+	// Four corners and a close, maybe a line back to the first before it.
+	let n := len(path.segments)
+	if n != 5 and n != 6 {
+		return none
+	}
+	let mut xs: [4]f64 = [0.0, 0.0, 0.0, 0.0]
+	let mut ys: [4]f64 = [0.0, 0.0, 0.0, 0.0]
+	for i in 0..4 {
+		match path.segments[i] {
+			Move(x, y) => {
+				if i != 0 {
+					return none
+				}
+				xs[i] = x
+				ys[i] = y
+			}
+			Line(x, y) => {
+				if i == 0 {
+					return none
+				}
+				xs[i] = x
+				ys[i] = y
+			}
+			_ => return none
+		}
+	}
+	if n == 6 {
+		match path.segments[4] {
+			Line(x, y) => {
+				if x != xs[0] or y != ys[0] {
+					return none
+				}
+			}
+			_ => return none
+		}
+	}
+	match path.segments[n - 1] {
+		Close => {}
+		_ => return none
+	}
+	// Sides along the axes, in either turn.
+	let flat := ys[0] == ys[1] and xs[1] == xs[2] and ys[2] == ys[3] and xs[3] == xs[0]
+	let tall := xs[0] == xs[1] and ys[1] == ys[2] and xs[2] == xs[3] and ys[3] == ys[0]
+	if not flat and not tall {
+		return none
+	}
+	let x0, x1 := min_f(xs[0], xs[2]), max_f(xs[0], xs[2])
+	let y0, y1 := min_f(ys[0], ys[2]), max_f(ys[0], ys[2])
+	Rect4{x0: x0 * a + e, y0: y0 * d + f, x1: x1 * a + e, y1: y1 * d + f}
+}
+
+// A box in pixels.
+struct Rect4 {
+	x0: f64
+	y0: f64
+	x1: f64
+	y1: f64
+}
+
+// Box `q` filled with colour (`r`, `g`, `bl`) at `alpha`: each pixel by
+// the share of it the box covers (whole inside: the colour itself, a row's
+// whole pixels copied at once).
+fn fill_rect(img: mut im.Image, q: Rect4, r: u8, g: u8, bl: u8, alpha: f64) {
+	let px0 := clamp_i(floor_i(q.x0), 0, img.w)
+	let px1 := clamp_i(ceil_i(q.x1), 0, img.w)
+	let py0 := clamp_i(floor_i(q.y0), 0, img.h)
+	let py1 := clamp_i(ceil_i(q.y1), 0, img.h)
+	if px1 <= px0 or py1 <= py0 {
+		return
+	}
+	let grey := im.luma(r, g, bl)
+	// The pixels each row covers whole, and their bytes once.
+	let fx0 := clamp_i(ceil_i(q.x0), px0, px1)
+	let fx1 := clamp_i(floor_i(q.x1), fx0, px1)
+	let ch := img.ch
+	let mut span: [..]u8
+	if alpha >= 1.0 and fx1 > fx0 {
+		for _ in fx0..fx1 {
+			match ch {
+				1 => span.append(grey)
+				2 => {
+					span.append(grey)
+					span.append(255)
+				}
+				3 => {
+					span.append(r)
+					span.append(g)
+					span.append(bl)
+				}
+				_ => {
+					span.append(r)
+					span.append(g)
+					span.append(bl)
+					span.append(255)
+				}
+			}
+		}
+	}
+	// See-through, over many pixels: what each byte under it becomes, once.
+	let many := alpha > 0.0 and alpha < 1.0 and (fx1 - fx0) * (py1 - py0) > 1024
+	let mut veil: Veil
+	if many {
+		veil = Veil.of(r, g, bl, alpha)
+	}
+	for y in py0..py1 {
+		let cy := min_f(q.y1, (y + 1) as f64) - max_f(q.y0, y as f64)
+		if cy <= 0.0 {
+			continue
+		}
+		let row := y * img.w
+		let whole := cy >= 1.0 and (len(span) > 0 or many)
+		// The whole pixels are the span's: the edges' alone here.
+		let mut next := px0
+		while next < px1 {
+			if whole and next == fx0 {
+				next = fx1
+				continue
+			}
+			let x := next
+			next += 1
+			let cx := min_f(q.x1, (x + 1) as f64) - max_f(q.x0, x as f64)
+			if cx <= 0.0 {
+				continue
+			}
+			// As the general path keeps it: a coverage in f32.
+			let k := (cx * cy) as f32 as f64 * alpha
+			if k >= 1.0 {
+				put(img, row + x, r, g, bl, grey)
+			} else if k > 0.0 {
+				blend(img, row + x, r, g, bl, k)
+			}
+		}
+		if whole and many {
+			veil.over(img, row + fx0, row + fx1)
+		} else if whole {
+			img.px[(row + fx0) * ch..(row + fx1) * ch].copy_from(span[..])
+		}
+	}
+}
+
+// The bits after the point in whole-number blending: a byte times one, and
+// the half that rounds it, fit in a u32.
+const SHIFT: u32 = 23
+
+// Each byte of `px`, four channels a pixel, made `(byte * keep + add) >>
+// SHIFT`, `add` by its channel.
+fn scale_add(px: []mut u8, keep: u32, add: [4]u32) {
+	let r, g, b, a := add[0], add[1], add[2], add[3]
+	for i in 0..len(px) / 4 {
+		px[4 * i] = ((px[4 * i] as u32 * keep + r) >> SHIFT) as u8
+		px[4 * i + 1] = ((px[4 * i + 1] as u32 * keep + g) >> SHIFT) as u8
+		px[4 * i + 2] = ((px[4 * i + 2] as u32 * keep + b) >> SHIFT) as u8
+		px[4 * i + 3] = ((px[4 * i + 3] as u32 * keep + a) >> SHIFT) as u8
+	}
+}
+
+// Each byte of `under` made `(under * keep + over * take + half) >> SHIFT`.
+fn scale_both(under: []mut u8, over: []u8, keep: u32, take: u32) {
+	let half: u32 = 1 << (SHIFT - 1)
+	for i in 0..len(under) {
+		under[i] = ((under[i] as u32 * keep + over[i] as u32 * take + half) >> SHIFT) as u8
+	}
+}
+
+// One see-through colour over many pixels: what blending it (`blend`) makes of
+// each byte of each channel, worked out once.
+struct Veil {
+	red: [256]u8
+	green: [256]u8
+	blue: [256]u8
+	grey: [256]u8
+	alpha: [256]u8
+	// The same for four channels in whole numbers, `(byte * keep + add) >>
+	// SHIFT`, which the compiler does many at a time; `whole`: it gives the
+	// tables' bytes, every one.
+	keep: u32
+	add: [4]u32
+	whole: bool
+
+	// Colour (`r`, `g`, `bl`) at `k`.
+	fn of(r: u8, g: u8, bl: u8, k: f64) -> Veil {
+		let mut v: Veil
+		let luma := im.luma(r, g, bl)
+		for i in 0..256 {
+			let under := i as u8
+			v.red[i] = mix(under, r, k)
+			v.green[i] = mix(under, g, k)
+			v.blue[i] = mix(under, bl, k)
+			v.grey[i] = mix(under, luma, k)
+			v.alpha[i] = opaquer(under, k)
+		}
+		let one := (1 << SHIFT) as f64
+		v.keep = ((1.0 - k) * one + 0.5) as u32
+		v.add = [((r as f64 * k + 0.5) * one) as u32, ((g as f64 * k + 0.5) * one) as u32, ((bl as f64 * k + 0.5) * one) as u32, ((255.0 * k + 0.5) * one) as u32]
+		v.whole = true
+		for i in 0..256 {
+			let u := i as u32 * v.keep
+			if (u + v.add[0]) >> SHIFT != v.red[i] as u32 or (u + v.add[1]) >> SHIFT != v.green[i] as u32 or (u + v.add[2]) >> SHIFT != v.blue[i] as u32 or (u + v.add[3]) >> SHIFT != v.alpha[i] as u32 {
+				v.whole = false
+			}
+		}
+		v
+	}
+
+	// Pixels `from` up to `to` of `img` under it.
+	fn over(self, img: mut im.Image, from: i64, to: i64) {
+		let ch := img.ch
+		if ch == 4 and self.whole {
+			scale_add(img.px[from * 4..to * 4], self.keep, self.add)
+			return
+		}
+		let mut i := from * ch
+		while i < to * ch {
+			if ch >= 3 {
+				img.px[i] = self.red[img.px[i] as i64]
+				img.px[i + 1] = self.green[img.px[i + 1] as i64]
+				img.px[i + 2] = self.blue[img.px[i + 2] as i64]
+			} else {
+				img.px[i] = self.grey[img.px[i] as i64]
+			}
+			if ch == 2 or ch == 4 {
+				img.px[i + ch - 1] = self.alpha[img.px[i + ch - 1] as i64]
+			}
+			i += ch
+		}
+	}
+}
+
+/// Draws `scene` into `img` at `scale` pixels per scene unit: fills,
+/// strokes (outlined by std.graphics), text in the built-in Noto Sans or
+/// the scene's own faces, gradients, pictures, and groups (through their
+/// transform; with a clip or an opacity below 1, drawn on a layer of
+/// their own and then laid over, so the group is see-through as one; a
+/// group's scene with no faces of its own uses those around it), each
+/// blended over what is under it. Links draw nothing.
+pub fn fill_scene(img: mut im.Image, scene: graphics.Scene, scale: f64) {
+	let mut g := Glyphs{regular: font.regular(), bold: font.bold(), on: false}
+	draw_scene(img, scene, graphics.Matrix.scale(scale, scale), g, scene.fonts[..], scene.chain()[..])
+}
+
+/// `fill_scene` for drawing again and again (a window's frames): the
+/// glyphs' coverage kept in `glyphs` (each glyph at a size and a quarter
+/// of a pixel's position, so a text may move by that much), std's faces
+/// parsed once, and `faces` the scene's faces when it has none of its own
+/// (they need not be copied into each frame's scene).
+pub fn fill_scene_with(img: mut im.Image, scene: graphics.Scene, scale: f64, glyphs: mut Glyphs, faces: []font.Font) {
+	let have := if len(scene.fonts) > 0 { scene.fonts[..] } else { faces }
+	draw_scene(img, scene, graphics.Matrix.scale(scale, scale), glyphs, have, scene.chain()[..])
+}
+
+/// What drawing text again and again keeps (`fill_scene_with`): each
+/// glyph's coverage by face, size and quarter-pixel position, and std's
+/// built-in faces parsed once.
+pub struct Glyphs {
+	// By the face's and size's number, the glyph and its quarters (`names`
+	// numbers the faces and sizes met).
+	masks: map[i64]Mask = {}
+	names: map[str]i64 = {}
+	regular: font.Font
+	bold: font.Font
+	// Whether glyphs are kept (`fill_scene` draws each anew).
+	on: bool = true
+	// Colour glyphs' pictures, decoded (`glyph_picture`).
+	pictures: map[str]graphics.Pixels = {}
+
+	/// An empty cache.
+	pub fn new() -> Glyphs {
+		Glyphs{regular: font.regular(), bold: font.bold()}
+	}
+
+	// The number of the face and size `name`, a new one the first time.
+	fn number(mut self, name: str) -> i64 {
+		if let n := self.names.get(name) {
+			return n
+		}
+		let n := len(self.names)
+		self.names[name] = n
+		n
+	}
+
+	/// How many glyphs it holds.
+	pub fn len(self) -> i64 {
+		len(self.masks)
+	}
+}
+
+/// How many glyphs a cache holds before it starts again.
+pub const GLYPHS_MAX := 8192
+
+// A glyph's coverage: its box from the pen's pixel (x right, y down).
+struct Mask {
+	x: i64
+	y: i64
+	w: i64
+	h: i64
+	cov: [..]f32
+}
+
+// The scene's items through `m` (scene units to pixels); `around` are the
+// faces of the scene it is a group of, its own when it has none.
+fn draw_scene(img: mut im.Image, scene: graphics.Scene, m: graphics.Matrix, g: mut Glyphs, around: []font.Font, around_chain: []i64) {
+	let faces := if len(scene.fonts) > 0 { scene.fonts[..] } else { around[..] }
+	// The fallback faces: the scene's own, or those around it.
+	let own_chain := scene.chain()
+	let fb := if len(scene.fonts) > 0 { own_chain[..] } else { around_chain }
+	// A plain scale takes the exact steps of a drawing without one, so plots
+	// draw the very same pixels.
+	let plain := m.b == 0.0 and m.c == 0.0 and m.e == 0.0 and m.f == 0.0 and m.a == m.d
+	for item in scene.items {
+		match item {
+			Fill(path, color, even_odd) => {
+				let rule := if even_odd { FillRule.EvenOdd } else { FillRule.NonZero }
+				fill(img, path, m.a, m.b, m.c, m.d, m.e, m.f, color.r, color.g, color.b, color.a, rule)
+			}
+			Line(path, style) => {
+				// Outlined in scene units, a tolerance of a tenth of a pixel.
+				let outline := graphics.stroke_outline(path, style, 0.1 / m.length_scale())
+				fill(img, outline, m.a, m.b, m.c, m.d, m.e, m.f, style.color.r, style.color.g, style.color.b, style.color.a, FillRule.NonZero)
+			}
+			// The label's face as it is (a face is never copied for a
+			// label: its bytes are large).
+			Label(t) => {
+				if t.font >= 0 and t.font < len(faces) {
+					label(img, faces[t.font], t, m, plain, faces, fb, g)
+				} else if t.weight == graphics.Weight.Bold {
+					let b := g.bold.clone()
+					label(img, b, t, m, plain, faces, fb, g)
+				} else {
+					let r := g.regular.clone()
+					label(img, r, t, m, plain, faces, fb, g)
+				}
+			}
+			Shade(path, g, even_odd) => shade(img, path, g, even_odd, m)
+			Picture(p, x, y, w, h) => picture(img, p, x, y, w, h, m)
+			Group(inner, tr, clip, opacity) => {
+				let gm := tr.then(m)
+				if clip == none and opacity >= 1.0 {
+					draw_scene(img, inner, gm, g, faces, fb)
+				} else if g.on and clip != none {
+					if let c := clip.clone() {
+						clipped(img, inner, c, gm, opacity, g, faces, fb)
+					}
+				} else {
+					let mut layer := im.Image.new(img.w, img.h, 4)
+					draw_scene(layer, inner, gm, g, faces, fb)
+					let mut mask: [..]f32
+					if let c := clip.clone() {
+						mask = coverage(c, img.w, img.h, gm.a, gm.b, gm.c, gm.d, gm.e, gm.f, FillRule.NonZero)
+					}
+					lay_over(img, layer, mask, if opacity < 0.0 { 0.0 } else { opacity }, 0, 0)
+				}
+			}
+			Link(_, _, _, _, _) => {}
+		}
+	}
+}
+
+// A clipped group of a frame drawn again and again: only its clip's box is
+// worked on, not a layer of the whole image. A clip of whole pixels
+// has its box copied out, drawn over and copied back (opaque), or a layer of
+// the box's size laid over; any other a layer laid over by its coverage.
+fn clipped(img: mut im.Image, inner: graphics.Scene, clip: paths.Path, m: graphics.Matrix, opacity: f64, g: mut Glyphs, faces: []font.Font, fb: []i64) {
+	if let q := pixel_box(clip, m, img.w, img.h) {
+		if q.2 <= 0 or q.3 <= 0 or opacity <= 0.0 {
+			return
+		}
+		if opacity < 1.0 {
+			let mut layer := im.Image.new(q.2, q.3, 4)
+			draw_scene(layer, inner, m.then(graphics.Matrix.translate(-q.0 as f64, -q.1 as f64)), g, faces, fb)
+			let none_clipped: [..]f32 = []
+			lay_over(img, layer, none_clipped[..], opacity, q.0, q.1)
+			return
+		}
+		let mut part := im.Image.new(q.2, q.3, img.ch)
+		copy_box(part, 0, 0, img, q.0, q.1, q.2, q.3)
+		draw_scene(part, inner, m.then(graphics.Matrix.translate(-q.0 as f64, -q.1 as f64)), g, faces, fb)
+		copy_box(img, q.0, q.1, part, 0, 0, q.2, q.3)
+		return
+	}
+	let box := covered(clip, img.w, img.h, m.a, m.b, m.c, m.d, m.e, m.f, FillRule.NonZero)
+	if box.w <= 0 or box.h <= 0 {
+		return
+	}
+	let mut layer := im.Image.new(box.w, box.h, 4)
+	draw_scene(layer, inner, m.then(graphics.Matrix.translate(-box.x as f64, -box.y as f64)), g, faces, fb)
+	lay_over(img, layer, box.cov[..], if opacity < 0.0 { 0.0 } else { opacity }, box.x, box.y)
+}
+
+// The box (x, y, w, h) of whole pixels `clip` covers through `m`, cut to
+// the image; none when it is not a rectangle on whole pixels.
+fn pixel_box(clip: paths.Path, m: graphics.Matrix, w: i64, h: i64) -> ?(i64, i64, i64, i64) {
+	let q := axis_rect(clip, m.a, m.b, m.c, m.d, m.e, m.f) else {
+		return none
+	}
+	for v in [q.x0, q.y0, q.x1, q.y1] {
+		if abs_f(v - floor_i(v + 0.5) as f64) > 0.0001 {
+			return none
+		}
+	}
+	let x0, y0 := clamp_i(floor_i(q.x0 + 0.5), 0, w), clamp_i(floor_i(q.y0 + 0.5), 0, h)
+	let x1, y1 := clamp_i(floor_i(q.x1 + 0.5), 0, w), clamp_i(floor_i(q.y1 + 0.5), 0, h)
+	(x0, y0, x1 - x0, y1 - y0)
+}
+
+// The `w` x `h` pixels of `from` at (`fx`, `fy`) copied to (`tx`, `ty`) of
+// `to`, a row at a time; both have the same channels and hold the box.
+fn copy_box(to: mut im.Image, tx: i64, ty: i64, from: im.Image, fx: i64, fy: i64, w: i64, h: i64) {
+	let n := w * to.ch
+	for y in 0..h {
+		let t := ((ty + y) * to.w + tx) * to.ch
+		let f := ((fy + y) * from.w + fx) * from.ch
+		to.px[t..t + n].copy_from(from.px[f..f + n])
+	}
+}
+
+// Pixel `i` made colour (r, g, b) (`grey`, its luma, on grey images),
+// opaque: `blend` by 1.
+fn put(img: mut im.Image, i: i64, r: u8, g: u8, bl: u8, grey: u8) {
+	let base := i * img.ch
+	match img.ch {
+		1 => img.px[base] = grey
+		2 => {
+			img.px[base] = grey
+			img.px[base + 1] = 255
+		}
+		3 => {
+			img.px[base] = r
+			img.px[base + 1] = g
+			img.px[base + 2] = bl
+		}
+		_ => {
+			img.px[base] = r
+			img.px[base + 1] = g
+			img.px[base + 2] = bl
+			img.px[base + 3] = 255
+		}
+	}
+}
+
+// Blends colour (r, g, b) into pixel `i` by `k` (0 ..= 1): grey images take
+// its luma; an alpha channel gains the covered opacity ("over").
+fn blend(img: mut im.Image, i: i64, r: u8, g: u8, bl: u8, k: f64) {
+	let base := i * img.ch
+	if img.ch == 1 or img.ch == 2 {
+		img.px[base] = mix(img.px[base], im.luma(r, g, bl), k)
+	} else {
+		img.px[base] = mix(img.px[base], r, k)
+		img.px[base + 1] = mix(img.px[base + 1], g, k)
+		img.px[base + 2] = mix(img.px[base + 2], bl, k)
+	}
+	if img.ch == 2 or img.ch == 4 {
+		let at := base + img.ch - 1
+		img.px[at] = opaquer(img.px[at], k)
+	}
+}
+
+// An alpha channel's byte with `k` (0 ..= 1) laid over it.
+fn opaquer(alpha: u8, k: f64) -> u8 {
+	let old := alpha as f64 / 255.0
+	im.clamp_u8((255.0 * (old + k * (1.0 - old)) + 0.5) as i64)
+}
+
+// A group's layer laid over the image: the layer holds colours already
+// weighted by its own alpha (what blending onto transparent black gives),
+// so each pixel is put back to its plain colour and blended by the
+// layer's alpha times the opacity and the clip's coverage (`mask`, empty
+// for no clip). The layer's top left is the image's pixel (`x`, `y`).
+fn lay_over(img: mut im.Image, layer: im.Image, mask: []f32, opacity: f64, x: i64, y: i64) {
+	// Where the layer is opaque and nothing clips it, each pixel is blended by
+	// the opacity alone: both shares of it worked out once.
+	let even := len(mask) == 0 and opacity > 0.0 and opacity <= 1.0 and img.ch >= 3
+	let mut under: [256]f64
+	let mut over: [256]f64
+	let mut alpha: [256]u8
+	let one := (1 << SHIFT) as f64
+	let take := (opacity * one + 0.5) as u32
+	let keep := (1 << SHIFT) as u32 - if even { take } else { 0 }
+	// Whether whole numbers give the same bytes, every one.
+	let mut whole := even and img.ch == 4
+	if even {
+		for i in 0..256 {
+			under[i] = i as f64 * (1.0 - opacity)
+			over[i] = i as f64 * opacity
+			alpha[i] = opaquer(i as u8, opacity)
+		}
+		for i in 0..256 {
+			for j in 0..256 {
+				let w := (i as u32 * keep + j as u32 * take + (1 << (SHIFT - 1)) as u32) >> SHIFT
+				if w as i64 != (under[i] + over[j] + 0.5) as i64 or (j == 255 and w != alpha[i] as u32) {
+					whole = false
+				}
+			}
+		}
+	}
+	let ch := img.ch
+	for ly in 0..layer.h {
+		let row := (y + ly) * img.w + x
+		let mut lx := 0
+		while lx < layer.w {
+			let from := 4 * (ly * layer.w + lx)
+			let a := layer.px[from + 3]
+			if a == 0 {
+				lx += 1
+				continue
+			}
+			if not even or a != 255 {
+				lay_pixel(img, row + lx, layer.px[from..from + 4], opacity * if len(mask) > 0 { mask[ly * layer.w + lx] as f64 } else { 1.0 })
+				lx += 1
+				continue
+			}
+			// The opaque pixels from here on, together.
+			let mut n := 1
+			while lx + n < layer.w and layer.px[from + 4 * n + 3] == 255 {
+				n += 1
+			}
+			let to := (row + lx) * ch
+			if whole {
+				scale_both(img.px[to..to + 4 * n], layer.px[from..from + 4 * n], keep, take)
+			} else {
+				for i in 0..n {
+					for c in 0..3 {
+						img.px[to + i * ch + c] = im.clamp_u8((under[img.px[to + i * ch + c] as i64] + over[layer.px[from + 4 * i + c] as i64] + 0.5) as i64)
+					}
+					if ch == 4 {
+						img.px[to + 4 * i + 3] = alpha[img.px[to + 4 * i + 3] as i64]
+					}
+				}
+			}
+			lx += n
+		}
+	}
+}
+
+// Pixel `i` with a layer's pixel `p` laid over it at `share`.
+fn lay_pixel(img: mut im.Image, i: i64, p: []u8, share: f64) {
+	let la := p[3] as f64 / 255.0
+	let k := la * share
+	if k <= 0.0 {
+		return
+	}
+	let plain := fn(v: u8) -> u8 { im.clamp_u8((v as f64 / la + 0.5) as i64) }
+	blend(img, i, plain(p[0]), plain(p[1]), plain(p[2]), k)
+}
+
+// A gradient fill: the path's coverage (in its box), each covered pixel coloured by
+// where its centre falls in the gradient (mapped back into scene units).
+fn shade(img: mut im.Image, path: paths.Path, g: graphics.Gradient, even_odd: bool, m: graphics.Matrix) {
+	let inv := m.invert() else {
+		return
+	}
+	let rule := if even_odd { FillRule.EvenOdd } else { FillRule.NonZero }
+	let box := covered(path, img.w, img.h, m.a, m.b, m.c, m.d, m.e, m.f, rule)
+	for at in 0..box.w * box.h {
+		let k := box.cov[at]
+		if k <= 0.0 {
+			continue
+		}
+		let i := (box.y + at / box.w) * img.w + box.x + at % box.w
+		let sx, sy := inv.apply((i % img.w) as f64 + 0.5, (i / img.w) as f64 + 0.5)
+		let t := g.t_at(sx, sy) else {
+			continue
+		}
+		let c := g.color_at(t)
+		blend(img, i, c.r, c.g, c.b, k as f64 * c.a)
+	}
+}
+
+// A picture over the rectangle (x, y, w, h): its edges by coverage, each pixel
+// sampled from the picture where its centre falls, mixing the four nearest
+// samples (bilinear). Its bytes are read where they are, not copied; where the
+// transform only scales and moves, where a column and a row fall is worked out
+// once for each.
+fn picture(img: mut im.Image, p: graphics.Pixels, x: f64, y: f64, w: f64, h: f64, m: graphics.Matrix) {
+	// A JPEG kept as bytes is decoded here.
+	if len(p.data) == 0 and len(p.jpeg) > 0 {
+		let dec := jpeg.decode(p.jpeg) else {
+			return
+		}
+		let at := Placed{pw: dec.w, ph: dec.h, ch: dec.ch, smooth: p.smooth, x: x, y: y, w: w, h: h}
+		sampled(img, dec.px[..], at, m)
+		return
+	}
+	let at := Placed{pw: p.w, ph: p.h, ch: p.channels, smooth: p.smooth, x: x, y: y, w: w, h: h}
+	sampled(img, p.data[..], at, m)
+}
+
+// A picture of `pw` x `ph` samples of `ch` channels over (x, y, w, h).
+struct Placed {
+	pw: i64
+	ph: i64
+	ch: i64
+	smooth: bool
+	x: f64
+	y: f64
+	w: f64
+	h: f64
+}
+
+// Where a pixel's centre falls along one side of a picture: the sample
+// before it and how far towards the next (none of it when sharp: the
+// nearer one).
+fn along(t: f64, smooth: bool) -> (i64, f64) {
+	let t0 := floor_i(t)
+	let f := if smooth { t - t0 as f64 } else if t - t0 as f64 >= 0.5 { 1.0 } else { 0.0 }
+	(t0, f)
+}
+
+// `data` drawn as `at` says through `m`.
+fn sampled(img: mut im.Image, data: []u8, at: Placed, m: graphics.Matrix) {
+	let pw, ph, ch := at.pw, at.ph, at.ch
+	if pw <= 0 or ph <= 0 or ch < 1 or ch > 4 or len(data) < pw * ph * ch or at.w == 0.0 or at.h == 0.0 {
+		return
+	}
+	let inv := m.invert() else {
+		return
+	}
+	let box := covered(rect(at.x, at.y, at.w, at.h), img.w, img.h, m.a, m.b, m.c, m.d, m.e, m.f, FillRule.NonZero)
+	if box.w <= 0 or box.h <= 0 {
+		return
+	}
+	// Where a pixel's centre falls in the picture's samples.
+	let u_of := fn(sx: f64) -> f64 { (sx - at.x) / at.w * pw as f64 - 0.5 }
+	let v_of := fn(sy: f64) -> f64 { (sy - at.y) / at.h * ph as f64 - 0.5 }
+	if inv.b == 0.0 and inv.c == 0.0 {
+		// Each column's samples and each row's, once: where they start in
+		// `data` (a column's from its row's), and how far to the second.
+		let mut left: [..]i64
+		let mut right: [..]i64
+		let mut fus: [..]f64
+		for cx in 0..box.w {
+			let sx, _ := inv.apply((box.x + cx) as f64 + 0.5, box.y as f64 + 0.5)
+			let u0, fu := along(u_of(sx), at.smooth)
+			left.append(clamp_i(u0, 0, pw - 1) * ch)
+			right.append(clamp_i(u0 + 1, 0, pw - 1) * ch)
+			fus.append(fu)
+		}
+		for cy in 0..box.h {
+			let _, sy := inv.apply(box.x as f64 + 0.5, (box.y + cy) as f64 + 0.5)
+			let v0, fv := along(v_of(sy), at.smooth)
+			let top := clamp_i(v0, 0, ph - 1) * pw * ch
+			let bottom := clamp_i(v0 + 1, 0, ph - 1) * pw * ch
+			let row := (box.y + cy) * img.w + box.x
+			for cx in 0..box.w {
+				let cover := box.cov[cy * box.w + cx]
+				if cover > 0.0 {
+					let l, r := left[cx], right[cx]
+					mixed(img, row + cx, data, ch, top + l, top + r, bottom + l, bottom + r, fus[cx], fv, cover as f64)
+				}
+			}
+		}
+		return
+	}
+	for k in 0..box.w * box.h {
+		let cover := box.cov[k]
+		if cover <= 0.0 {
+			continue
+		}
+		let i := (box.y + k / box.w) * img.w + box.x + k % box.w
+		let sx, sy := inv.apply((i % img.w) as f64 + 0.5, (i / img.w) as f64 + 0.5)
+		let u0, fu := along(u_of(sx), at.smooth)
+		let v0, fv := along(v_of(sy), at.smooth)
+		let l, r := clamp_i(u0, 0, pw - 1) * ch, clamp_i(u0 + 1, 0, pw - 1) * ch
+		let top, bottom := clamp_i(v0, 0, ph - 1) * pw * ch, clamp_i(v0 + 1, 0, ph - 1) * pw * ch
+		mixed(img, i, data, ch, top + l, top + r, bottom + l, bottom + r, fu, fv, cover as f64)
+	}
+}
+
+// Pixel `i` of `img` covered by `cover` of the colour between four
+// samples of `ch` bytes (`a` and `b` a row's, `c` and `d` the next's),
+// `fu` and `fv` towards the second of each (bilinear).
+fn mixed(img: mut im.Image, i: i64, data: []u8, ch: i64, a: i64, b: i64, c: i64, d: i64, fu: f64, fv: f64, cover: f64) {
+	@inline(true)
+	let mut out: [4]f64
+	for k in 0..ch {
+		let top := data[a + k] as f64 * (1.0 - fu) + data[b + k] as f64 * fu
+		let bottom := data[c + k] as f64 * (1.0 - fu) + data[d + k] as f64 * fu
+		out[k] = top * (1.0 - fv) + bottom * fv
+	}
+	let r := im.clamp_u8((out[0] + 0.5) as i64)
+	let grey := ch <= 2
+	let g := if grey { r } else { im.clamp_u8((out[1] + 0.5) as i64) }
+	let bl := if grey { r } else { im.clamp_u8((out[2] + 0.5) as i64) }
+	let alpha := if ch == 2 { out[1] / 255.0 } else if ch == 4 { out[3] / 255.0 } else { 1.0 }
+	let k := cover * alpha
+	// Wholly covered: the colour as it is, what `blend` gives then.
+	if k == 1.0 and img.ch == 4 {
+		let base := i * 4
+		img.px[base] = r
+		img.px[base + 1] = g
+		img.px[base + 2] = bl
+		img.px[base + 3] = 255
+		return
+	}
+	blend(img, i, r, g, bl, k)
+}
+
+// `v` kept within lo ..= hi.
+fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+	if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn floor_i(v: f64) -> i64 {
+	let t := v as i64
+	if v < 0.0 and t as f64 != v { t - 1 } else { t }
+}
+
+// Text through any transform: each glyph from font units (y up) to the
+// text's frame (moved along the baseline, letter spacing added, turned),
+// flipped into the scene, then through `m` to pixels.
+fn fill_text_through(img: mut im.Image, f: font.Font, t: graphics.Text, m: graphics.Matrix) {
+	let run := font.shape(f, t.text)
+	let k := t.size / f.units_per_em as f64
+	let mut width := 0.0
+	for p in run {
+		width += p.advance as f64 * k + t.spacing
+	}
+	let shift := match t.anchor {
+		Start => 0.0
+		Middle => -width / 2.0
+		End => -width
+	}
+	let rad := t.angle * 3.141592653589793 / 180.0
+	let cs := cos(rad)
+	let sn := sin(rad)
+	let mut pen := shift
+	let mut glyphs := paths.Path.new()
+	for p in run {
+		let g := graphics.Matrix{a: k * cs, b: -k * sn, c: -k * sn, d: -k * cs, e: t.x + pen * cs, f: t.y - pen * sn}.then(m)
+		glyphs.append_transformed(font.outline(f, p.glyph), g.a, g.b, g.c, g.d, g.e, g.f)
+		pen += p.advance as f64 * k + t.spacing
+	}
+	fill(img, glyphs, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, t.color.r, t.color.g, t.color.b, t.color.a, FillRule.NonZero)
+}
+
+// Label `t` in face `f`: the characters `f` lacks in the fallback faces
+// `faces[chain[..]]`; through `m` (`plain`: a plain scale). A text that is not
+// simple (right to left, joined, emoji, a face missing) is laid out as a
+// `font.line`.
+fn label(img: mut im.Image, f: font.Font, t: graphics.Text, m: graphics.Matrix, plain: bool, faces: []font.Font, chain: []i64, g: mut Glyphs) {
+	if t.angle == 0.0 and t.spacing == 0.0 and (t.direction == graphics.Direction.Rtl or not font.line.simple(f, t.text)) {
+		line_label(img, f, t, m, faces, chain, g)
+		return
+	}
+	let fb := if len(chain) > 0 { chain[0] } else { -1 }
+	// Kept glyphs: one scale and a move, no turn, no spacing.
+	if g.on and m.b == 0.0 and m.c == 0.0 and m.a == m.d and m.a > 0.0 and t.spacing == 0.0 and t.angle == 0.0 {
+		if fb >= 0 and fb < len(faces) {
+			text_cached(img, f, faces[fb], true, t, m, g)
+		} else {
+			text_cached(img, f, f, false, t, m, g)
+		}
+		return
+	}
+	if fb >= 0 and fb < len(faces) and has_fallback_run(f, faces[fb], t.text) {
+		fill_text_runs(img, f, faces[fb], t, m)
+	} else if plain and t.spacing == 0.0 {
+		fill_text(img, f, t, m.a)
+	} else {
+		fill_text_through(img, f, t, m)
+	}
+}
+
+// Label `t` laid out as a line: each glyph in its face, through `m`; kept
+// glyphs where `m` is a scale and a move, colour glyphs as pictures or layers.
+fn line_label(img: mut im.Image, f: font.Font, t: graphics.Text, m: graphics.Matrix, faces: []font.Font, chain: []i64, g: mut Glyphs) {
+	let l := font.line.line(f, faces, chain, t.text, t.size, direction: t.direction)
+	let shift := match t.anchor {
+		Start => 0.0
+		Middle => -l.width / 2.0
+		End => -l.width
+	}
+	let cached := g.on and m.b == 0.0 and m.c == 0.0 and m.a == m.d and m.a > 0.0
+	let mut outlines := paths.Path.new()
+	for p in l.glyphs {
+		let x := t.x + shift + p.x + p.dx
+		let y := t.y - p.dy
+		if p.face < 0 {
+			line_glyph(img, f, p.glyph, x, y, t, m, cached, g, outlines)
+		} else {
+			line_glyph(img, faces[p.face], p.glyph, x, y, t, m, cached, g, outlines)
+		}
+	}
+	if not cached {
+		fill(img, outlines, m.a, m.b, m.c, m.d, m.e, m.f, t.color.r, t.color.g, t.color.b, t.color.a, FillRule.NonZero)
+	}
+}
+
+// Glyph `glyph` of `face` with its pen at (`x`, `y`) in the scene: a
+// colour one as its picture or its layers, else its outline (from the
+// cache when `cached`, else added to `outlines`).
+fn line_glyph(img: mut im.Image, face: font.Font, glyph: i64, x: f64, y: f64, t: graphics.Text, m: graphics.Matrix, cached: bool, g: mut Glyphs, outlines: mut paths.Path) {
+	let k := t.size / face.units_per_em as f64
+	if font.color.is_color(face) {
+		if let pic := glyph_picture(face, glyph, t.size * m.length_scale(), g) {
+			if t.color.a > 0.0 {
+				picture(img, pic.pixels, x + pic.left * t.size, y - pic.top * t.size, pic.w * t.size, pic.h * t.size, m)
+			}
+			return
+		}
+		let layers := font.color.layers(face, glyph)
+		if len(layers) > 0 {
+			for l in layers {
+				let c := if l.foreground { t.color } else { graphics.Color{r: l.r as u8, g: l.g as u8, b: l.b as u8, a: l.a as f64 / 255.0 * t.color.a} }
+				let mut one := paths.Path.new()
+				one.append_transformed(font.outline(face, l.glyph), k, 0.0, 0.0, -k, x, y)
+				fill(img, one, m.a, m.b, m.c, m.d, m.e, m.f, c.r, c.g, c.b, c.a, FillRule.NonZero)
+			}
+			return
+		}
+	}
+	if not cached {
+		outlines.append_transformed(font.outline(face, glyph), k, 0.0, 0.0, -k, x, y)
+		return
+	}
+	let scale := m.a
+	let px := t.size * scale
+	let name := "{face.family}/{face.style}/{face.glyph_count}/{face.units_per_em}/{(px * 64.0) as i64}"
+	let mut number := g.number(name)
+	let ix, qx := quarter(x * scale + m.e)
+	let iy, qy := quarter(y * scale + m.f)
+	if len(g.masks) >= GLYPHS_MAX {
+		g.masks = {}
+		g.names = {}
+		number = g.number(name)
+	}
+	let key := ((number * 65536 + glyph) * 4 + qx) * 4 + qy
+	if not (key in g.masks) {
+		g.masks[key] = mask_of(face, glyph, k * scale, qx, qy)
+	}
+	blend_mask(img, g.masks[key], ix, iy, t.color)
+}
+
+/// A colour glyph's picture, decoded, and where it is drawn for a text of
+/// size 1 with its pen at the origin (y down): `left` and `top` from the
+/// pen (top above the baseline), `w` by `h`.
+pub struct GlyphPicture {
+	pub pixels: graphics.Pixels
+	pub left: f64
+	pub top: f64
+	pub w: f64
+	pub h: f64
+}
+
+/// Glyph `glyph` of colour face `face` as a picture for drawing it `px`
+/// pixels an em (`sbix`, `CBDT`), decoded once and kept in `g`; none when
+/// it has none.
+pub fn glyph_picture(face: font.Font, glyph: i64, px: f64, g: mut Glyphs) -> ?GlyphPicture {
+	let b := font.color.bitmap(face, glyph, px) else {
+		return none
+	}
+	let name := "{face.family}/{face.style}/{face.glyph_count}/{glyph}/{b.ppem}"
+	if not (name in g.pictures) {
+		let img := png.decode(b.png[..]) else {
+			return none
+		}
+		if len(g.pictures) >= PICTURES_MAX {
+			g.pictures = {}
+		}
+		g.pictures[name] = graphics.Pixels{w: img.w, h: img.h, channels: img.ch, data: img.px, key: "glyph:{name}"}
+	}
+	let ppem := b.ppem as f64
+	GlyphPicture{pixels: g.pictures[name].clone(), left: b.left / ppem, top: b.top / ppem, w: b.w as f64 / ppem, h: b.h as f64 / ppem}
+}
+
+/// How many colour glyphs' pictures a cache holds before it starts again.
+pub const PICTURES_MAX := 512
+
+// Label `t` drawn from kept glyphs through `m` (a scale and a move), the
+// characters `f` lacks in `fallback` (when `has`).
+fn text_cached(img: mut im.Image, f: font.Font, fallback: font.Font, has: bool, t: graphics.Text, m: graphics.Matrix, g: mut Glyphs) {
+	let mut pieces: [..]font.Run
+	if has {
+		pieces = font.runs(f, fallback, t.text)
+	} else {
+		pieces.append(font.Run{start: 0, end: len(t.text), fallback: false})
+	}
+	// Its width only where the anchor asks for it.
+	let mut width := 0.0
+	if t.anchor != graphics.Anchor.Start {
+		for r in pieces {
+			let piece := t.text[r.start..r.end]
+			width += if r.fallback { font.measure(fallback, piece, t.size) } else { font.measure(f, piece, t.size) }
+		}
+	}
+	let shift := match t.anchor {
+		Start => 0.0
+		Middle => -width / 2.0
+		End => -width
+	}
+	let mut pen := t.x + shift
+	for r in pieces {
+		let piece := t.text[r.start..r.end]
+		if r.fallback {
+			pen = glyphs_of(img, fallback, piece, t, pen, m, g)
+		} else {
+			pen = glyphs_of(img, f, piece, t, pen, m, g)
+		}
+	}
+}
+
+// `piece`'s glyphs in `face` from pen `pen` (scene units) on `t`'s
+// baseline, each from the cache (made there the first time); the pen
+// after.
+fn glyphs_of(img: mut im.Image, face: font.Font, piece: str, t: graphics.Text, pen: f64, m: graphics.Matrix, g: mut Glyphs) -> f64 {
+	let scale := m.a
+	let k := t.size / face.units_per_em as f64
+	let px := t.size * scale
+	let name := "{face.family}/{face.style}/{face.glyph_count}/{face.units_per_em}/{(px * 64.0) as i64}"
+	let mut number := g.number(name)
+	let mut at := pen
+	for p in font.shape(face, piece) {
+		let x := at * scale + m.e
+		let y := t.y * scale + m.f
+		let ix, qx := quarter(x)
+		let iy, qy := quarter(y)
+		if len(g.masks) >= GLYPHS_MAX {
+			g.masks = {}
+			g.names = {}
+			number = g.number(name)
+		}
+		// A glyph's number is below 65536.
+		let key := ((number * 65536 + p.glyph) * 4 + qx) * 4 + qy
+		if not (key in g.masks) {
+			g.masks[key] = mask_of(face, p.glyph, k * scale, qx, qy)
+		}
+		blend_mask(img, g.masks[key], ix, iy, t.color)
+		at += p.advance as f64 * k
+	}
+	at
+}
+
+// A pixel position as its whole pixel and its quarter (0..3).
+fn quarter(v: f64) -> (i64, i64) {
+	let whole := floor_i(v)
+	let mut q := ((v - whole as f64) * 4.0 + 0.5) as i64
+	if q >= 4 {
+		return (whole + 1, 0)
+	}
+	(whole, q)
+}
+
+// Glyph `glyph` of `face` at `k` pixels a font unit, its origin a quarter
+// pixel `qx`, `qy` into its pixel: its coverage.
+fn mask_of(face: font.Font, glyph: i64, k: f64, qx: i64, qy: i64) -> Mask {
+	// Far from the edges, so all of it is in the box.
+	let o := 4096.0
+	let c := covered(font.outline(face, glyph), 16384, 16384, k, 0.0, 0.0, -k, o + qx as f64 / 4.0, o + qy as f64 / 4.0, FillRule.NonZero)
+	Mask{x: c.x - 4096, y: c.y - 4096, w: c.w, h: c.h, cov: c.cov}
+}
+
+// Mask `m` blended in colour `c` with its pen's pixel at (`ix`, `iy`).
+fn blend_mask(img: mut im.Image, m: Mask, ix: i64, iy: i64, c: graphics.Color) {
+	let grey := im.luma(c.r, c.g, c.b)
+	for y in 0..m.h {
+		let py := iy + m.y + y
+		if py < 0 or py >= img.h {
+			continue
+		}
+		for x in 0..m.w {
+			let px := ix + m.x + x
+			if px < 0 or px >= img.w {
+				continue
+			}
+			let k := m.cov[y * m.w + x] as f64 * c.a
+			if k >= 1.0 {
+				put(img, py * img.w + px, c.r, c.g, c.b, grey)
+			} else if k > 0.0 {
+				blend(img, py * img.w + px, c.r, c.g, c.b, k)
+			}
+		}
+	}
+}
+
+// Whether any of `text` goes to the fallback face.
+fn has_fallback_run(f: font.Font, fallback: font.Font, text: str) -> bool {
+	for r in font.runs(f, fallback, text) {
+		if r.fallback {
+			return true
+		}
+	}
+	false
+}
+
+// One line of text in two faces: each piece (`font.runs`) shaped in its
+// face, at its face's units per em, along one baseline, through `m`.
+fn fill_text_runs(img: mut im.Image, f: font.Font, fallback: font.Font, t: graphics.Text, m: graphics.Matrix) {
+	let pieces := font.runs(f, fallback, t.text)
+	let mut width := 0.0
+	for r in pieces {
+		let piece := t.text[r.start..r.end]
+		width += if r.fallback { font.measure(fallback, piece, t.size) } else { font.measure(f, piece, t.size) }
+		width += t.spacing * piece.char_count() as f64
+	}
+	let shift := match t.anchor {
+		Start => 0.0
+		Middle => -width / 2.0
+		End => -width
+	}
+	let mut pen := shift
+	let mut glyphs := paths.Path.new()
+	for r in pieces {
+		let piece := t.text[r.start..r.end]
+		if r.fallback {
+			pen = add_piece(glyphs, fallback, piece, t, m, pen)
+		} else {
+			pen = add_piece(glyphs, f, piece, t, m, pen)
+		}
+	}
+	fill(img, glyphs, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, t.color.r, t.color.g, t.color.b, t.color.a, FillRule.NonZero)
+}
+
+// `piece`'s glyphs in `face` added to `glyphs` from pen position `pen`
+// along `t`'s baseline (turned by its angle, through `m`); the pen after.
+fn add_piece(glyphs: mut paths.Path, face: font.Font, piece: str, t: graphics.Text, m: graphics.Matrix, pen: f64) -> f64 {
+	let rad := t.angle * 3.141592653589793 / 180.0
+	let cs := cos(rad)
+	let sn := sin(rad)
+	let k := t.size / face.units_per_em as f64
+	let mut at := pen
+	for p in font.shape(face, piece) {
+		let g := graphics.Matrix{a: k * cs, b: -k * sn, c: -k * sn, d: -k * cs, e: t.x + at * cs, f: t.y - at * sn}.then(m)
+		glyphs.append_transformed(font.outline(face, p.glyph), g.a, g.b, g.c, g.d, g.e, g.f)
+		at += p.advance as f64 * k + t.spacing
+	}
+	at
+}
+
+// One line of text: its glyphs' outlines placed along the baseline, moved
+// by the anchor, turned by the angle, flipped from font units (y up) to
+// the scene (y down).
+fn fill_text(img: mut im.Image, f: font.Font, t: graphics.Text, scale: f64) {
+	let run := font.shape(f, t.text)
+	let k := t.size / f.units_per_em as f64
+	let mut width := 0.0
+	for p in run {
+		width += p.advance as f64 * k
+	}
+	let shift := match t.anchor {
+		Start => 0.0
+		Middle => -width / 2.0
+		End => -width
+	}
+	let rad := t.angle * 3.141592653589793 / 180.0
+	let cs := cos(rad)
+	let sn := sin(rad)
+	let mut pen := shift
+	let mut glyphs := paths.Path.new()
+	for p in run {
+		// Glyph space (x right, y up) → scene: scale, move along the
+		// baseline, turn counter-clockwise, flip y, then to pixels.
+		let a := k * cs
+		let b := -k * sn
+		let c := k * sn
+		let d := k * cs
+		let ex := t.x + pen * cs
+		let ey := t.y - pen * sn
+		glyphs.append_transformed(font.outline(f, p.glyph), a * scale, b * scale, c * -scale, d * -scale, ex * scale, ey * scale)
+		pen += p.advance as f64 * k
+	}
+	fill(img, glyphs, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, t.color.r, t.color.g, t.color.b, t.color.a, FillRule.NonZero)
+}
+
+// Sine and cosine by Taylor series after reducing to −π … π: enough for
+// turning labels.
+fn sin(x: f64) -> f64 {
+	let pi := 3.141592653589793
+	let mut v := x
+	while v > pi {
+		v -= 2.0 * pi
+	}
+	while v < -pi {
+		v += 2.0 * pi
+	}
+	let mut term := v
+	let mut sum := v
+	for i in 1..12 {
+		term = -term * v * v / ((2 * i) * (2 * i + 1)) as f64
+		sum += term
+	}
+	sum
+}
+
+fn cos(x: f64) -> f64 {
+	sin(x + 3.141592653589793 / 2.0)
+}
+
+fn mix(under: u8, over: u8, k: f64) -> u8 {
+	im.clamp_u8((under as f64 * (1.0 - k) + over as f64 * k + 0.5) as i64)
+}
+
+// The signed-area buffer: one cell per pixel plus two spare columns per row
+// so an edge at the right border never spills into the next row.
+struct Accumulator {
+	w: i64
+	h: i64
+	stride: i64
+	cells: [..]f32
+	// The canvas's pixel at the cells' top left (a shape's box).
+	ox: f64 = 0.0
+	oy: f64 = 0.0
+
+	fn new(w: i64, h: i64) -> Accumulator {
+		let stride := w + 2
+		let mut cells: [..]f32
+		cells.resize(stride * h, 0.0)
+		Accumulator{w: w, h: h, stride: stride, cells: cells}
+	}
+
+	// Adds the edge from (px0, py0) to (px1, py1) in the canvas's pixels.
+	fn line(mut self, px0: f64, py0: f64, px1: f64, py1: f64) {
+		if py0 == py1 or not (finite(px0) and finite(py0) and finite(px1) and finite(py1)) {
+			return
+		}
+		// In the box's pixels (an exact move: the box's corner is whole
+		// and at or before the points; before the canvas, it is 0).
+		let x0 := px0 - self.ox
+		let y0 := py0 - self.oy
+		let x1 := px1 - self.ox
+		let y1 := py1 - self.oy
+		// Edges go downwards; the direction is the sign of what they add.
+		let dir := if y0 < y1 { 1.0 } else { -1.0 }
+		let ax := if y0 < y1 { x0 } else { x1 }
+		let ay := if y0 < y1 { y0 } else { y1 }
+		let bx := if y0 < y1 { x1 } else { x0 }
+		let by := if y0 < y1 { y1 } else { y0 }
+		let dxdy := (bx - ax) / (by - ay)
+		// Where the edge enters the canvas's first row.
+		let mut x := ax
+		if ay < 0.0 {
+			x -= ay * dxdy
+		}
+		let w := self.w as f64
+		let top := if ay < 0.0 { 0 } else { ay as i64 }
+		let bottom := min_i(self.h, ceil_i(by))
+		for row in top..bottom {
+			let ry := row as f64
+			let dy := min_f(ry + 1.0, by) - max_f(ry, ay)
+			let xnext := x + dxdy * dy
+			let mut d := (dy * dir) as f32
+			// Left of the canvas counts at its left edge (the winding still
+			// matters inside); right of it, in the spare column.
+			let mut xa := clamp_f(min_f(x, xnext), 0.0, w + 1.0)
+			let mut xb := clamp_f(max_f(x, xnext), 0.0, w + 1.0)
+			let start := row * self.stride
+			// Across a side of the canvas: what is left of it goes whole to its
+			// first column, what is right of it nowhere, and only the rest is
+			// spread over the pixels it crosses.
+			let lo, hi := min_f(x, xnext), max_f(x, xnext)
+			if hi > 0.0 and lo < w + 1.0 and (lo < 0.0 or hi > w + 1.0) {
+				let share := d / (hi - lo) as f32
+				if lo < 0.0 {
+					self.add(start, -lo as f32 * share)
+				}
+				d = (xb - xa) as f32 * share
+			}
+			let ia := xa as i64
+			let ib := ceil_i(xb)
+			if ib <= ia + 1 {
+				// Within one cell: the trapezoid's area left of the cell's
+				// right side goes to it, the rest to the next cell.
+				let xm := (0.5 * (xa + xb) - ia as f64) as f32
+				self.add(start + ia, d - d * xm)
+				self.add(start + ia + 1, d * xm)
+			} else {
+				// Across several cells: a triangle in the first, a strip of
+				// equal parts in the middle, a triangle in the last.
+				let s := (1.0 / (xb - xa)) as f32
+				let fa := (xa - ia as f64) as f32
+				let a0 := 0.5 * s * (1.0 - fa) * (1.0 - fa)
+				let fb := (xb - ib as f64 + 1.0) as f32
+				let am := 0.5 * s * fb * fb
+				self.add(start + ia, d * a0)
+				if ib == ia + 2 {
+					self.add(start + ia + 1, d * (1.0 - a0 - am))
+				} else {
+					let a1 := s * (1.5 - fa)
+					self.add(start + ia + 1, d * (a1 - a0))
+					for xi in ia + 2..ib - 1 {
+						self.add(start + xi, d * s)
+					}
+					let a2 := a1 + (ib - ia - 3) as f32 * s
+					self.add(start + ib - 1, d * (1.0 - a2 - am))
+				}
+				self.add(start + ib, d * am)
+			}
+			x = xnext
+			xa = 0.0
+			xb = 0.0
+		}
+	}
+
+	fn add(mut self, i: i64, v: f32) {
+		if i >= 0 and i < len(self.cells) {
+			self.cells[i] += v
+		}
+	}
+
+	// A quadratic curve, flattened into lines (see `pieces`).
+	fn quad(mut self, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64) {
+		let dev := abs_f(x0 - 2.0 * cx + x1) + abs_f(y0 - 2.0 * cy + y1)
+		// B'' = 2 (P0 − 2 P1 + P2) for a quadratic.
+		let n := pieces(2.0 * dev)
+		let mut px := x0
+		let mut py := y0
+		for i in 1..n + 1 {
+			let t := i as f64 / n as f64
+			let u := 1.0 - t
+			let nx := u * u * x0 + 2.0 * u * t * cx + t * t * x1
+			let ny := u * u * y0 + 2.0 * u * t * cy + t * t * y1
+			self.line(px, py, nx, ny)
+			px = nx
+			py = ny
+		}
+	}
+
+	// A cubic curve, flattened the same way.
+	fn cubic(mut self, x0: f64, y0: f64, ax: f64, ay: f64, bx: f64, by: f64, x1: f64, y1: f64) {
+		let dev := max_f(abs_f(x0 - 2.0 * ax + bx) + abs_f(y0 - 2.0 * ay + by), abs_f(ax - 2.0 * bx + x1) + abs_f(ay - 2.0 * by + y1))
+		// B'' is at most 6 × the control points' second difference.
+		let n := pieces(6.0 * dev)
+		let mut px := x0
+		let mut py := y0
+		for i in 1..n + 1 {
+			let t := i as f64 / n as f64
+			let u := 1.0 - t
+			let nx := u * u * u * x0 + 3.0 * u * u * t * ax + 3.0 * u * t * t * bx + t * t * t * x1
+			let ny := u * u * u * y0 + 3.0 * u * u * t * ay + 3.0 * u * t * t * by + t * t * t * y1
+			self.line(px, py, nx, ny)
+			px = nx
+			py = ny
+		}
+	}
+
+	// The running sum along each row, turned into coverage by the rule.
+	fn finish(self, rule: FillRule) -> [..]f32 {
+		let mut out: [..]f32
+		out.reserve(self.w * self.h)
+		for row in 0..self.h {
+			let mut sum: f32 = 0.0
+			for x in 0..self.w {
+				sum += self.cells[row * self.stride + x]
+				let v := if sum < 0.0 { -sum } else { sum }
+				let c := match rule {
+					NonZero => if v > 1.0 { 1.0 } else { v }
+					EvenOdd => {
+						// Fold: 0 at even windings, 1 at odd ones.
+						let m := v - 2.0 * ((v / 2.0) as i64) as f32
+						if m > 1.0 { 2.0 - m } else { m }
+					}
+				}
+				out.append(c)
+			}
+		}
+		out
+	}
+}
+
+// How far a flattened curve may stray from the true one, in pixels.
+const TOLERANCE := 0.02
+
+// How many equal lines a curve needs to stay within TOLERANCE, given `bound`,
+// the largest second derivative of the curve: a chord over a parameter step
+// of 1/n strays at most bound / (8 n²).
+fn pieces(bound: f64) -> i64 {
+	let mut n := 1
+	while bound / (8.0 * (n * n) as f64) > TOLERANCE and n < 1024 {
+		n += 1
+	}
+	n
+}
+
+fn finite(x: f64) -> bool {
+	x - x == 0.0
+}
+
+fn min_f(a: f64, b: f64) -> f64 {
+	if a < b { a } else { b }
+}
+
+fn max_f(a: f64, b: f64) -> f64 {
+	if a > b { a } else { b }
+}
+
+fn abs_f(a: f64) -> f64 {
+	if a < 0.0 { -a } else { a }
+}
+
+fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+	if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn min_i(a: i64, b: i64) -> i64 {
+	if a < b { a } else { b }
+}
+
+fn ceil_i(x: f64) -> i64 {
+	let i := x as i64
+	if (i as f64) < x { i + 1 } else { i }
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> paths.Path {
+	let mut p := paths.Path.new()
+	p.move_to(x, y)
+	p.line_to(x + w, y)
+	p.line_to(x + w, y + h)
+	p.line_to(x, y + h)
+	p.close()
+	p
+}

@@ -1,0 +1,515 @@
+// How HTTP/2 writes header fields (HPACK, RFC
+// 7541): a table both sides know, a table each direction of a connection
+// builds as it goes, and a short code for texts (huffman.mete).
+//
+// The table built is the connection's: every block must be decoded, in the
+// order the blocks came, also one whose request is refused. A mistake in a
+// block is therefore the connection's end (COMPRESSION_ERROR); a list that
+// is only too large is not (`Block.too_large`).
+
+const errors := @import("error.mete")
+const huffman := @import("huffman.mete")
+const Deque := @import("std/collections").Deque
+const H2Error := errors.H2Error
+
+/// One header field: its name in lower case and its value.
+pub struct Header {
+	pub name: str
+	pub value: str
+	/// A secret: no table on the way keeps it, so nothing about it can be
+	/// guessed from how well something else was packed. `Encoder` treats
+	/// `authorization`, `cookie` and their kin so without being told.
+	pub sensitive: bool = false
+}
+
+// The table both sides know: entries 1 to 61 (RFC 7541, appendix A).
+const KNOWN: i64 = 61
+const NAMES: [61]str = [
+	":authority", ":method", ":method", ":path", ":path", ":scheme", ":scheme", ":status", ":status", ":status",
+	":status", ":status", ":status", ":status", "accept-charset", "accept-encoding", "accept-language", "accept-ranges", "accept", "access-control-allow-origin",
+	"age", "allow", "authorization", "cache-control", "content-disposition", "content-encoding", "content-language", "content-length", "content-location", "content-range",
+	"content-type", "cookie", "date", "etag", "expect", "expires", "from", "host", "if-match", "if-modified-since",
+	"if-none-match", "if-range", "if-unmodified-since", "last-modified", "link", "location", "max-forwards", "proxy-authenticate", "proxy-authorization", "range",
+	"referer", "refresh", "retry-after", "server", "set-cookie", "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via",
+	"www-authenticate",
+]
+// The values of the first of them, one of which is not empty past the 14th
+// (`accept-encoding`).
+const VALUES: [16]str = ["", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206", "304", "400", "404", "500", "", "gzip, deflate"]
+
+/// The size of the table until a side's settings say otherwise.
+pub const DEFAULT_TABLE: i64 = 4096
+
+// What an entry costs beside its two texts (RFC 7541 §4.1).
+const OVERHEAD: i64 = 32
+
+// The largest number that is read: far above any real one, far below what
+// could overflow.
+const MAX_NUMBER: i64 = 1 << 28
+
+// An entry of a table that is built.
+struct Entry {
+	header: Header
+	// By the bytes on the wire: the text here may be another length, when
+	// those were not UTF-8, and both sides must count alike.
+	name_size: i64
+	value_size: i64
+
+	// What it takes of the table.
+	fn cost(self) -> i64 {
+		self.name_size + self.value_size + OVERHEAD
+	}
+}
+
+// The table a direction builds, the newest entry first.
+struct Table {
+	entries: Deque[Entry]
+	size: i64 = 0
+	// The most it may hold now.
+	most: i64
+
+	// Drops the oldest until it holds `room` less than it may.
+	fn make_room(mut self, room: i64) {
+		while self.size > 0 and self.size > self.most - room {
+			let old := self.entries.pop_back() else break
+			self.size -= old.cost()
+		}
+	}
+
+	// Puts an entry in front. One larger than the whole table empties it and
+	// is not kept (§4.4).
+	fn add(mut self, e: own Entry) {
+		let cost := e.cost()
+		self.make_room(cost)
+		if cost <= self.most {
+			self.entries.push_front(e)
+			self.size += cost
+		}
+	}
+
+	fn resize(mut self, most: i64) {
+		self.most = most
+		self.make_room(0)
+	}
+}
+
+fn new_table(most: i64) -> Table {
+	Table{entries: Deque[Entry].new(), most: most}
+}
+
+// ---- Writing ----
+
+/// Writes the header blocks of one direction of a connection. The blocks
+/// must be sent in the order they were made.
+pub struct Encoder {
+	table: Table
+	// The most this side wants to hold, whatever the other allows.
+	limit: i64
+	// The smallest the table was made since the last block, -1 when its size
+	// has not changed: the next block says so first (§4.2).
+	smallest: i64 = -1
+
+	/// An encoder that keeps a table of `limit` bytes at most (0: none).
+	pub fn new(limit: i64 = DEFAULT_TABLE) -> Encoder {
+		// The other side expects 4096 until it is told otherwise.
+		let mut e := Encoder{table: new_table(DEFAULT_TABLE), limit: limit}
+		e.set_limit(DEFAULT_TABLE)
+		e
+	}
+
+	/// The other side's SETTINGS_HEADER_TABLE_SIZE.
+	pub fn set_limit(mut self, theirs: i64) {
+		let most := if theirs < self.limit { theirs } else { self.limit }
+		if most == self.table.most {
+			return
+		}
+		self.table.resize(most)
+		if self.smallest < 0 or most < self.smallest {
+			self.smallest = most
+		}
+	}
+
+	/// Adds `headers` to `out` as one header block.
+	pub fn encode(mut self, headers: []Header, out: mut [..]u8) {
+		if self.smallest >= 0 {
+			// Both the lowest it was and what it is now: the other side must
+			// have dropped the same entries.
+			if self.smallest < self.table.most {
+				put_int(out, 0x20, 5, self.smallest)
+			}
+			put_int(out, 0x20, 5, self.table.most)
+			self.smallest = -1
+		}
+		for h in headers {
+			self.encode_one(h, out)
+		}
+	}
+
+	fn encode_one(mut self, h: Header, out: mut [..]u8) {
+		let secret := h.sensitive or is_secret(h.name)
+		let name_at, whole_at := self.find(h, secret)
+		if whole_at > 0 {
+			put_int(out, 0x80, 7, whole_at)
+			return
+		}
+		let e := Entry{header: h.clone(), name_size: len(h.name), value_size: len(h.value)}
+		// Kept when it is likely to come again, and leaves room for others.
+		let kept := not secret and not changes_often(h.name) and e.cost() <= self.table.most * 3 / 4
+		if kept {
+			put_int(out, 0x40, 6, name_at)
+		} else {
+			put_int(out, if secret { 0x10 } else { 0x00 }, 4, name_at)
+		}
+		if name_at == 0 {
+			put_text(out, h.name)
+		}
+		put_text(out, h.value)
+		if kept {
+			self.table.add(e)
+		}
+	}
+
+	// Where the tables have the name of `h`, and the whole of it; 0 for
+	// nowhere. A secret's value is not looked for.
+	fn find(self, h: Header, secret: bool) -> (i64, i64) {
+		let mut name_at := 0
+		for i in 0..KNOWN {
+			if NAMES[i] == h.name {
+				if name_at == 0 {
+					name_at = i + 1
+				}
+				if not secret and i < 16 and len(h.value) > 0 and VALUES[i] == h.value {
+					return (name_at, i + 1)
+				}
+			}
+		}
+		for i in 0..self.table.entries.len() {
+			let e := self.table.entries.get(i) else break
+			if e.header.name == h.name {
+				if name_at == 0 {
+					name_at = KNOWN + 1 + i
+				}
+				if not secret and e.header.value == h.value {
+					return (name_at, KNOWN + 1 + i)
+				}
+			}
+		}
+		(name_at, 0)
+	}
+}
+
+// The fields that say who the caller is.
+fn is_secret(name: str) -> bool {
+	name == "authorization" or name == "cookie" or name == "set-cookie" or name == "proxy-authorization"
+}
+
+// The fields whose next value is most often another: kept, they would push
+// out what does come again.
+fn changes_often(name: str) -> bool {
+	name == ":path" or name == "content-length" or name == "etag" or name == "last-modified" or name == "if-none-match" or name == "if-modified-since" or name == "age" or name == "location" or name == "content-range" or name == "range"
+}
+
+// A number whose first part shares a byte with `first`'s high bits (§5.1).
+fn put_int(out: mut [..]u8, first: u8, bits: i64, v: i64) {
+	@requires(bits >= 1 and bits <= 8)
+	let most := (1 << bits) - 1
+	if v < most {
+		out.append(first | (v as u8))
+		return
+	}
+	out.append(first | (most as u8))
+	let mut left := v - most
+	while left >= 128 {
+		out.append(((left & 127) | 128) as u8)
+		left = left >> 7
+	}
+	out.append(left as u8)
+}
+
+// A text, in the code when that is shorter (§5.2).
+fn put_text(out: mut [..]u8, text: str) {
+	let raw := text.bytes()
+	let mut bits := 0
+	for b in raw {
+		bits += huffman.LENGTHS[b as i64] as i64
+	}
+	let coded := (bits + 7) / 8
+	if coded >= len(raw) {
+		put_int(out, 0, 7, len(raw))
+		out.append_all(raw)
+		return
+	}
+	put_int(out, 0x80, 7, coded)
+	// The bits not written yet, the last of them lowest; below 8 between two
+	// symbols, and a symbol has 30 at most.
+	let mut waiting: u64 = 0
+	let mut n := 0
+	for b in raw {
+		let length := huffman.LENGTHS[b as i64] as i64
+		waiting = (waiting << (length as u64)) | (huffman.CODES[b as i64] as u64)
+		n += length
+		while n >= 8 {
+			n -= 8
+			out.append(((waiting >> (n as u64)) & 0xff) as u8)
+		}
+		waiting = waiting & ((1 << (n as u64)) - 1)
+	}
+	if n > 0 {
+		// Filled up with ones: the beginning of the end mark.
+		out.append((((waiting << ((8 - n) as u64)) | (0xff >> (n as u64))) & 0xff) as u8)
+	}
+}
+
+// ---- Reading ----
+
+/// The fields of one header block.
+pub struct Block {
+	pub headers: [..]Header = []
+	/// The list was larger than the decoder's `max_list`: `headers` has only
+	/// its beginning. The connection is sound; the request is to be refused.
+	pub too_large: bool = false
+}
+
+/// Reads the header blocks of one direction of a connection, in the order
+/// they came.
+pub struct Decoder {
+	table: Table
+	// The most the other side may make the table (this side's setting).
+	limit: i64
+	// The limit went below the table's size: the next block must begin by
+	// saying so (§4.2).
+	must_shrink: bool = false
+	max_list: i64
+
+	/// A decoder whose table may hold `limit` bytes (what this side's
+	/// SETTINGS_HEADER_TABLE_SIZE said), for lists of `max_list` bytes at
+	/// most, counted as SETTINGS_MAX_HEADER_LIST_SIZE counts them: both texts
+	/// and 32 for each field.
+	pub fn new(limit: i64 = DEFAULT_TABLE, max_list: i64 = 65536) -> Decoder {
+		Decoder{table: new_table(limit), limit: limit, max_list: max_list}
+	}
+
+	/// Another limit for the table, once the other side has acknowledged the
+	/// setting.
+	pub fn set_limit(mut self, limit: i64) {
+		self.limit = limit
+		self.must_shrink = self.table.most > limit
+	}
+
+	/// The fields of the whole header block `block` (its CONTINUATION frames
+	/// joined). Any error ends the connection.
+	pub fn decode(mut self, block: []u8) -> H2Error!Block {
+		let mut out := Block{}
+		let mut at := 0
+		let mut total := 0
+		// Changes of the table's size come before the first field.
+		while at < len(block) and (block[at] & 0xE0) == 0x20 {
+			let most := try get_int(block, at, 5)
+			if most > self.limit {
+				return broken("a table of {most} bytes, above the {self.limit} allowed")
+			}
+			self.must_shrink = false
+			self.table.resize(most)
+		}
+		if self.must_shrink {
+			return broken("the table was not made smaller as the settings asked")
+		}
+		while at < len(block) {
+			let b := block[at]
+			let e := if (b & 0x80) != 0 {
+				try self.entry(try get_int(block, at, 7))
+			} else if (b & 0xC0) == 0x40 {
+				let made := try self.literal(block, at, 6)
+				self.table.add(made.clone())
+				made
+			} else if (b & 0xE0) == 0x20 {
+				return broken("the table's size changed between fields")
+			} else {
+				let mut made := try self.literal(block, at, 4)
+				// 0001: whoever passes it on must not keep it either.
+				made.header.sensitive = (b & 0x10) != 0
+				made
+			}
+			// Past the limit nothing more is held: a block of a few bytes can
+			// name one large entry thousands of times. It is read to its end
+			// all the same, for the table.
+			total += e.cost()
+			if total > self.max_list {
+				out.too_large = true
+			} else {
+				out.headers.append(e.header)
+			}
+		}
+		out
+	}
+
+	// Entry `i` of the two tables: 1 to 61 the known one, then the built one
+	// from its newest.
+	fn entry(self, i: i64) -> H2Error!Entry {
+		if i >= 1 and i <= KNOWN {
+			let name := NAMES[i - 1]
+			let value := if i <= 16 { VALUES[i - 1] } else { "" }
+			return Entry{header: Header{name: name, value: value}, name_size: len(name), value_size: len(value)}
+		}
+		self.table.entries.get(i - KNOWN - 1) else return broken("entry {i} of a table of {KNOWN + self.table.entries.len()}")
+	}
+
+	// A field written out: its name by number or as text, then its value.
+	fn literal(self, block: []u8, at: mut i64, bits: i64) -> H2Error!Entry {
+		@requires(bits >= 1 and bits <= 8)
+		let i := try get_int(block, at, bits)
+		let mut name := ""
+		let mut name_size := 0
+		if i == 0 {
+			let text, size := try get_text(block, at)
+			name = text
+			name_size = size
+		} else {
+			let e := try self.entry(i)
+			name_size = e.name_size
+			name = e.header.name
+		}
+		let value, value_size := try get_text(block, at)
+		Entry{header: Header{name: name, value: value}, name_size: name_size, value_size: value_size}
+	}
+}
+
+fn broken(why: str) -> H2Error {
+	H2Error.Connection(errors.COMPRESSION_ERROR, "a header block: {why}")
+}
+
+// A number whose first part is the low `bits` bits of the byte at `at`,
+// which moves past it (§5.1).
+fn get_int(block: []u8, at: mut i64, bits: i64) -> H2Error!i64 {
+	@requires(bits >= 1 and bits <= 8)
+	if at < 0 or at >= len(block) {
+		return broken("it ends inside a number")
+	}
+	let most := (1 << bits) - 1
+	let mut v := (block[at] as i64) & most
+	at += 1
+	if v < most {
+		return v
+	}
+	let mut shift := 0
+	while shift <= 28 {
+		if at >= len(block) {
+			return broken("it ends inside a number")
+		}
+		let b := block[at] as i64
+		at += 1
+		v += (b & 127) << shift
+		if v > MAX_NUMBER {
+			break
+		}
+		if b < 128 {
+			return v
+		}
+		shift += 7
+	}
+	broken("a number too large")
+}
+
+// The code of texts as a tree, two places for each node: 0 is no node,
+// above 0 a node, below 0 the symbol -(n + 1). 257 symbols have 256 nodes.
+const TREE: [512]i32 = tree_of_code()
+
+fn tree_of_code() -> [512]i32 {
+	let mut kids: [512]i32 = [0; 512]
+	let mut nodes := 1
+	for sym in 0..257 {
+		let code := huffman.CODES[sym] as i64
+		let n := huffman.LENGTHS[sym] as i64
+		let mut node := 0
+		for k in 0..n {
+			let at := node * 2 + ((code >> (n - 1 - k)) & 1)
+			if k == n - 1 {
+				kids[at] = (-(sym + 1)) as i32
+				break
+			}
+			if kids[at] == 0 {
+				kids[at] = nodes as i32
+				nodes += 1
+			}
+			node = kids[at] as i64
+		}
+	}
+	kids
+}
+
+// A text at `at`, which moves past it, and its length in bytes. Bytes that
+// are not UTF-8 (old servers write Latin-1) become U+FFFD: one odd field is
+// no reason to end a connection.
+fn get_text(block: []u8, at: mut i64) -> H2Error!(str, i64) {
+	if at < 0 or at >= len(block) {
+		return broken("it ends before a text")
+	}
+	let coded := (block[at] & 0x80) != 0
+	let n := try get_int(block, at, 7)
+	if n > len(block) - at {
+		return broken("a text longer than what is left")
+	}
+	let raw := block[at..at + n]
+	at += n
+	if not coded {
+		return (text_of(raw), n)
+	}
+	let out := try decode_text(raw)
+	(text_of(out), len(out))
+}
+
+fn text_of(raw: []u8) -> str {
+	str.from_utf8(raw) else @import("std/unicode").utf8.from_bytes_lossy(raw)
+}
+
+// The text `raw` is the code of (§5.2).
+fn decode_text(raw: []u8) -> H2Error![..]u8 {
+	let mut out: [..]u8
+	// (The shortest symbol has 5 bits.)
+	out.reserve(len(raw) * 8 / 5)
+	let mut node := 0
+	// Bits since the last symbol, and whether all of them were 1: what is
+	// left over at the end must be such, and fewer than 8.
+	let mut loose := 0
+	let mut ones := true
+	for b in raw {
+		for k in 0..8 {
+			let bit := ((b as i64) >> (7 - k)) & 1
+			let next := TREE[node * 2 + bit] as i64
+			loose += 1
+			ones = ones and bit == 1
+			if next >= 0 {
+				// (Every bit leads somewhere: the code is complete.)
+				node = next
+				continue
+			}
+			let sym := -next - 1
+			if sym > 255 {
+				return broken("the end mark inside a text")
+			}
+			out.append(sym as u8)
+			node = 0
+			loose = 0
+			ones = true
+		}
+	}
+	if loose > 7 or not ones {
+		return broken("a text that ends inside a symbol")
+	}
+	out
+}
+
+const hex := @import("std/encoding").hex
+
+fn bytes(text: str) -> [..]u8 {
+	hex.decode(text.replace(" ", "")) else panic("bad hex in a test")
+}
+
+// Why the block `text` is refused; empty when it is not.
+fn why(d: mut Decoder, text: str) -> str {
+	match d.decode(bytes(text)) {
+		ok(_) => ""
+		Connection(code, why) => if code == errors.COMPRESSION_ERROR { why } else { "?" }
+		Stream(_, _, _) => "?"
+	}
+}

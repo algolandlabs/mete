@@ -1,0 +1,510 @@
+// Key derivation: HKDF (RFC 5869) to make keys
+// from a key that is already strong, and the password hashes scrypt
+// (RFC 7914) and Argon2 (RFC 9106), slow and memory-hard on purpose.
+// PBKDF2 is in mac.mete.
+
+const algorithm := @import("algorithm.mete")
+const blake2 := @import("blake2.mete")
+const mac := @import("mac.mete")
+
+/// Parameters a key derivation cannot work with.
+pub error KdfError {
+	// `what` says which parameter and the rule it breaks.
+	InvalidParameter(what: str)
+	// HKDF gives at most 255 hash outputs.
+	OutputTooLong(max: i64)
+}
+
+// --- HKDF -------------------------------------------------------------------------------
+
+/// HKDF-Extract: a pseudo-random key from input key material (`salt` may
+/// be empty: a string of zeros, RFC 5869 §2.2).
+pub fn hkdf_extract(algo: algorithm.Algorithm, salt: []u8, ikm: []u8) -> [..]u8 {
+	if len(salt) == 0 {
+		let mut zeros: [..]u8
+		for _ in 0..algo.size() {
+			zeros.append(0)
+		}
+		return mac.hmac(algo, zeros, ikm)
+	}
+	mac.hmac(algo, salt, ikm)
+}
+
+/// HKDF-Expand: `length` bytes from a pseudo-random key, bound to `info`
+/// (what the key is for). At most 255 times the hash size.
+pub fn hkdf_expand(algo: algorithm.Algorithm, prk: []u8, info: []u8, length: i64) -> KdfError![..]u8 {
+	let max := 255 * algo.size()
+	if length > max {
+		return KdfError.OutputTooLong(max)
+	}
+	if length < 0 {
+		return KdfError.InvalidParameter("length must not be negative")
+	}
+	// T(i) = HMAC(PRK, T(i-1) || info || i), the output their concatenation.
+	let mut out: [..]u8
+	let mut t: [..]u8
+	let mut i := 1
+	while len(out) < length {
+		let mut input := t.clone()
+		for b in info {
+			input.append(b)
+		}
+		input.append(i as u8)
+		t = mac.hmac(algo, prk, input)
+		for b in t {
+			if len(out) < length {
+				out.append(b)
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+/// Extract then expand: the usual way to call HKDF.
+pub fn hkdf(algo: algorithm.Algorithm, ikm: []u8, salt: []u8, info: []u8, length: i64) -> KdfError![..]u8 {
+	hkdf_expand(algo, hkdf_extract(algo, salt, ikm), info, length)
+}
+
+// --- scrypt -----------------------------------------------------------------------------
+
+fn rotl32(x: u32, n: u32) -> u32 {
+	(x << n) | (x >> (32 - n))
+}
+
+fn salsa_quarter(x: mut [16]u32, a: i64, b: i64, c: i64, d: i64) {
+	@checks(false)
+	x[b] ^= rotl32(x[a] + x[d], 7)
+	x[c] ^= rotl32(x[b] + x[a], 9)
+	x[d] ^= rotl32(x[c] + x[b], 13)
+	x[a] ^= rotl32(x[d] + x[c], 18)
+}
+
+// Salsa20/8 of the 16 words of `b` at `at`, in place.
+fn salsa8(b: mut [..]u32, at: i64) {
+	@checks(false)
+	let mut x: [16]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+	for i in 0..16 {
+		x[i] = b[at + i]
+	}
+	for _ in 0..4 {
+		// A column round, then a row round.
+		salsa_quarter(x, 0, 4, 8, 12)
+		salsa_quarter(x, 5, 9, 13, 1)
+		salsa_quarter(x, 10, 14, 2, 6)
+		salsa_quarter(x, 15, 3, 7, 11)
+		salsa_quarter(x, 0, 1, 2, 3)
+		salsa_quarter(x, 5, 6, 7, 4)
+		salsa_quarter(x, 10, 11, 8, 9)
+		salsa_quarter(x, 15, 12, 13, 14)
+	}
+	for i in 0..16 {
+		b[at + i] = b[at + i] + x[i]
+	}
+}
+
+// BlockMix of the 32*r words in `x`, with `y` as scratch of the same size.
+fn block_mix(x: mut [..]u32, y: mut [..]u32, r: i64) {
+	let mut t: [..]u32
+	for i in 0..16 {
+		t.append(x[(2 * r - 1) * 16 + i])
+	}
+	for i in 0..2 * r {
+		for k in 0..16 {
+			t[k] ^= x[16 * i + k]
+		}
+		salsa8(t, 0)
+		// Even blocks go to the first half, odd ones to the second.
+		let to := if i % 2 == 0 { (i / 2) * 16 } else { (r + i / 2) * 16 }
+		for k in 0..16 {
+			y[to + k] = t[k]
+		}
+	}
+	for k in 0..32 * r {
+		x[k] = y[k]
+	}
+}
+
+fn ro_mix(block: mut [..]u8, at: i64, r: i64, n: i64) {
+	let words := 32 * r
+	let mut x: [..]u32
+	for i in 0..words {
+		let o := at + 4 * i
+		x.append((block[o] as u32) | ((block[o + 1] as u32) << 8) | ((block[o + 2] as u32) << 16) | ((block[o + 3] as u32) << 24))
+	}
+	let mut y := x.clone()
+	let mut v: [..]u32
+	v.reserve(n * words)
+	for _ in 0..n {
+		for w in x {
+			v.append(w)
+		}
+		block_mix(x, y, r)
+	}
+	for _ in 0..n {
+		// Integerify: the first word of the last 64-byte block; n is a
+		// power of two, so the mask is the remainder.
+		let j := (x[(2 * r - 1) * 16] as i64) & (n - 1)
+		for k in 0..words {
+			x[k] ^= v[j * words + k]
+		}
+		block_mix(x, y, r)
+	}
+	for i in 0..words {
+		let w := x[i]
+		block[at + 4 * i] = (w & 0xFF) as u8
+		block[at + 4 * i + 1] = ((w >> 8) & 0xFF) as u8
+		block[at + 4 * i + 2] = ((w >> 16) & 0xFF) as u8
+		block[at + 4 * i + 3] = (w >> 24) as u8
+	}
+}
+
+/// scrypt: `length` bytes from a password. `n` (a power of two, the CPU and
+/// memory cost: 128 * r * n bytes), `r` (the block size) and `p` (the
+/// parallelism). For passwords today: n = 2^17, r = 8, p = 1 (OWASP).
+pub fn scrypt(password: []u8, salt: []u8, n: i64, r: i64, p: i64, length: i64) -> KdfError![..]u8 {
+	if n < 2 or n & (n - 1) != 0 {
+		return KdfError.InvalidParameter("n must be a power of two above 1")
+	}
+	if r < 1 or p < 1 or r * p >= 1 << 30 {
+		return KdfError.InvalidParameter("r and p must be at least 1, r * p below 2^30")
+	}
+	// The shift only fits when r < 4; above that every i64 `n` is allowed.
+	if r < 4 and n >= 1 << (16 * r) {
+		return KdfError.InvalidParameter("n must be below 2^(128 * r / 8)")
+	}
+	if length < 1 {
+		return KdfError.InvalidParameter("length must be at least 1")
+	}
+	let mut b := mac.pbkdf2(algorithm.Algorithm.Sha256, password, salt, 1, p * 128 * r)
+	for i in 0..p {
+		ro_mix(b, i * 128 * r, r, n)
+	}
+	mac.pbkdf2(algorithm.Algorithm.Sha256, password, b, 1, length)
+}
+
+// --- Argon2 -----------------------------------------------------------------------------
+
+/// The three kinds of Argon2. `Id` is the one to use for passwords (RFC
+/// 9106 §4): data-independent memory access in the first half pass (no
+/// timing leak of the password), data-dependent after (harder to attack
+/// with less memory).
+pub enum Argon2Variant {
+	D
+	I
+	Id
+
+	fn code(self) -> u32 {
+		match self {
+			Argon2Variant.D => 0
+			Argon2Variant.I => 1
+			Argon2Variant.Id => 2
+		}
+	}
+
+	/// The name in a PHC string: "argon2d", "argon2i", "argon2id".
+	pub fn name(self) -> str {
+		match self {
+			Argon2Variant.D => "argon2d"
+			Argon2Variant.I => "argon2i"
+			Argon2Variant.Id => "argon2id"
+		}
+	}
+}
+
+/// How much work one Argon2 call does.
+pub struct Argon2Params {
+	/// Memory in KiB (blocks of 1 KiB); at least 8 per lane.
+	pub memory_kib: i64
+	/// Passes over the memory.
+	pub iterations: i64
+	/// Lanes (the reference computes them in parallel; here one after
+	/// another, with the same result).
+	pub parallelism: i64
+	/// Bytes of output; at least 4.
+	pub tag_length: i64
+
+	/// RFC 9106 §4, the second recommended option (when 2 GiB is too much):
+	/// 64 MiB, 3 passes, 4 lanes, a 32-byte tag.
+	pub fn recommended() -> Argon2Params {
+		Argon2Params{memory_kib: 65536, iterations: 3, parallelism: 4, tag_length: 32}
+	}
+}
+
+fn le32(out: mut [..]u8, v: i64) {
+	out.append((v & 0xFF) as u8)
+	out.append(((v >> 8) & 0xFF) as u8)
+	out.append(((v >> 16) & 0xFF) as u8)
+	out.append(((v >> 24) & 0xFF) as u8)
+}
+
+fn with_length(out: mut [..]u8, data: []u8) {
+	le32(out, len(data))
+	for b in data {
+		out.append(b)
+	}
+}
+
+// H' (RFC 9106 §3.3): a hash of any length from BLAKE2b, by chaining
+// 64-byte outputs and keeping the first 32 bytes of each.
+fn long_hash(size: i64, input: []u8) -> [..]u8 {
+	let mut first: [..]u8
+	le32(first, size)
+	for b in input {
+		first.append(b)
+	}
+	if size <= 64 {
+		return blake2.blake2b_keyed(first, size, [])
+	}
+	let r := (size + 31) / 32 - 2
+	let mut v := blake2.blake2b_keyed(first, 64, [])
+	let mut out: [..]u8
+	for _ in 0..r - 1 {
+		for k in 0..32 {
+			out.append(v[k])
+		}
+		v = blake2.blake2b_keyed(v, 64, [])
+	}
+	for k in 0..32 {
+		out.append(v[k])
+	}
+	let last := blake2.blake2b_keyed(v, size - 32 * r, [])
+	for b in last {
+		out.append(b)
+	}
+	out
+}
+
+// BLAKE2b's round with Argon2's multiplications (RFC 9106 §3.6): the
+// products make the function costly to speed up in hardware.
+fn gb(v: mut [128]u64, a: i64, b: i64, c: i64, d: i64) {
+	@checks(false)
+	let lo: u64 = 0xFFFFFFFF
+	v[a] = v[a] + v[b] + 2 * (v[a] & lo) * (v[b] & lo)
+	v[d] = rotr64(v[d] ^ v[a], 32)
+	v[c] = v[c] + v[d] + 2 * (v[c] & lo) * (v[d] & lo)
+	v[b] = rotr64(v[b] ^ v[c], 24)
+	v[a] = v[a] + v[b] + 2 * (v[a] & lo) * (v[b] & lo)
+	v[d] = rotr64(v[d] ^ v[a], 16)
+	v[c] = v[c] + v[d] + 2 * (v[c] & lo) * (v[d] & lo)
+	v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+fn rotr64(x: u64, n: u64) -> u64 {
+	(x >> n) | (x << (64 - n))
+}
+
+// The permutation P on 16 words of the block, `w` their positions.
+fn permute(v: mut [128]u64, w: [16]i64) {
+	gb(v, w[0], w[4], w[8], w[12])
+	gb(v, w[1], w[5], w[9], w[13])
+	gb(v, w[2], w[6], w[10], w[14])
+	gb(v, w[3], w[7], w[11], w[15])
+	gb(v, w[0], w[5], w[10], w[15])
+	gb(v, w[1], w[6], w[11], w[12])
+	gb(v, w[2], w[7], w[8], w[13])
+	gb(v, w[3], w[4], w[9], w[14])
+}
+
+// G(x, y) (RFC 9106 §3.5): R = x ^ y seen as 8x8 registers of 16 bytes;
+// P on every row, then on every column; the result is that ^ R.
+fn compress(x: []u64, y: []u64) -> [128]u64 {
+	let mut r: [128]u64
+	for i in 0..128 {
+		r[i] = x[i] ^ y[i]
+	}
+	let mut z := r
+	for row in 0..8 {
+		let s := 16 * row
+		permute(z, [s, s + 1, s + 2, s + 3, s + 4, s + 5, s + 6, s + 7, s + 8, s + 9, s + 10, s + 11, s + 12, s + 13, s + 14, s + 15])
+	}
+	for col in 0..8 {
+		let s := 2 * col
+		permute(z, [s, s + 1, s + 16, s + 17, s + 32, s + 33, s + 48, s + 49, s + 64, s + 65, s + 80, s + 81, s + 96, s + 97, s + 112, s + 113])
+	}
+	for i in 0..128 {
+		z[i] ^= r[i]
+	}
+	z
+}
+
+fn block_from_bytes(b: []u8) -> [128]u64 {
+	let mut out: [128]u64
+	for i in 0..128 {
+		let mut w: u64 = 0
+		for k in 0..8 {
+			w |= (b[8 * i + k] as u64) << ((8 * k) as u64)
+		}
+		out[i] = w
+	}
+	out
+}
+
+// Where a lane's block `index` (in `slice` of `pass`) takes its reference
+// block from, given the pseudo-random 32 bits `j1` (RFC 9106 §3.4.1.2).
+fn reference_index(pass: i64, slice: i64, index: i64, j1: u64, same_lane: bool, q: i64, seg: i64) -> i64 {
+	@checks(false)
+	let area := if pass == 0 {
+		if slice == 0 {
+			index - 1
+		} else if same_lane {
+			slice * seg + index - 1
+		} else {
+			slice * seg + (if index == 0 { -1 } else { 0 })
+		}
+	} else if same_lane {
+		q - seg + index - 1
+	} else {
+		q - seg + (if index == 0 { -1 } else { 0 })
+	}
+	// x = j1^2 / 2^32; the position = area - 1 - area * x / 2^32: biased
+	// towards recent blocks.
+	let x := (j1 * j1) >> 32
+	let rel := area - 1 - (((area as u64) * x) >> 32) as i64
+	let start := if pass != 0 and slice != 3 { (slice + 1) * seg } else { 0 }
+	(start + rel) % q
+}
+
+// The state of one Argon2 run: the memory and its shape.
+struct Argon2State {
+	memory: [..]u64
+	lanes: i64
+	// Blocks per lane, and per segment (a quarter of a lane).
+	q: i64
+	seg: i64
+	passes: i64
+	variant: Argon2Variant
+
+	fn block(self, lane: i64, index: i64) -> []u64 {
+		let at := (lane * self.q + index) * 128
+		self.memory[at..at + 128]
+	}
+
+	fn store(mut self, lane: i64, index: i64, b: [128]u64, xor: bool) {
+		let at := (lane * self.q + index) * 128
+		for i in 0..128 {
+			self.memory[at + i] = if xor { self.memory[at + i] ^ b[i] } else { b[i] }
+		}
+	}
+
+	fn fill_segment(mut self, pass: i64, slice: i64, lane: i64) {
+		@checks(false)
+		let independent := match self.variant {
+			Argon2Variant.I => true
+			Argon2Variant.D => false
+			Argon2Variant.Id => pass == 0 and slice < 2
+		}
+		// Data-independent addresses: G(0, G(0, Z)) for an input block Z
+		// of the position and a counter, 128 pairs per address block.
+		let mut zero: [128]u64
+		let mut input: [128]u64
+		input[0] = pass as u64
+		input[1] = lane as u64
+		input[2] = slice as u64
+		input[3] = (self.lanes * self.q) as u64
+		input[4] = self.passes as u64
+		input[5] = self.variant.code() as u64
+		let mut addresses: [128]u64
+		let first := if pass == 0 and slice == 0 { 2 } else { 0 }
+		if independent and first == 2 {
+			input[6] += 1
+			addresses = compress(zero, compress(zero, input))
+		}
+		for i in first..self.seg {
+			let index := slice * self.seg + i
+			let prev := if index == 0 { self.q - 1 } else { index - 1 }
+			let rand := if independent {
+				if i % 128 == 0 {
+					input[6] += 1
+					addresses = compress(zero, compress(zero, input))
+				}
+				addresses[i % 128]
+			} else {
+				self.block(lane, prev)[0]
+			}
+			let ref_lane := if pass == 0 and slice == 0 { lane } else { ((rand >> 32) % (self.lanes as u64)) as i64 }
+			let ref_index := reference_index(pass, slice, i, rand & 0xFFFFFFFF, ref_lane == lane, self.q, self.seg)
+			let next := compress(self.block(lane, prev), self.block(ref_lane, ref_index))
+			// Version 0x13: passes after the first XOR into the old block.
+			self.store(lane, index, next, pass > 0)
+		}
+	}
+}
+
+/// Argon2 (RFC 9106, version 0x13): a tag of `params.tag_length` bytes.
+/// `secret` (a key kept apart from the hashes, a "pepper") and `ad`
+/// (associated data) are usually empty.
+pub fn argon2(variant: Argon2Variant, password: []u8, salt: []u8, params: Argon2Params, secret: []u8, ad: []u8) -> KdfError![..]u8 {
+	let p := params.parallelism
+	if p < 1 or p > 0xFFFFFF {
+		return KdfError.InvalidParameter("parallelism must be in 1..2^24")
+	}
+	if params.memory_kib < 8 * p {
+		return KdfError.InvalidParameter("memory must be at least 8 KiB per lane")
+	}
+	if params.iterations < 1 {
+		return KdfError.InvalidParameter("iterations must be at least 1")
+	}
+	if params.tag_length < 4 {
+		return KdfError.InvalidParameter("the tag must be at least 4 bytes")
+	}
+	if len(salt) < 8 {
+		return KdfError.InvalidParameter("the salt must be at least 8 bytes")
+	}
+	// H0: every parameter and input, so a change to any changes the tag.
+	let mut h: [..]u8
+	le32(h, p)
+	le32(h, params.tag_length)
+	le32(h, params.memory_kib)
+	le32(h, params.iterations)
+	le32(h, 0x13)
+	le32(h, variant.code() as i64)
+	with_length(h, password)
+	with_length(h, salt)
+	with_length(h, secret)
+	with_length(h, ad)
+	let h0 := blake2.blake2b_keyed(h, 64, [])
+	// The memory is rounded down to a multiple of 4 * p blocks.
+	let q := (params.memory_kib / (4 * p)) * 4
+	let mut memory: [..]u64
+	memory.reserve(p * q * 128)
+	for _ in 0..p * q * 128 {
+		memory.append(0)
+	}
+	let mut st := Argon2State{memory: memory, lanes: p, q: q, seg: q / 4, passes: params.iterations, variant: variant}
+	for lane in 0..p {
+		for k in 0..2 {
+			let mut seed := h0.clone()
+			le32(seed, k)
+			le32(seed, lane)
+			st.store(lane, k, block_from_bytes(long_hash(1024, seed)), false)
+		}
+	}
+	for pass in 0..params.iterations {
+		for slice in 0..4 {
+			for lane in 0..p {
+				st.fill_segment(pass, slice, lane)
+			}
+		}
+	}
+	// The tag: H' of the XOR of every lane's last block.
+	let mut c: [128]u64
+	for lane in 0..p {
+		let b := st.block(lane, q - 1)
+		for i in 0..128 {
+			c[i] ^= b[i]
+		}
+	}
+	let mut bytes: [..]u8
+	for w in c {
+		for k in 0..8 {
+			bytes.append(((w >> ((8 * k) as u64)) & 0xFF) as u8)
+		}
+	}
+	long_hash(params.tag_length, bytes)
+}
+
+/// Argon2id with no secret and no associated data.
+pub fn argon2id(password: []u8, salt: []u8, params: Argon2Params) -> KdfError![..]u8 {
+	argon2(Argon2Variant.Id, password, salt, params, [], [])
+}

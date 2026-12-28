@@ -1,0 +1,619 @@
+// Reading JSON (RFC 8259).
+//
+//     let v := try json.parse(text)                     // one document
+//
+//     let mut d := json.Decoder.new(lines)              // many, one after
+//     while d.more() {                                  // another (JSON
+//         let v := try d.read()                         // Lines, streams)
+//     }
+//
+// Strict by default: no comments, no trailing commas, numbers as the
+// grammar says (`01`, `.5`, `1.` and `+1` are errors), strings without
+// raw control characters. A string without escapes is a slice of the text
+// (no copy). A UTF-8 byte order mark at the start is skipped.
+
+const Error := @import("error.mete").Error
+const Value := @import("value.mete").Value
+
+/// What to do when an object has a key twice.
+pub enum DuplicateKeys {
+	// The last value wins; the key stays where it first was (as in
+	// JavaScript, Go and Python).
+	Last
+	// The first value wins.
+	First
+	// It is an error: `Error.DuplicateKey`.
+	Reject
+}
+
+/// How a document is read. Every field has a default.
+pub struct ParseOptions {
+	/// How deep arrays and objects may nest (128 by default, as in Rust's
+	/// serde_json). A guard against hostile input: every level is a few
+	/// nested calls, so a very deep document would overflow the stack. Raise
+	/// it only for programs that run with a big stack.
+	pub max_depth: i64 = 128
+	/// Allow `// line` and `/* block */` comments (JSONC) wherever spaces
+	/// are allowed.
+	pub allow_comments: bool = false
+	/// Allow a comma before `]` or `}`.
+	pub allow_trailing_commas: bool = false
+	pub duplicate_keys: DuplicateKeys = DuplicateKeys.Last
+}
+
+// The decimal `digits` as a `u64`; none when they are more than one holds.
+fn whole_u64(digits: []u8) -> ?u64 {
+	let most: u64 = 18446744073709551615
+	let mut n: u64 = 0
+	for c in digits {
+		let d := (c - '0') as u64
+		if n > (most - d) / 10 {
+			return none
+		}
+		n = n * 10 + d
+	}
+	n
+}
+
+// The value of a hex digit, or -1.
+fn hex(c: u8) -> i64 {
+	if c >= '0' and c <= '9' {
+		(c - '0') as i64
+	} else if c >= 'a' and c <= 'f' {
+		(c - 'a') as i64 + 10
+	} else if c >= 'A' and c <= 'F' {
+		(c - 'A') as i64 + 10
+	} else {
+		-1
+	}
+}
+
+// How many bytes the UTF-8 character starting with `lead` has.
+fn char_len(lead: u8) -> i64 {
+	if lead < 0x80 {
+		1
+	} else if lead >= 0xF0 {
+		4
+	} else if lead >= 0xE0 {
+		3
+	} else if lead >= 0xC0 {
+		2
+	} else {
+		1
+	}
+}
+
+// Appends the UTF-8 bytes of the code point `cp` (not a surrogate) to `b`.
+fn put_code_point(b: mut [..]u8, cp: i64) {
+	if cp < 0x80 {
+		b.append(cp as u8)
+	} else if cp < 0x800 {
+		b.append((0xC0 | (cp >> 6)) as u8)
+		b.append((0x80 | (cp & 0x3F)) as u8)
+	} else if cp < 0x10000 {
+		b.append((0xE0 | (cp >> 12)) as u8)
+		b.append((0x80 | ((cp >> 6) & 0x3F)) as u8)
+		b.append((0x80 | (cp & 0x3F)) as u8)
+	} else {
+		b.append((0xF0 | (cp >> 18)) as u8)
+		b.append((0x80 | ((cp >> 12) & 0x3F)) as u8)
+		b.append((0x80 | ((cp >> 6) & 0x3F)) as u8)
+		b.append((0x80 | (cp & 0x3F)) as u8)
+	}
+}
+
+// The offset of the first `"`, `\\` or control character from `i` on in `b`, or
+// `len(b)`. Eight bytes at a time, with the zero-byte tricks of `csv`'s
+// `find3`: the lowest set bit is exact.
+fn string_run(b: []u8, i: i64) -> i64 {
+	let n := len(b)
+	let ones: u64 = 0x0101010101010101
+	let highs: u64 = 0x8080808080808080
+	let quotes := ones * ('"' as u64)
+	let slashes := ones * ('\\' as u64)
+	let mut at := i
+	// `at + 8 <= n` in the first loop, `at < n` in the second: every byte
+	// read is inside `b`.
+	@checks(false)
+	while at + 8 <= n {
+		let w := (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24) | ((b[at + 4] as u64) << 32) | ((b[at + 5] as u64) << 40) | ((b[at + 6] as u64) << 48) | ((b[at + 7] as u64) << 56)
+		let q := w ^ quotes
+		let s := w ^ slashes
+		// Bytes from 0x80 are left out of the "below 0x20" test (`~w`).
+		let hit := (((q - ones) & ~q) | ((s - ones) & ~s) | ((w - ones * 0x20) & ~w)) & highs
+		if hit != 0 {
+			return at + @intrinsic("bits_trailing_zeros", hit) / 8
+		}
+		at += 8
+	}
+	while at < n {
+		let c := b[at]
+		if c == '"' or c == '\\' or c < 0x20 {
+			return at
+		}
+		at += 1
+	}
+	n
+}
+
+/// Reads JSON values from a text, one after another.
+pub struct Decoder {
+	text: str
+	options: ParseOptions
+	pos: i64
+	line: i64
+	line_start: i64
+	depth: i64
+	// The bytes of a string with escapes, as it is put together: one buffer for
+	// all of them (a builder for each was most of the allocations).
+	scratch: [..]u8
+
+	/// A decoder of `text` with the default options.
+	pub fn new(text: str) -> Decoder {
+		Decoder.with(text, ParseOptions{})
+	}
+
+	/// A decoder of `text` with `options`; a leading UTF-8 BOM is skipped.
+	pub fn with(text: str, options: ParseOptions) -> Decoder {
+		let b := text.bytes()
+		let bom := len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF
+		let start := if bom { 3 } else { 0 }
+		Decoder{text: text, options: options, pos: start, line: 1, line_start: start, depth: 0, scratch: []}
+	}
+
+	/// Whether anything but spaces (and comments, if allowed) is left. An
+	/// unfinished comment counts as something: `read` reports it.
+	pub fn more(mut self) -> bool {
+		let more := self.skip() else true
+		more
+	}
+
+	/// The next value. After an error the decoder stands at the start of
+	/// the next line, so a program may skip a bad line of JSON Lines and
+	/// go on.
+	pub fn read(mut self) -> Error!Value {
+		self.depth = 0
+		match self.value() {
+			ok(v) => v
+			err(e) => {
+				self.resync()
+				return e
+			}
+		}
+	}
+
+	/// Fails with `TrailingData` when anything but spaces is left: the end
+	/// of a text that should hold nothing more.
+	pub fn finish(mut self) -> Error!bool {
+		if try self.skip() {
+			return Error.TrailingData(self.line, self.col(self.pos))
+		}
+		true
+	}
+
+	/// All the values left.
+	pub fn read_all(mut self) -> Error![..]Value {
+		let mut out: [..]Value
+		while self.more() {
+			out.append(try self.read())
+		}
+		out
+	}
+
+	fn col(self, at: i64) -> i64 {
+		at - self.line_start + 1
+	}
+
+	// After an error: to the start of the line after the one it is on.
+	fn resync(mut self) {
+		let b := self.text.bytes()
+		let n := len(b)
+		let mut i := self.pos
+		while i < n and b[i] != '\n' {
+			i += 1
+		}
+		if i < n {
+			self.line += 1
+			self.pos = i + 1
+			self.line_start = i + 1
+		} else {
+			self.pos = n
+		}
+	}
+
+	// Skips spaces, line ends and (if allowed) comments. True when a byte
+	// is left; an unfinished block comment is an error.
+	fn skip(mut self) -> Error!bool {
+		let b := self.text.bytes()
+		let n := len(b)
+		while self.pos < n {
+			let c := b[self.pos]
+			if c == '\n' {
+				self.pos += 1
+				self.line += 1
+				self.line_start = self.pos
+			} else if c == ' ' or c == '\t' or c == '\r' {
+				self.pos += 1
+			} else if c == '/' and self.options.allow_comments and self.pos + 1 < n and b[self.pos + 1] == '/' {
+				while self.pos < n and b[self.pos] != '\n' {
+					self.pos += 1
+				}
+			} else if c == '/' and self.options.allow_comments and self.pos + 1 < n and b[self.pos + 1] == '*' {
+				let begin := self.pos
+				self.pos += 2
+				let mut closed := false
+				while self.pos < n {
+					if b[self.pos] == '*' and self.pos + 1 < n and b[self.pos + 1] == '/' {
+						self.pos += 2
+						closed = true
+						break
+					}
+					if b[self.pos] == '\n' {
+						self.line += 1
+						self.line_start = self.pos + 1
+					}
+					self.pos += 1
+				}
+				if not closed {
+					return Error.UnexpectedEnd(self.line, self.col(begin))
+				}
+			} else {
+				return true
+			}
+		}
+		false
+	}
+
+	// Always an error: the one for a byte that cannot be at `at`. (Typed
+	// `Error!bool` so that `try self.unexpected(..)` hands it on.)
+	fn unexpected(self, at: i64, expected: str) -> Error!bool {
+		let b := self.text.bytes()
+		if at >= len(b) {
+			return Error.UnexpectedEnd(self.line, self.col(at))
+		}
+		let c := b[at]
+		if c < 0x20 {
+			return Error.Unexpected(self.line, self.col(at), "control character 0x{c:02x}", expected)
+		}
+		let end := at + char_len(c)
+		let stop := if end > len(b) { len(b) } else { end }
+		Error.Unexpected(self.line, self.col(at), self.text[at..stop], expected)
+	}
+
+	// A value of any kind, at the next non-space byte.
+	fn value(mut self) -> Error!Value {
+		let _ := try self.skip()
+		let b := self.text.bytes()
+		let n := len(b)
+		if self.pos >= n {
+			return Error.UnexpectedEnd(self.line, self.col(self.pos))
+		}
+		let c := b[self.pos]
+		if c == '{' {
+			return try self.object()
+		}
+		if c == '[' {
+			return try self.array()
+		}
+		if c == '"' {
+			return Value.Str(try self.string())
+		}
+		if c == '-' or (c >= '0' and c <= '9') {
+			return try self.number()
+		}
+		if c == 't' {
+			let _ := try self.word("true")
+			return Value.Bool(true)
+		}
+		if c == 'f' {
+			let _ := try self.word("false")
+			return Value.Bool(false)
+		}
+		if c == 'n' {
+			let _ := try self.word("null")
+			return Value.Null
+		}
+		let _ := try self.unexpected(self.pos, "a value")
+		Value.Null
+	}
+
+	// The literal `w` at the current byte.
+	fn word(mut self, w: str) -> Error!bool {
+		let b := self.text.bytes()
+		let p := w.bytes()
+		for i in 0..len(p) {
+			if self.pos + i >= len(b) or b[self.pos + i] != p[i] {
+				let _ := try self.unexpected(self.pos + i, "`{w}`")
+				return false
+			}
+		}
+		self.pos += len(p)
+		true
+	}
+
+	fn enter(mut self) -> Error!bool {
+		self.depth += 1
+		if self.depth > self.options.max_depth {
+			return Error.TooDeep(self.line, self.col(self.pos))
+		}
+		true
+	}
+
+	// A number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+	// An `Int` when it has no fraction or exponent and fits an `i64`.
+	fn number(mut self) -> Error!Value {
+		let b := self.text.bytes()
+		let n := len(b)
+		let start := self.pos
+		let mut i := start
+		if b[i] == '-' {
+			i += 1
+		}
+		if i >= n or b[i] < '0' or b[i] > '9' {
+			return Error.BadNumber(self.line, self.col(i))
+		}
+		if b[i] == '0' {
+			i += 1
+			// A zero in front of another digit (`01`, `-007`) is no number of
+			// JSON: said here, where the number is, and not as "text after the
+			// value" at its second digit.
+			if i < n and b[i] >= '0' and b[i] <= '9' {
+				return Error.BadNumber(self.line, self.col(start))
+			}
+		} else {
+			while i < n and b[i] >= '0' and b[i] <= '9' {
+				i += 1
+			}
+		}
+		let mut real := false
+		if i < n and b[i] == '.' {
+			i += 1
+			if i >= n or b[i] < '0' or b[i] > '9' {
+				return Error.BadNumber(self.line, self.col(i))
+			}
+			while i < n and b[i] >= '0' and b[i] <= '9' {
+				i += 1
+			}
+			real = true
+		}
+		if i < n and (b[i] == 'e' or b[i] == 'E') {
+			i += 1
+			if i < n and (b[i] == '+' or b[i] == '-') {
+				i += 1
+			}
+			if i >= n or b[i] < '0' or b[i] > '9' {
+				return Error.BadNumber(self.line, self.col(i))
+			}
+			while i < n and b[i] >= '0' and b[i] <= '9' {
+				i += 1
+			}
+			real = true
+		}
+		let text := self.text[start..i]
+		self.pos = i
+		if not real {
+			if let v := text.parse_int() {
+				return Value.Int(v)
+			}
+			// Past the largest `i64` and still a `u64`: kept whole, not rounded
+			// to a float.
+			if b[start] != '-' {
+				if let u := whole_u64(b[start..i]) {
+					return Value.UInt(u)
+				}
+			}
+		}
+		let x := text.parse_float() else return Error.BadNumber(self.line, self.col(start))
+		// Too large for a float: the parser gives infinity.
+		if x - x != 0.0 {
+			return Error.BadNumber(self.line, self.col(start))
+		}
+		Value.Float(x)
+	}
+
+	// A string, from its opening quote. The text is copied only when the
+	// string has an escape.
+	fn string(mut self) -> Error!str {
+		let b := self.text.bytes()
+		let n := len(b)
+		let begin := self.pos + 1
+		let mut seg := begin
+		let mut copied := false
+		self.scratch.clear()
+		let mut i := begin
+		while true {
+			i = string_run(b, i)
+			if i >= n {
+				return Error.UnexpectedEnd(self.line, self.col(i))
+			}
+			let c := b[i]
+			if c == '"' {
+				self.pos = i + 1
+				if not copied {
+					return self.text[begin..i]
+				}
+				self.scratch.append_all(b[seg..i])
+				// UTF-8: pieces of the text cut at ASCII bytes, and the
+				// bytes of escaped code points that are not surrogates.
+				return @intrinsic("str_from_bytes", self.scratch[0..len(self.scratch)])
+			}
+			if c < 0x20 {
+				return Error.ControlCharacter(self.line, self.col(i))
+			}
+			// An escape: what came before goes to `scratch`, then the
+			// escape.
+			self.scratch.append_all(b[seg..i])
+			copied = true
+			if i + 1 >= n {
+				return Error.UnexpectedEnd(self.line, self.col(i + 1))
+			}
+			let e := b[i + 1]
+			i += 2
+			if e == '"' or e == '\\' or e == '/' {
+				self.scratch.append(e)
+			} else if e == 'b' {
+				self.scratch.append(8)
+			} else if e == 'f' {
+				self.scratch.append(12)
+			} else if e == 'n' {
+				self.scratch.append('\n')
+			} else if e == 'r' {
+				self.scratch.append('\r')
+			} else if e == 't' {
+				self.scratch.append('\t')
+			} else if e == 'u' {
+				let cp := try self.unicode(i - 2)
+				put_code_point(self.scratch, cp)
+				i = self.pos
+			} else {
+				return Error.BadEscape(self.line, self.col(i - 2))
+			}
+			seg = i
+		}
+		""
+	}
+
+	// The code point of the `\u` escape that starts at `at` (the
+	// backslash), with its low half when it is a high surrogate. Leaves
+	// `pos` after what it read.
+	fn unicode(mut self, at: i64) -> Error!i64 {
+		let first := try self.hex4(at + 2, at)
+		if first >= 0xDC00 and first <= 0xDFFF {
+			return Error.LoneSurrogate(self.line, self.col(at))
+		}
+		if first < 0xD800 or first > 0xDBFF {
+			self.pos = at + 6
+			return first
+		}
+		let b := self.text.bytes()
+		if at + 7 >= len(b) or b[at + 6] != '\\' or b[at + 7] != 'u' {
+			return Error.LoneSurrogate(self.line, self.col(at))
+		}
+		let second := try self.hex4(at + 8, at + 6)
+		if second < 0xDC00 or second > 0xDFFF {
+			return Error.LoneSurrogate(self.line, self.col(at))
+		}
+		self.pos = at + 12
+		return 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+	}
+
+	// Four hex digits from `from`; `escape` is where the escape starts,
+	// for the error.
+	fn hex4(self, from: i64, escape: i64) -> Error!i64 {
+		let b := self.text.bytes()
+		let mut v := 0
+		for k in 0..4 {
+			if from + k >= len(b) {
+				return Error.BadEscape(self.line, self.col(escape))
+			}
+			let d := hex(b[from + k])
+			if d < 0 {
+				return Error.BadEscape(self.line, self.col(escape))
+			}
+			v = v * 16 + d
+		}
+		v
+	}
+
+	// An array, from its `[`.
+	fn array(mut self) -> Error!Value {
+		let _ := try self.enter()
+		self.pos += 1
+		let mut items: [..]Value
+		let mut after_comma := false
+		while true {
+			if not (try self.skip()) {
+				return Error.UnexpectedEnd(self.line, self.col(self.pos))
+			}
+			let b := self.text.bytes()
+			if b[self.pos] == ']' {
+				if after_comma and not self.options.allow_trailing_commas {
+					let _ := try self.unexpected(self.pos, "a value")
+				}
+				self.pos += 1
+				break
+			}
+			items.append(try self.value())
+			if not (try self.skip()) {
+				return Error.UnexpectedEnd(self.line, self.col(self.pos))
+			}
+			let c := self.text.bytes()[self.pos]
+			if c == ',' {
+				self.pos += 1
+				after_comma = true
+			} else if c == ']' {
+				self.pos += 1
+				break
+			} else {
+				let _ := try self.unexpected(self.pos, "`,` or `]`")
+			}
+		}
+		self.depth -= 1
+		Value.Array(items)
+	}
+
+	// An object, from its `{`.
+	fn object(mut self) -> Error!Value {
+		let _ := try self.enter()
+		self.pos += 1
+		let mut fields: map[str]Value
+		let mut after_comma := false
+		while true {
+			if not (try self.skip()) {
+				return Error.UnexpectedEnd(self.line, self.col(self.pos))
+			}
+			let b := self.text.bytes()
+			if b[self.pos] == '}' {
+				if after_comma and not self.options.allow_trailing_commas {
+					let _ := try self.unexpected(self.pos, "a string")
+				}
+				self.pos += 1
+				break
+			}
+			if b[self.pos] != '"' {
+				let _ := try self.unexpected(self.pos, "a string")
+			}
+			let key_at := self.pos
+			let key := try self.string()
+			if not (try self.skip()) {
+				return Error.UnexpectedEnd(self.line, self.col(self.pos))
+			}
+			if self.text.bytes()[self.pos] != ':' {
+				let _ := try self.unexpected(self.pos, "`:`")
+			}
+			self.pos += 1
+			let v := try self.value()
+			let policy := self.options.duplicate_keys
+			if policy == DuplicateKeys.First {
+				// A key seen already keeps its first value.
+				if not key in fields {
+					fields[key] = v
+				}
+			} else {
+				// One hash of the key: put the value, then the length says
+				// whether the key was there already (`Last` replaces it in
+				// place; `Reject` stops anyway).
+				let before := len(fields)
+				fields[key] = v
+				if policy == DuplicateKeys.Reject and len(fields) == before {
+					return Error.DuplicateKey(self.line, self.col(key_at), key)
+				}
+			}
+			if not (try self.skip()) {
+				return Error.UnexpectedEnd(self.line, self.col(self.pos))
+			}
+			let c := self.text.bytes()[self.pos]
+			if c == ',' {
+				self.pos += 1
+				after_comma = true
+			} else if c == '}' {
+				self.pos += 1
+				break
+			} else {
+				let _ := try self.unexpected(self.pos, "`,` or `\}`")
+			}
+		}
+		self.depth -= 1
+		Value.Object(fields)
+	}
+}

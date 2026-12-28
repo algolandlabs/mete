@@ -1,0 +1,683 @@
+// The AAC-LC encoder.
+//
+// Every 1024 samples a channel becomes a frame (a raw_data_block: one
+// SCE for mono, one CPE for stereo, then END). Per channel:
+//
+//   1. MDCT of the last 2048 samples, sine window, long blocks.
+//   2. What the ear will not hear (a simple psychoacoustic model): each
+//      scalefactor band's energy, spread to its neighbours on the Bark
+//      scale (a masker hides more above itself than below), lowered by
+//      an offset, never under the threshold of hearing; bands above the
+//      cut-off (from the bit rate) are dropped.
+//   3. For a noise level λ over those thresholds, each band's scalefactor:
+//      the coarsest whose actual quantization error stays within the
+//      allowed noise (levels q = ⌊(|x| · 2^(−(sf − 100)/4))^¾ + 0.4054⌋).
+//      λ is found by bisection so the frame fits its bits: the mean of the
+//      bit rate plus half of what the reservoir saved.
+//   4. Each band's cheapest Huffman codebook that holds its levels, runs
+//      of equal books as sections, scalefactors as differences.
+//
+// Stereo: per band, left / right or mid / side (M = (L + R) / 2,
+// S = (L − R) / 2, a decoder adds and subtracts them back), whichever
+// the perceptual entropy says costs less; mid and side then each take
+// half the lower of the two channels' allowed noise.
+//
+// Values of the samples: 16-bit scale (±32768), as decoders give them.
+
+const mdct := @import("mdct.mete")
+const math := @import("std/math")
+const tables := @import("tables.mete")
+
+/// What is wrong with an encoder's settings.
+pub error AacError {
+	Unsupported(what: str)
+}
+
+// The bands of a long window (44.1 and 48 kHz share them).
+const BANDS := 49
+
+/// An AAC-LC encoder.
+pub struct Encoder {
+	pub rate: i64
+	pub channels: i64
+	pub bitrate: i64
+	plan: mdct.Plan
+	window: [..]f64
+	// Each channel's previous 1024 samples.
+	prev: [..][..]f64 = []
+	// The bands under the cut-off.
+	max_band: i64
+	// Bits saved by frames under the mean, for frames that need more.
+	reservoir: i64 = 0
+	// x^(4/3) for the levels, and their powers.
+	pow43: [..]f64 = []
+
+	/// An encoder for `channels` (1 or 2) at `rate` (44100 or 48000) and
+	/// `bitrate` bits a second.
+	pub fn new(rate: i64, channels: i64, bitrate: i64) -> AacError!Encoder {
+		@fuse(false)
+		if rate != 48000 and rate != 44100 {
+			return AacError.Unsupported("AAC at {rate} Hz (44100 and 48000 are written)")
+		}
+		if channels != 1 and channels != 2 {
+			return AacError.Unsupported("{channels} channels (1 and 2 are written)")
+		}
+		if bitrate < 16000 * channels or bitrate > 320000 * channels {
+			return AacError.Unsupported("{bitrate} bits a second for {if channels == 1 { "one channel" } else { "two channels" }} (16 to 320 kbit/s a channel)")
+		}
+		// The cut-off: about 17 kHz at 80 kbit/s a channel, 20 kHz at most.
+		let per := bitrate / channels / 1000
+		let cut := min_i(20000, 5000 + per * 150)
+		let mut mb := 0
+		while mb < BANDS and tables.SWB_48[mb] * rate / 2048 < cut {
+			mb += 1
+		}
+		let mut e := Encoder{rate: rate, channels: channels, bitrate: bitrate, plan: mdct.Plan.new(), window: mdct.sine_window(), max_band: mb}
+		for _ in 0..channels {
+			let mut z: [..]f64
+			z.resize(mdct.M, 0.0)
+			e.prev.append(z)
+		}
+		for q in 0..8192 {
+			e.pow43.append(math.pow(q as f64, 4.0 / 3.0))
+		}
+		e
+	}
+
+	/// The AudioSpecificConfig (for MP4's esds): AAC-LC, the rate's
+	/// index, the channels.
+	pub fn config(self) -> [..]u8 {
+		let f := freq_index(self.rate)
+		[((2 << 3) | (f >> 1)) as u8, (((f & 1) << 7) | (self.channels << 3)) as u8]
+	}
+
+	/// The mean bits of a frame.
+	pub fn frame_bits(self) -> i64 {
+		self.bitrate * 1024 / self.rate
+	}
+
+	/// One frame from 1024 new samples of each channel: a raw_data_block.
+	pub fn frame(mut self, pcm: [..][..]f64) -> [..]u8 {
+		@fuse(false)
+		let mut specs: [..][..]f64
+		for c in 0..self.channels {
+			let mut z: [..]f64
+			z.reserve(mdct.N)
+			for n in 0..mdct.M {
+				z.append(self.prev[c][n] * self.window[n])
+			}
+			for n in 0..mdct.M {
+				z.append(pcm[c][n] * self.window[mdct.M + n])
+			}
+			specs.append(self.plan.mdct(z))
+			self.prev[c] = pcm[c].clone()
+		}
+		// The budget: the mean plus half the reservoir.
+		let mean := self.frame_bits()
+		let budget := mean + self.reservoir / 2
+		let mut chans: [..]Channel
+		for c in 0..self.channels {
+			chans.append(self.analyse(specs[c]))
+		}
+		let mut ms: [..]bool
+		ms.resize(BANDS, false)
+		if self.channels == 2 {
+			ms = mid_side(chans)
+		}
+		// λ in tenths of a dB over the thresholds; bisection to the budget.
+		let mut lo := -300
+		let mut hi := 600
+		let mut best := self.quantize_all(chans, hi)
+		if self.bits_of(best) <= budget {
+			// Even the finest coding fits? Try finer still.
+			let fine := self.quantize_all(chans, lo)
+			if self.bits_of(fine) <= budget {
+				best = fine
+				hi = lo
+			}
+		}
+		while hi - lo > 5 {
+			let mid := (lo + hi) / 2
+			let q := self.quantize_all(chans, mid)
+			if self.bits_of(q) <= budget {
+				best = q
+				hi = mid
+			} else {
+				lo = mid
+			}
+		}
+		let mut b := Bits{}
+		self.write(b, best, ms)
+		let used := b.count()
+		// What this frame saved (or borrowed), within the buffer's size.
+		self.reservoir = clamp(self.reservoir + mean - used, 0, 6144 * self.channels - mean)
+		b.align()
+		b.bytes
+	}
+
+	// A channel's spectrum and the noise each band may take.
+	fn analyse(self, x: [..]f64) -> Channel {
+		@fuse(false)
+		let mut ch := Channel{x: x.clone()}
+		let mut energy: [..]f64
+		for band in 0..BANDS {
+			let mut e := 0.0
+			for k in tables.SWB_48[band]..tables.SWB_48[band + 1] {
+				e += x[k] * x[k]
+			}
+			energy.append(e)
+		}
+		// Spreading on the Bark scale: 25 dB a Bark below a masker,
+		// 10 dB above it; −18 dB under the spread energy.
+		let mut barks: [..]f64
+		for band in 0..BANDS {
+			let f := ((tables.SWB_48[band] + tables.SWB_48[band + 1]) as f64) * 0.5 * (self.rate as f64) / 2048.0
+			barks.append(13.0 * math.atan(0.00076 * f) + 3.5 * math.atan((f / 7500.0) * (f / 7500.0)))
+		}
+		for band in 0..BANDS {
+			let mut spread := 0.0
+			for j in 0..BANDS {
+				let dz := barks[band] - barks[j]
+				let db := if dz >= 0.0 { -10.0 * dz } else { 25.0 * dz }
+				spread += energy[j] * math.pow(10.0, db / 10.0)
+			}
+			// The threshold of hearing where the band hears best: the lower
+			// of its two edges' (at the lowest band's start the curve is
+			// far above anything the band holds).
+			let width := (tables.SWB_48[band + 1] - tables.SWB_48[band]) as f64
+			let f0 := (tables.SWB_48[band] as f64) * (self.rate as f64) / 2048.0
+			let f1 := (tables.SWB_48[band + 1] as f64) * (self.rate as f64) / 2048.0
+			let a0 := ath_energy(if f0 < 20.0 { 20.0 } else { f0 })
+			let a1 := ath_energy(f1)
+			let ath := width * (if a0 < a1 { a0 } else { a1 })
+			let t := spread * math.pow(10.0, -1.8)
+			ch.allowed.append(if t > ath { t } else { ath })
+		}
+		// x^¾ once: quantizing then needs a multiply only.
+		for k in 0..mdct.M {
+			ch.x34.append(math.pow(math.abs(x[k]), 0.75))
+		}
+		ch
+	}
+
+	// Every channel quantized at noise level `lambda` (tenths of a dB).
+	fn quantize_all(self, chans: []Channel, lambda: i64) -> [..]Coded {
+		let mut out: [..]Coded
+		let mut max_sfb := 0
+		for c in chans {
+			let q := self.quantize(c, lambda)
+			if q.max_sfb > max_sfb {
+				max_sfb = q.max_sfb
+			}
+			out.append(q)
+		}
+		// A channel pair shares max_sfb (common_window).
+		for i in 0..len(out) {
+			out[i].max_sfb = max_sfb
+		}
+		out
+	}
+
+	// One channel: each band's coarsest scalefactor within its allowed
+	// noise, its levels and book.
+	fn quantize(self, ch: Channel, lambda: i64) -> Coded {
+		@fuse(false)
+		let mut c := Coded{}
+		c.q.resize(mdct.M, 0)
+		let gain := math.pow(10.0, (lambda as f64) / 100.0)
+		for band in 0..BANDS {
+			let lo := tables.SWB_48[band]
+			let hi := tables.SWB_48[band + 1]
+			if band >= self.max_band {
+				c.sf.append(0)
+				c.book.append(0)
+				continue
+			}
+			let allowed := ch.allowed[band] * gain
+			// The coarsest scalefactor whose error is within the allowed
+			// noise: the error grows with the scalefactor.
+			let mut a := 0
+			let mut z := 255
+			// The finest that keeps levels within 8191.
+			let mut peak := 0.0
+			for k in lo..hi {
+				peak = if ch.x34[k] > peak { ch.x34[k] } else { peak }
+			}
+			while a < z {
+				let m := (a + z) / 2
+				if peak * math.pow(2.0, -0.1875 * ((m - 100) as f64)) + 0.4054 >= 8191.0 {
+					a = m + 1
+				} else {
+					z = m
+				}
+			}
+			let finest := a
+			let mut s0 := finest
+			let mut s1 := 255
+			while s0 < s1 {
+				let m := (s0 + s1 + 1) / 2
+				if self.band_noise(ch, lo, hi, m) <= allowed {
+					s0 = m
+				} else {
+					s1 = m - 1
+				}
+			}
+			let sf := s0
+			c.sf.append(sf)
+			c.book.append(if self.levels(ch, c.q, lo, hi, sf) { 1 } else { 0 })
+		}
+		// Scalefactors of neighbouring coded bands within 60 of each other
+		// (the code's reach): a band too coarse is made finer, never
+		// coarser; then its levels again (finer: still not all zero).
+		smooth(c)
+		for band in 0..BANDS {
+			if c.book[band] != 0 {
+				let lo := tables.SWB_48[band]
+				let hi := tables.SWB_48[band + 1]
+				self.levels(ch, c.q, lo, hi, c.sf[band])
+				c.book[band] = cheapest(c.q, lo, hi)
+				c.max_sfb = band + 1
+			}
+		}
+		c
+	}
+
+	// The levels of q[lo..hi] at scalefactor `sf`; whether any is not 0.
+	fn levels(self, ch: Channel, q: mut [..]i64, lo: i64, hi: i64, sf: i64) -> bool {
+		@fuse(false)
+		let step := math.pow(2.0, -0.1875 * ((sf - 100) as f64))
+		let mut any := false
+		for k in lo..hi {
+			let v := (ch.x34[k] * step + 0.4054) as i64
+			let v2 := if v > 8191 { 8191 } else { v }
+			q[k] = if ch.x[k] < 0.0 { -v2 } else { v2 }
+			if v2 != 0 {
+				any = true
+			}
+		}
+		any
+	}
+
+	// The squared error of a band quantized at scalefactor `sf`.
+	fn band_noise(self, ch: Channel, lo: i64, hi: i64, sf: i64) -> f64 {
+		@fuse(false)
+		let step := math.pow(2.0, -0.1875 * ((sf - 100) as f64))
+		let back := math.pow(2.0, 0.25 * ((sf - 100) as f64))
+		let mut n := 0.0
+		for k in lo..hi {
+			let v := (ch.x34[k] * step + 0.4054) as i64
+			let q := if v > 8191 { 8191 } else { v }
+			let r := self.pow43[q] * back
+			let d := math.abs(ch.x[k]) - r
+			n += d * d
+		}
+		n
+	}
+
+	// The bits of the frame these channels make.
+	fn bits_of(self, chans: []Coded) -> i64 {
+		let mut b := Bits{counting: true}
+		let mut none_ms: [..]bool
+		none_ms.resize(BANDS, false)
+		self.write(b, chans, none_ms)
+		// The M/S mask's bits, when it is sent.
+		b.count() + (if self.channels == 2 { chans[0].max_sfb } else { 0 })
+	}
+
+	// The raw_data_block (4.4.2.1): SCE or CPE, then END.
+	fn write(self, b: mut Bits, chans: []Coded, ms: []bool) {
+		if self.channels == 1 {
+			b.u(3, 0)
+			b.u(4, 0)
+			write_ics(b, chans[0], true)
+		} else {
+			b.u(3, 1)
+			b.u(4, 0)
+			// common_window: one ics_info for both; the M/S mask per band
+			// (ms_mask_present 1).
+			b.u(1, 1)
+			ics_info(b, chans[0].max_sfb)
+			b.u(2, 1)
+			for k in 0..chans[0].max_sfb {
+				b.u(1, if ms[k] { 1 } else { 0 })
+			}
+			write_ics(b, chans[0], false)
+			write_ics(b, chans[1], false)
+		}
+		b.u(3, 7)
+	}
+}
+
+// A channel's spectrum and analysis.
+struct Channel {
+	x: [..]f64
+	x34: [..]f64 = []
+	allowed: [..]f64 = []
+}
+
+// A channel quantized.
+struct Coded {
+	q: [..]i64 = []
+	sf: [..]i64 = []
+	book: [..]i64 = []
+	max_sfb: i64 = 0
+}
+
+// Each band left / right or mid / side: whichever's perceptual entropy,
+// Σ width · log2(1 + energy / allowed noise), is lower. Mid / side bands
+// are turned into M and S in place, each allowed half the lower noise.
+fn mid_side(chans: mut [..]Channel) -> [..]bool {
+	@fuse(false)
+	let mut out: [..]bool
+	for band in 0..BANDS {
+		let lo := tables.SWB_48[band]
+		let hi := tables.SWB_48[band + 1]
+		let mut el := 0.0
+		let mut er := 0.0
+		let mut em := 0.0
+		let mut es := 0.0
+		for k in lo..hi {
+			let l := chans[0].x[k]
+			let r := chans[1].x[k]
+			el += l * l
+			er += r * r
+			em += (l + r) * (l + r) * 0.25
+			es += (l - r) * (l - r) * 0.25
+		}
+		let tl := chans[0].allowed[band]
+		let tr := chans[1].allowed[band]
+		let tm := (if tl < tr { tl } else { tr }) * 0.5
+		let w := (hi - lo) as f64
+		let pe_lr := w * (log2(1.0 + el / tl) + log2(1.0 + er / tr))
+		let pe_ms := w * (log2(1.0 + em / tm) + log2(1.0 + es / tm))
+		let use := pe_ms < pe_lr
+		out.append(use)
+		if use {
+			for k in lo..hi {
+				let l := chans[0].x[k]
+				let r := chans[1].x[k]
+				chans[0].x[k] = (l + r) * 0.5
+				chans[1].x[k] = (l - r) * 0.5
+				chans[0].x34[k] = math.pow(math.abs(chans[0].x[k]), 0.75)
+				chans[1].x34[k] = math.pow(math.abs(chans[1].x[k]), 0.75)
+			}
+			chans[0].allowed[band] = tm
+			chans[1].allowed[band] = tm
+		}
+	}
+	out
+}
+
+fn log2(x: f64) -> f64 {
+	math.log(x) / 0.6931471805599453
+}
+
+// ics_info (4.4.2.1) of a long block: ONLY_LONG, sine window, max_sfb, no
+// prediction.
+fn ics_info(b: mut Bits, max_sfb: i64) {
+	b.u(1, 0)
+	b.u(2, 0)
+	b.u(1, 0)
+	b.u(6, max_sfb)
+	b.u(1, 0)
+}
+
+// individual_channel_stream (4.4.2.7).
+fn write_ics(b: mut Bits, c: Coded, own_info: bool) {
+	let n := c.max_sfb
+	// global_gain: the first coded band's scalefactor.
+	let mut global := 100
+	for band in 0..n {
+		if c.book[band] != 0 {
+			global = c.sf[band]
+			break
+		}
+	}
+	b.u(8, global)
+	if own_info {
+		ics_info(b, n)
+	}
+	// section_data: runs of one book, lengths in 5-bit pieces (31 says
+	// "more").
+	let mut band := 0
+	while band < n {
+		let book := c.book[band]
+		let mut end := band + 1
+		while end < n and c.book[end] == book {
+			end += 1
+		}
+		b.u(4, book)
+		let mut len := end - band
+		while len >= 31 {
+			b.u(5, 31)
+			len -= 31
+		}
+		b.u(5, len)
+		band = end
+	}
+	// scale_factor_data: differences, from global_gain.
+	let mut last := global
+	for k in 0..n {
+		if c.book[k] != 0 {
+			let d := c.sf[k] - last
+			b.u(tables.SF_BITS[d + 60], tables.SF_CODE[d + 60])
+			last = c.sf[k]
+		}
+	}
+	// No pulses, TNS or gain control.
+	b.u(1, 0)
+	b.u(1, 0)
+	b.u(1, 0)
+	// spectral_data.
+	for k in 0..n {
+		if c.book[k] != 0 {
+			spectral(b, c.q, tables.SWB_48[k], tables.SWB_48[k + 1], c.book[k])
+		}
+	}
+}
+
+// Neighbouring coded bands' scalefactors within 60 (the difference code's
+// reach), by making the coarser band finer.
+fn smooth(c: mut Coded) {
+	let mut changed := true
+	while changed {
+		changed = false
+		let mut last := -1
+		for band in 0..len(c.sf) {
+			if c.book[band] == 0 {
+				continue
+			}
+			if last >= 0 {
+				if c.sf[band] > c.sf[last] + 60 {
+					c.sf[band] = c.sf[last] + 60
+					changed = true
+				} else if c.sf[last] > c.sf[band] + 60 {
+					c.sf[last] = c.sf[band] + 60
+					changed = true
+				}
+			}
+			last = band
+		}
+	}
+}
+
+// The cheapest book for levels q[lo..hi]: among those that hold the
+// largest level.
+fn cheapest(q: []i64, lo: i64, hi: i64) -> i64 {
+	let mut peak := 0
+	for k in lo..hi {
+		let a := if q[k] < 0 { -q[k] } else { q[k] }
+		peak = if a > peak { a } else { peak }
+	}
+	if peak == 0 {
+		return 0
+	}
+	let books: [..]i64 = if peak <= 1 { [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] } else if peak <= 2 { [3, 4, 5, 6, 7, 8, 9, 10, 11] } else if peak <= 4 { [5, 6, 7, 8, 9, 10, 11] } else if peak <= 7 { [7, 8, 9, 10, 11] } else if peak <= 12 { [9, 10, 11] } else { [11] }
+	let mut best := 11
+	let mut cost: i64 = -1
+	for book in books {
+		let mut b := Bits{counting: true}
+		spectral(b, q, lo, hi, book)
+		if cost < 0 or b.count() < cost {
+			best = book
+			cost = b.count()
+		}
+	}
+	best
+}
+
+// One band's levels in codebook `book` (4.6.3): quads for books 1–4,
+// pairs for 5–11; unsigned books add sign bits; book 11 escapes 16 and up.
+fn spectral(b: mut Bits, q: []i64, lo: i64, hi: i64, book: i64) {
+	let mut k := lo
+	while k < hi {
+		if book <= 4 {
+			let a := q[k]
+			let bb := q[k + 1]
+			let c := q[k + 2]
+			let d := q[k + 3]
+			if book <= 2 {
+				let i := 27 * (a + 1) + 9 * (bb + 1) + 3 * (c + 1) + (d + 1)
+				code(b, book, i)
+			} else {
+				let i := 27 * abs(a) + 9 * abs(bb) + 3 * abs(c) + abs(d)
+				code(b, book, i)
+				for v in [a, bb, c, d] {
+					if v != 0 {
+						b.u(1, if v < 0 { 1 } else { 0 })
+					}
+				}
+			}
+			k += 4
+		} else {
+			let a := q[k]
+			let bb := q[k + 1]
+			if book <= 6 {
+				code(b, book, 9 * (a + 4) + (bb + 4))
+			} else {
+				let w := if book <= 8 { 8 } else if book <= 10 { 13 } else { 17 }
+				let ea := if book == 11 { min_i(abs(a), 16) } else { abs(a) }
+				let eb := if book == 11 { min_i(abs(bb), 16) } else { abs(bb) }
+				code(b, book, w * ea + eb)
+				for v in [a, bb] {
+					if v != 0 {
+						b.u(1, if v < 0 { 1 } else { 0 })
+					}
+				}
+				if book == 11 {
+					for v in [abs(a), abs(bb)] {
+						if v >= 16 {
+							escape(b, v)
+						}
+					}
+				}
+			}
+			k += 2
+		}
+	}
+}
+
+// The escape sequence of a level ≥ 16 (4.6.3.3): N ones, a zero, then
+// N + 4 bits of (value − 2^(N+4)).
+fn escape(b: mut Bits, v: i64) {
+	let mut n := 4
+	while (v >> (n + 1)) > 0 {
+		n += 1
+	}
+	for _ in 0..n - 4 {
+		b.u(1, 1)
+	}
+	b.u(1, 0)
+	b.u(n, v - (1 << n))
+}
+
+fn code(b: mut Bits, book: i64, i: i64) {
+	match book {
+		1 => b.u(tables.BITS1[i], tables.CODES1[i])
+		2 => b.u(tables.BITS2[i], tables.CODES2[i])
+		3 => b.u(tables.BITS3[i], tables.CODES3[i])
+		4 => b.u(tables.BITS4[i], tables.CODES4[i])
+		5 => b.u(tables.BITS5[i], tables.CODES5[i])
+		6 => b.u(tables.BITS6[i], tables.CODES6[i])
+		7 => b.u(tables.BITS7[i], tables.CODES7[i])
+		8 => b.u(tables.BITS8[i], tables.CODES8[i])
+		9 => b.u(tables.BITS9[i], tables.CODES9[i])
+		10 => b.u(tables.BITS10[i], tables.CODES10[i])
+		_ => b.u(tables.BITS11[i], tables.CODES11[i])
+	}
+}
+
+// The threshold of hearing at f Hz as an MDCT coefficient's energy
+// (Terhardt's curve in dB SPL; 96 dB taken as a full-scale coefficient).
+fn ath_energy(f: f64) -> f64 {
+	@fuse(false)
+	let k := f / 1000.0
+	let db := 3.64 * math.pow(k, -0.8) - 6.5 * math.exp(-0.6 * (k - 3.3) * (k - 3.3)) + 0.001 * k * k * k * k
+	// A full-scale sine's coefficient is about 32768 · 512.
+	let full := 32768.0 * 512.0
+	full * full * math.pow(10.0, (db - 96.0) / 10.0)
+}
+
+/// The sampling frequency index (Table 1.18).
+pub fn freq_index(rate: i64) -> i64 {
+	if rate == 48000 { 3 } else if rate == 44100 { 4 } else { 15 }
+}
+
+/// A frame with its ADTS header (7 bytes: no CRC), as `.aac` files and
+/// tests take it.
+pub fn adts(frame: []u8, rate: i64, channels: i64) -> [..]u8 {
+	let n := len(frame) + 7
+	let f := freq_index(rate)
+	let mut out: [..]u8 = [0xff, 0xf1, ((1 << 6) | (f << 2) | (channels >> 2)) as u8, (((channels & 3) << 6) | (n >> 11)) as u8, ((n >> 3) & 0xff) as u8, (((n & 7) << 5) | 0x1f) as u8, 0xfc]
+	out.append_all(frame)
+	out
+}
+
+// A bit writer (or counter).
+struct Bits {
+	bytes: [..]u8 = []
+	cur: i64 = 0
+	used: i64 = 0
+	total: i64 = 0
+	counting: bool = false
+
+	fn u(mut self, n: i64, v: i64) {
+		self.total += n
+		if self.counting {
+			return
+		}
+		let mut i := n - 1
+		while i >= 0 {
+			self.cur = (self.cur << 1) | ((v >> i) & 1)
+			self.used += 1
+			if self.used == 8 {
+				self.bytes.append(self.cur as u8)
+				self.cur = 0
+				self.used = 0
+			}
+			i -= 1
+		}
+	}
+
+	fn count(self) -> i64 {
+		self.total
+	}
+
+	fn align(mut self) {
+		while self.used != 0 {
+			self.u(1, 0)
+		}
+	}
+}
+
+fn abs(x: i64) -> i64 {
+	if x < 0 { -x } else { x }
+}
+
+fn min_i(a: i64, b: i64) -> i64 {
+	if a < b { a } else { b }
+}
+
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+	if x < lo { lo } else if x > hi { hi } else { x }
+}

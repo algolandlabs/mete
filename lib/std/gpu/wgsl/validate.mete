@@ -1,0 +1,1733 @@
+// The rules of a whole module that come
+// after typing (W3C WGSL, "Entry Points", "Shader Interface", "Address
+// Spaces", "Memory Layout", "Behavior Analysis", "Alias Analysis"):
+//
+// - entry points: one stage each, `@workgroup_size` on compute shaders
+//   only, a vertex shader's `@builtin(position)` output;
+// - shader I/O: every input and output has a `@builtin` or a `@location`;
+//   builtins by name, stage, direction and type; locations numeric and
+//   unique; `@interpolate`, `@invariant`, `@blend_src` where they belong;
+// - attributes: once each, only where they belong;
+// - module-scope variables: their address space, access mode, type,
+//   initializer, `@group` / `@binding`, the uniform layout rules;
+// - stages: what each entry point reaches (textureSample and derivatives
+//   only in fragment shaders, barriers only in compute, ...), and no two
+//   resources with one binding in the same entry point;
+// - behaviours: a function with a result returns on every path;
+// - aliasing: two pointer arguments to the same memory where one is
+//   written.
+//
+// It reads a `Checked` (the tree, the types, what names refer to, the
+// constant values) and adds diagnostics to it. A part whose types are not
+// known (after an earlier error) is skipped, never reported again.
+
+const ast := @import("ast.mete")
+const check := @import("check.mete")
+const ce := @import("consteval.mete")
+const diag := @import("diag.mete")
+const types := @import("types.mete")
+const ExprId := ast.ExprId
+const StmtId := ast.StmtId
+const Scalar := types.Scalar
+const TypeId := types.TypeId
+
+/// The stage of an entry point (`None` for other functions).
+enum Stage {
+	None
+	Compute
+	Vertex
+	Fragment
+}
+
+fn stage_name(s: Stage) -> str {
+	match s {
+		Compute => "compute"
+		Vertex => "vertex"
+		Fragment => "fragment"
+		None => "no"
+	}
+}
+
+/// One builtin value of the shader interface (W3C WGSL, "Built-in Values").
+struct BuiltinValue {
+	name: str
+	stage: str
+	output: bool
+	ty: str
+	/// The extension it needs, empty for none.
+	needs: str
+}
+
+const BUILTIN_VALUES: [22]BuiltinValue = [
+	BuiltinValue{name: "vertex_index", stage: "vertex", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "instance_index", stage: "vertex", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "position", stage: "vertex", output: true, ty: "vec4<f32>", needs: ""},
+	BuiltinValue{name: "position", stage: "fragment", output: false, ty: "vec4<f32>", needs: ""},
+	BuiltinValue{name: "front_facing", stage: "fragment", output: false, ty: "bool", needs: ""},
+	BuiltinValue{name: "frag_depth", stage: "fragment", output: true, ty: "f32", needs: ""},
+	BuiltinValue{name: "local_invocation_id", stage: "compute", output: false, ty: "vec3<u32>", needs: ""},
+	BuiltinValue{name: "local_invocation_index", stage: "compute", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "global_invocation_id", stage: "compute", output: false, ty: "vec3<u32>", needs: ""},
+	BuiltinValue{name: "workgroup_id", stage: "compute", output: false, ty: "vec3<u32>", needs: ""},
+	BuiltinValue{name: "num_workgroups", stage: "compute", output: false, ty: "vec3<u32>", needs: ""},
+	BuiltinValue{name: "sample_index", stage: "fragment", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "sample_mask", stage: "fragment", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "sample_mask", stage: "fragment", output: true, ty: "u32", needs: ""},
+	BuiltinValue{name: "subgroup_invocation_id", stage: "compute", output: false, ty: "u32", needs: "subgroups"},
+	BuiltinValue{name: "subgroup_size", stage: "compute", output: false, ty: "u32", needs: "subgroups"},
+	BuiltinValue{name: "subgroup_invocation_id", stage: "fragment", output: false, ty: "u32", needs: "subgroups"},
+	BuiltinValue{name: "subgroup_size", stage: "fragment", output: false, ty: "u32", needs: "subgroups"},
+	BuiltinValue{name: "subgroup_id", stage: "compute", output: false, ty: "u32", needs: "subgroups"},
+	BuiltinValue{name: "num_subgroups", stage: "compute", output: false, ty: "u32", needs: "subgroups"},
+	// The language extension `linear_indexing`.
+	BuiltinValue{name: "workgroup_index", stage: "compute", output: false, ty: "u32", needs: ""},
+	BuiltinValue{name: "global_invocation_index", stage: "compute", output: false, ty: "u32", needs: ""},
+]
+
+/// Where an attribute may stand.
+enum Site {
+	Function
+	Param
+	Result
+	Member
+	Var
+	Override
+	Statement
+	Other
+}
+
+/// `c` with the module-level diagnostics added.
+pub fn validate(c: own Checked) -> Checked {
+	let mut v := Validator{c: c, stages: [], reach: []}
+	v.run()
+	v.c
+}
+
+/// A `Checked` under validation.
+pub const Checked := check.Checked
+
+struct Validator {
+	c: Checked
+	// Per declaration: the stage of an entry point.
+	stages: [..]Stage
+	// Per declaration: what a function reaches (filled on demand).
+	reach: [..]Reach
+
+	fn fail(mut self, start: i64, end: i64, message: str) {
+		self.c.diagnostics.append(diag.Diagnostic{severity: diag.Severity.Error, start: start, end: end, message: message, rule: ""})
+	}
+
+	fn fail_expr(mut self, e: ExprId, message: str) {
+		let x := self.c.module.expr(e)
+		self.fail(x.start, x.end, message)
+	}
+
+	fn run(mut self) {
+		self.diagnostic_directives()
+		self.override_ids()
+		let n := len(self.c.module.decls)
+		for i in 0..n {
+			self.stages.append(stage_of(self.c.module.decls[i].attrs))
+			self.reach.append(Reach{done: false, functions: [], builtins: [], vars: [], discards: false})
+		}
+		for i in 0..n {
+			let d := self.c.module.decls[i].clone()
+			match d.kind {
+				Function(params, result, result_attrs, body) => self.function(i, d, params, result, result_attrs, body)
+				Var(template, ty, init) => self.module_var(i, d, template, ty, init)
+				Override(_, _) => self.attributes(d.attrs, Site.Override)
+				Struct(members) => {
+					for m in members {
+						self.attributes(m.attrs, Site.Member)
+					}
+					self.blend_struct(i, members)
+					self.struct_members(i, members)
+				}
+				_ => self.attributes(d.attrs, Site.Other)
+			}
+		}
+		for i in 0..n {
+			if self.stages[i] != Stage.None {
+				self.entry_point(i)
+			}
+		}
+	}
+
+	/// Two `diagnostic` directives for one rule must agree on its severity
+	/// (W3C WGSL, "Diagnostic Directives").
+	fn diagnostic_directives(mut self) {
+		let mut seen: [..](str, str) = []
+		for d in self.c.module.directives.clone() {
+			match d.kind {
+				Diagnostic(severity, rule) => {
+					for item in seen {
+						let r, sv := item
+						if r == rule.name and sv != severity.name {
+							self.fail(rule.start, rule.end, "the rule `{rule.name}` has two severities: `{sv}` and `{severity.name}`")
+						}
+					}
+					seen.append((rule.name, severity.name))
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// --- Attributes ---------------------------------------------------------------
+
+	/// Each attribute once, and only where it belongs.
+	fn attributes(mut self, attrs: [..]ast.Attribute, site: Site) {
+		let mut seen: [..]str = []
+		for a in attrs {
+			// Two `@diagnostic` for different rules may stand together.
+			let key := if a.name == "diagnostic" { "diagnostic {a.rule}" } else { a.name }
+			if seen.contains(key) {
+				self.fail(a.start, a.end, "`@{a.name}` appears twice")
+			}
+			seen.append(key)
+			if not allowed(a.name, site) {
+				self.fail(a.start, a.end, "`@{a.name}` is not allowed here")
+			}
+		}
+	}
+
+	// --- Functions and entry points ---------------------------------------------------
+
+	fn function(mut self, i: i64, d: ast.Decl, params: [..]ast.Param, result: ?ExprId, result_attrs: [..]ast.Attribute, body: StmtId) {
+		self.attributes(d.attrs, Site.Function)
+		let stage := self.stages[i]
+		let stage_attrs := count_attrs(d.attrs, ["compute", "vertex", "fragment"])
+		if stage_attrs > 1 {
+			self.fail(d.name.start, d.name.end, "a function has at most one stage attribute")
+		}
+		let wg := find_attr(d.attrs, "workgroup_size")
+		if stage == Stage.Compute and wg == none {
+			self.fail(d.name.start, d.name.end, "a compute shader needs `@workgroup_size`")
+		}
+		if let a := wg {
+			if stage != Stage.Compute {
+				self.fail(a.start, a.end, "`@workgroup_size` belongs to compute shaders")
+			} else {
+				self.workgroup_size(a)
+			}
+		}
+		if let a := find_attr(d.attrs, "subgroup_size") {
+			if stage != Stage.Compute {
+				self.fail(a.start, a.end, "`@subgroup_size` belongs to compute shaders")
+			} else {
+				self.integer_attr(a, true, "`@subgroup_size`", true)
+			}
+		}
+		for p in params {
+			self.attributes(p.attrs, Site.Param)
+			if stage == Stage.None and has_io_attr(p.attrs) {
+				self.fail(p.name.start, p.name.end, "only an entry point's parameters take `@builtin`, `@location`, `@interpolate` or `@invariant`")
+			}
+		}
+		self.attributes(result_attrs, Site.Result)
+		if stage == Stage.None and has_io_attr(result_attrs) {
+			self.fail(d.name.start, d.name.end, "only an entry point's result takes `@builtin`, `@location`, `@interpolate` or `@invariant`")
+		}
+		if stage != Stage.None and result != none and stage == Stage.Compute {
+			self.fail(d.name.start, d.name.end, "a compute shader has no result")
+		}
+		self.statement_attrs(body)
+		// A parameter is constructible, a pointer or a handle; a result is
+		// constructible.
+		for k in 0..len(params) {
+			let t := self.c.param_type(i, k)
+			if not self.c.is_unknown(t) and not (constructible(self.c, t) or is_handle(self.c, t) or is_pointer(self.c, t)) {
+				self.fail(params[k].name.start, params[k].name.end, "a parameter is constructible, a pointer, a texture or a sampler, not `{self.c.type_name(t)}`")
+			}
+		}
+		let rt := self.c.result_type(i)
+		if result != none and not self.c.is_unknown(rt) and not constructible(self.c, rt) {
+			self.fail(d.name.start, d.name.end, "a function's result is constructible, not `{self.c.type_name(rt)}`")
+		}
+		self.calls_no_entry_point(body)
+		self.continue_placement(body)
+		// Every statement has a behaviour (W3C WGSL, "Behavior Analysis"):
+		// `loop \{\}` without a way out has none.
+		self.empty_behaviour(body)
+		// Behaviours: a function with a result returns on every path.
+		if result != none {
+			let b := behaviour(self.c.module, body)
+			if b & NEXT != 0 {
+				self.fail(d.name.start, d.name.end, "the function `{d.name.name}` must return a value on every path")
+			}
+		}
+		self.alias_calls(body)
+	}
+
+	/// Reports the first statement under `s` whose behaviour is empty;
+	/// gives whether there was one.
+	fn empty_behaviour(mut self, s: StmtId) -> bool {
+		let st := self.c.module.stmt(s)
+		for x in ast.children(st.kind) {
+			if self.empty_behaviour(x) {
+				return true
+			}
+		}
+		if behaviour(self.c.module, s) == 0 {
+			self.fail(st.start, st.end, "this statement never ends: a loop without `break` or `return`")
+			return true
+		}
+		false
+	}
+
+	/// A `continue` may not skip a declaration of the loop's body that its
+	/// continuing block uses (W3C WGSL, "Continue Statement").
+	fn continue_placement(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		match st.kind {
+			Loop(_, body, continuing) => if let c := continuing {
+				let mut continues: [..]i64 = []
+				self.own_continues(body, continues)
+				if len(continues) > 0 {
+					// Found in the order of the text: the first is the earliest.
+					let first := continues[0]
+					let mut declared: [..]i64 = []
+					match self.c.module.stmt(body).kind {
+						Compound(stmts) => {
+							for x in stmts {
+								match self.c.module.stmt(x).kind {
+									Local(_, _, _, _, _) => declared.append(x.number())
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+					self.uses_skipped(c, declared, first)
+				}
+			}
+			_ => {}
+		}
+		for x in ast.children(st.kind) {
+			self.continue_placement(x)
+		}
+	}
+
+	/// The `continue` statements of the loop whose body `s` is in (not
+	/// those of inner loops), by statement number.
+	fn own_continues(self, s: StmtId, out: mut [..]i64) {
+		let st := self.c.module.stmt(s)
+		match st.kind {
+			Continue => out.append(s.number())
+			Loop(_, _, _), For(_, _, _, _), While(_, _) => return
+			_ => {}
+		}
+		for x in ast.children(st.kind) {
+			self.own_continues(x, out)
+		}
+	}
+
+	/// Reports a use in `s` of a local of `declared` declared after
+	/// statement number `first`.
+	fn uses_skipped(mut self, s: StmtId, declared: [..]i64, first: i64) {
+		let st := self.c.module.stmt(s)
+		let mut exprs := ast.stmt_exprs(st.kind)
+		let mut k := 0
+		while k < len(exprs) {
+			let e := exprs[k]
+			k += 1
+			match self.c.resolve(e) {
+				Local(d) => if declared.contains(d) and d > first {
+					self.fail_expr(e, "a `continue` before this declaration skips it, and the continuing block uses it")
+					return
+				}
+				_ => {}
+			}
+			exprs.append_all(ast.expr_children(self.c.module.expr(e).kind))
+		}
+		for x in ast.children(st.kind) {
+			self.uses_skipped(x, declared, first)
+		}
+	}
+
+	/// An entry point is called by the pipeline only.
+	fn calls_no_entry_point(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		let mut exprs := ast.stmt_exprs(st.kind)
+		let mut k := 0
+		while k < len(exprs) {
+			let e := exprs[k]
+			k += 1
+			if self.c.module.is_call(e) {
+				match self.c.resolve(e) {
+					Decl(j) => if stage_of(self.c.module.decls[j].attrs) != Stage.None {
+						self.fail_expr(e, "an entry point cannot be called")
+					}
+					_ => {}
+				}
+			}
+			exprs.append_all(ast.expr_children(self.c.module.expr(e).kind))
+		}
+		for x in ast.children(st.kind) {
+			self.calls_no_entry_point(x)
+		}
+	}
+
+	/// `@id(n)` of the overrides: an `i32` or `u32` constant below 65536,
+	/// used once.
+	fn override_ids(mut self) {
+		let mut seen: [..]i64 = []
+		for d in self.c.module.decls.clone() {
+			match d.kind {
+				Override(_, _) => {
+					let a := find_attr(d.attrs, "id") else continue
+					let n := self.integer_attr(a, false, "`@id`", false)
+					if n > 65535 {
+						self.fail(a.start, a.end, "`@id` is at most 65535, not {n}")
+					} else if n >= 0 {
+						if seen.contains(n) {
+							self.fail(a.start, a.end, "`@id({n})` is used twice")
+						}
+						seen.append(n)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	/// The members of a structure (W3C WGSL, "Structure Types"): at least
+	/// one; each of a type that can live in memory (no pointer, texture or
+	/// sampler, no override-sized array); a runtime-sized array only as the
+	/// last member, and such a structure inside no other type.
+	fn struct_members(mut self, i: i64, members: [..]ast.Member) {
+		let d := self.c.module.decls[i].clone()
+		if len(members) == 0 {
+			self.fail(d.name.start, d.name.end, "a structure has at least one member")
+			return
+		}
+		let ms := match self.c.type(self.c.decl_type(i)) {
+			Struct(_, list, _, _) => list
+			_ => return
+		}
+		for k in 0..len(ms) {
+			if k >= len(members) {
+				break
+			}
+			let t := ms[k].ty
+			let m := members[k].clone()
+			// `@invariant` goes with `@builtin(position)`, even in a
+			// structure no entry point uses.
+			if let inv := find_attr(m.attrs, "invariant") {
+				let position := if let b := find_attr(m.attrs, "builtin") { len(b.args) == 1 and self.enumerant([b.args[0]], 0) == "position" } else { false }
+				if not position {
+					self.fail(inv.start, inv.end, "`@invariant` belongs to `@builtin(position)`")
+				}
+			}
+			if is_pointer(self.c, t) or is_handle(self.c, t) {
+				self.fail(m.name.start, m.name.end, "a structure member cannot be `{self.c.type_name(t)}`")
+			} else if holds(self.c, t, "override-sized") {
+				self.fail(m.name.start, m.name.end, "a structure member cannot be an array sized by an override")
+			} else if holds_runtime_array(self.c, t) {
+				let direct := match self.c.type(t) {
+					Array(_, n) => n == 0
+					_ => false
+				}
+				if not direct or k != len(ms) - 1 {
+					self.fail(m.name.start, m.name.end, "a runtime-sized array is only a structure's last member")
+				}
+			}
+		}
+	}
+
+	/// `@workgroup_size(x, y, z)`: one to three integers of one type, each
+	/// a constant or override expression, positive when known.
+	fn workgroup_size(mut self, a: ast.Attribute) {
+		if len(a.args) < 1 or len(a.args) > 3 {
+			self.fail(a.start, a.end, "`@workgroup_size` takes one to three sizes")
+			return
+		}
+		let mut common: ?Scalar = none
+		for e in a.args {
+			let t := self.c.type_of(e)
+			if self.c.is_unknown(t) {
+				continue
+			}
+			let s := scalar_of(self.c, t) else {
+				self.fail_expr(e, "a workgroup size is an `i32` or `u32`")
+				continue
+			}
+			if s != Scalar.I32 and s != Scalar.U32 and s != Scalar.AbstractInt {
+				self.fail_expr(e, "a workgroup size is an `i32` or `u32`")
+				continue
+			}
+			if let cs := common {
+				if types.unify_scalar(cs, s) == none {
+					self.fail_expr(e, "the workgroup sizes must all be `i32` or all `u32`")
+				}
+			}
+			common = s
+			if self.runtime(e) {
+				self.fail_expr(e, "a workgroup size must be a constant or override expression")
+				continue
+			}
+			if let v := self.c.value_of(e) {
+				match v {
+					Int(n) => if n < 1 {
+						self.fail_expr(e, "a workgroup size must be at least 1")
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+
+	/// Whether expression `e` is a runtime expression (it reads a `let`, a
+	/// `var`, a parameter, or calls a function).
+	fn runtime(self, e: ExprId) -> bool {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Local(_), Param(_, _) => true
+				Decl(i) => match self.c.module.decls[i].kind {
+					Var(_, _, _) => true
+					_ => false
+				}
+				_ => false
+			}
+			Call(_, _, args) => {
+				match self.c.resolve(e) {
+					Decl(i) => match self.c.module.decls[i].kind {
+						Function(_, _, _, _) => return true
+						_ => {}
+					}
+					_ => {}
+				}
+				for x in args {
+					if self.runtime(x) {
+						return true
+					}
+				}
+				false
+			}
+			Literal(_, _) => false
+			Paren(inner) => self.runtime(inner)
+			Unary(_, x) => self.runtime(x)
+			Binary(_, l, r) => self.runtime(l) or self.runtime(r)
+			Index(b, i) => self.runtime(b) or self.runtime(i)
+			Member(b, _) => self.runtime(b)
+		}
+	}
+
+	/// An attribute with one integer argument (`@group`, `@binding`,
+	/// `@location`, `@id`, `@subgroup_size`): an `i32` or `u32` constant
+	/// (or override when `override_ok`), not negative; a power of two when
+	/// `power_of_two`. Returns the value when known, -1 otherwise.
+	fn integer_attr(mut self, a: ast.Attribute, override_ok: bool, what: str, power_of_two: bool) -> i64 {
+		if len(a.args) != 1 {
+			self.fail(a.start, a.end, "{what} takes one value")
+			return -1
+		}
+		let e := a.args[0]
+		let t := self.c.type_of(e)
+		if self.c.is_unknown(t) {
+			return -1
+		}
+		let s := scalar_of(self.c, t) else {
+			self.fail_expr(e, "{what} is an `i32` or `u32`")
+			return -1
+		}
+		if width_of(self.c, t) != 1 or s != Scalar.I32 and s != Scalar.U32 and s != Scalar.AbstractInt {
+			self.fail_expr(e, "{what} is an `i32` or `u32`, not `{self.c.type_name(t)}`")
+			return -1
+		}
+		if self.runtime(e) or (not override_ok and self.uses_override(e)) {
+			self.fail_expr(e, "{what} must be a constant expression")
+			return -1
+		}
+		let v := match self.c.value_of(e) {
+			some(x) => match x {
+				Int(n) => n
+				_ => return -1
+			}
+			none => return -1
+		}
+		if v < 0 {
+			self.fail_expr(e, "{what} cannot be negative")
+			return -1
+		}
+		if power_of_two and (v == 0 or v & (v - 1) != 0) {
+			self.fail_expr(e, "{what} must be a power of two")
+		}
+		v
+	}
+
+	/// Whether `e` reads an `override`.
+	fn uses_override(self, e: ExprId) -> bool {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Decl(i) => match self.c.module.decls[i].kind {
+					Override(_, _) => true
+					_ => false
+				}
+				_ => false
+			}
+			Call(_, _, args) => {
+				for x in args {
+					if self.uses_override(x) {
+						return true
+					}
+				}
+				false
+			}
+			Paren(inner) => self.uses_override(inner)
+			Unary(_, x) => self.uses_override(x)
+			Binary(_, l, r) => self.uses_override(l) or self.uses_override(r)
+			Index(b, i) => self.uses_override(b) or self.uses_override(i)
+			Member(b, _) => self.uses_override(b)
+			_ => false
+		}
+	}
+
+	/// The attributes of statements are only `@diagnostic` (on blocks and
+	/// control flow).
+	fn statement_attrs(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		self.attributes(st.attrs, Site.Statement)
+		// A `switch` or `loop` body has attributes of its own.
+		match st.kind {
+			Switch(_, body_attrs, _) => self.attributes(body_attrs, Site.Statement)
+			Loop(body_attrs, _, _) => self.attributes(body_attrs, Site.Statement)
+			_ => {}
+		}
+		for x in ast.children(st.kind) {
+			self.statement_attrs(x)
+		}
+	}
+
+	// --- The shader interface ---------------------------------------------------------
+
+	fn entry_point(mut self, i: i64) {
+		let d := self.c.module.decls[i].clone()
+		let stage := self.stages[i]
+		match d.kind {
+			Function(params, result, result_attrs, _) => {
+				let mut locations: [..]i64 = []
+				let mut builtins: [..]str = []
+				for k in 0..len(params) {
+					let p := params[k].clone()
+					let t := self.c.param_type(i, k)
+					self.io(stage, false, p.attrs, t, p.name.start, p.name.end, locations, builtins, true)
+				}
+				let mut out_locations: [..]i64 = []
+				let mut out_builtins: [..]str = []
+				if let r := result {
+					let t := self.c.type_of(r)
+					let x := self.c.module.expr(r)
+					self.io(stage, true, result_attrs, t, x.start, x.end, out_locations, out_builtins, true)
+				}
+				if stage == Stage.Vertex and not out_builtins.contains("position") {
+					self.fail(d.name.start, d.name.end, "a vertex shader must return `@builtin(position)`")
+				}
+				self.stage_rules(i, d)
+			}
+			_ => {}
+		}
+	}
+
+	/// One input or output (`output`) of type `t`: a structure's members
+	/// each, or the value itself with its attributes.
+	fn io(mut self, stage: Stage, output: bool, attrs: [..]ast.Attribute, t: TypeId, start: i64, end: i64, locations: mut [..]i64, builtins: mut [..]str, top: bool) {
+		if self.c.is_unknown(t) {
+			return
+		}
+		match self.c.type(t) {
+			Struct(_, members, _, _) => {
+				if not top {
+					self.fail(start, end, "a structure in the shader interface cannot hold a structure")
+					return
+				}
+				if has_io_attr(attrs) {
+					self.fail(start, end, "a structure in the shader interface takes its attributes on its members")
+				}
+				let decl := self.struct_decl(t) else return
+				match self.c.module.decls[decl].kind {
+					Struct(ms) => {
+						for k in 0..len(ms) {
+							if k < len(members) {
+								self.io(stage, output, ms[k].attrs, members[k].ty, ms[k].name.start, ms[k].name.end, locations, builtins, false)
+							}
+						}
+					}
+					_ => {}
+				}
+				return
+			}
+			_ => {}
+		}
+		let b := find_attr(attrs, "builtin")
+		let l := find_attr(attrs, "location")
+		if b == none and l == none {
+			self.fail(start, end, "an entry point's input or output needs `@builtin` or `@location`")
+			return
+		}
+		if b != none and l != none {
+			self.fail(start, end, "`@builtin` and `@location` cannot be used together")
+			return
+		}
+		if let a := b {
+			self.builtin_io(stage, output, a, attrs, t, start, end, builtins)
+		}
+		if let a := l {
+			self.location_io(stage, output, a, attrs, t, start, end, locations)
+		}
+	}
+
+	/// The declaration of a structure type.
+	fn struct_decl(self, t: TypeId) -> ?i64 {
+		for i in 0..len(self.c.module.decls) {
+			match self.c.module.decls[i].kind {
+				Struct(_) => if self.c.decl_type(i).number() == t.number() {
+					return i
+				}
+				_ => {}
+			}
+		}
+		none
+	}
+
+	fn builtin_io(mut self, stage: Stage, output: bool, a: ast.Attribute, attrs: [..]ast.Attribute, t: TypeId, start: i64, end: i64, builtins: mut [..]str) {
+		let mut name := ""
+		if len(a.args) == 1 {
+			match self.c.module.expr(a.args[0]).kind {
+				Name(n, _) => name = n
+				_ => {}
+			}
+		}
+		if len(a.args) != 1 or name == "" {
+			self.fail(a.start, a.end, "`@builtin` takes the name of a builtin value")
+			return
+		}
+		if builtins.contains(name) {
+			self.fail(a.start, a.end, "`@builtin({name})` appears twice in the entry point's {if output { "outputs" } else { "inputs" }}")
+		}
+		builtins.append(name)
+		let mut known := false
+		let mut fits := false
+		for v in BUILTIN_VALUES {
+			if v.name != name {
+				continue
+			}
+			known = true
+			if v.stage == stage_name(stage) and v.output == output {
+				if v.needs != "" and not self.c.enabled(v.needs) {
+					self.fail(a.start, a.end, "`@builtin({name})` needs `enable {v.needs};`")
+					return
+				}
+				if self.c.type_name(t) != v.ty {
+					self.fail(start, end, "`@builtin({name})` is `{v.ty}`, not `{self.c.type_name(t)}`")
+					return
+				}
+				fits = true
+			}
+		}
+		// `clip_distances` is an array<f32, N> with N up to 8.
+		if name == "clip_distances" {
+			known = true
+			if not self.c.enabled("clip_distances") {
+				self.fail(a.start, a.end, "`@builtin(clip_distances)` needs `enable clip_distances;`")
+				return
+			}
+			fits = stage == Stage.Vertex and output and self.c.type_name(t).starts_with("array<f32, ")
+			let ok_size := match self.c.type(t) {
+				Array(_, n) => n >= 1 and n <= 8
+				_ => false
+			}
+			if fits and not ok_size {
+				self.fail(start, end, "`@builtin(clip_distances)` is an `array<f32, N>` with N from 1 to 8")
+				return
+			}
+		}
+		if not known {
+			self.fail(a.start, a.end, "`{name}` is not a builtin value")
+			return
+		}
+		if not fits {
+			self.fail(a.start, a.end, "`@builtin({name})` is not a {stage_name(stage)} shader {if output { "output" } else { "input" }}")
+			return
+		}
+		if let inv := find_attr(attrs, "invariant") {
+			if name != "position" {
+				self.fail(inv.start, inv.end, "`@invariant` belongs to `@builtin(position)`")
+			}
+		}
+		for other in ["interpolate", "blend_src"] {
+			if let x := find_attr(attrs, other) {
+				self.fail(x.start, x.end, "`@{other}` belongs to `@location` inputs and outputs")
+			}
+		}
+	}
+
+	/// A structure with `@blend_src` members (W3C WGSL, "blend_src"): the
+	/// extension enabled; each such member has `@location`; then exactly
+	/// two members have a location, both `@location(0)`, one
+	/// `@blend_src(0)` and one `@blend_src(1)`, of one type. Checked for
+	/// every structure, used or not.
+	fn blend_struct(mut self, i: i64, members: [..]ast.Member) {
+		let mut any := false
+		for m in members {
+			if find_attr(m.attrs, "blend_src") != none {
+				any = true
+			}
+		}
+		if not any {
+			return
+		}
+		let d := self.c.module.decls[i].clone()
+		if not self.c.enabled("dual_source_blending") {
+			self.fail(d.name.start, d.name.end, "`@blend_src` needs `enable dual_source_blending;`")
+			return
+		}
+		let t := self.c.decl_type(i)
+		let mut located: [..](i64, i64, i64) = []
+		for k in 0..len(members) {
+			let m := members[k].clone()
+			let b := find_attr(m.attrs, "blend_src")
+			let l := find_attr(m.attrs, "location")
+			let mut src := -1
+			if let x := b {
+				src = self.integer_attr(x, false, "`@blend_src`", false)
+				if src > 1 {
+					self.fail(x.start, x.end, "`@blend_src` is 0 or 1, not {src}")
+					return
+				}
+				if l == none {
+					self.fail(x.start, x.end, "`@blend_src` needs `@location(0)` on the same member")
+					return
+				}
+			}
+			if let x := l {
+				located.append((attr_int(self.c, m.attrs, "location"), src, k))
+				let _ := x
+			}
+		}
+		let bad := len(located) != 2 or located[0].0 != 0 or located[1].0 != 0 or not ((located[0].1 == 0 and located[1].1 == 1) or (located[0].1 == 1 and located[1].1 == 0))
+		if bad {
+			self.fail(d.name.start, d.name.end, "a structure with `@blend_src` has exactly two `@location` members: `@location(0) @blend_src(0)` and `@location(0) @blend_src(1)`")
+			return
+		}
+		let types_of := match self.c.type(t) {
+			Struct(_, ms, _, _) => ms
+			_ => []
+		}
+		if len(types_of) == len(members) and types_of[located[0].2].ty.number() != types_of[located[1].2].ty.number() {
+			self.fail(d.name.start, d.name.end, "the two `@blend_src` members must have one type")
+		}
+	}
+
+	fn location_io(mut self, stage: Stage, output: bool, a: ast.Attribute, attrs: [..]ast.Attribute, t: TypeId, start: i64, end: i64, locations: mut [..]i64) {
+		if stage == Stage.Compute {
+			self.fail(a.start, a.end, "a compute shader has no `@location` inputs or outputs")
+			return
+		}
+		let n := self.integer_attr(a, false, "`@location`", false)
+		// A location holds a numeric scalar or vector (no bool).
+		let s := scalar_of(self.c, t)
+		let w := width_of(self.c, t)
+		if s == none or w == 0 or s == Scalar.Bool {
+			self.fail(start, end, "a `@location` holds a numeric scalar or vector, not `{self.c.type_name(t)}`")
+			return
+		}
+		let blend := find_attr(attrs, "blend_src")
+		if n >= 0 {
+			if locations.contains(n) and blend == none {
+				self.fail(a.start, a.end, "`@location({n})` appears twice in the entry point's {if output { "outputs" } else { "inputs" }}")
+			}
+			locations.append(n)
+		}
+		if let inv := find_attr(attrs, "invariant") {
+			self.fail(inv.start, inv.end, "`@invariant` belongs to `@builtin(position)`")
+		}
+		if let b := blend {
+			if not self.c.enabled("dual_source_blending") {
+				self.fail(b.start, b.end, "`@blend_src` needs `enable dual_source_blending;`")
+			} else if stage != Stage.Fragment or not output or n != 0 {
+				self.fail(b.start, b.end, "`@blend_src` belongs to a fragment shader's `@location(0)` outputs")
+			} else {
+				let _ := self.integer_attr(b, false, "`@blend_src`", false)
+			}
+		}
+		if let ip := find_attr(attrs, "interpolate") {
+			self.interpolate(ip, s else Scalar.F32)
+		} else if types.is_integer((s else Scalar.F32)) and ((stage == Stage.Fragment and not output) or (stage == Stage.Vertex and output)) {
+			// An integer between the stages is not interpolated.
+			self.fail(start, end, "an integer `@location` between stages needs `@interpolate(flat)`")
+		}
+	}
+
+	/// `@interpolate(type)` or `@interpolate(type, sampling)`.
+	fn interpolate(mut self, a: ast.Attribute, s: Scalar) {
+		let mut names: [..]str = []
+		for e in a.args {
+			match self.c.module.expr(e).kind {
+				Name(n, _) => names.append(n)
+				_ => names.append("?")
+			}
+		}
+		if len(names) < 1 or len(names) > 2 {
+			self.fail(a.start, a.end, "`@interpolate` takes a type and an optional sampling")
+			return
+		}
+		let ty := names[0]
+		if not ["perspective", "linear", "flat"].contains(ty) {
+			self.fail(a.start, a.end, "`{ty}` is not an interpolation type: perspective, linear or flat")
+			return
+		}
+		if len(names) == 2 {
+			let sampling := names[1]
+			let mut allowed: [..]str = ["center", "centroid", "sample"]
+			if ty == "flat" {
+				allowed = ["first", "either"]
+			}
+			if not allowed.contains(sampling) {
+				self.fail(a.start, a.end, "`{sampling}` is not a sampling for `{ty}` interpolation")
+				return
+			}
+		}
+		if types.is_integer(s) and ty != "flat" {
+			self.fail(a.start, a.end, "an integer is interpolated `flat`")
+		}
+	}
+
+	// --- Module-scope variables ---------------------------------------------------------
+
+	fn module_var(mut self, i: i64, d: ast.Decl, template: [..]ExprId, ty: ?ExprId, init: ?ExprId) {
+		self.attributes(d.attrs, Site.Var)
+		let t := self.c.decl_type(i)
+		let space := self.enumerant(template, 0)
+		let access := self.enumerant(template, 1)
+		let handle := is_handle(self.c, t)
+		if handle {
+			if space != "" {
+				self.fail(d.name.start, d.name.end, "a texture or sampler variable takes no address space")
+			}
+			if init != none {
+				self.fail(d.name.start, d.name.end, "a texture or sampler variable has no initializer")
+			}
+		} else if space == "" {
+			self.fail(d.name.start, d.name.end, "a module-scope `var` needs an address space: `var<private>`")
+			return
+		}
+		if space == "function" {
+			self.fail(d.name.start, d.name.end, "a `function` variable is declared inside a function")
+		}
+		if access != "" and space != "storage" {
+			self.fail(d.name.start, d.name.end, "only a `storage` variable takes an access mode")
+		}
+		if access == "write" {
+			self.fail(d.name.start, d.name.end, "a `storage` variable is `read` or `read_write`")
+		}
+		if init != none and (space == "workgroup" or space == "uniform" or space == "storage") {
+			self.fail(d.name.start, d.name.end, "a `{space}` variable has no initializer")
+		}
+		let resource := handle or space == "uniform" or space == "storage"
+		let g := find_attr(d.attrs, "group")
+		let b := find_attr(d.attrs, "binding")
+		if resource {
+			if g == none or b == none {
+				self.fail(d.name.start, d.name.end, "a resource variable needs `@group` and `@binding`")
+			}
+			if let a := g {
+				let _ := self.integer_attr(a, false, "`@group`", false)
+			}
+			if let a := b {
+				let _ := self.integer_attr(a, false, "`@binding`", false)
+			}
+		} else {
+			for a in d.attrs {
+				if a.name == "group" or a.name == "binding" {
+					self.fail(a.start, a.end, "`@{a.name}` belongs to resource variables (uniform, storage, textures, samplers)")
+				}
+			}
+		}
+		let _ := ty
+		if self.c.is_unknown(t) {
+			return
+		}
+		self.store_type(d, space, access, t)
+	}
+
+	/// What each address space may hold.
+	fn store_type(mut self, d: ast.Decl, space: str, access: str, t: TypeId) {
+		let atomic := holds_atomic(self.c, t)
+		let runtime_sized := holds_runtime_array(self.c, t)
+		if space == "uniform" or space == "storage" {
+			if not host_shareable(self.c, t) {
+				self.fail(d.name.start, d.name.end, "a `{space}` variable holds a host-shareable type, not `{self.c.type_name(t)}`")
+				return
+			}
+		}
+		if atomic and not (space == "workgroup" or (space == "storage" and access == "read_write")) {
+			self.fail(d.name.start, d.name.end, "an atomic lives in `workgroup` memory or `read_write` storage")
+		}
+		if runtime_sized and space != "storage" {
+			self.fail(d.name.start, d.name.end, "a runtime-sized array lives in `storage` memory")
+		}
+		// A pointer is never stored; an array sized by an override lives
+		// in workgroup memory only.
+		if holds(self.c, t, "pointer") {
+			self.fail(d.name.start, d.name.end, "a variable cannot hold a pointer")
+		} else if holds(self.c, t, "override-sized") and space != "workgroup" {
+			self.fail(d.name.start, d.name.end, "an array sized by an override lives in `workgroup` memory")
+		}
+		// The uniform address space has the same layout rules as storage:
+		// the language extension `uniform_buffer_standard_layout`, which
+		// this front end supports, applies to every module.
+	}
+
+	/// The `k`th template argument of a `var` as an enumerant's name.
+	fn enumerant(self, template: [..]ExprId, k: i64) -> str {
+		if k >= len(template) {
+			return ""
+		}
+		match self.c.module.expr(template[k]).kind {
+			Name(n, _) => n
+			_ => ""
+		}
+	}
+
+	// --- Stages and resources ------------------------------------------------------------
+
+	/// What entry point `i` reaches must suit its stage; two resources it
+	/// uses cannot share a binding.
+	fn stage_rules(mut self, i: i64, d: ast.Decl) {
+		let stage := self.stages[i]
+		let r := self.reaches(i)
+		let fragment_only := ["textureSample", "textureSampleBias", "textureSampleCompare", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine", "fwidth", "fwidthCoarse", "fwidthFine"]
+		let compute_only := ["workgroupBarrier", "storageBarrier", "textureBarrier", "workgroupUniformLoad"]
+		for name in r.builtins {
+			if fragment_only.contains(name) and stage != Stage.Fragment {
+				self.fail(d.name.start, d.name.end, "`{name}` is only allowed in a fragment shader, and this {stage_name(stage)} shader calls it")
+			}
+			if compute_only.contains(name) and stage != Stage.Compute {
+				self.fail(d.name.start, d.name.end, "`{name}` is only allowed in a compute shader, and this {stage_name(stage)} shader calls it")
+			}
+			if name.starts_with("atomic") and stage == Stage.Vertex {
+				self.fail(d.name.start, d.name.end, "`{name}` is not allowed in a vertex shader")
+			}
+			if (name.starts_with("subgroup") or name.starts_with("quad")) and stage == Stage.Vertex {
+				self.fail(d.name.start, d.name.end, "`{name}` is not allowed in a vertex shader")
+			}
+		}
+		if r.discards and stage != Stage.Fragment {
+			self.fail(d.name.start, d.name.end, "`discard` is only allowed in a fragment shader")
+		}
+		let mut pairs: [..](i64, i64) = []
+		for v in r.vars {
+			let vd := self.c.module.decls[v].clone()
+			let space := match vd.kind {
+				Var(template, _, _) => self.enumerant(template, 0)
+				_ => ""
+			}
+			let access := match vd.kind {
+				Var(template, _, _) => self.enumerant(template, 1)
+				_ => ""
+			}
+			if space == "workgroup" and stage != Stage.Compute {
+				self.fail(d.name.start, d.name.end, "the workgroup variable `{vd.name.name}` is only allowed in a compute shader")
+			}
+			if space == "storage" and access == "read_write" and stage == Stage.Vertex {
+				self.fail(d.name.start, d.name.end, "a vertex shader cannot use the `read_write` storage variable `{vd.name.name}`")
+			}
+			// Nor a storage texture it may write.
+			match self.c.type(self.c.decl_type(v)) {
+				Texture(kind, _, _, _, access) => if kind == types.TextureKind.Storage and access != types.Access.Read and stage == Stage.Vertex {
+					self.fail(d.name.start, d.name.end, "a vertex shader cannot use the writable storage texture `{vd.name.name}`")
+				}
+				_ => {}
+			}
+			let g := attr_int(self.c, vd.attrs, "group")
+			let b := attr_int(self.c, vd.attrs, "binding")
+			if g >= 0 and b >= 0 {
+				if pairs.contains((g, b)) {
+					self.fail(vd.name.start, vd.name.end, "`@group({g}) @binding({b})` is used twice in the entry point `{d.name.name}`")
+				}
+				pairs.append((g, b))
+			}
+		}
+	}
+
+	/// What function `i` reaches through its calls: functions, builtins,
+	/// module-scope variables, `discard`.
+	fn reaches(mut self, i: i64) -> Reach {
+		if self.reach[i].done {
+			return self.reach[i].clone()
+		}
+		self.reach[i].done = true
+		let mut r := Reach{done: true, functions: [i], builtins: [], vars: [], discards: false}
+		match self.c.module.decls[i].kind {
+			Function(_, _, _, body) => self.collect_stmt(body, r)
+			_ => {}
+		}
+		// The callees' reach (recursion was rejected by checking).
+		let direct := r.functions.clone()
+		for f in direct {
+			if f == i {
+				continue
+			}
+			let sub := self.reaches(f)
+			for x in sub.functions {
+				if not r.functions.contains(x) {
+					r.functions.append(x)
+				}
+			}
+			for x in sub.builtins {
+				if not r.builtins.contains(x) {
+					r.builtins.append(x)
+				}
+			}
+			for x in sub.vars {
+				if not r.vars.contains(x) {
+					r.vars.append(x)
+				}
+			}
+			r.discards = r.discards or sub.discards
+		}
+		self.reach[i] = r.clone()
+		r
+	}
+
+	fn collect_stmt(self, s: StmtId, r: mut Reach) {
+		let st := self.c.module.stmt(s)
+		match st.kind {
+			Discard => r.discards = true
+			_ => {}
+		}
+		for e in ast.stmt_exprs(st.kind) {
+			self.collect_expr(e, r)
+		}
+		for x in ast.children(st.kind) {
+			self.collect_stmt(x, r)
+		}
+	}
+
+	fn collect_expr(self, e: ExprId, r: mut Reach) {
+		match self.c.module.expr(e).kind {
+			Name(_, template) => {
+				match self.c.resolve(e) {
+					Decl(i) => match self.c.module.decls[i].kind {
+						Var(_, _, _) => if not r.vars.contains(i) {
+							r.vars.append(i)
+						}
+						_ => {}
+					}
+					_ => {}
+				}
+				for t in template {
+					self.collect_expr(t, r)
+				}
+			}
+			Call(name, _, args) => {
+				match self.c.resolve(e) {
+					Decl(i) => match self.c.module.decls[i].kind {
+						Function(_, _, _, _) => if not r.functions.contains(i) {
+							r.functions.append(i)
+						}
+						_ => {}
+					}
+					Predeclared(p) => if not r.builtins.contains(p) {
+						r.builtins.append(p)
+					}
+					_ => {}
+				}
+				let _ := name
+				for a in args {
+					self.collect_expr(a, r)
+				}
+			}
+			Paren(x) => self.collect_expr(x, r)
+			Unary(_, x) => self.collect_expr(x, r)
+			Binary(_, l, rr) => {
+				self.collect_expr(l, r)
+				self.collect_expr(rr, r)
+			}
+			Index(b, i) => {
+				self.collect_expr(b, r)
+				self.collect_expr(i, r)
+			}
+			Member(b, _) => self.collect_expr(b, r)
+			Literal(_, _) => {}
+		}
+	}
+
+	// --- Aliasing --------------------------------------------------------------------
+
+	/// At each call: two pointer arguments into one variable, or a pointer
+	/// argument into a module-scope variable the callee also uses, where
+	/// one of the two is written and the other used at all, are an error
+	/// (W3C WGSL, "Alias Analysis"). What a function does through a
+	/// parameter or to a variable includes what its callees do.
+	fn alias_calls(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		for e in ast.stmt_exprs(st.kind) {
+			self.alias_expr(e)
+		}
+		for x in ast.children(st.kind) {
+			self.alias_calls(x)
+		}
+	}
+
+	fn alias_expr(mut self, e: ExprId) {
+		match self.c.module.expr(e).kind {
+			Call(_, _, args) => {
+				for a in args {
+					self.alias_expr(a)
+				}
+				let f := match self.c.resolve(e) {
+					Decl(i) => match self.c.module.decls[i].kind {
+						Function(_, _, _, _) => i
+						_ => return
+					}
+					_ => return
+				}
+				let mut roots: [..]str = []
+				let mut effects: [..]i64 = []
+				for k in 0..len(args) {
+					roots.append(self.pointer_root(args[k]))
+					effects.append(if roots[k] == "" { 0 } else { self.param_effect(f, k) })
+				}
+				for x in 0..len(args) {
+					if roots[x] == "" {
+						continue
+					}
+					for y in x + 1..len(args) {
+						if roots[x] == roots[y] and conflicts(effects[x], effects[y]) {
+							self.fail_expr(e, "two arguments point into `{roots[x]}`, and the call writes through one of them while using the other")
+							return
+						}
+					}
+					// A module-scope variable the callee uses directly.
+					if not roots[x].starts_with("local ") {
+						let g := self.decl_named(roots[x])
+						if g >= 0 and conflicts(effects[x], self.global_effect(f, g)) {
+							self.fail_expr(e, "the argument points into `{roots[x]}`, which the function also uses directly, and one of the two writes it")
+							return
+						}
+					}
+				}
+			}
+			Paren(x) => self.alias_expr(x)
+			Unary(_, x) => self.alias_expr(x)
+			Binary(_, l, r) => {
+				self.alias_expr(l)
+				self.alias_expr(r)
+			}
+			Index(b, i) => {
+				self.alias_expr(b)
+				self.alias_expr(i)
+			}
+			Member(b, _) => self.alias_expr(b)
+			_ => {}
+		}
+	}
+
+	fn decl_named(self, name: str) -> i64 {
+		for i in 0..len(self.c.module.decls) {
+			if self.c.module.decls[i].name.name == name {
+				return i
+			}
+		}
+		-1
+	}
+
+	/// The variable a pointer argument points into (`&v`, `&v.x[i]`), as a
+	/// name; empty for anything else.
+	fn pointer_root(self, e: ExprId) -> str {
+		match self.c.module.expr(e).kind {
+			Unary(op, x) => if op == ast.UnaryOp.Address { self.view_root(x) } else { "" }
+			Paren(x) => self.pointer_root(x)
+			_ => ""
+		}
+	}
+
+	fn view_root(self, e: ExprId) -> str {
+		match self.c.module.expr(e).kind {
+			Name(n, _) => match self.c.resolve(e) {
+				Local(_) => "local {n}"
+				Decl(_) => n
+				_ => ""
+			}
+			Member(b, _) => self.view_root(b)
+			Index(b, _) => self.view_root(b)
+			Paren(x) => self.view_root(x)
+			Unary(op, x) => if op == ast.UnaryOp.Indirection { "" } else { self.view_root(x) }
+			_ => ""
+		}
+	}
+
+	/// What function `f` does through parameter `k`: `WRITES` and / or
+	/// `USES`, its callees included.
+	fn param_effect(self, f: i64, k: i64) -> i64 {
+		match self.c.module.decls[f].kind {
+			Function(params, _, _, body) => if k < len(params) { self.effect_in(body, f, k, -1) } else { 0 }
+			_ => 0
+		}
+	}
+
+	/// What function `f` does to module-scope variable `g` by its name,
+	/// its callees included.
+	fn global_effect(self, f: i64, g: i64) -> i64 {
+		match self.c.module.decls[f].kind {
+			Function(_, _, _, body) => self.effect_in(body, f, -1, g)
+			_ => 0
+		}
+	}
+
+	/// The effect of statement `s` of function `f` on parameter `k` (when
+	/// `k` ≥ 0) or on module variable `g`.
+	fn effect_in(self, s: StmtId, f: i64, k: i64, g: i64) -> i64 {
+		let st := self.c.module.stmt(s)
+		let mut eff := 0
+		let target: ?ExprId = match st.kind {
+			Assign(t, _, _) => t
+			Increment(t) => t
+			Decrement(t) => t
+			_ => none
+		}
+		if let t := target {
+			if self.reaches_target(t, f, k, g) {
+				eff = eff | WRITES | USES
+			}
+		}
+		for e in ast.stmt_exprs(st.kind) {
+			eff = eff | self.effect_expr(e, f, k, g, false)
+		}
+		for x in ast.children(st.kind) {
+			eff = eff | self.effect_in(x, f, k, g)
+		}
+		eff
+	}
+
+	/// Whether an assignment's target goes through parameter `k` (or names
+	/// variable `g`).
+	fn reaches_target(self, e: ExprId, f: i64, k: i64, g: i64) -> bool {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Param(d, i) => k >= 0 and d == f and i == k
+				Decl(i) => g >= 0 and i == g
+				// A `let` pointer stands for its initializer.
+				Local(_) => if let init := self.let_pointer(e) { self.reaches_target(init, f, k, g) } else { false }
+				_ => false
+			}
+			Member(b, _) => self.reaches_target(b, f, k, g)
+			Index(b, _) => self.reaches_target(b, f, k, g)
+			Paren(x) => self.reaches_target(x, f, k, g)
+			Unary(_, x) => self.reaches_target(x, f, k, g)
+			_ => false
+		}
+	}
+
+	/// The effect of expression `e`: a use of the memory (a read), and the
+	/// effects of calls it passes the pointer (or reaches the variable)
+	/// through. `under_address` is true under `&`, where nothing is read.
+	fn effect_expr(self, e: ExprId, f: i64, k: i64, g: i64, under_address: bool) -> i64 {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => {
+				// The variable read by its name.
+				if g >= 0 and not under_address {
+					match self.c.resolve(e) {
+						Decl(i) => if i == g {
+							return USES
+						}
+						_ => {}
+					}
+				}
+				0
+			}
+			Unary(op, x) => {
+				if op == ast.UnaryOp.Address {
+					return self.effect_expr(x, f, k, g, true)
+				}
+				if op == ast.UnaryOp.Indirection and k >= 0 and not under_address and self.through_param(x, f, k) {
+					return USES
+				}
+				self.effect_expr(x, f, k, g, under_address)
+			}
+			Member(b, _) => {
+				if k >= 0 and not under_address and self.through_param(b, f, k) {
+					return USES
+				}
+				self.effect_expr(b, f, k, g, under_address)
+			}
+			Index(b, i) => {
+				let mut eff := self.effect_expr(i, f, k, g, false)
+				if k >= 0 and not under_address and self.through_param(b, f, k) {
+					eff = eff | USES
+				}
+				eff | self.effect_expr(b, f, k, g, under_address)
+			}
+			Call(_, _, args) => {
+				let mut eff := 0
+				let callee := match self.c.resolve(e) {
+					Decl(i) => match self.c.module.decls[i].kind {
+						Function(_, _, _, _) => i
+						_ => -1
+					}
+					_ => -1
+				}
+				let builtin := match self.c.resolve(e) {
+					Predeclared(p) => p
+					_ => ""
+				}
+				for j in 0..len(args) {
+					let a := args[j]
+					// A pointer passed on: what the callee does through it.
+					if callee >= 0 and self.passes(a, f, k, g) {
+						eff = eff | self.param_effect(callee, j)
+					} else if builtin != "" and j == 0 and self.passes(a, f, k, g) {
+						// The builtins that take a pointer: the atomics read and
+						// write (atomicLoad only reads), workgroupUniformLoad
+						// reads, arrayLength reads nothing.
+						if builtin == "atomicLoad" or builtin == "workgroupUniformLoad" {
+							eff = eff | USES
+						} else if builtin.starts_with("atomic") {
+							eff = eff | WRITES | USES
+						}
+					} else {
+						eff = eff | self.effect_expr(a, f, k, g, false)
+					}
+				}
+				if callee >= 0 and g >= 0 {
+					eff = eff | self.global_effect(callee, g)
+				}
+				eff
+			}
+			Paren(x) => self.effect_expr(x, f, k, g, under_address)
+			Binary(_, l, r) => self.effect_expr(l, f, k, g, false) | self.effect_expr(r, f, k, g, false)
+			Literal(_, _) => 0
+		}
+	}
+
+	/// Whether argument `a` is a pointer through parameter `k` (`pa`,
+	/// `&(*pa)[0]`) or into variable `g` (`&g`, `&g.x`).
+	fn passes(self, a: ExprId, f: i64, k: i64, g: i64) -> bool {
+		match self.c.module.expr(a).kind {
+			Name(_, _) => match self.c.resolve(a) {
+				Param(d, i) => k >= 0 and d == f and i == k
+				Local(_) => if let init := self.let_pointer(a) { self.passes(init, f, k, g) } else { false }
+				_ => false
+			}
+			Unary(op, x) => op == ast.UnaryOp.Address and self.reaches_target(x, f, k, g)
+			Paren(x) => self.passes(x, f, k, g)
+			_ => false
+		}
+	}
+
+	/// The initializer of the `let` pointer name `e` refers to.
+	fn let_pointer(self, e: ExprId) -> ?ExprId {
+		let s := match self.c.resolve(e) {
+			Local(n) => n
+			_ => return none
+		}
+		match self.c.module.stmt(self.c.module.stmt_id(s)).kind {
+			Local(kind, _, _, _, init) => if kind == ast.LocalKind.Let {
+				let x := init else return none
+				match self.c.type(self.c.type_of(x)) {
+					Ptr(_, _, _) => x
+					_ => none
+				}
+			} else {
+				none
+			}
+			_ => none
+		}
+	}
+
+	fn through_param(self, e: ExprId, f: i64, k: i64) -> bool {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Param(d, i) => d == f and i == k
+				Local(_) => if let init := self.let_pointer(e) { self.through_param(init, f, k) } else { false }
+				_ => false
+			}
+			Member(b, _) => self.through_param(b, f, k)
+			Index(b, _) => self.through_param(b, f, k)
+			Paren(x) => self.through_param(x, f, k)
+			Unary(_, x) => self.through_param(x, f, k)
+			_ => false
+		}
+	}
+}
+
+/// Effects on memory: written, used (read or written).
+const WRITES := 1
+const USES := 2
+
+/// Whether two effects on one memory conflict: one writes and the other
+/// uses it.
+fn conflicts(a: i64, b: i64) -> bool {
+	(a & WRITES != 0 and b & USES != 0) or (b & WRITES != 0 and a & USES != 0)
+}
+
+/// What a function reaches.
+struct Reach {
+	done: bool
+	functions: [..]i64
+	builtins: [..]str
+	vars: [..]i64
+	discards: bool
+}
+
+/// A statement's behaviour bits (W3C WGSL, "Behavior Analysis"): it may
+/// go on to the next statement.
+pub const NEXT := 1
+/// It may return.
+pub const RETURN := 2
+/// It may break.
+pub const BREAK := 4
+/// It may continue.
+pub const CONTINUE := 8
+
+// --- Helpers ----------------------------------------------------------------------------
+
+fn stage_of(attrs: [..]ast.Attribute) -> Stage {
+	for a in attrs {
+		match a.name {
+			"compute" => return Stage.Compute
+			"vertex" => return Stage.Vertex
+			"fragment" => return Stage.Fragment
+			_ => {}
+		}
+	}
+	Stage.None
+}
+
+fn find_attr(attrs: [..]ast.Attribute, name: str) -> ?ast.Attribute {
+	for a in attrs {
+		if a.name == name {
+			return a
+		}
+	}
+	none
+}
+
+fn count_attrs(attrs: [..]ast.Attribute, names: []str) -> i64 {
+	let mut n := 0
+	for a in attrs {
+		if names.contains(a.name) {
+			n += 1
+		}
+	}
+	n
+}
+
+fn has_io_attr(attrs: [..]ast.Attribute) -> bool {
+	find_attr(attrs, "builtin") != none or find_attr(attrs, "location") != none or find_attr(attrs, "interpolate") != none or find_attr(attrs, "invariant") != none
+}
+
+/// Where each attribute belongs (W3C WGSL, "Attributes").
+fn allowed(name: str, site: Site) -> bool {
+	match name {
+		"align", "size" => site == Site.Member
+		"binding", "group" => site == Site.Var
+		"builtin", "location", "interpolate", "invariant" => site == Site.Param or site == Site.Result or site == Site.Member
+		// Dual-source blending: on the members of a fragment output structure.
+		"blend_src" => site == Site.Member
+		"compute", "vertex", "fragment", "workgroup_size", "must_use", "subgroup_size" => site == Site.Function
+		"id" => site == Site.Override
+		"diagnostic" => site == Site.Function or site == Site.Statement
+		// `@const` marks builtins in the specification only.
+		_ => false
+	}
+}
+
+/// The value of an integer attribute known as a constant, -1 otherwise.
+fn attr_int(c: Checked, attrs: [..]ast.Attribute, name: str) -> i64 {
+	let a := find_attr(attrs, name) else return -1
+	if len(a.args) != 1 {
+		return -1
+	}
+	match c.value_of(a.args[0]) {
+		some(v) => match v {
+			Int(n) => n
+			_ => -1
+		}
+		none => -1
+	}
+}
+
+fn scalar_of(c: Checked, t: TypeId) -> ?Scalar {
+	match c.type(t) {
+		Scalar(s) => s
+		Vector(_, s) => s
+		_ => none
+	}
+}
+
+fn width_of(c: Checked, t: TypeId) -> i64 {
+	match c.type(t) {
+		Scalar(_) => 1
+		Vector(n, _) => n
+		_ => 0
+	}
+}
+
+fn is_handle(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Texture(_, _, _, _, _), Sampler(_) => true
+		_ => false
+	}
+}
+
+/// Whether `t` can live in memory the host shares: numbers (no bool),
+/// vectors, matrices, atomics, arrays and structures of them.
+fn host_shareable(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Scalar(s) => s != Scalar.Bool and not types.is_abstract(s)
+		Vector(_, s) => s != Scalar.Bool and not types.is_abstract(s)
+		Matrix(_, _, _) => true
+		Atomic(_, _) => true
+		Array(e, _) => host_shareable(c, e)
+		Struct(_, members, _, _) => {
+			for m in members {
+				if not host_shareable(c, m.ty) {
+					return false
+				}
+			}
+			true
+		}
+		Unknown => true
+		_ => false
+	}
+}
+
+/// Whether values of `t` can be made and copied (W3C WGSL,
+/// "constructible").
+fn constructible(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Scalar(_), Vector(_, _), Matrix(_, _, _) => true
+		Array(e, n) => (n > 0 or n == -1) and constructible(c, e)
+		Struct(_, members, _, _) => {
+			for m in members {
+				if not constructible(c, m.ty) {
+					return false
+				}
+			}
+			true
+		}
+		Unknown => true
+		_ => false
+	}
+}
+
+fn is_pointer(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Ptr(_, _, _) => true
+		_ => false
+	}
+}
+
+/// Whether `t` is or holds a pointer ("pointer") or an array sized by an
+/// override ("override-sized": count -2).
+fn holds(c: Checked, t: TypeId, what: str) -> bool {
+	match c.type(t) {
+		Ptr(_, _, _) => what == "pointer"
+		Array(e, n) => (what == "override-sized" and n == -2) or holds(c, e, what)
+		Struct(_, members, _, _) => {
+			for m in members {
+				if holds(c, m.ty, what) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fn holds_atomic(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Atomic(_, _) => true
+		Array(e, _) => holds_atomic(c, e)
+		Struct(_, members, _, _) => {
+			for m in members {
+				if holds_atomic(c, m.ty) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+fn holds_runtime_array(c: Checked, t: TypeId) -> bool {
+	match c.type(t) {
+		Array(_, n) => n == 0
+		Struct(_, members, _, _) => {
+			for m in members {
+				if holds_runtime_array(c, m.ty) {
+					return true
+				}
+			}
+			false
+		}
+		_ => false
+	}
+}
+
+// --- Behaviours ---------------------------------------------------------------------
+
+/// The behaviours of a statement (W3C WGSL, "Behavior Analysis"): a set
+/// of `NEXT`, `RETURN`, `BREAK`, `CONTINUE`.
+pub fn behaviour(m: ast.Module, s: StmtId) -> i64 {
+	let st := m.stmt(s)
+	match st.kind {
+		Return(_) => RETURN
+		Break => BREAK
+		Continue => CONTINUE
+		BreakIf(_) => NEXT | BREAK
+		Compound(stmts) => sequence(m, stmts)
+		If(branches, otherwise) => {
+			let mut b := 0
+			for br in branches {
+				b = b | behaviour(m, br.body)
+			}
+			b | (if let o := otherwise { behaviour(m, o) } else { NEXT })
+		}
+		Switch(_, _, clauses) => {
+			let mut b := 0
+			for cl in clauses {
+				b = b | behaviour(m, cl.body)
+			}
+			// A `break` leaves the switch: execution goes on after it.
+			if b & BREAK != 0 {
+				b = (b & ~BREAK) | NEXT
+			}
+			b
+		}
+		Loop(_, body, continuing) => {
+			let mut b := behaviour(m, body)
+			if let c := continuing {
+				b = b | behaviour(m, c)
+			}
+			// A loop goes on only through a `break` (or `break if`).
+			let next := if b & BREAK != 0 { NEXT } else { 0 }
+			(b & RETURN) | next
+		}
+		For(_, cond, _, body) => {
+			let b := behaviour(m, body)
+			let next := if cond != none or b & BREAK != 0 { NEXT } else { 0 }
+			(b & RETURN) | next
+		}
+		While(_, body) => (behaviour(m, body) & RETURN) | NEXT
+		_ => NEXT
+	}
+}
+
+/// The behaviours of statements in sequence: each runs only when the
+/// ones before go on to it.
+pub fn sequence(m: ast.Module, stmts: [..]StmtId) -> i64 {
+	let mut b := NEXT
+	for s in stmts {
+		if b & NEXT == 0 {
+			break
+		}
+		b = (b & ~NEXT) | behaviour(m, s)
+	}
+	b
+}

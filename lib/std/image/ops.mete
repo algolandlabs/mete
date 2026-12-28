@@ -1,0 +1,508 @@
+// Image operations: resize (nearest, bilinear, Lanczos3), crop, rotate by
+// quarter turns or by any angle, flip, grayscale, channel conversion, Gaussian
+// blur, unsharp-mask sharpen, brightness / contrast, alpha blending, histogram.
+//
+// Resizing and blurring are both separable 1-D convolutions: a `Kernel`
+// lists, for every output index, `taps` source indexes and weights (edges
+// clamped by pointing past-the-edge taps at the edge sample). One
+// horizontal pass and one vertical pass, rows in parallel with `std.par`.
+// Channels, alpha included, are filtered independently (no premultiplied
+// alpha).
+const im := @import("image.mete")
+const math := @import("std/math")
+const par := @import("std/par")
+const Image := im.Image
+
+/// How `resize` makes a pixel from the pixels around its place.
+pub enum Filter {
+	/// The nearest pixel: fastest, keeps hard edges (pixel art, masks).
+	Nearest
+	/// A weighted mean of the neighbours: smooth, a little soft.
+	Bilinear
+	/// A wider, sharper filter: the best quality, for photographs.
+	Lanczos3
+}
+
+/// For every output index `o`: `taps` pairs `idx[o * taps + t]`, `wt[...]`.
+pub struct Kernel {
+	n_out: i64
+	taps: i64
+	idx: [..]i64
+	wt: [..]f32
+}
+
+fn sinc(x: f64) -> f64 {
+	if x == 0.0 {
+		return 1.0
+	}
+	let p := math.PI * x
+	math.sin(p) / p
+}
+
+fn filter_weight(f: Filter, x: f64) -> f64 {
+	let a := if x < 0.0 { -x } else { x }
+	match f {
+		// `resize` copies pixels for `Nearest`; as a kernel it is a box.
+		Nearest => if a <= 0.5 { 1.0 } else { 0.0 }
+		Bilinear => if a < 1.0 { 1.0 - a } else { 0.0 }
+		Lanczos3 => if a < 3.0 { sinc(a) * sinc(a / 3.0) } else { 0.0 }
+	}
+}
+
+fn support(f: Filter) -> f64 {
+	match f {
+		Nearest => 0.5
+		Bilinear => 1.0
+		Lanczos3 => 3.0
+	}
+}
+
+/// Resampling weights from `n_in` to `n_out` samples. Pixel centers are
+/// at i + 0.5; when shrinking, the filter is stretched by the scale so every
+/// source sample contributes (antialiasing, as Pillow and ImageMagick do).
+pub fn resize_kernel(n_in: i64, n_out: i64, f: Filter) -> Kernel {
+	let scale := n_in as f64 / n_out as f64
+	let fscale := if scale > 1.0 { scale } else { 1.0 }
+	let radius := support(f) * fscale
+	let taps := (radius * 2.0) as i64 + 2
+	let mut k := Kernel{n_out: n_out, taps: taps, idx: [], wt: []}
+	k.idx.reserve(n_out * taps)
+	k.wt.reserve(n_out * taps)
+	let mut ws: [..]f64
+	for o in 0..n_out {
+		let center := (o as f64 + 0.5) * scale
+		let first := im.floor(center - radius)
+		ws.clear()
+		let mut total := 0.0
+		for t in 0..taps {
+			let i := first + t
+			let w := filter_weight(f, (i as f64 + 0.5 - center) / fscale)
+			ws.append(w)
+			total += w
+		}
+		for t in 0..taps {
+			let i := math.clamp(first + t, 0, n_in - 1)
+			k.idx.append(i)
+			k.wt.append((if total != 0.0 { ws[t] / total } else { 0.0 }) as f32)
+		}
+	}
+	k
+}
+
+/// A normalized Gaussian of standard deviation `sigma`, radius 3 sigma,
+/// edges clamped.
+pub fn gauss_kernel(n: i64, sigma: f64) -> Kernel {
+	let r := math.max((sigma * 3.0 + 0.999) as i64, 1)
+	let taps := 2 * r + 1
+	let mut g: [..]f64
+	let mut total := 0.0
+	for t in 0..taps {
+		let x := (t - r) as f64
+		let v := math.exp(-x * x / (2.0 * sigma * sigma))
+		g.append(v)
+		total += v
+	}
+	let mut k := Kernel{n_out: n, taps: taps, idx: [], wt: []}
+	for o in 0..n {
+		for t in 0..taps {
+			k.idx.append(math.clamp(o + t - r, 0, n - 1))
+			k.wt.append((g[t] / total) as f32)
+		}
+	}
+	k
+}
+
+/// Samples as floats.
+fn to_f32(img: Image) -> [..]f32 {
+	// Indexing into a zeroed array: an `append` loop is several times
+	// slower (NOTES.md, perf).
+	let mut out := im.zeros_f32(len(img.px))
+	for i, v in img.px {
+		out[i] = v as f32
+	}
+	out
+}
+
+// The convolutions read samples without index checks. The fields of an image
+// are public, so its size may not be what `px` holds.
+fn check_samples(img: Image, what: str) {
+	if img.w < 0 or img.h < 0 or img.ch < 1 or len(img.px) != img.w * img.h * img.ch {
+		panic("image.{what}: {img.w}x{img.h} with {img.ch} channels, but {len(img.px)} samples")
+	}
+}
+
+fn row_numbers(n: i64) -> [..]i64 {
+	let mut rows: [..]i64
+	rows.reserve(n)
+	for y in 0..n {
+		rows.append(y)
+	}
+	rows
+}
+
+/// Horizontal pass: every row of `w` pixels becomes `k.n_out` pixels.
+fn convolve_h(src: []f32, w: i64, h: i64, ch: i64, k: Kernel) -> [..]f32 {
+	let ow := k.n_out
+	let taps := k.taps
+	let idx := k.idx[..]
+	let wt := k.wt[..]
+	let rows := par.map(row_numbers(h), fn(y: i64) -> [..]f32 {
+		let mut out := im.zeros_f32(ow * ch)
+		let base := y * w * ch
+		for o in 0..ow {
+			@checks(false)
+			for c in 0..ch {
+				let mut s: f32 = 0.0
+				for t in 0..taps {
+					s += wt[o * taps + t] * src[base + idx[o * taps + t] * ch + c]
+				}
+				out[o * ch + c] = s
+			}
+		}
+		out
+	}, grain: 8)
+	join_f32(rows)
+}
+
+/// Vertical pass: `h` rows become `k.n_out` rows.
+fn convolve_v(src: []f32, w: i64, ch: i64, k: Kernel) -> [..]f32 {
+	let taps := k.taps
+	let idx := k.idx[..]
+	let wt := k.wt[..]
+	let rw := w * ch
+	let rows := par.map(row_numbers(k.n_out), fn(o: i64) -> [..]f32 {
+		let mut out := im.zeros_f32(rw)
+		for t in 0..taps {
+			@checks(false)
+			let wv := wt[o * taps + t]
+			let base := idx[o * taps + t] * rw
+			for i in 0..rw {
+				out[i] += wv * src[base + i]
+			}
+		}
+		out
+	}, grain: 8)
+	join_f32(rows)
+}
+
+fn join_f32(rows: [..][..]f32) -> [..]f32 {
+	let mut total := 0
+	for r in rows {
+		total += len(r)
+	}
+	let mut out: [..]f32
+	out.reserve(total)
+	for r in rows {
+		out.append_all(r[..])
+	}
+	out
+}
+
+fn from_f32(img: Image, w: i64, h: i64, data: []f32) -> Image {
+	let mut out := Image.new(w, h, img.ch)
+	for i in 0..len(data) {
+		out.px[i] = im.to_u8(data[i])
+	}
+	out.meta = img.meta
+	out
+}
+
+/// The image at `w` x `h` pixels. Shrinking with `Bilinear` or `Lanczos3`
+/// takes every source pixel into account (no aliasing). A size below 1,
+/// or resizing an image without pixels, is a panic.
+pub fn resize(img: Image, w: i64, h: i64, f: Filter) -> Image {
+	if w < 1 or h < 1 or img.w < 1 or img.h < 1 {
+		panic("image.resize: {img.w}x{img.h} to {w}x{h}")
+	}
+	check_samples(img, "resize")
+	if f == Filter.Nearest {
+		return resize_nearest(img, w, h)
+	}
+	let src := to_f32(img)
+	let tmp := convolve_h(src, img.w, img.h, img.ch, resize_kernel(img.w, w, f))
+	let out := convolve_v(tmp, w, img.ch, resize_kernel(img.h, h, f))
+	from_f32(img, w, h, out)
+}
+
+// `resize` by copying, for every pixel of the result, the source pixel
+// its centre falls into.
+fn resize_nearest(img: Image, w: i64, h: i64) -> Image {
+	let mut out := Image.new(w, h, img.ch)
+	out.meta = img.meta
+	let ch := img.ch
+	for y in 0..h {
+		let sy := (2 * y + 1) * img.h / (2 * h)
+		for x in 0..w {
+			let sx := (2 * x + 1) * img.w / (2 * w)
+			let s := (sy * img.w + sx) * ch
+			let d := (y * w + x) * ch
+			for c in 0..ch {
+				out.px[d + c] = img.px[s + c]
+			}
+		}
+	}
+	out
+}
+
+/// Gaussian blur as float samples (shared by blur and sharpen).
+fn blurred(img: Image, sigma: f64) -> [..]f32 {
+	check_samples(img, "blur")
+	let src := to_f32(img)
+	let tmp := convolve_h(src, img.w, img.h, img.ch, gauss_kernel(img.w, sigma))
+	convolve_v(tmp, img.w, img.ch, gauss_kernel(img.h, sigma))
+}
+
+/// `img` with a Gaussian blur of standard deviation `sigma` pixels.
+pub fn blur(img: Image, sigma: f64) -> Image {
+	from_f32(img, img.w, img.h, blurred(img, sigma))
+}
+
+/// Unsharp mask: v + amount * (v - blur(v)), on color channels only.
+pub fn sharpen(img: Image, amount: f64, sigma: f64 = 1.0) -> Image {
+	let b := blurred(img, sigma)
+	let mut out := img.clone()
+	let a := amount as f32
+	for i in 0..len(img.px) {
+		if img.has_alpha() and i % img.ch == img.ch - 1 {
+			continue
+		}
+		let v := img.px[i] as f32
+		out.px[i] = im.to_u8(v + a * (v - b[i]))
+	}
+	out
+}
+
+/// v' = (v - 128) * contrast + 128 + brightness, color channels only.
+pub fn adjust(img: Image, brightness: f64, contrast: f64) -> Image {
+	// A lookup table: 256 values computed once.
+	let mut lut: [256]u8
+	for v in 0..256 {
+		lut[v] = im.to_u8(((v as f64 - 128.0) * contrast + 128.0 + brightness) as f32)
+	}
+	let mut out := img.clone()
+	for i in 0..len(img.px) {
+		if img.has_alpha() and i % img.ch == img.ch - 1 {
+			continue
+		}
+		out.px[i] = lut[img.px[i] as i64]
+	}
+	out
+}
+
+/// Rec. 601 luma (as libjpeg and ImageMagick's default), alpha kept.
+pub fn grayscale(img: Image) -> Image {
+	if img.ch <= 2 {
+		return img.clone()
+	}
+	let alpha := img.ch == 4
+	let mut out := Image.new(img.w, img.h, if alpha { 2 } else { 1 })
+	out.meta = img.meta
+	for i in 0..img.w * img.h {
+		let o := i * img.ch
+		let y := (19595 * img.px[o] as i64 + 38470 * img.px[o + 1] as i64 + 7471 * img.px[o + 2] as i64 + 32768) >> 16
+		out.px[i * out.ch] = im.clamp_u8(y)
+		if alpha {
+			out.px[i * 2 + 1] = img.px[o + 3]
+		}
+	}
+	out
+}
+
+/// The `w` x `h` part at (x, y), cut to the image.
+pub fn crop(img: Image, x: i64, y: i64, w: i64, h: i64) -> Image {
+	let x0 := math.clamp(x, 0, img.w)
+	let y0 := math.clamp(y, 0, img.h)
+	let cw := math.clamp(w, 0, img.w - x0)
+	let chh := math.clamp(h, 0, img.h - y0)
+	let mut out := Image.new(cw, chh, img.ch)
+	out.meta = img.meta
+	let rb := cw * img.ch
+	for r in 0..chh {
+		let from := ((y0 + r) * img.w + x0) * img.ch
+		out.px[r * rb..(r + 1) * rb].copy_from(img.px[from..from + rb])
+	}
+	out
+}
+
+/// Clockwise rotation by 90, 180 or 270 degrees.
+pub fn rotate(img: Image, degrees: i64) -> Image {
+	let quarter := ((degrees % 360) + 360) % 360 / 90
+	let ow := if quarter % 2 == 1 { img.h } else { img.w }
+	let oh := if quarter % 2 == 1 { img.w } else { img.h }
+	let mut out := Image.new(ow, oh, img.ch)
+	out.meta = img.meta
+	let ch := img.ch
+	for y in 0..img.h {
+		for x in 0..img.w {
+			// Where (x, y) lands.
+			let nx, ny := match quarter {
+				1 => (img.h - 1 - y, x)
+				2 => (img.w - 1 - x, img.h - 1 - y)
+				3 => (y, img.w - 1 - x)
+				_ => (x, y)
+			}
+			let s := (y * img.w + x) * ch
+			let d := (ny * ow + nx) * ch
+			for c in 0..ch {
+				out.px[d + c] = img.px[s + c]
+			}
+		}
+	}
+	out
+}
+
+/// Mirror: horizontal (left-right) or vertical (top-bottom).
+pub fn flip(img: Image, horizontal: bool) -> Image {
+	let mut out := Image.new(img.w, img.h, img.ch)
+	out.meta = img.meta
+	let ch := img.ch
+	for y in 0..img.h {
+		for x in 0..img.w {
+			let sx := if horizontal { img.w - 1 - x } else { x }
+			let sy := if horizontal { y } else { img.h - 1 - y }
+			let s := (sy * img.w + sx) * ch
+			let d := (y * img.w + x) * ch
+			for c in 0..ch {
+				out.px[d + c] = img.px[s + c]
+			}
+		}
+	}
+	out
+}
+
+// --- Histogram ---------------------------------------------------------------------
+
+/// Counts of each value per channel: `counts[c * 256 + v]`.
+pub fn histogram(img: Image) -> [..]i64 {
+	let mut counts: [..]i64
+	for _ in 0..img.ch * 256 {
+		counts.append(0)
+	}
+	for i in 0..len(img.px) {
+		counts[(i % img.ch) * 256 + img.px[i] as i64] += 1
+	}
+	counts
+}
+
+// --- Channels and blending ---------------------------------------------------
+
+/// The image with `ch` channels: 1 (gray), 2 (gray + alpha), 3 (RGB) or 4
+/// (RGBA). Colour becomes gray by its luma, gray becomes colour by
+/// repeating it; a new alpha channel is opaque, a dropped one is just
+/// dropped (blend onto a background first to keep what it hid). Another
+/// `ch` is a panic.
+pub fn convert(img: Image, ch: i64) -> Image {
+	if ch < 1 or ch > 4 {
+		panic("image.convert: {ch} channels")
+	}
+	if ch == img.ch {
+		return img.clone()
+	}
+	let mut out := Image.new(img.w, img.h, ch)
+	out.meta = img.meta
+	for y in 0..img.h {
+		for x in 0..img.w {
+			let r, g, b, a := img.rgba(x, y)
+			out.set_rgba(x, y, r, g, b, a)
+		}
+	}
+	out
+}
+
+/// `top` laid over `base` with its upper left corner at (x, y), which may
+/// be outside: the part that falls on `base` is used. Where `top` is
+/// half transparent the two mix ("over", straight alpha); without an
+/// alpha channel `top` simply covers. The result has `base`'s size and
+/// channels.
+pub fn blend(base: Image, top: Image, x: i64, y: i64) -> Image {
+	let mut out := base.clone()
+	for ty in 0..top.h {
+		for tx in 0..top.w {
+			if not base.contains(x + tx, y + ty) {
+				continue
+			}
+			let r, g, b, a := top.rgba(tx, ty)
+			if a == 255 {
+				out.set_rgba(x + tx, y + ty, r, g, b, 255)
+				continue
+			}
+			if a == 0 {
+				continue
+			}
+			let br, bg, bb, ba := base.rgba(x + tx, y + ty)
+			// "Over": the top by its alpha, the base by what is left of
+			// its own; colours are divided by the alpha they end with.
+			let ta := a as i64
+			let under := ba as i64 * (255 - ta) / 255
+			let alpha := ta + under
+			out.set_rgba(
+				x + tx,
+				y + ty,
+				mix(r, br, ta, under, alpha),
+				mix(g, bg, ta, under, alpha),
+				mix(b, bb, ta, under, alpha),
+				im.clamp_u8(alpha),
+			)
+		}
+	}
+	out
+}
+
+// One colour sample of "over": `top` weighed by `ta`, `base` by `under`.
+fn mix(top: u8, base: u8, ta: i64, under: i64, alpha: i64) -> u8 {
+	if alpha == 0 {
+		return 0
+	}
+	im.clamp_u8((top as i64 * ta + base as i64 * under + alpha / 2) / alpha)
+}
+
+/// The image turned clockwise by any angle, in degrees, around its
+/// centre; the result is as large as the turned image needs, and what
+/// was outside the image is transparent (with an alpha channel) or black.
+/// Pixels are mixed from their four neighbours. For quarter turns
+/// `rotate` is exact.
+pub fn rotate_by(img: Image, degrees: f64) -> Image {
+	let rad := degrees * math.PI / 180.0
+	let c := math.cos(rad)
+	let s := math.sin(rad)
+	let w := img.w as f64
+	let h := img.h as f64
+	// The box around the turned rectangle (a hair less, so that a turn
+	// by a multiple of 90 degrees does not grow by rounding).
+	let ow := math.ceil(math.abs(w * c) + math.abs(h * s) - 0.000001) as i64
+	let oh := math.ceil(math.abs(w * s) + math.abs(h * c) - 0.000001) as i64
+	let mut out := Image.new(if ow > 0 { ow } else { 0 }, if oh > 0 { oh } else { 0 }, img.ch)
+	out.meta = img.meta
+	let ch := img.ch
+	for y in 0..out.h {
+		for x in 0..out.w {
+			// The place in the source this pixel's centre comes from: the
+			// turn undone around the two centres.
+			let dx := x as f64 + 0.5 - out.w as f64 / 2.0
+			let dy := y as f64 + 0.5 - out.h as f64 / 2.0
+			let sx := dx * c + dy * s + w / 2.0 - 0.5
+			let sy := -dx * s + dy * c + h / 2.0 - 0.5
+			let x0 := im.floor(sx)
+			let y0 := im.floor(sy)
+			let fx := sx - x0 as f64
+			let fy := sy - y0 as f64
+			let d := (y * out.w + x) * ch
+			for k in 0..ch {
+				let v := sample(img, x0, y0, k) * (1.0 - fx) * (1.0 - fy) +
+					sample(img, x0 + 1, y0, k) * fx * (1.0 - fy) +
+					sample(img, x0, y0 + 1, k) * (1.0 - fx) * fy +
+					sample(img, x0 + 1, y0 + 1, k) * fx * fy
+				out.px[d + k] = im.to_u8(v as f32)
+			}
+		}
+	}
+	out
+}
+
+// Channel `k` of the pixel at (x, y); 0 outside the image.
+fn sample(img: Image, x: i64, y: i64, k: i64) -> f64 {
+	if not img.contains(x, y) {
+		return 0.0
+	}
+	img.px[(y * img.w + x) * img.ch + k] as f64
+}

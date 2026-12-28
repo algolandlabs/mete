@@ -1,0 +1,1560 @@
+// The C preprocessor ("pp"; C17 6.10).
+//
+// Input: the main header, the include search folders, macros given on the
+// command line or in macro files, and the target (its answers to
+// `__has_feature` and friends). Output: the expanded token stream of the
+// translation unit, and the macros defined at its end (for constants).
+//
+// How expansion avoids endless recursion: every token carries a "hide
+// set", the macros it came out of (Prosser's algorithm, as in the
+// standard's 6.10.3.4 "painted blue" rule). A macro name whose token
+// already hides that macro is not expanded again. Hide sets are interned
+// in a table and a token holds an id, so tokens stay small values.
+//
+// The token source is a stack of files plus a stack of pending tokens
+// (expansion results waiting to be rescanned). Directives are only seen
+// in file tokens, never in pending ones, so a macro cannot produce a
+// directive (6.10.3.4p3).
+//
+// Pragmas are kept in the output as `#` `pragma` ... lines (from
+// `#pragma` and from `_Pragma("...")`), so the parser can read
+// `pack` and `clang assume_nonnull`; `#pragma once` and
+// `push_macro` / `pop_macro` act here.
+
+const builtin_headers := @import("builtin_headers.mete")
+const diag := @import("diag.mete")
+const lex := @import("lex.mete")
+const ppexpr := @import("ppexpr.mete")
+const fs := @import("std/fs")
+const path := @import("std/path")
+const unicode := @import("std/unicode")
+const target := @import("target.mete")
+const Token := lex.Token
+const Pos := diag.Pos
+
+/// Built-in macros whose value is computed where they are used.
+pub enum Builtin {
+	None
+	File
+	Line
+	Counter
+	IncludeLevel
+	BaseFile
+	FileName
+	Date
+	Time
+}
+
+// Operators usable in `#if` that count as defined (`#ifdef
+// __has_include` is true), and the questions they answer from the target.
+const QUESTIONS := ["__has_attribute", "__has_c_attribute", "__has_cpp_attribute", "__has_declspec_attribute", "__has_builtin", "__has_feature", "__has_extension", "__has_warning", "__is_target_os", "__is_target_arch", "__is_target_vendor", "__is_target_environment", "__is_target_variant_os", "__is_target_variant_environment", "__building_module", "__has_embed", "__is_identifier"]
+
+// Nested `#include`s deeper than this are an error (a header including
+// itself without a guard).
+const MAX_DEPTH: i64 = 200
+
+/// A macro definition (6.10.3).
+pub struct Macro {
+	pub name: str
+	pub function_like: bool
+	pub params: [..]str
+	/// The last parameter takes the rest of the arguments: `...`
+	/// (`__VA_ARGS__`) or GNU's `name...`.
+	pub variadic: bool
+	pub body: [..]Token
+	pub pos: Pos
+	/// `None` for a macro from a `#define`.
+	pub builtin: Builtin
+}
+
+/// Where to look for headers and what to define first.
+pub struct Options {
+	/// `-I`: searched for `"..."` (after the including file's folder) and
+	/// `<...>`.
+	pub include_dirs: [..]str
+	/// `-isystem`: searched after `-I`.
+	pub system_dirs: [..]str
+	/// std.c's own compiler headers (`stddef.h`, `stdarg.h`, ...,
+	/// builtin_headers.mete) are searched after `-isystem`.
+	pub builtin_headers: bool
+	/// The target's system folders (under its sysroot), searched last: the
+	/// order clang uses (`-I`, `-isystem`, its own headers, the sysroot).
+	pub target_dirs: [..]str
+	/// The target's predefined macros (`#define` lines), read first.
+	pub predefined: str
+	/// `-D NAME` / `-D NAME=VALUE`, in order.
+	pub defines: [..]str
+	/// `-U NAME`, after the defines.
+	pub undefines: [..]str
+	/// Files read only for their `#define`s before the main header (as
+	/// `-imacros`): the predefined macros of a target.
+	pub macro_files: [..]str
+}
+
+/// The result: the expanded tokens (ending with `Eof`) and the macros.
+pub struct Output {
+	pub tokens: [..]Token
+	pub macros: [..]Macro
+	/// Name -> index in `macros` of every macro defined at the end.
+	pub names: map[str]i64
+	/// Every object-like macro defined at the end (not the built-ins),
+	/// fully expanded as a use of it at the end would be (the input of
+	/// constant evaluation).
+	pub expansions: map[str][..]Token
+	/// The files read besides the main one, each once, in the order they
+	/// were first met (not the headers std.c brings itself): what a cache
+	/// of the result depends on.
+	pub files: [..]str
+}
+
+/// One open `#if` group of a file.
+struct Cond {
+	// This group's tokens are used.
+	taking: bool
+	// A group of this `#if` chain was taken already (no later `#elif` or
+	// `#else` is), or the whole chain is inside a skipped group.
+	done: bool
+	seen_else: bool
+	pos: Pos
+}
+
+/// One file being read.
+struct Frame {
+	path: str
+	tokens: [..]Token
+	at: i64
+	// Index in the search folders where it was found (`#include_next`
+	// goes on after it); -1 when not found by a search.
+	dir_index: i64
+	conds: [..]Cond
+	// Include guard detection: 0 nothing seen yet, 1 inside the
+	// `#ifndef X` that opened the file, 2 after its `#endif`, 3 no guard.
+	guard_state: i64
+	guard: str
+	// Output is thrown away (macro files and `-D`).
+	quiet: bool
+	// A system header (found in a system folder, or next to one): its
+	// warnings are not shown, as compilers do.
+	system: bool
+	// What `#line` said: added to a line's number, and the file's name as
+	// a string literal ("": its own).
+	line_shift: i64 = 0
+	line_file: str = ""
+}
+
+struct Pre {
+	t: target.Target
+	ds: *diag.Diags
+	opts: Options
+	macros: [..]Macro
+	names: map[str]i64
+	frames: [..]Frame
+	// Tokens to read before the files: a stack, the next one last.
+	pending: [..]Token
+	// Interned hide sets: `hides[id]`, names sorted; `hide_ids` maps the
+	// names joined by `,` to the id. Id 0 is the empty set.
+	hides: [..][..]str
+	hide_ids: map[str]i64
+	// Files read once only (`#pragma once`, `#import`), and include
+	// guards found: file -> guard macro.
+	once: [..]str
+	guards: map[str]str
+	// `#pragma push_macro`: saved name -> macro index (-1: undefined).
+	pushed_names: [..]str
+	pushed: [..]i64
+	counter: i64
+	main_file: str
+	out: [..]Token
+	// The next output token starts a line (after a pragma line).
+	break_line: bool
+	// A built-in macro (`__FILE__`, `__LINE__`, ...) was expanded since
+	// this was last cleared: an expansion using one depends on where it is
+	// used, so it is no constant.
+	used_builtin: bool
+	// The files read (`Output.files`).
+	files: map[str]bool
+
+	// --- Hide sets -----------------------------------------------------------
+
+	fn intern(mut self, names: own [..]str) -> i64 {
+		if len(names) == 0 {
+			return 0
+		}
+		let key := names.join(",")
+		if let id := self.hide_ids.get(key) {
+			return id
+		}
+		self.hides.append(names)
+		let id := len(self.hides) - 1
+		self.hide_ids[key] = id
+		id
+	}
+
+	fn hidden(self, id: i64, name: str) -> bool {
+		for n in self.hides[id] {
+			if n == name {
+				return true
+			}
+		}
+		false
+	}
+
+	/// `set ∪ {name}`.
+	fn hide_add(mut self, id: i64, name: str) -> i64 {
+		if self.hidden(id, name) {
+			return id
+		}
+		let mut names: [..]str = []
+		let mut put := false
+		for n in self.hides[id] {
+			if not put and name < n {
+				names.append(name)
+				put = true
+			}
+			names.append(n)
+		}
+		if not put {
+			names.append(name)
+		}
+		self.intern(names)
+	}
+
+	/// `a ∪ b`.
+	fn hide_union(mut self, a: i64, b: i64) -> i64 {
+		let mut id := a
+		for n in self.hides[b].clone() {
+			id = self.hide_add(id, n)
+		}
+		id
+	}
+
+	/// `a ∩ b`.
+	fn hide_inter(mut self, a: i64, b: i64) -> i64 {
+		let mut names: [..]str = []
+		for n in self.hides[a] {
+			if self.hidden(b, n) {
+				names.append(n)
+			}
+		}
+		self.intern(names)
+	}
+
+	// --- Macros ------------------------------------------------------------------
+
+	fn lookup(self, name: str) -> ?i64 {
+		let i := self.names.get(name) else return none
+		if i < 0 { none } else { i }
+	}
+
+	fn is_defined(self, name: str) -> bool {
+		if self.lookup(name) != none {
+			return true
+		}
+		name == "__has_include" or name == "__has_include_next" or has(QUESTIONS, name)
+	}
+
+	fn define_builtin(mut self, name: str, code: Builtin) {
+		self.macros.append(Macro{name: name, function_like: false, params: [], variadic: false, body: [], pos: Pos{file: "<built-in>", line: 0, col: 0}, builtin: code})
+		self.names[name] = len(self.macros) - 1
+	}
+
+	// --- Reading -------------------------------------------------------------------
+
+	fn eof(self) -> Token {
+		Token{kind: lex.Kind.Eof, text: "", pos: Pos{file: self.main_file, line: 0, col: 0}, line_start: true, space_before: false, hide: 0}
+	}
+
+	fn active(self) -> bool {
+		let f := len(self.frames) - 1
+		let n := len(self.frames[f].conds)
+		n == 0 or self.frames[f].conds[n - 1].taking
+	}
+
+	/// The next token: a pending one, else the current file's, running the
+	/// directives met at the start of a line and skipping inactive groups.
+	fn next_raw(mut self) -> Token {
+		while true {
+			if len(self.pending) > 0 {
+				return self.pending.pop()
+			}
+			if len(self.frames) == 0 {
+				return self.eof()
+			}
+			let f := len(self.frames) - 1
+			let t := self.frames[f].tokens[self.frames[f].at]
+			if t.kind == lex.Kind.Eof {
+				self.end_of_file()
+				continue
+			}
+			if t.line_start and t.is("#") {
+				self.directive()
+				continue
+			}
+			self.frames[f].at += 1
+			if not self.active() {
+				continue
+			}
+			// A token outside the guard's `#ifndef` (or before it): no guard.
+			let g := self.frames[f].guard_state
+			if g == 0 or g == 2 {
+				self.frames[f].guard_state = 3
+			}
+			return t
+		}
+		self.eof()
+	}
+
+	/// Whether the next token is `(`, without reading past a directive or
+	/// the end of the current file (a function-like macro's name is only
+	/// a call when `(` follows, 6.10.3p10).
+	fn next_is_lparen(self) -> bool {
+		if len(self.pending) > 0 {
+			return self.pending[len(self.pending) - 1].is("(")
+		}
+		if len(self.frames) == 0 {
+			return false
+		}
+		let f := len(self.frames) - 1
+		let t := self.frames[f].tokens[self.frames[f].at]
+		not (t.line_start and t.is("#")) and t.is("(")
+	}
+
+	fn push_back(mut self, t: Token) {
+		self.pending.append(t)
+	}
+
+	/// Pushes `ts` to be read next, first one first.
+	fn push_all(mut self, ts: [..]Token) {
+		let mut i := len(ts) - 1
+		while i >= 0 {
+			self.pending.append(ts[i])
+			i -= 1
+		}
+	}
+
+	fn end_of_file(mut self) {
+		let f := len(self.frames) - 1
+		for c in self.frames[f].conds {
+			self.ds.add_error(c.pos, "unterminated conditional directive")
+		}
+		if self.frames[f].guard_state == 2 {
+			self.guards[self.frames[f].path] = self.frames[f].guard
+		}
+		self.frames.pop()
+	}
+
+	// --- Expansion -----------------------------------------------------------------
+
+	/// The next token after macro expansion.
+	fn next_expanded(mut self) -> Token {
+		while true {
+			let t := self.next_raw()
+			if t.kind != lex.Kind.Ident or self.hidden(t.hide, t.text) {
+				return t
+			}
+			let idx := self.lookup(t.text) else return t
+			if self.macros[idx].builtin != Builtin.None {
+				return self.builtin_value(idx, t)
+			}
+			if not self.macros[idx].function_like {
+				let body := self.subst(idx, [], t)
+				let hs := self.hide_add(t.hide, t.text)
+				self.push_expansion(body, t, hs)
+				continue
+			}
+			if not self.next_is_lparen() {
+				return t
+			}
+			let got := self.collect_args(idx, t) else continue
+			let args, rparen := got
+			let body := self.subst(idx, args, t)
+			// 6.10.3.4 with Prosser's rule for function-like macros: the
+			// result hides what both the name and the `)` hid, plus itself.
+			let hs := self.hide_add(self.hide_inter(t.hide, rparen.hide), t.text)
+			self.push_expansion(body, t, hs)
+		}
+		self.eof()
+	}
+
+	/// Pushes an expansion to be rescanned: its tokens take the call's
+	/// position (where the macro was used) and hide set; the first takes
+	/// the call's line start and spacing.
+	fn push_expansion(mut self, body: [..]Token, call: Token, hs: i64) {
+		let mut out: [..]Token = []
+		for i in 0..len(body) {
+			let mut b := body[i]
+			b.pos = call.pos
+			b.hide = self.hide_union(b.hide, hs)
+			b.line_start = i == 0 and call.line_start
+			if i == 0 {
+				b.space_before = call.space_before
+			}
+			out.append(b)
+		}
+		self.push_all(out)
+	}
+
+	fn builtin_value(mut self, idx: i64, t: Token) -> Token {
+		self.used_builtin = true
+		let code := self.macros[idx].builtin
+		let f := len(self.frames) - 1
+		let file := if f >= 0 { self.frames[f].path } else { self.main_file }
+		let kind, text := match code {
+			File => (lex.Kind.String, if f >= 0 and self.frames[f].line_file != "" { self.frames[f].line_file } else { quote(t.pos.file) })
+			Line => (lex.Kind.Number, "{t.pos.line + if f >= 0 { self.frames[f].line_shift } else { 0 }}")
+			Counter => {
+				self.counter += 1
+				(lex.Kind.Number, "{self.counter - 1}")
+			}
+			IncludeLevel => (lex.Kind.Number, "{len(self.frames) - 1}")
+			BaseFile => (lex.Kind.String, quote(self.main_file))
+			FileName => (lex.Kind.String, quote(path.base(file)))
+			Date => (lex.Kind.String, "\"Jan  1 1970\"")
+			_ => (lex.Kind.String, "\"00:00:00\"")
+		}
+		Token{kind: kind, text: text, pos: t.pos, line_start: t.line_start, space_before: t.space_before, hide: t.hide}
+	}
+
+	/// The arguments of a call whose name `name` was just read and whose
+	/// `(` is next; and the `)`. None after an error.
+	fn collect_args(mut self, idx: i64, name: Token) -> ?([..][..]Token, Token) {
+		self.next_raw()
+		let mut args: [..][..]Token = [[]]
+		let mut depth := 0
+		let nparams := len(self.macros[idx].params)
+		let variadic := self.macros[idx].variadic
+		while true {
+			let t := self.next_raw()
+			if t.kind == lex.Kind.Eof {
+				self.ds.add_error(name.pos, "unterminated call of the macro `{name.text}`")
+				if t.text != "" {
+					self.push_back(t)
+				}
+				return none
+			}
+			if t.is("(") {
+				depth += 1
+			} else if t.is(")") {
+				if depth == 0 {
+					return self.check_arity(idx, name, args, t)
+				}
+				depth -= 1
+			} else if t.is(",") and depth == 0 and not (variadic and len(args) == nparams) {
+				args.append([])
+				continue
+			}
+			args[len(args) - 1].append(t)
+		}
+		none
+	}
+
+	fn check_arity(mut self, idx: i64, name: Token, args: own [..][..]Token, rparen: Token) -> ?([..][..]Token, Token) {
+		let nparams := len(self.macros[idx].params)
+		let mut a := args
+		// `f()` of a macro with no parameters has no arguments.
+		if nparams == 0 and len(a) == 1 and len(a[0]) == 0 {
+			a.pop()
+		}
+		// The variadic part may be left out entirely: `f(x)` of `f(x, ...)`.
+		if self.macros[idx].variadic and len(a) == nparams - 1 {
+			a.append([])
+		}
+		if len(a) != nparams {
+			self.ds.add_error(name.pos, "the macro `{name.text}` takes {nparams} arguments, but {len(a)} were given")
+			return none
+		}
+		(a, rparen)
+	}
+
+	fn param_index(self, idx: i64, t: Token) -> i64 {
+		if t.kind != lex.Kind.Ident or not self.macros[idx].function_like {
+			return -1
+		}
+		let n := len(self.macros[idx].params)
+		if t.text == "__VA_ARGS__" and self.macros[idx].variadic and self.macros[idx].params[n - 1] == "__VA_ARGS__" {
+			return n - 1
+		}
+		for i in 0..n {
+			if self.macros[idx].params[i] == t.text {
+				return i
+			}
+		}
+		-1
+	}
+
+	/// A macro's body with its parameters replaced (6.10.3.1–6.10.3.3):
+	/// `#p` stringized, `p` next to `##` by the raw argument, other `p` by
+	/// the fully expanded argument, then `##` pasting and `__VA_OPT__`.
+	fn subst(mut self, idx: i64, args: [..][..]Token, call: Token) -> [..]Token {
+		let body := self.macros[idx].body.clone()
+		self.subst_range(idx, args, call, body)
+	}
+
+	fn subst_range(mut self, idx: i64, args: [..][..]Token, call: Token, body: [..]Token) -> [..]Token {
+		let mut out: [..]Token = []
+		let mut i := 0
+		let n := len(body)
+		let variadic := self.macros[idx].variadic
+		while i < n {
+			let b := body[i]
+			// `# p`: the argument as a string literal.
+			if b.is("#") and i + 1 < n {
+				let p := self.param_index(idx, body[i + 1])
+				if p >= 0 {
+					out.append(stringize(args[p], b))
+					i += 2
+					continue
+				}
+			}
+			// `__VA_OPT__(...)` (C23, every compiler): its tokens when the
+			// variadic argument has tokens, else nothing.
+			if b.is("__VA_OPT__") and variadic and i + 1 < n and body[i + 1].is("(") {
+				let close := matching_paren(body, i + 1)
+				let inner := body[i + 2..close].clone()
+				if len(args[len(args) - 1]) > 0 {
+					out.append_all(self.subst_range(idx, args, call, inner))
+				} else {
+					out.append(placemarker(b))
+				}
+				i = close + 1
+				continue
+			}
+			// `x ## y`: paste the left result with the right operand.
+			if b.is("##") and i + 1 < n {
+				let r := body[i + 1]
+				i += 2
+				let p := self.param_index(idx, r)
+				if p < 0 {
+					self.paste(out, r)
+					continue
+				}
+				let arg := args[p].clone()
+				// GNU: `, ## __VA_ARGS__` drops the comma when there are no
+				// variadic arguments.
+				if variadic and p == len(args) - 1 and len(arg) == 0 and len(out) > 0 and out[len(out) - 1].is(",") {
+					out.pop()
+					continue
+				}
+				if len(arg) == 0 {
+					continue
+				}
+				// GNU, with variadic arguments: the comma stays, nothing is
+				// pasted.
+				if variadic and p == len(args) - 1 and len(out) > 0 and out[len(out) - 1].is(",") {
+					out.append_all(arg)
+					continue
+				}
+				self.paste(out, arg[0])
+				for k in 1..len(arg) {
+					out.append(arg[k])
+				}
+				continue
+			}
+			let p := self.param_index(idx, b)
+			if p >= 0 {
+				// Before `##`: the argument as written (no expansion).
+				if i + 1 < n and body[i + 1].is("##") {
+					if len(args[p]) == 0 {
+						out.append(placemarker(b))
+					} else {
+						let mut first := true
+						for a in args[p] {
+							let mut x := a
+							if first {
+								x.space_before = b.space_before
+								first = false
+							}
+							out.append(x)
+						}
+					}
+					i += 1
+					continue
+				}
+				// Elsewhere: the argument fully expanded on its own first.
+				let expanded := self.expand_list(args[p].clone())
+				let mut first := true
+				for a in expanded {
+					let mut x := a
+					if first {
+						x.space_before = b.space_before
+						first = false
+					}
+					out.append(x)
+				}
+				i += 1
+				continue
+			}
+			out.append(b)
+			i += 1
+		}
+		// Placemarkers (empty arguments next to `##`) are gone after pasting.
+		let mut result: [..]Token = []
+		for t in out {
+			if not is_placemarker(t) {
+				result.append(t)
+			}
+		}
+		result
+	}
+
+	/// `lhs ## rhs`: the last token of `out` and `r` spelled together must
+	/// lex as one token (6.10.3.3p3); a placemarker takes the other side.
+	fn paste(mut self, out: mut [..]Token, r: Token) {
+		if len(out) == 0 {
+			out.append(r)
+			return
+		}
+		let l := out.pop()
+		if is_placemarker(l) {
+			out.append(r)
+			return
+		}
+		if is_placemarker(r) {
+			out.append(l)
+			return
+		}
+		let text := "{l.text}{r.text}"
+		let mut quiet := diag.Diags{items: []}
+		let ts := lex.lex(l.pos.file, text, &quiet)
+		if len(ts) != 2 or quiet.has_errors() {
+			self.ds.add_error(l.pos, "pasting `{l.text}` and `{r.text}` does not give a valid token")
+			out.append(l)
+			out.append(r)
+			return
+		}
+		out.append(Token{kind: ts[0].kind, text: text, pos: l.pos, line_start: l.line_start, space_before: l.space_before, hide: l.hide})
+	}
+
+	/// `ts` fully macro-expanded on their own (an argument, a `#if` line):
+	/// they are pushed before an end marker and read back until it.
+	fn expand_list(mut self, ts: own [..]Token) -> [..]Token {
+		let marker := Token{kind: lex.Kind.Eof, text: "<end of list>", pos: Pos{file: "", line: 0, col: 0}, line_start: false, space_before: false, hide: 0}
+		self.push_back(marker)
+		self.push_all(ts)
+		let mut out: [..]Token = []
+		while true {
+			let t := self.next_expanded()
+			if t.kind == lex.Kind.Eof {
+				break
+			}
+			out.append(t)
+		}
+		out
+	}
+
+	/// A `#if` line macro-expanded, except the operands of `defined` and
+	/// of the `__has_*` questions a macro produced: they are taken as
+	/// written, as compilers do (C17 leaves `defined` from a macro
+	/// undefined).
+	fn expand_condition(mut self, ts: own [..]Token) -> [..]Token {
+		let marker := Token{kind: lex.Kind.Eof, text: "<end of list>", pos: Pos{file: "", line: 0, col: 0}, line_start: false, space_before: false, hide: 0}
+		self.push_back(marker)
+		self.push_all(ts)
+		let mut out: [..]Token = []
+		while true {
+			let t := self.next_expanded()
+			if t.kind == lex.Kind.Eof {
+				break
+			}
+			out.append(t)
+			let is_question := t.text == "__has_include" or t.text == "__has_include_next" or has(QUESTIONS, t.text)
+			if t.kind != lex.Kind.Ident or not (t.text == "defined" or is_question) {
+				continue
+			}
+			// The operand, unexpanded: a name, or everything up to the
+			// matching `)`.
+			// The end marker is consumed here: the loop ends with it.
+			let first := self.next_raw()
+			if first.kind == lex.Kind.Eof {
+				break
+			}
+			out.append(first)
+			if not first.is("(") {
+				continue
+			}
+			let mut depth := 1
+			while depth > 0 {
+				let x := self.next_raw()
+				if x.kind == lex.Kind.Eof {
+					break
+				}
+				if x.is("(") { depth += 1 } else if x.is(")") { depth -= 1 }
+				out.append(x)
+			}
+		}
+		out
+	}
+
+	// --- Directives --------------------------------------------------------------
+
+	/// Runs the directive at the current file's position (its `#`).
+	fn directive(mut self) {
+		let f := len(self.frames) - 1
+		let hash := self.frames[f].tokens[self.frames[f].at]
+		self.frames[f].at += 1
+		let mut line: [..]Token = []
+		while true {
+			let t := self.frames[f].tokens[self.frames[f].at]
+			if t.line_start or t.kind == lex.Kind.Eof {
+				break
+			}
+			line.append(t)
+			self.frames[f].at += 1
+		}
+		if len(line) == 0 {
+			return
+		}
+		let name := line[0].text
+		let active := self.active()
+		// Include guard: the file's first directive is `#ifndef X` (or
+		// `#if !defined X`) and nothing but blanks comes before it.
+		let g := self.frames[f].guard_state
+		if g == 0 {
+			if active and guard_name(line) != "" {
+				self.frames[f].guard_state = 1
+				self.frames[f].guard = guard_name(line)
+			} else {
+				self.frames[f].guard_state = 3
+			}
+		} else if g == 2 {
+			self.frames[f].guard_state = 3
+		}
+		match name {
+			"if", "ifdef", "ifndef" => self.open_if(line, hash, active)
+			"elif", "elifdef", "elifndef" => self.elif(line, hash)
+			"else" => self.else_(hash)
+			"endif" => self.endif(hash)
+			_ => {
+				if not active {
+					return
+				}
+				match name {
+					"define" => self.define(line)
+					"undef" => self.undef(line)
+					"include" => self.include(line, false, false)
+					"include_next" => self.include(line, true, false)
+					"import" => self.include(line, false, true)
+					"pragma" => self.pragma(line, hash)
+					"error" => self.ds.add_error(hash.pos, "#error {rest(line)}")
+					"warning" => self.ds.add_warning(hash.pos, "#warning {rest(line)}")
+					"line" => self.line_directive(line[1..].clone(), hash)
+					"ident", "sccs", "assert", "unassert" => {}
+					_ => {
+						// `# 12 "file"`: a GNU line marker, like `#line`.
+						if line[0].kind != lex.Kind.Number {
+							self.ds.add_error(line[0].pos, "unknown directive `#{name}`")
+						} else {
+							self.line_directive(line.clone(), hash)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	fn open_if(mut self, line: [..]Token, hash: Token, active: bool) {
+		let f := len(self.frames) - 1
+		if not active {
+			// Inside a skipped group nothing is evaluated; the whole chain is
+			// skipped.
+			self.frames[f].conds.append(Cond{taking: false, done: true, seen_else: false, pos: hash.pos})
+			return
+		}
+		let yes := self.condition(line, hash)
+		self.frames[f].conds.append(Cond{taking: yes, done: yes, seen_else: false, pos: hash.pos})
+	}
+
+	/// The file has an `#else` or `#elif` of the `#ifndef` it opened with:
+	/// that is no include guard, the file says something with the macro
+	/// defined too.
+	fn not_a_guard(mut self) {
+		let f := len(self.frames) - 1
+		if len(self.frames[f].conds) == 1 and self.frames[f].guard_state == 1 {
+			self.frames[f].guard_state = 3
+		}
+	}
+
+	/// `#line N ["file"]` (6.10.4) or a line marker `# N "file"`, its
+	/// tokens after the word: what `__LINE__` and `__FILE__` say from the
+	/// next line on. Messages keep the place in the file read.
+	fn line_directive(mut self, line: [..]Token, hash: Token) {
+		let f := len(self.frames) - 1
+		let words := self.expand_condition(line.clone())
+		let n := if len(words) > 0 and words[0].kind == lex.Kind.Number { words[0].text.parse_int() } else { none }
+		let to := n else {
+			self.ds.add_error(hash.pos, "#line directive requires a positive integer argument")
+			return
+		}
+		self.frames[f].line_shift = to - (hash.pos.line + 1)
+		if len(words) > 1 {
+			if words[1].kind != lex.Kind.String {
+				self.ds.add_error(words[1].pos, "invalid filename for #line directive")
+				return
+			}
+			self.frames[f].line_file = words[1].text
+		}
+	}
+
+	fn elif(mut self, line: [..]Token, hash: Token) {
+		self.not_a_guard()
+		let f := len(self.frames) - 1
+		let n := len(self.frames[f].conds)
+		if n == 0 {
+			self.ds.add_error(hash.pos, "`#{line[0].text}` without `#if`")
+			return
+		}
+		if self.frames[f].conds[n - 1].seen_else {
+			self.ds.add_error(hash.pos, "`#{line[0].text}` after `#else`")
+		}
+		if self.frames[f].conds[n - 1].done {
+			self.frames[f].conds[n - 1].taking = false
+			return
+		}
+		let yes := self.condition(line, hash)
+		self.frames[f].conds[n - 1].taking = yes
+		self.frames[f].conds[n - 1].done = yes
+	}
+
+	fn else_(mut self, hash: Token) {
+		self.not_a_guard()
+		let f := len(self.frames) - 1
+		let n := len(self.frames[f].conds)
+		if n == 0 {
+			self.ds.add_error(hash.pos, "`#else` without `#if`")
+			return
+		}
+		if self.frames[f].conds[n - 1].seen_else {
+			self.ds.add_error(hash.pos, "`#else` after `#else`")
+		}
+		let done := self.frames[f].conds[n - 1].done
+		self.frames[f].conds[n - 1].taking = not done
+		self.frames[f].conds[n - 1].done = true
+		self.frames[f].conds[n - 1].seen_else = true
+	}
+
+	fn endif(mut self, hash: Token) {
+		let f := len(self.frames) - 1
+		if len(self.frames[f].conds) == 0 {
+			self.ds.add_error(hash.pos, "`#endif` without `#if`")
+			return
+		}
+		self.frames[f].conds.pop()
+		if len(self.frames[f].conds) == 0 and self.frames[f].guard_state == 1 {
+			self.frames[f].guard_state = 2
+		}
+	}
+
+	/// Whether the condition of `#if`, `#ifdef`, `#elif`, ... holds.
+	fn condition(mut self, line: [..]Token, hash: Token) -> bool {
+		let name := line[0].text
+		if name == "ifdef" or name == "ifndef" or name == "elifdef" or name == "elifndef" {
+			if len(line) < 2 or line[1].kind != lex.Kind.Ident {
+				self.ds.add_error(hash.pos, "`#{name}` needs a macro name")
+				return false
+			}
+			let d := self.is_defined(line[1].text)
+			return if name == "ifdef" or name == "elifdef" { d } else { not d }
+		}
+		// `defined` and the `__has_*` questions are answered before macro
+		// expansion (their operands are not expanded), and once more after
+		// it (a macro may expand to them); remaining identifiers are 0
+		// (6.10.1p4).
+		let first := self.answer_questions(line[1..len(line)].clone())
+		let expanded := self.expand_condition(first)
+		let answered := self.answer_questions(expanded)
+		let mut final: [..]Token = []
+		for t in answered {
+			if t.kind == lex.Kind.Ident {
+				final.append(number_token(t, 0))
+			} else {
+				final.append(t)
+			}
+		}
+		let v := ppexpr.evaluate(final, hash.pos, self.ds) else return false
+		v.is_true()
+	}
+
+	/// `ts` with `defined X`, `defined(X)`, `__has_include(...)` and the
+	/// `__has_*` / `__is_target_*` questions replaced by their values.
+	fn answer_questions(mut self, ts: own [..]Token) -> [..]Token {
+		let mut out: [..]Token = []
+		let mut i := 0
+		while i < len(ts) {
+			let t := ts[i]
+			if t.kind != lex.Kind.Ident {
+				out.append(t)
+				i += 1
+				continue
+			}
+			if t.text == "defined" {
+				let paren := i + 1 < len(ts) and ts[i + 1].is("(")
+				let at := if paren { i + 2 } else { i + 1 }
+				if at >= len(ts) or ts[at].kind != lex.Kind.Ident or (paren and (at + 1 >= len(ts) or not ts[at + 1].is(")"))) {
+					self.ds.add_error(t.pos, "`defined` needs a macro name")
+					out.append(number_token(t, 0))
+					i = len(ts)
+					continue
+				}
+				out.append(number_token(t, if self.is_defined(ts[at].text) { 1 } else { 0 }))
+				i = if paren { at + 2 } else { at + 1 }
+				continue
+			}
+			let is_include := t.text == "__has_include" or t.text == "__has_include_next"
+			if (is_include or has(QUESTIONS, t.text)) and i + 1 < len(ts) and ts[i + 1].is("(") {
+				let close := matching_paren(ts, i + 1)
+				let inner := ts[i + 2..close].clone()
+				let v := if is_include {
+					let found := if let h := header_of(inner) {
+						let name, angled := h
+						self.find(name, angled, t.text == "__has_include_next") != none
+					} else {
+						self.ds.add_error(t.pos, "`{t.text}` needs a header name")
+						false
+					}
+					if found { 1 } else { 0 }
+				} else {
+					self.question(t.text, inner)
+				}
+				out.append(number_token(t, v))
+				i = close + 1
+				continue
+			}
+			out.append(t)
+			i += 1
+		}
+		out
+	}
+
+	fn question(self, q: str, inner: [..]Token) -> i64 {
+		let mut name := ""
+		for t in inner {
+			name = "{name}{t.text}"
+		}
+		match q {
+			// C++ only, and modules are not built here.
+			"__has_cpp_attribute", "__building_module", "__has_embed" => 0
+			"__is_identifier" => 1
+			_ => {
+				// `__has_attribute(__packed__)` is `packed` (GNU spelling).
+				let plain := if name.starts_with("__") and name.ends_with("__") and len(name) > 4 { name[2..len(name) - 2] } else { name }
+				let v := self.t.answer(q, name)
+				if v != 0 { v } else { self.t.answer(q, plain) }
+			}
+		}
+	}
+
+	fn define(mut self, line: [..]Token) {
+		if len(line) < 2 or line[1].kind != lex.Kind.Ident {
+			self.ds.add_error(line[0].pos, "`#define` needs a macro name")
+			return
+		}
+		let name := line[1]
+		if name.text == "defined" {
+			self.ds.add_error(name.pos, "`defined` cannot be a macro name")
+			return
+		}
+		let mut m := Macro{name: name.text, function_like: false, params: [], variadic: false, body: [], pos: name.pos, builtin: Builtin.None}
+		let mut i := 2
+		// A function-like macro's `(` touches the name (6.10.3p3).
+		if len(line) > 2 and line[2].is("(") and not line[2].space_before {
+			m.function_like = true
+			i = 3
+			while true {
+				if i >= len(line) {
+					self.ds.add_error(name.pos, "unterminated parameter list of `{name.text}`")
+					return
+				}
+				let p := line[i]
+				if p.is(")") {
+					i += 1
+					break
+				}
+				if p.is("...") {
+					m.params.append("__VA_ARGS__")
+					m.variadic = true
+				} else if p.kind == lex.Kind.Ident {
+					if has(m.params, p.text) {
+						self.ds.add_error(p.pos, "duplicate macro parameter `{p.text}`")
+					}
+					m.params.append(p.text)
+					// GNU: `args...` names the variadic parameter.
+					if i + 1 < len(line) and line[i + 1].is("...") {
+						m.variadic = true
+						i += 1
+					}
+				} else {
+					self.ds.add_error(p.pos, "expected a parameter name, found `{p.text}`")
+					return
+				}
+				i += 1
+				if i < len(line) and line[i].is(",") {
+					if m.variadic {
+						self.ds.add_error(line[i].pos, "the variadic parameter must be the last")
+						return
+					}
+					i += 1
+				}
+			}
+		}
+		for k in i..len(line) {
+			let mut b := line[k]
+			if k == i {
+				b.space_before = false
+			}
+			b.line_start = false
+			m.body.append(b)
+		}
+		let nb := len(m.body)
+		if nb > 0 and (m.body[0].is("##") or m.body[nb - 1].is("##")) {
+			self.ds.add_error(m.body[if m.body[0].is("##") { 0 } else { nb - 1 }].pos, "`##` cannot be at either end of a macro body")
+			return
+		}
+		if m.function_like {
+			for k in 0..nb {
+				if m.body[k].is("#") {
+					let next_ok := k + 1 < nb and (has(m.params, m.body[k + 1].text) or (m.variadic and m.body[k + 1].text == "__VA_ARGS__") or m.body[k + 1].text == "__VA_OPT__")
+					if not next_ok {
+						self.ds.add_error(m.body[k].pos, "`#` must be followed by a macro parameter")
+						return
+					}
+				}
+			}
+		}
+		// 6.10.3p2: a macro may be defined again only identically (same
+		// parameters, same body tokens and whitespace); otherwise it is
+		// diagnosed. Compilers warn and take the new one, so do we.
+		let f := len(self.frames) - 1
+		let in_system := f >= 0 and self.frames[f].system
+		if let old := self.lookup(name.text) {
+			if not in_system and not same_definition(self.macros[old], m) {
+				self.ds.add_warning(name.pos, "`{name.text}` redefined")
+			}
+		}
+		self.macros.append(m)
+		self.names[name.text] = len(self.macros) - 1
+	}
+
+	fn undef(mut self, line: [..]Token) {
+		if len(line) < 2 or line[1].kind != lex.Kind.Ident {
+			self.ds.add_error(line[0].pos, "`#undef` needs a macro name")
+			return
+		}
+		self.names[line[1].text] = -1
+	}
+
+	/// `#include`, `#include_next` (search after the folder the current
+	/// file was found in) and `#import` (`#include` once).
+	fn include(mut self, line: [..]Token, next: bool, import: bool) {
+		let mut operand := line[1..len(line)].clone()
+		let mut h := header_of(operand)
+		if h == none {
+			// A computed include: the operand macro-expanded (6.10.2p4).
+			operand = self.expand_list(operand)
+			h = header_of(operand)
+		}
+		let hn := h else {
+			self.ds.add_error(line[0].pos, "`#{line[0].text}` needs \"file\" or <file>")
+			return
+		}
+		let name, angled := hn
+		let found := self.find(name, angled, next) else {
+			self.ds.add_error(line[0].pos, "cannot find the header `{name}`")
+			return
+		}
+		let file, dir_index := found
+		// System: found in a system folder (`-isystem`, std.c's, the
+		// target's), or next to a system header.
+		let f := len(self.frames) - 1
+		let system := dir_index >= len(self.opts.include_dirs) or (dir_index < 0 and f >= 0 and self.frames[f].system)
+		self.open(file, dir_index, false, import)
+		let top := len(self.frames) - 1
+		if top > f {
+			self.frames[top].system = system
+		}
+	}
+
+	/// Reads `file` as a new frame, unless it is read once and was read, or
+	/// its include guard is defined.
+	fn open(mut self, file: str, dir_index: i64, quiet: bool, once: bool) {
+		if has(self.once, file) {
+			return
+		}
+		if let g := self.guards.get(file) {
+			if self.is_defined(g) {
+				return
+			}
+		}
+		if len(self.frames) >= MAX_DEPTH {
+			self.ds.add_error(Pos{file: file, line: 1, col: 1}, "#include nested more than {MAX_DEPTH} deep")
+			return
+		}
+		self.note_file(file)
+		let text := read(file) else {
+			self.ds.add_error(Pos{file: file, line: 1, col: 1}, "cannot read the header")
+			return
+		}
+		if once {
+			self.once.append(file)
+		}
+		let tokens := lex.lex(file, text, self.ds)
+		self.frames.append(Frame{path: file, tokens: tokens, at: 0, dir_index: dir_index, conds: [], guard_state: 0, guard: "", quiet: quiet, system: false})
+	}
+
+	/// Where `name` is: the including file's folder first for `"..."`,
+	/// then `-I`, then `-isystem` (6.10.2, as compilers order them).
+	/// `#include_next` starts after the folder the current file came from.
+	/// The path and the index of the folder it was found in.
+	fn find(self, name: str, angled: bool, next: bool) -> ?(str, i64) {
+		if path.is_abs(name) {
+			return if fs.is_file(name) { (name, -1) } else { none }
+		}
+		let f := len(self.frames) - 1
+		if not angled and not next and f >= 0 {
+			let here := path.clean(path.join([path.dir(self.frames[f].path), name]))
+			if fs.is_file(here) {
+				return (here, -1)
+			}
+		}
+		let mut dirs: [..]str = []
+		dirs.append_all(self.opts.include_dirs)
+		dirs.append_all(self.opts.system_dirs)
+		if self.opts.builtin_headers {
+			dirs.append(builtin_headers.DIR)
+		}
+		dirs.append_all(self.opts.target_dirs)
+		let start := if next and f >= 0 and self.frames[f].dir_index >= 0 { self.frames[f].dir_index + 1 } else { 0 }
+		for i in start..len(dirs) {
+			if dirs[i] == builtin_headers.DIR {
+				if builtin_headers.get(name) != none {
+					return ("{builtin_headers.DIR}/{name}", i)
+				}
+				continue
+			}
+			let p := if dirs[i].ends_with("/Frameworks") {
+				framework_header(dirs[i], name) else continue
+			} else {
+				path.clean(path.join([dirs[i], name]))
+			}
+			if fs.is_file(p) {
+				return (p, i)
+			}
+		}
+		// A header of an umbrella framework names the frameworks inside it
+		// (`<AE/AE.h>` in CoreServices's): they are in its own folder.
+		if f >= 0 {
+			let from := self.frames[f].path
+			if let at := from.find(".framework/Headers/") {
+				let inner := framework_header("{from[0..at]}.framework/Frameworks", name) else return none
+				if fs.is_file(inner) {
+					return (inner, self.frames[f].dir_index)
+				}
+			}
+		}
+		none
+	}
+
+	/// `#pragma`: `once` and `push_macro` / `pop_macro` act here; every
+	/// pragma also stays in the output as its own line (the parser reads
+	/// `pack` and `clang assume_nonnull`).
+	fn pragma(mut self, line: [..]Token, hash: Token) {
+		let f := len(self.frames) - 1
+		if len(line) > 1 and line[1].text == "once" {
+			self.once.append(self.frames[f].path)
+			return
+		}
+		if len(line) > 4 and (line[1].text == "push_macro" or line[1].text == "pop_macro") and line[3].kind == lex.Kind.String {
+			let name := unquote(line[3].text)
+			if line[1].text == "push_macro" {
+				self.pushed_names.append(name)
+				self.pushed.append(self.lookup(name) else -1)
+			} else {
+				let mut k := len(self.pushed_names) - 1
+				while k >= 0 {
+					if self.pushed_names[k] == name {
+						self.names[name] = self.pushed[k]
+						self.pushed_names.remove(k)
+						self.pushed.remove(k)
+						break
+					}
+					k -= 1
+				}
+			}
+		}
+		// Pragmas that only talk to the preprocessor are not passed on (as
+		// compilers do): `push_macro` / `pop_macro` (done above) and
+		// `GCC system_header` / `clang system_header`.
+		let consumed := len(line) > 1 and (line[1].text == "push_macro" or line[1].text == "pop_macro" or (len(line) > 2 and (line[1].text == "GCC" or line[1].text == "clang") and line[2].text == "system_header"))
+		if self.frames[f].quiet or consumed {
+			return
+		}
+		self.emit_pragma(hash, line)
+	}
+
+	fn emit_pragma(mut self, hash: Token, line: [..]Token) {
+		let mut h := hash
+		h.line_start = true
+		h.space_before = false
+		self.out.append(h)
+		for t in line {
+			let mut x := t
+			x.line_start = false
+			self.out.append(x)
+		}
+		self.break_line = true
+	}
+
+	/// `_Pragma("...")` (6.10.9): the string's contents as a `#pragma` line.
+	fn underscore_pragma(mut self, t: Token) {
+		let open := self.next_expanded()
+		let s := self.next_expanded()
+		let close := self.next_expanded()
+		if not open.is("(") or s.kind != lex.Kind.String or not close.is(")") {
+			self.ds.add_error(t.pos, "`_Pragma` takes one string literal in parentheses")
+			return
+		}
+		let mut quiet := diag.Diags{items: []}
+		let mut inner := lex.lex(t.pos.file, destringize(s.text), &quiet)
+		inner.pop()
+		let mut line: [..]Token = [Token{kind: lex.Kind.Ident, text: "pragma", pos: t.pos, line_start: false, space_before: false, hide: 0}]
+		for x in inner {
+			let mut y := x
+			y.pos = t.pos
+			line.append(y)
+		}
+		self.emit_pragma(Token{kind: lex.Kind.Punct, text: "#", pos: t.pos, line_start: true, space_before: false, hide: 0}, line)
+	}
+
+	// --- Driving -----------------------------------------------------------------
+
+	/// Reads every frame to its end; the tokens go to the output unless
+	/// the frame is quiet.
+	fn drain(mut self, quiet: bool) {
+		while true {
+			let t := self.next_expanded()
+			if t.kind == lex.Kind.Eof {
+				return
+			}
+			if t.is("_Pragma") {
+				self.underscore_pragma(t)
+				continue
+			}
+			if quiet {
+				continue
+			}
+			let mut x := t
+			if self.break_line {
+				x.line_start = true
+				self.break_line = false
+			}
+			self.out.append(x)
+		}
+	}
+
+	/// Adds `file` to those read, unless std.c brings it itself.
+	fn note_file(mut self, file: str) {
+		if not file.starts_with("{builtin_headers.DIR}/") {
+			self.files[file] = true
+		}
+	}
+
+	/// Macros from text (`-D`, macro files): read quietly.
+	fn read_quietly(mut self, name: str, text: str) {
+		let tokens := lex.lex(name, text, self.ds)
+		self.frames.append(Frame{path: name, tokens: tokens, at: 0, dir_index: -1, conds: [], guard_state: 3, guard: "", quiet: true, system: true})
+		self.drain(true)
+	}
+}
+
+// --- Helpers ----------------------------------------------------------------
+
+/// Whether `xs` has `x` (`[]T.contains` is not in the prelude yet).
+fn has(xs: []str, x: str) -> bool {
+	for y in xs {
+		if y == x {
+			return true
+		}
+	}
+	false
+}
+
+/// Header `name` (`X/Y.h`) in the folder of frameworks `dir`, as Apple's
+/// compilers look: `X.framework/Headers/Y.h`. None for a name with no
+/// folder.
+fn framework_header(dir: str, name: str) -> ?str {
+	let at := name.find("/") else return none
+	"{dir}/{name[0..at]}.framework/Headers/{name[at + 1..len(name)]}"
+}
+
+fn read(file: str) -> ?str {
+	let prefix := "{builtin_headers.DIR}/"
+	if file.starts_with(prefix) {
+		return builtin_headers.get(file[len(prefix)..len(file)])
+	}
+	if let text := read_source(file) {
+		return text
+	}
+	none
+}
+
+/// C file `file`'s text. One that is not UTF-8 (a Latin-1 comment or
+/// string) keeps its bytes: each past ASCII is written as the octal
+/// escape that means it in a string or a character constant (6.4.4.4),
+/// the only places outside comments C gives one a meaning.
+pub fn read_source(file: str) -> !str {
+	let bytes := try fs.read_bytes(file)
+	unicode.utf8.from_bytes(bytes[..]) else ascii_source(bytes[..])
+}
+
+/// `bytes` as C text, each past ASCII as `\ooo`.
+fn ascii_source(bytes: []u8) -> str {
+	let mut out: [..]str = []
+	let mut from := 0
+	for i in 0..len(bytes) {
+		if bytes[i] < 0x80 {
+			continue
+		}
+		out.append(unicode.utf8.from_bytes_lossy(bytes[from..i]))
+		let b := bytes[i] as i64
+		out.append("\\{b / 64}{b / 8 % 8}{b % 8}")
+		from = i + 1
+	}
+	out.append(unicode.utf8.from_bytes_lossy(bytes[from..]))
+	out[..].join("")
+}
+
+/// Whether two definitions are the same in the sense of 6.10.3p1.
+fn same_definition(a: Macro, b: Macro) -> bool {
+	if a.builtin != Builtin.None or a.function_like != b.function_like or a.variadic != b.variadic or len(a.params) != len(b.params) or len(a.body) != len(b.body) {
+		return false
+	}
+	for i in 0..len(a.params) {
+		if a.params[i] != b.params[i] {
+			return false
+		}
+	}
+	for i in 0..len(a.body) {
+		if a.body[i].text != b.body[i].text or (i > 0 and a.body[i].space_before != b.body[i].space_before) {
+			return false
+		}
+	}
+	true
+}
+
+/// The index of the `)` matching the `(` at `open`, or the last index.
+fn matching_paren(ts: []Token, open: i64) -> i64 {
+	let mut depth := 0
+	for i in open..len(ts) {
+		if ts[i].is("(") {
+			depth += 1
+		} else if ts[i].is(")") {
+			depth -= 1
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	len(ts) - 1
+}
+
+/// The header an `#include` operand names: `"x.h"` or `<x.h>` (the tokens
+/// between `<` and `>` spelled together, a space where there was one).
+fn header_of(ts: []Token) -> ?(str, bool) {
+	if len(ts) == 0 {
+		return none
+	}
+	if ts[0].kind == lex.Kind.String and ts[0].text.starts_with("\"") {
+		return (unquote(ts[0].text), false)
+	}
+	if not ts[0].is("<") {
+		return none
+	}
+	let mut name := ""
+	for i in 1..len(ts) {
+		if ts[i].is(">") {
+			return (name, true)
+		}
+		if ts[i].space_before and name != "" {
+			name = "{name} "
+		}
+		name = "{name}{ts[i].text}"
+	}
+	none
+}
+
+/// The macro an include guard tests: `#ifndef X` or `#if !defined X` /
+/// `#if !defined(X)`; "" otherwise.
+fn guard_name(line: []Token) -> str {
+	if len(line) == 2 and line[0].text == "ifndef" and line[1].kind == lex.Kind.Ident {
+		return line[1].text
+	}
+	if line[0].text == "if" and len(line) >= 4 and line[1].is("!") and line[2].text == "defined" {
+		if len(line) == 4 and line[3].kind == lex.Kind.Ident {
+			return line[3].text
+		}
+		if len(line) == 6 and line[3].is("(") and line[5].is(")") {
+			return line[4].text
+		}
+	}
+	""
+}
+
+fn rest(line: []Token) -> str {
+	let mut parts: [..]str = []
+	for i in 1..len(line) {
+		parts.append(line[i].text)
+	}
+	parts.join(" ")
+}
+
+fn number_token(at: Token, v: i64) -> Token {
+	Token{kind: lex.Kind.Number, text: "{v}", pos: at.pos, line_start: false, space_before: at.space_before, hide: 0}
+}
+
+/// The marker standing for an empty argument next to `##` (6.10.3.3p2).
+fn placemarker(at: Token) -> Token {
+	Token{kind: lex.Kind.Other, text: "", pos: at.pos, line_start: false, space_before: at.space_before, hide: 0}
+}
+
+fn is_placemarker(t: Token) -> bool {
+	t.kind == lex.Kind.Other and t.text == ""
+}
+
+/// `#arg` (6.10.3.2): the argument's spelling, one space where it had
+/// whitespace, `\` and `"` escaped inside its string and char literals.
+fn stringize(arg: []Token, at: Token) -> Token {
+	let mut s := "\""
+	for i in 0..len(arg) {
+		let t := arg[i]
+		if i > 0 and t.space_before {
+			s = "{s} "
+		}
+		if t.kind == lex.Kind.String or t.kind == lex.Kind.Char {
+			for b in t.text.bytes() {
+				if b == '\\' or b == '"' {
+					s = "{s}\\"
+				}
+				s = "{s}{(b as char)}"
+			}
+		} else {
+			s = "{s}{t.text}"
+		}
+	}
+	Token{kind: lex.Kind.String, text: "{s}\"", pos: at.pos, line_start: false, space_before: at.space_before, hide: 0}
+}
+
+/// A string literal written as C source: `"..."` around it, `\` and `"`
+/// escaped.
+fn quote(s: str) -> str {
+	let mut out := "\""
+	for b in s.bytes() {
+		if b == '\\' or b == '"' {
+			out = "{out}\\"
+		}
+		out = "{out}{(b as char)}"
+	}
+	"{out}\""
+}
+
+/// The text of a `"..."` header name or `push_macro` operand (no escape
+/// processing: 6.10.2 says `\` in a header name is not an escape).
+fn unquote(s: str) -> str {
+	let b := s.bytes()
+	let mut i := 0
+	while i < len(b) and b[i] != '"' {
+		i += 1
+	}
+	if len(b) < i + 2 {
+		return ""
+	}
+	s[i + 1..len(s) - 1]
+}
+
+/// `_Pragma`'s string to its text (6.10.9): prefix and quotes dropped,
+/// `\"` and `\\` unescaped.
+fn destringize(s: str) -> str {
+	let inner := unquote(s)
+	let b := inner.bytes()
+	let mut out := ""
+	let mut i := 0
+	while i < len(b) {
+		if b[i] == '\\' and i + 1 < len(b) and (b[i + 1] == '"' or b[i + 1] == '\\') {
+			i += 1
+		}
+		out = "{out}{(b[i] as char)}"
+		i += 1
+	}
+	out
+}
+
+/// Preprocesses the header `main` (its text `text`).
+pub fn preprocess(main: str, text: str, opts: own Options, t: own target.Target, ds: *diag.Diags) -> Output {
+	let mut p := Pre{t: t, ds: ds, opts: opts, macros: [], names: {}, frames: [], pending: [], hides: [[]], hide_ids: {}, once: [], guards: {}, pushed_names: [], pushed: [], counter: 0, main_file: main, out: [], break_line: false, used_builtin: false, files: {}}
+	p.define_builtin("__FILE__", Builtin.File)
+	p.define_builtin("__LINE__", Builtin.Line)
+	p.define_builtin("__COUNTER__", Builtin.Counter)
+	p.define_builtin("__INCLUDE_LEVEL__", Builtin.IncludeLevel)
+	p.define_builtin("__BASE_FILE__", Builtin.BaseFile)
+	p.define_builtin("__FILE_NAME__", Builtin.FileName)
+	p.define_builtin("__DATE__", Builtin.Date)
+	p.define_builtin("__TIME__", Builtin.Time)
+	if p.opts.predefined != "" {
+		p.read_quietly("<built-in>", p.opts.predefined.clone())
+	}
+	for file in p.opts.macro_files.clone() {
+		p.note_file(file)
+		let mtext := read(file) else {
+			ds.add_error(Pos{file: file, line: 1, col: 1}, "cannot read the macro file")
+			continue
+		}
+		p.read_quietly(file, mtext)
+	}
+	let mut command_line := ""
+	for d in p.opts.defines.clone() {
+		let eq := d.find("=")
+		command_line = if let at := eq {
+			"{command_line}#define {d[0..at]} {d[at + 1..len(d)]}\n"
+		} else {
+			"{command_line}#define {d} 1\n"
+		}
+	}
+	for u in p.opts.undefines.clone() {
+		command_line = "{command_line}#undef {u}\n"
+	}
+	if command_line != "" {
+		p.read_quietly("<command line>", command_line)
+	}
+	let tokens := lex.lex(main, text, ds)
+	p.frames.append(Frame{path: main, tokens: tokens, at: 0, dir_index: -1, conds: [], guard_state: 0, guard: "", quiet: false, system: false})
+	p.drain(false)
+	p.out.append(Token{kind: lex.Kind.Eof, text: "", pos: Pos{file: main, line: 0, col: 0}, line_start: true, space_before: false, hide: 0})
+	let mut names: map[str]i64 = {}
+	for name, i in p.names {
+		if i >= 0 {
+			names[name] = i
+		}
+	}
+	let mut expansions: map[str][..]Token = {}
+	// Expanding every macro on its own is not part of the header: a macro
+	// that is not a whole expression (`#define h g(~`) is no error here.
+	let mut quiet := diag.Diags{items: []}
+	p.ds = &quiet
+	for name, i in names {
+		if p.macros[i].function_like or p.macros[i].builtin != Builtin.None {
+			continue
+		}
+		let use := Token{kind: lex.Kind.Ident, text: name, pos: p.macros[i].pos, line_start: false, space_before: false, hide: 0}
+		p.used_builtin = false
+		let expanded := p.expand_list([use])
+		// `#define HERE __LINE__` is not a constant: its value is where it
+		// is used.
+		if not p.used_builtin {
+			expansions[name] = expanded
+		}
+	}
+	p.ds = ds
+	let mut files: [..]str = []
+	for file, _ in p.files {
+		files.append(file)
+	}
+	Output{tokens: p.out.clone(), macros: p.macros.clone(), names: names, expansions: expansions, files: files}
+}

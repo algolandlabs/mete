@@ -1,0 +1,189 @@
+// Hashing, the runtime's in Mete: wyhash (Wang Yi, public domain, final version
+// 4) for map keys, with a seed random per process, and a fixed seed for maps
+// that are `const` (their tables are written by the compiler). The prelude's
+// map code calls `mete_hash_bytes` and `mete_hash_bytes_fixed` by their C
+// names.
+
+const counts := @import("counts.mete")
+const atomic := @import("std/atomic")
+
+// wyhash's four secrets.
+const WYP0: u64 = 0x2d358dccaa6c78a5
+const WYP1: u64 = 0x8bb84b93962eacc9
+const WYP2: u64 = 0x4b33a62ed433d4a3
+const WYP3: u64 = 0x4d5a2da51de1aa47
+
+// The seed of the hashes of a `const` map: the compiler writes such a table
+// into the binary and cannot know a process's seed. The compiler computes the
+// same function: the two must not differ.
+const FIXED_SEED: u64 = 0x6d6574656d617073
+
+// The 128-bit product of a and b, its two halves folded together.
+fn wymix(a: u64, b: u64) -> u64 {
+	let r := a as u128 * b as u128
+	r as u64 ^ (r >> 64) as u64
+}
+
+// Little-endian numbers at `p + at`, at any alignment: byte by byte,
+// which the optimizer turns into one load. The same bytes give the same
+// hash on every target (all of them are little endian).
+fn r4(p: *u8, at: i64) -> u64 {
+	let q := p.offset(at)
+	q.* as u64 | q.offset(1).* as u64 << 8 | q.offset(2).* as u64 << 16 | q.offset(3).* as u64 << 24
+}
+
+fn r8(p: *u8, at: i64) -> u64 {
+	r4(p, at) | r4(p, at + 4) << 32
+}
+
+// One to three bytes: the first, the middle and the last.
+fn r3(p: *u8, k: u64) -> u64 {
+	p.* as u64 << 16 | p.offset((k >> 1) as i64).* as u64 << 8 | p.offset(k as i64 - 1).* as u64
+}
+
+// wyhash of `len` bytes at `p`, with a seed already mixed (`seed ^
+// wymix(seed ^ WYP0, WYP1)`, done once, not per key).
+fn wyhash(p: *u8, len: u64, mixed_seed: u64) -> u64 {
+	let mut seed := mixed_seed
+	let mut a: u64 = 0
+	let mut b: u64 = 0
+	if len <= 16 {
+		if len >= 4 {
+			// Four bytes from each end and two from the middle (they
+			// overlap for a short key).
+			let q := (len >> 3 << 2) as i64
+			let last := len as i64 - 4
+			a = r4(p, 0) << 32 | r4(p, q)
+			b = r4(p, last) << 32 | r4(p, last - q)
+		} else if len > 0 {
+			a = r3(p, len)
+		}
+	} else {
+		let mut left := len
+		let mut at: i64 = 0
+		if left > 48 {
+			// Three lanes of 16 bytes, folded at the end.
+			let mut s1 := seed
+			let mut s2 := seed
+			while true {
+				seed = wymix(r8(p, at) ^ WYP1, r8(p, at + 8) ^ seed)
+				s1 = wymix(r8(p, at + 16) ^ WYP2, r8(p, at + 24) ^ s1)
+				s2 = wymix(r8(p, at + 32) ^ WYP3, r8(p, at + 40) ^ s2)
+				at += 48
+				left -= 48
+				if left <= 48 {
+					break
+				}
+			}
+			seed ^= s1 ^ s2
+		}
+		while left > 16 {
+			seed = wymix(r8(p, at) ^ WYP1, r8(p, at + 8) ^ seed)
+			left -= 16
+			at += 16
+		}
+		// The last 16 bytes, overlapping what was read when fewer are left.
+		a = r8(p, at + left as i64 - 16)
+		b = r8(p, at + left as i64 - 8)
+	}
+	a ^= WYP1
+	b ^= seed
+	let r := a as u128 * b as u128
+	wymix(r as u64 ^ WYP0 ^ len, (r >> 64) as u64 ^ WYP1)
+}
+
+// Keys of 8 and 4 bytes (integers, `char`, most enums) take wyhash's own last
+// step only, one 128-bit multiply: the 4 M lookups of a hash map program hash
+// an `i64` each.
+fn hash_with(p: *u8, len: u64, seed: u64) -> u64 {
+	if len == 8 {
+		return wymix(r8(p, 0) ^ seed ^ WYP0, WYP1 ^ 0x8)
+	}
+	if len == 4 {
+		return wymix(r4(p, 0) ^ seed ^ WYP0, WYP1 ^ 0x4)
+	}
+	wyhash(p, len, seed)
+}
+
+// --- The seed -----------------------------------------------------------------
+//
+// Random per process, so the hashes of keys cannot be predicted from outside (a
+// map iterates in insertion order, so it never shows). It is made once: when
+// the first map operations of a program run on several tasks at once, every
+// thread must see the same seed, or keys hashed with an overwritten one are no
+// longer found. `seed_state` is 0 (none yet), 1 (one thread is making it) or 2
+// (ready); after the first hash each one costs one acquire load.
+
+let seed_state := atomic.Atomic[u32].new(0)
+let seed_value := atomic.Atomic[u64].new(0)
+
+extern fn getentropy(buf: *any, n: usize) -> i32
+
+fn hash_seed() -> u64 {
+	if counts.load_u32(&seed_state, atomic.Order.Acquire) == 2 {
+		return counts.load_u64(&seed_value, atomic.Order.Relaxed)
+	}
+	first_seed()
+}
+
+// The slow path of `hash_seed`: the first thread makes the seed, the others
+// spin until it is there (once per process). Never inlined: inside every map
+// operation it made them too large for the optimizer to inline `rt_map_get` (a
+// hash map program took 22% longer).
+fn first_seed() -> u64 {
+	@inline(false)
+	seed_once(&seed_state, &seed_value)
+}
+
+// The seed in `value`, made by the one thread that moves `state` from 0
+// to 1; every other thread waits for 2 (`state` and `value` are the
+// process's, or a test's own).
+fn seed_once(state: *atomic.Atomic[u32], value: *atomic.Atomic[u64]) -> u64 {
+	if counts.cas_u32(state, 0, 1, atomic.Order.SeqCst) {
+		let mut raw: u64 = 0
+		if getentropy(&raw as *any, 8) != 0 {
+			// No random bytes from the system: an address, which differs
+			// between runs where the system randomizes them.
+			raw = @intFromPtr(&raw) as u64 ^ 0x9E3779B97F4A7C15
+		}
+		counts.store_u64(value, raw ^ wymix(raw ^ WYP0, WYP1), atomic.Order.Relaxed)
+		counts.store_u32(state, 2, atomic.Order.Release)
+	}
+	// Another thread is making it: a few microseconds, so a spin (no
+	// system call: every target has none in common, WebAssembly's C
+	// library has no `sched_yield`).
+	while counts.load_u32(state, atomic.Order.Acquire) != 2 {
+	}
+	counts.load_u64(value, atomic.Order.Relaxed)
+}
+
+/// The hash of `n` bytes at `p` with the process's seed (a map key).
+extern fn mete_hash_bytes(p: *any, n: i64) -> u64 {
+	hash_with(p as *u8, n as u64, hash_seed())
+}
+
+/// The hash of `n` bytes at `p` with the fixed seed (a key of a map that is
+/// a `const`, or one copied from it before it first changes: prelude).
+extern fn mete_hash_bytes_fixed(p: *any, n: i64) -> u64 {
+	hash_with(p as *u8, n as u64, FIXED_SEED ^ wymix(FIXED_SEED ^ WYP0, WYP1))
+}
+
+// A test's seed: its state, its value and the go of the threads that
+// ask for it at once.
+struct SeedRace {
+	state: atomic.Atomic[u32]
+	value: atomic.Atomic[u64]
+	go: atomic.Atomic[u32]
+}
+
+extern fn race_for_seed(closure: *any, out: *any) {
+	let race: *SeedRace = @ptr((closure as *usize).*)
+	while counts.load_u32(&race.*.go, atomic.Order.Acquire) == 0 {
+	}
+	let o := out as *u64
+	o.* = seed_once(&race.*.state, &race.*.value)
+}
+
+extern fn mete_thread_spawn(run: extern fn(*any, *any), closure: *any, closure_size: i64, out_size: i64) -> i64
+extern fn mete_task_wait(h: i64, msg: *any) -> i32
+extern fn mete_task_take(h: i64, out: *any, size: i64)

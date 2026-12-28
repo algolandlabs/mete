@@ -1,0 +1,236 @@
+// The roots macOS trusts: its own, then what
+// the user or an administrator trusts or distrusts in Keychain Access (a
+// company's authority). `/etc/ssl/cert.pem`, which other systems' programs
+// read, lacks some of the newer ones and knows nothing of those choices.
+// Security is opened when first asked, not linked.
+
+const atomic := @import("std/atomic")
+const mem := @import("std/mem")
+
+extern fn dlopen(path: *u8, mode: i32) -> ?*any
+extern fn dlsym(handle: *any, name: *u8) -> ?*any
+
+// `RTLD_LAZY | RTLD_GLOBAL`.
+const OPEN_MODE: i32 = 0x1 | 0x8
+
+// kCFStringEncodingUTF8.
+const UTF8: u32 = 0x08000100
+
+// kCFNumberSInt32Type.
+const INT32: i64 = 3
+
+// Whose choices (SecTrustSettingsDomain): the user's are stronger.
+const USER: i32 = 0
+const ADMIN: i32 = 1
+
+// What a choice says (SecTrustSettingsResult).
+const TRUST_ROOT: i32 = 1
+const TRUST_AS_ROOT: i32 = 2
+const DENY: i32 = 3
+
+// The array of macOS's own roots, once asked for: Security takes a
+// twentieth of a second to make it, at every call, and only an update of
+// the system changes it. An array of CoreFoundation's that does not change
+// may be read by every thread; this one is kept while the program runs.
+let system_list := atomic.Atomic[usize].new(0)
+
+// What is chosen for a certificate.
+enum Choice {
+	Trust
+	Distrust
+	Nothing
+}
+
+// The functions used, looked up once a call. Every `*any` they give is an
+// object of CoreFoundation's; one from a function whose name has "Copy" or
+// "Create" is released here.
+struct Security {
+	release: extern fn(*any)
+	count: extern fn(*any) -> i64
+	at: extern fn(*any, i64) -> ?*any
+	value: extern fn(*any, *any) -> ?*any
+	number: extern fn(*any, i64, *i32) -> bool
+	equal: extern fn(*any, *any) -> bool
+	bytes: extern fn(*any) -> ?*u8
+	length: extern fn(*any) -> i64
+	text: extern fn(?*any, *u8, i64, u32, bool) -> ?*any
+	system: extern fn(*?*any) -> i32
+	chosen: extern fn(i32, *?*any) -> i32
+	settings: extern fn(*any, i32, *?*any) -> i32
+	der: extern fn(*any) -> ?*any
+	policy: extern fn(*any) -> ?*any
+	policy_oid: *any
+	ssl: *any
+
+	fn open() -> ?Security {
+		let cf := framework("CoreFoundation") else return none
+		let sec := framework("Security") else return none
+		Security{
+			release: (symbol(cf, "CFRelease") else return none) as extern fn(*any),
+			count: (symbol(cf, "CFArrayGetCount") else return none) as extern fn(*any) -> i64,
+			at: (symbol(cf, "CFArrayGetValueAtIndex") else return none) as extern fn(*any, i64) -> ?*any,
+			value: (symbol(cf, "CFDictionaryGetValue") else return none) as extern fn(*any, *any) -> ?*any,
+			number: (symbol(cf, "CFNumberGetValue") else return none) as extern fn(*any, i64, *i32) -> bool,
+			equal: (symbol(cf, "CFEqual") else return none) as extern fn(*any, *any) -> bool,
+			bytes: (symbol(cf, "CFDataGetBytePtr") else return none) as extern fn(*any) -> ?*u8,
+			length: (symbol(cf, "CFDataGetLength") else return none) as extern fn(*any) -> i64,
+			text: (symbol(cf, "CFStringCreateWithBytes") else return none) as extern fn(?*any, *u8, i64, u32, bool) -> ?*any,
+			system: (symbol(sec, "SecTrustCopyAnchorCertificates") else return none) as extern fn(*?*any) -> i32,
+			chosen: (symbol(sec, "SecTrustSettingsCopyCertificates") else return none) as extern fn(i32, *?*any) -> i32,
+			settings: (symbol(sec, "SecTrustSettingsCopyTrustSettings") else return none) as extern fn(*any, i32, *?*any) -> i32,
+			der: (symbol(sec, "SecCertificateCopyData") else return none) as extern fn(*any) -> ?*any,
+			policy: (symbol(sec, "SecPolicyCopyProperties") else return none) as extern fn(*any) -> ?*any,
+			policy_oid: ((symbol(sec, "kSecPolicyOid") else return none) as **any).*,
+			ssl: ((symbol(sec, "kSecPolicyAppleSSL") else return none) as **any).*,
+		}
+	}
+
+	// The DER of certificate `cert`; empty when it has none.
+	fn encoded(self, cert: *any) -> [..]u8 {
+		let der, bytes, length, release := self.der, self.bytes, self.length, self.release
+		let data := der(cert) else return []
+		defer release(data)
+		let from := bytes(data) else return []
+		mem.view(from, length(data)).clone()
+	}
+
+	// The entry `key` (one of kSecTrustSettings…, whose names are their own
+	// text) of the choice `entry`.
+	fn entry(self, entry: *any, key: str) -> ?*any {
+		let text, value, release := self.text, self.value, self.release
+		let k := text(none, key.c_str(), len(key), UTF8, false) else return none
+		defer release(k)
+		value(entry, k)
+	}
+
+	// Whether the choice `entry` is about TLS: it names no use at all, or
+	// that one.
+	fn for_tls(self, entry: *any) -> bool {
+		let policy, value, equal, release := self.policy, self.value, self.equal, self.release
+		let p := self.entry(entry, "kSecTrustSettingsPolicy") else return true
+		let about := policy(p) else return false
+		defer release(about)
+		let oid := value(about, self.policy_oid) else return false
+		equal(oid, self.ssl)
+	}
+
+	// What `domain` chose for certificate `cert`.
+	fn choice_of(self, cert: *any, domain: i32) -> Choice {
+		let settings, count, at, number, release := self.settings, self.count, self.at, self.number, self.release
+		let mut found: ?*any = none
+		if settings(cert, domain, &found) != 0 {
+			return Choice.Nothing
+		}
+		let list := found else return Choice.Nothing
+		defer release(list)
+		// No entries: trusted for everything.
+		if count(list) == 0 {
+			return Choice.Trust
+		}
+		let mut choice := Choice.Nothing
+		for i in 0..count(list) {
+			let entry := at(list, i) else continue
+			if not self.for_tls(entry) {
+				continue
+			}
+			let mut result := TRUST_ROOT
+			if let n := self.entry(entry, "kSecTrustSettingsResult") {
+				number(n, INT32, &result)
+			}
+			if result == DENY {
+				return Choice.Distrust
+			}
+			// Trust for one host, one program or one use of the key is not
+			// trust in an authority.
+			let narrow := self.entry(entry, "kSecTrustSettingsPolicyString") != none or self.entry(entry, "kSecTrustSettingsApplication") != none or self.entry(entry, "kSecTrustSettingsKeyUsage") != none
+			if not narrow and (result == TRUST_ROOT or result == TRUST_AS_ROOT) {
+				choice = Choice.Trust
+			}
+		}
+		choice
+	}
+
+	// What is chosen for `cert`: by the user, else by an administrator.
+	fn choice(self, cert: *any) -> Choice {
+		let user := self.choice_of(cert, USER)
+		if user == Choice.Nothing { self.choice_of(cert, ADMIN) } else { user }
+	}
+
+	// macOS's own roots (`system_list`).
+	fn own_roots(self) -> ?*any {
+		let kept := system_list.load(order: atomic.Order.Acquire)
+		if kept != 0 {
+			let list: *any = @ptr(kept)
+			return list
+		}
+		let system, release := self.system, self.release
+		let mut made: ?*any = none
+		if system(&made) != 0 {
+			return none
+		}
+		let list := made else return none
+		if system_list.compare_exchange(0, @intFromPtr(list), order: atomic.Order.AcqRel) {
+			return list
+		}
+		// Another task was first.
+		release(list)
+		let first: *any = @ptr(system_list.load(order: atomic.Order.Acquire))
+		first
+	}
+
+	// The DER of each certificate of `list`.
+	fn encoded_all(self, list: *any) -> [..][..]u8 {
+		let count, at := self.count, self.at
+		let mut out: [..][..]u8
+		for i in 0..count(list) {
+			if let cert := at(list, i) {
+				out.append(self.encoded(cert))
+			}
+		}
+		out
+	}
+}
+
+fn framework(name: str) -> ?*any {
+	dlopen("/System/Library/Frameworks/{name}.framework/{name}".c_str(), OPEN_MODE)
+}
+
+fn symbol(lib: *any, name: str) -> ?*any {
+	dlsym(lib, name.c_str())
+}
+
+/// The DER of every root certificate macOS trusts for TLS servers: its own
+/// but those the user or an administrator distrusts, and the ones they
+/// added. One may be named twice. None when Security does not answer.
+pub fn anchors() -> [..][..]u8 {
+	let mut out: [..][..]u8
+	let sec := Security.open() else return out
+	let chosen, count, at, release := sec.chosen, sec.count, sec.at, sec.release
+	// Only a certificate in one of these two lists has a choice to ask for.
+	// They are asked every time: a choice made while the program runs counts.
+	let mut refused: [..][..]u8
+	for domain in [USER, ADMIN] {
+		let mut found: ?*any = none
+		if chosen(domain, &found) != 0 {
+			continue
+		}
+		let list := found else continue
+		for i in 0..count(list) {
+			let cert := at(list, i) else continue
+			match sec.choice(cert) {
+				Trust => out.append(sec.encoded(cert))
+				Distrust => refused.append(sec.encoded(cert))
+				Nothing => {}
+			}
+		}
+		release(list)
+	}
+	if let list := sec.own_roots() {
+		for der in sec.encoded_all(list) {
+			if not refused.contains(der) {
+				out.append(der)
+			}
+		}
+	}
+	out
+}

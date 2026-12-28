@@ -1,0 +1,351 @@
+// Time zones: the offset from UTC at a moment.
+//
+//     let tashkent := time.Zone.named("Asia/Tashkent") else panic("no zone")
+//     tashkent.offset_at(0)                       // 18000 (+05:00)
+//     time.Zone.fixed_hm(5, 30)                   // +05:30
+//     time.Zone.parse("-08:00")                   // an offset
+//
+// Four kinds: UTC, a fixed offset (`+05:30`), the zone of the machine
+// (`local`), and a named zone of the IANA database that the system keeps
+// (`Europe/Paris`, with its daylight saving rules, past and future as the
+// system knows them). The names are looked up in the system's zone files
+// (`/usr/share/zoneinfo`, or `$TZDIR`); a system with none has only the first
+// two kinds and the machine's zone. Windows has none, so a program for it
+// carries the database itself (`zonedb_windows.mete`); its machine's zone is by
+// the system's own rules.
+
+const fs := @import("std/fs")
+const mem := @import("std/mem")
+const path := @import("std/path")
+const task := @import("std/task")
+const TimeError := @import("error.mete").TimeError
+const tzif := @import("tzif.mete")
+const zonedb := @import("zonedb.mete")
+
+extern fn mete_time_zone(name: *u8, nlen: u64, secs: i64, abbr: *u8, cap: u64, out: *i64) -> i32
+extern fn mete_os_getenv(name: *u8, nlen: u64, buf: *u8, cap: u64) -> i64
+
+// The folders a system keeps the zone files in, after `$TZDIR`.
+const ZONE_DIRS: [4]str = ["/usr/share/zoneinfo", "/var/db/timezone/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo"]
+
+const UTC: i64 = 0
+const FIXED: i64 = 1
+const LOCAL: i64 = 2
+const NAMED: i64 = 3
+
+// The longest offset of a zone: a day is not an offset.
+const MAX_OFFSET: i64 = 86399
+
+/// What a zone says about one moment.
+pub struct ZoneInfo {
+	/// Seconds east of UTC (negative to the west).
+	pub offset: i64
+	/// Whether daylight saving time is in effect.
+	pub dst: bool
+	/// The short name in use: "UTC", "CET", "+05"; empty when the zone has none.
+	pub abbr: str
+}
+
+/// A time zone: UTC, a fixed offset, a named zone of the system database, or the local zone.
+pub struct Zone {
+	kind: i64
+	fixed_offset: i64
+	label: str
+	// A named or local zone read from its file or `TZ` rule; `none` when the
+	// system's zone could only be asked through the C library. A handle, so
+	// copies of the zone share one reading; read-only after it is made, the
+	// lock is only what lets tasks share it.
+	data: ?task.Mutex[tzif.Tzif] = none
+
+	/// UTC.
+	pub fn utc() -> Zone {
+		Zone{kind: UTC, fixed_offset: 0, label: "UTC"}
+	}
+
+	/// A fixed offset from UTC in seconds, east positive; less than a day.
+	pub fn fixed(seconds: i64) -> TimeError!Zone {
+		if seconds < -MAX_OFFSET or seconds > MAX_OFFSET {
+			return TimeError.Invalid("offset {seconds} seconds")
+		}
+		if seconds == 0 {
+			return Zone.utc()
+		}
+		Zone{kind: FIXED, fixed_offset: seconds, label: offset_text(seconds, true)}
+	}
+
+	/// `fixed_hm(5, 30)` is +05:30; `fixed_hm(-3, 30)` is -03:30 (the sign is the
+	/// hour's, and the minutes follow it).
+	pub fn fixed_hm(hours: i64, minutes: i64) -> TimeError!Zone {
+		if minutes < 0 or minutes > 59 {
+			return TimeError.Invalid("offset minutes {minutes}")
+		}
+		let sign := if hours < 0 { -1 } else { 1 }
+		Zone.fixed(hours * 3600 + sign * minutes * 60)
+	}
+
+	/// The zone of the machine the program runs on (its `TZ`, or the system's
+	/// choice).
+	pub fn local() -> Zone {
+		Zone{kind: LOCAL, fixed_offset: 0, label: "Local", data: local_data()}
+	}
+
+	/// A zone of the database by name: "Asia/Tashkent", "America/New_York",
+	/// "UTC". An error for a name the system does not know.
+	pub fn named(name: str) -> TimeError!Zone {
+		if name == "UTC" or name == "Z" or name == "GMT" or name == "Etc/UTC" {
+			return Zone.utc()
+		}
+		if not name_ok(name) {
+			return TimeError.UnknownZone(name)
+		}
+		if let data := named_data(name) {
+			return Zone{kind: NAMED, fixed_offset: 0, label: name, data: data}
+		}
+		// No file this code can read: the C library may still know it.
+		let mut buf := mem.uninit_array[u8](16)
+		let mut out := mem.uninit_array[i64](3)
+		let r := mete_time_zone(name.c_str(), len(name) as u64, 0, &buf[0], 16, &out[0])
+		if r == -1 {
+			return TimeError.UnknownZone(name)
+		}
+		Zone{kind: NAMED, fixed_offset: 0, label: name}
+	}
+
+	/// Reads any way to say a zone: `UTC`, `Z`, `Local`, an offset (`+05:30`,
+	/// `-0800`, `+05`) or a name of the database.
+	pub fn parse(text: str) -> TimeError!Zone {
+		if text == "Local" {
+			return Zone.local()
+		}
+		if len(text) > 0 and (text[0] == '+' or text[0] == '-') {
+			let secs := parse_offset(text) else return TimeError.Parse("zone offset \"{text}\"")
+			return Zone.fixed(secs)
+		}
+		Zone.named(text)
+	}
+
+	/// "UTC", "+05:30", "Local" or the name given.
+	pub fn name(self) -> str {
+		self.label
+	}
+
+	/// Whether this is the UTC zone.
+	pub fn is_utc(self) -> bool {
+		self.kind == UTC
+	}
+
+	/// What the zone says at the Unix time `secs`.
+	pub fn info_at(self, secs: i64) -> ZoneInfo {
+		if self.kind == UTC {
+			return ZoneInfo{offset: 0, dst: false, abbr: "UTC"}
+		}
+		if self.kind == FIXED {
+			return ZoneInfo{offset: self.fixed_offset, dst: false, abbr: offset_text(self.fixed_offset, false)}
+		}
+		if let data := self.data {
+			let g := data.lock()
+			let t := g.*.info(secs)
+			return ZoneInfo{offset: t.offset, dst: t.dst, abbr: t.abbr}
+		}
+		let mut buf := mem.uninit_array[u8](16)
+		let mut out := mem.uninit_array[i64](3)
+		let r := if self.kind == LOCAL {
+			mete_time_zone("".c_str(), 0, secs, &buf[0], 16, &out[0])
+		} else {
+			mete_time_zone(self.label.c_str(), len(self.label) as u64, secs, &buf[0], 16, &out[0])
+		}
+		if r != 0 {
+			// A moment the system cannot convert (years far from now).
+			return ZoneInfo{offset: 0, dst: false, abbr: ""}
+		}
+		ZoneInfo{offset: out[0], dst: out[1] != 0, abbr: @intrinsic("str_from_bytes", buf[0..out[2]])}
+	}
+
+	/// Seconds east of UTC at the Unix time `secs`.
+	pub fn offset_at(self, secs: i64) -> i64 {
+		if self.kind == UTC {
+			return 0
+		}
+		if self.kind == FIXED {
+			return self.fixed_offset
+		}
+		self.info_at(secs).offset
+	}
+
+	// The Unix time of a wall-clock reading of this zone, given as seconds
+	// since 1970-01-01 00:00:00 as if it were UTC (`local`).
+	//
+	/// A clock change makes two special cases. A reading that happens twice
+	/// (the clock goes back) is the first time. A reading that never happens
+	/// (the clock jumps forward) is read with the offset from before the jump,
+	/// so it lands after the jump, by the length of the jump: 02:30 where the
+	/// clock goes 02:00 -> 03:00 is 03:30.
+	pub fn resolve(self, local: i64) -> i64 {
+		if self.kind == UTC {
+			return local
+		}
+		if self.kind == FIXED {
+			return local - self.fixed_offset
+		}
+		// The offsets in force a day before and a day after (no zone changes
+		// twice in two days): one of them makes the reading real.
+		let before := self.offset_at(local - 86400)
+		let after := self.offset_at(local + 86400)
+		let a := local - before
+		let b := local - after
+		let a_ok := self.offset_at(a) == before
+		let b_ok := self.offset_at(b) == after
+		if a_ok and b_ok {
+			return if a < b { a } else { b }
+		}
+		if a_ok {
+			return a
+		}
+		if b_ok {
+			return b
+		}
+		a
+	}
+}
+
+// --- Zone files
+// --------------------------------------------------------------------
+
+// Only the characters of database names ("America/Argentina/Buenos_Aires",
+// "Etc/GMT+5"), no `.`: a name cannot reach a file outside the zone folder.
+fn name_ok(name: str) -> bool {
+	if len(name) == 0 or len(name) > 64 or name[0] == '/' as u8 {
+		return false
+	}
+	for c in name.bytes() {
+		let ok := (c >= 'a' as u8 and c <= 'z' as u8) or (c >= 'A' as u8 and c <= 'Z' as u8) or (c >= '0' as u8 and c <= '9' as u8) or c == '_' as u8 or c == '-' as u8 or c == '+' as u8 or c == '/' as u8
+		if not ok {
+			return false
+		}
+	}
+	true
+}
+
+// An environment variable, `none` when unset (std.os cannot be imported
+// here: it imports this package).
+fn env(name: str) -> ?str {
+	let mut buf := mem.uninit_array[u8](256)
+	let n := mete_os_getenv(name.c_str(), len(name) as u64, &buf[0], 256)
+	if n < 0 or n > 256 {
+		return none
+	}
+	let text := str.from_utf8(buf[0..n]) else return none
+	text
+}
+
+// The zone file at `path`, read; `none` when it cannot be read or is not
+// a zone file.
+fn load(path: str) -> ?task.Mutex[tzif.Tzif] {
+	let bytes := fs.read_file(path) else return none
+	let data := tzif.parse(bytes) else return none
+	task.Mutex[tzif.Tzif].new(data)
+}
+
+// The file of the zone `name` in `$TZDIR` or the system's folders.
+fn named_data(name: str) -> ?task.Mutex[tzif.Tzif] {
+	if let dir := env("TZDIR") {
+		if len(dir) > 0 {
+			if let data := load("{dir}/{name}") {
+				return data
+			}
+		}
+	}
+	for dir in ZONE_DIRS {
+		if let data := load("{dir}/{name}") {
+			return data
+		}
+	}
+	let bytes := zonedb.find(name) else return none
+	let data := tzif.parse(bytes) else return none
+	task.Mutex[tzif.Tzif].new(data)
+}
+
+// The machine's zone: `TZ` (a zone name, `:name`, a file path or a POSIX
+// rule such as `EST5EDT,M3.2.0,M11.1.0`), else `/etc/localtime`. `none`
+// leaves the question to the C library, as before.
+fn local_data() -> ?task.Mutex[tzif.Tzif] {
+	if let tz := env("TZ") {
+		let spec := if len(tz) > 0 and tz[0] == ':' as u8 { tz[1..len(tz)] } else { tz }
+		if len(spec) == 0 {
+			// An empty `TZ` is UTC (POSIX).
+			return rule_data("UTC0")
+		}
+		if path.is_abs(spec) {
+			return load(spec)
+		}
+		if name_ok(spec) {
+			if let data := named_data(spec) {
+				return data
+			}
+		}
+		return rule_data(spec)
+	}
+	load("/etc/localtime")
+}
+
+// A zone made of a POSIX rule alone; `none` when `text` is not one.
+fn rule_data(text: str) -> ?task.Mutex[tzif.Tzif] {
+	let parsed := tzif.parse_rule(text) else return none
+	let rule := parsed else return none
+	task.Mutex[tzif.Tzif].new(tzif.from_rule(rule))
+}
+
+/// `+05:30` (`colon`), or `+0530`; seconds, if the offset has any, are dropped.
+pub fn offset_text(seconds: i64, colon: bool) -> str {
+	let sign := if seconds < 0 { "-" } else { "+" }
+	let a := if seconds < 0 { -seconds } else { seconds }
+	let h := a / 3600
+	let m := a % 3600 / 60
+	if colon {
+		"{sign}{h:02}:{m:02}"
+	} else {
+		"{sign}{h:02}{m:02}"
+	}
+}
+
+/// Reads `+05:30`, `-0800`, `+05`, `Z` as seconds; None for anything else.
+pub fn parse_offset(text: str) -> ?i64 {
+	if text == "Z" or text == "z" {
+		return 0
+	}
+	let b := text.bytes()
+	if len(b) < 3 or (b[0] != '+' and b[0] != '-') {
+		return none
+	}
+	let sign: i64 = if b[0] == '-' { -1 } else { 1 }
+	let body := text[1..len(b)]
+	let mut hh := ""
+	let mut mm := "00"
+	if len(body) == 2 {
+		hh = body
+	} else if len(body) == 4 {
+		hh = body[0..2]
+		mm = body[2..4]
+	} else if len(body) == 5 and body[2..3] == ":" {
+		hh = body[0..2]
+		mm = body[3..5]
+	} else {
+		return none
+	}
+	for c in hh.bytes() {
+		if c < '0' or c > '9' {
+			return none
+		}
+	}
+	for c in mm.bytes() {
+		if c < '0' or c > '9' {
+			return none
+		}
+	}
+	let h := hh.parse_int() else return none
+	let m := mm.parse_int() else return none
+	if h > 23 or m > 59 {
+		return none
+	}
+	sign * (h * 3600 + m * 60)
+}

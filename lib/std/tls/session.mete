@@ -1,0 +1,945 @@
+// What both sides of TLS 1.3 share (RFC 8446):
+// the records and their protection, the key schedule, alerts, key updates.
+// Bytes in, bytes out, no sockets. handshake.mete (the client) and
+// server.mete (the server) do their handshakes over a `Session`; after it the
+// `Session` alone is the connection.
+
+const crypto := @import("std/crypto")
+const Algorithm := crypto.Algorithm
+const kdf := crypto.kdf
+const keys := crypto.keys
+const time := @import("std/time")
+const tickets := @import("tickets.mete")
+const x509 := @import("x509.mete")
+
+/// What went wrong in TLS. `alert` is the alert sent or received (RFC 8446
+/// §6), 0 when none applies.
+pub error TlsError {
+	/// The peer broke the protocol (a bad message, a MAC that fails).
+	Protocol(why: str, alert: i64)
+	/// The server's certificate was not accepted.
+	Certificate(why: str)
+	/// The server sent a fatal alert.
+	Alert(code: i64, name: str)
+	/// The server does not speak TLS 1.3.
+	Version(why: str)
+	/// The connection closed or failed underneath.
+	Io(why: str)
+	/// The peer closed the connection cleanly (close_notify).
+	Closed
+}
+
+// Record content types and handshake message types.
+pub const CHANGE_CIPHER_SPEC := 20
+pub const ALERT := 21
+pub const HANDSHAKE := 22
+pub const APPLICATION_DATA := 23
+
+pub const CLIENT_HELLO := 1
+pub const SERVER_HELLO := 2
+pub const NEW_SESSION_TICKET := 4
+pub const ENCRYPTED_EXTENSIONS := 8
+pub const CERTIFICATE := 11
+pub const CERTIFICATE_REQUEST := 13
+pub const CERTIFICATE_VERIFY := 15
+pub const FINISHED := 20
+pub const KEY_UPDATE := 24
+pub const MESSAGE_HASH := 254
+
+// The extension quic_transport_parameters (RFC 9001 §8.2).
+pub const QUIC_PARAMS := 57
+
+// Groups (RFC 8446 §4.2.7).
+pub const X25519_GROUP := 0x001d
+pub const P256_GROUP := 0x0017
+pub const P384_GROUP := 0x0018
+
+// The most a record holds, and the most a protected one may take.
+pub const MAX_PLAIN := 16384
+pub const MAX_RECORD := MAX_PLAIN + 256
+// After so many records our keys move on: AES-GCM's bound is 2^24.5 full ones
+// (RFC 8446 §5.5).
+pub const MOST_RECORDS: u64 = 1 << 24
+
+/// A cipher suite: its code, hash, key length.
+pub struct Suite {
+	pub id: i64
+	pub hash: Algorithm
+	pub key_len: i64
+
+	pub fn hash_len(self) -> i64 {
+		len(self.hash.sum([]))
+	}
+}
+
+pub fn suite_of(id: i64) -> ?Suite {
+	match id {
+		0x1301 => Suite{id: id, hash: Algorithm.Sha256, key_len: 16}
+		0x1302 => Suite{id: id, hash: Algorithm.Sha384, key_len: 32}
+		0x1303 => Suite{id: id, hash: Algorithm.Sha256, key_len: 32}
+		_ => none
+	}
+}
+
+/// One direction's record protection: the traffic secret, key, IV and
+/// sequence number (RFC 8446 §5.3, §7.3).
+pub struct Keys {
+	pub suite: Suite
+	pub secret: [..]u8
+	pub key: [..]u8
+	pub iv: [..]u8
+	pub seq: u64 = 0
+
+	/// The keys of a traffic secret.
+	pub fn of(suite: Suite, secret: []u8) -> Keys {
+		Keys{suite: suite, secret: secret.clone(), key: expand_label(suite.hash, secret, "key", [], suite.key_len), iv: expand_label(suite.hash, secret, "iv", [], 12)}
+	}
+
+	// The per-record nonce: the IV XOR the sequence number (left-padded).
+	pub fn nonce(self) -> [..]u8 {
+		let mut n := self.iv.clone()
+		for k in 0..8 {
+			n[11 - k] ^= ((self.seq >> (8 * k) as u64) & 0xff) as u8
+		}
+		n
+	}
+
+	/// The keys after these (a KeyUpdate, RFC 8446 §7.2).
+	pub fn following(self) -> Keys {
+		let h := self.suite.hash
+		Keys.of(self.suite, expand_label(h, self.secret, "traffic upd", [], self.suite.hash_len()))
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"tls.Keys"
+	}
+
+	/// A record of `content` of type `kind`, protected.
+	pub fn seal(mut self, kind: i64, content: []u8) -> [..]u8 {
+		let mut inner := content.clone()
+		inner.append(kind as u8)
+		let n := len(inner) + 16
+		let header: [..]u8 = [APPLICATION_DATA as u8, 3, 3, (n >> 8) as u8, (n & 0xff) as u8]
+		let sealed := aead_seal(self.suite, self.key, self.nonce(), inner, header)
+		self.seq += 1
+		let mut out := header.clone()
+		out.append_all(sealed)
+		out
+	}
+
+	/// A protected record's body opened: (content type, content).
+	pub fn open(mut self, header: []u8, body: []u8) -> TlsError!(i64, [..]u8) {
+		let inner := aead_open(self.suite, self.key, self.nonce(), body, header) else {
+			return TlsError.Protocol("a record that does not decrypt (bad_record_mac)", 20)
+		}
+		self.seq += 1
+		// The content type is the last byte that is not zero padding.
+		let mut end := len(inner)
+		while end > 0 and inner[end - 1] == 0 {
+			end -= 1
+		}
+		if end == 0 {
+			return TlsError.Protocol("a record of padding only", 10)
+		}
+		(inner[end - 1] as i64, inner[0..end - 1].clone())
+	}
+}
+
+pub fn aead_seal(s: Suite, key: []u8, nonce: []u8, plain: []u8, aad: []u8) -> [..]u8 {
+	if s.id == 0x1303 {
+		let c := crypto.ChaCha20Poly1305.new(key) else panic("unreachable: a 32-byte key")
+		return c.seal(nonce, plain, aad) else panic("unreachable: a 12-byte nonce")
+	}
+	let c := crypto.AesGcm.new(key) else panic("unreachable: an AES key")
+	c.seal(nonce, plain, aad) else panic("unreachable: a 12-byte nonce")
+}
+
+pub fn aead_open(s: Suite, key: []u8, nonce: []u8, sealed: []u8, aad: []u8) -> ?[..]u8 {
+	if s.id == 0x1303 {
+		let c := crypto.ChaCha20Poly1305.new(key) else return none
+		return match c.open(nonce, sealed, aad) {
+			ok(p) => p
+			err(_) => none
+		}
+	}
+	let c := crypto.AesGcm.new(key) else return none
+	match c.open(nonce, sealed, aad) {
+		ok(p) => p
+		err(_) => none
+	}
+}
+
+// --- the key schedule (RFC 8446 §7.1) ---
+
+/// HKDF-Expand-Label(secret, label, context, length).
+pub fn expand_label(h: Algorithm, secret: []u8, label: str, context: []u8, length: i64) -> [..]u8 {
+	let full := "tls13 {label}".bytes()
+	let mut info: [..]u8 = [(length >> 8) as u8, (length & 0xff) as u8, len(full) as u8]
+	info.append_all(full)
+	info.append(len(context) as u8)
+	info.append_all(context)
+	kdf.hkdf_expand(h, secret, info, length) else panic("unreachable: a short HKDF output")
+}
+
+/// Derive-Secret(secret, label, messages) = Expand-Label(secret, label,
+/// Hash(messages), Hash.length).
+pub fn derive_secret(h: Algorithm, secret: []u8, label: str, transcript: []u8) -> [..]u8 {
+	let hl := len(h.sum([]))
+	expand_label(h, secret, label, h.sum(transcript), hl)
+}
+
+/// HKDF-Extract(salt, ikm).
+pub fn extract(h: Algorithm, salt: []u8, ikm: []u8) -> [..]u8 {
+	kdf.hkdf_extract(h, salt, ikm)
+}
+
+/// The keys a handshake message goes under. Over QUIC each level is a
+/// stream of messages of its own (RFC 9001 §4.1.3).
+pub enum Level {
+	Initial
+	Handshake
+	Application
+}
+
+/// Messages for the peer, at one level.
+pub struct Said {
+	pub level: Level
+	pub data: [..]u8
+}
+
+/// A secret QUIC makes its packet keys from.
+pub struct Secret {
+	pub level: Level
+	/// Whether it seals what we send; else it opens what comes.
+	pub sending: bool
+	pub suite: Suite
+	pub secret: [..]u8
+
+	/// What a `print` shows: no secret.
+	pub fn format(self) -> str {
+		"tls.Secret"
+	}
+}
+
+/// What a handshake gives QUIC in place of records (RFC 9001 §4).
+pub struct Quic {
+	/// Whether QUIC carries the handshake.
+	pub on: bool = false
+	/// The transport parameters of this side, and the peer's once they came.
+	/// They are proven only when the handshake is done.
+	pub params: [..]u8 = []
+	pub peer_params: ?[..]u8 = none
+	/// Messages to send, in order.
+	pub said: [..]Said = []
+	/// Secrets not taken yet, in the order they came to be.
+	pub secrets: [..]Secret = []
+	/// The alert that ended the handshake, for a CONNECTION_CLOSE; -1 for none.
+	pub alert: i64 = -1
+	// The levels messages come and go at now.
+	pub reads: Level = Level.Initial
+	pub writes: Level = Level.Initial
+}
+
+/// The records of one connection, seen from one side: what came is opened and
+/// sorted, what goes out is sealed.
+pub struct Session {
+	/// Whether we are the server: only for the words of errors.
+	pub server: bool = false
+	/// Record protection now; none while messages go in clear.
+	pub read: ?Keys = none
+	pub write: ?Keys = none
+	/// True once the handshake is done.
+	pub connected: bool = false
+	/// Records to send.
+	pub outbox: [..]u8 = []
+	/// Application data received.
+	pub received: [..]u8 = []
+	/// The peer sent close_notify.
+	pub closed: bool = false
+	/// Whether a ChangeCipherSpec may come: a server takes none before the
+	/// first ClientHello.
+	pub ccs_allowed: bool = true
+	/// Bytes of early data that may still be thrown away: a client that kept
+	/// a ticket of another server sends some, and is not to fail for it
+	/// (RFC 8446 §4.2.10).
+	pub skip_early: i64 = 0
+	/// A client's: where to keep the tickets that come.
+	pub keep: ?Keep = none
+	/// A server's: handshake messages (its tickets) that go out before the
+	/// first data. Not at once: a client that says its piece and leaves
+	/// without reading would find them unread, and its system would take back
+	/// what it had sent.
+	pub before_data: [..][..]u8 = []
+	/// The longest handshake message taken.
+	pub most_message: i64 = 262144
+	/// When QUIC carries the handshake there are no records: what would be in
+	/// them is here.
+	pub quic: Quic = Quic{}
+	// Inbound bytes not yet a whole record; handshake messages not yet whole
+	// or not yet asked for.
+	inbox: [..]u8 = []
+	messages: [..]u8 = []
+	// The peer asked for new keys of ours, and got none yet.
+	update_due: bool = false
+	// An alert ended the connection: ours is in the outbox, or the peer's
+	// has come.
+	failed: bool = false
+
+	/// A client's side of a connection that begins.
+	pub fn client() -> Session {
+		Session{}
+	}
+
+	/// A server's; it takes no handshake message longer than `most_message`.
+	pub fn server_side(most_message: i64) -> Session {
+		Session{server: true, ccs_allowed: false, most_message: most_message}
+	}
+
+	/// Bytes from the peer.
+	pub fn put(mut self, data: []u8) {
+		self.inbox.append_all(data)
+	}
+
+	/// Bytes from the peer once the handshake is done: what they hold is in
+	/// `received`. After an error the outbox has the alert for the peer.
+	pub fn feed(mut self, data: []u8) -> TlsError! {
+		self.put(data)
+		match self.next() {
+			ok(_) => {}
+			err(e) => return self.fail(e)
+		}
+	}
+
+	/// Handshake messages from the peer, that QUIC brought at `level`; `next`
+	/// gives them. Each level's bytes come in order and once.
+	pub fn put_messages(mut self, level: Level, data: []u8) -> TlsError! {
+		if len(data) == 0 {
+			return
+		}
+		if level != self.quic.reads {
+			return TlsError.Protocol("a handshake message under keys that are not its own (unexpected_message)", 10)
+		}
+		self.messages.append_all(data)
+	}
+
+	/// The next whole handshake message of what came, or none when more must
+	/// come first. After the handshake there is none: tickets and new keys
+	/// are handled here.
+	///
+	/// One at a time, so that the records after a message are opened with the
+	/// keys it brought.
+	pub fn next(mut self) -> TlsError!?[..]u8 {
+		while true {
+			if let msg := try self.whole_message() {
+				if not self.connected {
+					return msg
+				}
+				try self.after_handshake(msg)
+				continue
+			}
+			if self.closed {
+				// Nothing after a close_notify counts.
+				self.inbox = []
+				return none
+			}
+			let more := try self.one_record()
+			if not more {
+				return none
+			}
+		}
+		none
+	}
+
+	/// The keys of what comes from now on, `level` for QUIC. No message may be
+	/// waiting, in part or whole: it came under the old ones.
+	pub fn change_read(mut self, k: Keys, level: Level = Level.Application) -> TlsError! {
+		if len(self.messages) > 0 {
+			return TlsError.Protocol("a handshake message that goes on under the new keys (unexpected_message)", 10)
+		}
+		self.read = k.clone()
+		if self.quic.on {
+			self.quic.reads = level
+			self.quic.secrets.append(Secret{level: level, sending: false, suite: k.suite, secret: k.secret.clone()})
+		}
+	}
+
+	/// The keys of what we send from now on, `level` for QUIC.
+	pub fn change_write(mut self, k: Keys, level: Level) {
+		self.write = k.clone()
+		if self.quic.on {
+			self.quic.writes = level
+			self.quic.secrets.append(Secret{level: level, sending: true, suite: k.suite, secret: k.secret.clone()})
+		}
+	}
+
+	/// For middleboxes that expect TLS 1.2 (RFC 8446, appendix D.4); QUIC has
+	/// none of it (RFC 9001 §8.4).
+	pub fn change_cipher_spec(mut self) {
+		if not self.quic.on {
+			self.outbox.append_all(CCS)
+		}
+	}
+
+	/// The peer's transport parameters, the contents of extension 57.
+	pub fn take_params(mut self, data: []u8) {
+		if self.quic.on {
+			self.quic.peer_params = data.clone()
+		}
+	}
+
+	/// Whether they are there as they must be: always over QUIC.
+	pub fn check_params(self) -> TlsError! {
+		if self.quic.on and self.quic.peer_params == none {
+			return TlsError.Protocol("the {self.peer()} sent no QUIC transport parameters (missing_extension)", 109)
+		}
+	}
+
+	/// Extension 57 with ours, empty when it is not QUIC.
+	pub fn params_extension(self) -> [..]u8 {
+		if not self.quic.on {
+			return []
+		}
+		extension(QUIC_PARAMS, self.quic.params)
+	}
+
+	/// The messages to send over QUIC, taken.
+	pub fn take_said(mut self) -> [..]Said {
+		let out := self.quic.said.clone()
+		self.quic.said = []
+		out
+	}
+
+	/// The secrets that are new, taken.
+	pub fn take_secrets(mut self) -> [..]Secret {
+		let out := self.quic.secrets.clone()
+		self.quic.secrets = []
+		out
+	}
+
+	/// A handshake message into the outbox.
+	pub fn send_message(mut self, msg: []u8) {
+		if self.quic.on {
+			self.quic.said.append(Said{level: self.quic.writes, data: msg.clone()})
+			return
+		}
+		let mut at := 0
+		while at < len(msg) {
+			let end := if at + 16384 < len(msg) { at + 16384 } else { len(msg) }
+			self.send_record(HANDSHAKE, msg[at..end])
+			at = end
+		}
+	}
+
+	/// Application data, protected, into the outbox.
+	pub fn send(mut self, data: []u8) -> TlsError! {
+		if not self.connected {
+			return TlsError.Protocol("data before the handshake is done", 10)
+		}
+		self.answer_update()
+		let first := self.before_data.clone()
+		self.before_data = []
+		for m in first {
+			self.send_message(m)
+		}
+		let mut at := 0
+		while at < len(data) {
+			let end := if at + 16384 < len(data) { at + 16384 } else { len(data) }
+			self.send_record(APPLICATION_DATA, data[at..end])
+			at = end
+			if let w := self.write {
+				if w.seq >= MOST_RECORDS {
+					self.new_write_keys()
+				}
+			}
+		}
+	}
+
+	/// The outbox emptied: what must be sent.
+	pub fn take_outbox(mut self) -> [..]u8 {
+		self.answer_update()
+		let out := self.outbox.clone()
+		self.outbox = []
+		out
+	}
+
+	/// close_notify into the outbox; nothing when an alert has ended the
+	/// connection already.
+	pub fn close(mut self) {
+		if self.write == none or self.failed {
+			return
+		}
+		self.send_record(ALERT, [1, 0])
+	}
+
+	/// The connection ends by `e`: its alert, for the peer, into the outbox.
+	/// (`e` back, to return it.)
+	pub fn fail(mut self, e: TlsError) -> TlsError {
+		let code := match e {
+			Protocol(_, alert) => alert
+			Certificate(_) => 42
+			Version(_) => 70
+			_ => 0
+		}
+		if self.quic.on {
+			if code != 0 and self.quic.alert < 0 {
+				self.quic.alert = code
+			}
+		} else if code != 0 and not self.failed {
+			self.send_record(ALERT, [2, code as u8])
+		}
+		self.failed = true
+		e
+	}
+
+	fn send_record(mut self, kind: i64, content: []u8) {
+		if let w0 := self.write {
+			let mut w := w0
+			self.outbox.append_all(w.seal(kind, content))
+			self.write = w
+		} else {
+			self.outbox.append_all(plain_record(kind, content))
+		}
+	}
+
+	// The peer's name in errors.
+	fn peer(self) -> str {
+		if self.server { "client" } else { "server" }
+	}
+
+	// The first message of `messages`, when it is whole.
+	fn whole_message(mut self) -> TlsError!?[..]u8 {
+		if len(self.messages) < 4 {
+			return none
+		}
+		let n := (self.messages[1] as i64) << 16 | (self.messages[2] as i64) << 8 | self.messages[3] as i64
+		if n > self.most_message {
+			return TlsError.Protocol("a handshake message of {n} bytes (illegal_parameter)", 47)
+		}
+		if len(self.messages) < 4 + n {
+			return none
+		}
+		let msg := self.messages[0..4 + n].clone()
+		self.messages = self.messages[4 + n..].clone()
+		msg
+	}
+
+	// The next record of the inbox, sorted; false when it is not whole.
+	fn one_record(mut self) -> TlsError!bool {
+		if len(self.inbox) == 0 {
+			return false
+		}
+		// A record starts with its type, 20 … 23; anything else means the
+		// other side does not speak TLS at all (often plain HTTP).
+		let kind := self.inbox[0] as i64
+		if kind < CHANGE_CIPHER_SPEC or kind > APPLICATION_DATA {
+			return self.not_tls(kind)
+		}
+		if len(self.inbox) < 5 {
+			return false
+		}
+		let n := (self.inbox[3] as i64) << 8 | self.inbox[4] as i64
+		let most := if kind == APPLICATION_DATA { MAX_RECORD } else { MAX_PLAIN }
+		if n > most {
+			return TlsError.Protocol("a record of {n} bytes (record_overflow)", 22)
+		}
+		if len(self.inbox) < 5 + n {
+			return false
+		}
+		let header := self.inbox[0..5].clone()
+		let body := self.inbox[5..5 + n].clone()
+		self.inbox = self.inbox[5 + n..].clone()
+		try self.record(kind, header, body)
+		true
+	}
+
+	fn not_tls(self, kind: i64) -> TlsError {
+		let mut what := "its first byte is {kind}"
+		if self.read == none and self.server and kind >= 65 and kind <= 90 {
+			what = "it asks in plain HTTP, or in another protocol of text"
+		} else if len(self.inbox) >= 4 and self.inbox[0..4] == "HTTP".bytes() {
+			what = "it answered in plain HTTP"
+		}
+		TlsError.Protocol("the {self.peer()} does not speak TLS ({what})", 10)
+	}
+
+	// One record.
+	fn record(mut self, kind: i64, header: []u8, body: []u8) -> TlsError! {
+		// A ChangeCipherSpec of one byte 01 is ignored during the handshake
+		// (middlebox compatibility, RFC 8446 §5).
+		if kind == CHANGE_CIPHER_SPEC {
+			if self.connected or not self.ccs_allowed or len(body) != 1 or body[0] != 1 {
+				return TlsError.Protocol("an unexpected ChangeCipherSpec", 10)
+			}
+			return
+		}
+		let mut content_type := kind
+		let mut content := body.clone()
+		if let r0 := self.read {
+			if kind != APPLICATION_DATA {
+				if kind == ALERT and not self.connected and len(body) == 2 {
+					// A plaintext alert can still come as the handshake fails.
+					return self.alert(body)
+				}
+				return TlsError.Protocol("an unprotected record after the keys (unexpected_message)", 10)
+			}
+			let mut r := r0
+			match r.open(header, body) {
+				ok(opened) => {
+					let t, c := opened
+					content_type = t
+					content = c
+				}
+				err(e) => {
+					if self.skipped(len(body)) {
+						return
+					}
+					return e
+				}
+			}
+			self.read = r
+			// (What the client seals with the handshake's keys comes after its
+			// early data.)
+			self.skip_early = 0
+			if len(content) > MAX_PLAIN {
+				return TlsError.Protocol("a record of {len(content)} bytes (record_overflow)", 22)
+			}
+		} else if kind == APPLICATION_DATA and self.skipped(len(body)) {
+			return
+		}
+		if len(self.messages) > 0 and content_type != HANDSHAKE {
+			return TlsError.Protocol("a record of type {content_type} inside a handshake message (unexpected_message)", 10)
+		}
+		match content_type {
+			HANDSHAKE => {
+				if len(content) == 0 {
+					return TlsError.Protocol("an empty handshake record (unexpected_message)", 10)
+				}
+				self.messages.append_all(content)
+			}
+			APPLICATION_DATA => {
+				if not self.connected {
+					return TlsError.Protocol("application data before the handshake is done", 10)
+				}
+				self.received.append_all(content)
+			}
+			ALERT => return self.alert(content)
+			_ => return TlsError.Protocol("a record of type {content_type}", 10)
+		}
+	}
+
+	// Whether a record of `n` bytes is early data to throw away.
+	fn skipped(mut self, n: i64) -> bool {
+		if n + 1 > self.skip_early {
+			return false
+		}
+		// (One more than it holds: empty ones are not free either.)
+		self.skip_early -= n + 1
+		true
+	}
+
+	fn alert(mut self, body: []u8) -> TlsError! {
+		if len(body) != 2 {
+			return TlsError.Protocol("an alert of {len(body)} bytes (decode_error)", 50)
+		}
+		if body[1] == 0 {
+			self.closed = true
+			return
+		}
+		self.failed = true
+		let code := body[1] as i64
+		// protocol_version: the server found no version it shares with us —
+		// it has no TLS 1.3. Said plainly, as the reason most people meet.
+		if code == 70 and not self.server {
+			return TlsError.Version("the server does not speak TLS 1.3 (it answered protocol_version); only TLS 1.3 is supported")
+		}
+		TlsError.Alert(code, alert_name(code))
+	}
+
+	// After the handshake: tickets are kept or dropped, a KeyUpdate moves the peer's keys on (and ours when asked).
+	fn after_handshake(mut self, msg: []u8) -> TlsError! {
+		let t := msg[0] as i64
+		if t == NEW_SESSION_TICKET and not self.server {
+			if let k := self.keep {
+				try k.take_in(msg[4..])
+			}
+			return
+		}
+		// (QUIC has key updates of its own, RFC 9001 §6.)
+		if t != KEY_UPDATE or self.quic.on {
+			return TlsError.Protocol("handshake message {t} after the handshake (unexpected_message)", 10)
+		}
+		if len(msg) != 5 or msg[4] > 1 {
+			return TlsError.Protocol("a malformed KeyUpdate (decode_error)", 50)
+		}
+		let r := self.read.clone() else return TlsError.Protocol("no keys", 80)
+		try self.change_read(r.following())
+		// Answered once, before the next data, however often it was asked
+		// (RFC 8446 §4.6.3): the answers must not pile up in the outbox of
+		// one who only reads.
+		if msg[4] == 1 {
+			self.update_due = true
+		}
+	}
+
+	fn answer_update(mut self) {
+		if self.update_due and not self.failed {
+			self.new_write_keys()
+		}
+		self.update_due = false
+	}
+
+	// Our own keys move on, and the peer is told.
+	fn new_write_keys(mut self) {
+		self.send_record(HANDSHAKE, [KEY_UPDATE as u8, 0, 0, 1, 0])
+		if let w := self.write {
+			self.write = w.following()
+		}
+	}
+
+	/// What a `print` shows: no keys.
+	pub fn format(self) -> str {
+		"tls.Session({if self.closed { "closed" } else if self.connected { "connected" } else { "in the handshake" }})"
+	}
+}
+
+/// The secrets of a handshake (RFC 8446 §7.1).
+pub struct Schedule {
+	pub suite: Suite
+	pub client_hs: [..]u8
+	pub server_hs: [..]u8
+	master: [..]u8
+
+	/// From the shared secret and the transcript through the ServerHello; a
+	/// connection resumed by a ticket has its secret, `psk`, too.
+	pub fn of(suite: Suite, shared: []u8, transcript: []u8, psk: ?[..]u8 = none) -> Schedule {
+		let h := suite.hash
+		let zeros := zero_bytes(suite.hash_len())
+		let early := extract(h, zeros, psk.clone() else zeros.clone())
+		let hs := extract(h, derive_secret(h, early, "derived", []), shared)
+		Schedule{suite: suite, client_hs: derive_secret(h, hs, "c hs traffic", transcript), server_hs: derive_secret(h, hs, "s hs traffic", transcript), master: extract(h, derive_secret(h, hs, "derived", []), zeros)}
+	}
+
+	/// The application's secrets, the client's and the server's, from the
+	/// transcript through the server's Finished.
+	pub fn application(self, transcript: []u8) -> ([..]u8, [..]u8) {
+		let h := self.suite.hash
+		(derive_secret(h, self.master, "c ap traffic", transcript), derive_secret(h, self.master, "s ap traffic", transcript))
+	}
+
+	/// The secret of tickets, from the transcript through the client's
+	/// Finished.
+	pub fn resumption(self, transcript: []u8) -> [..]u8 {
+		derive_secret(self.suite.hash, self.master, "res master", transcript)
+	}
+
+	/// The contents of the Finished message of the side whose handshake secret
+	/// is `secret`.
+	pub fn finished(self, secret: []u8, transcript: []u8) -> [..]u8 {
+		let h := self.suite.hash
+		let key := expand_label(h, secret, "finished", [], self.suite.hash_len())
+		crypto.hmac(h, key, h.sum(transcript))
+	}
+
+	/// What a `print` shows: no secrets.
+	pub fn format(self) -> str {
+		"tls.Schedule"
+	}
+}
+
+// --- messages ---
+
+/// What a client needs to keep the tickets of a connection.
+pub struct Keep {
+	pub tickets: tickets.Tickets
+	/// Whose they are (`Tickets.keep`).
+	pub place: str
+	pub suite: Suite
+	/// `Schedule.resumption`.
+	pub secret: [..]u8
+	pub certificates: [..]x509.Certificate
+
+	// A NewSessionTicket (RFC 8446 §4.6.1).
+	fn take_in(self, body: []u8) -> TlsError! {
+		let mut r := Reader{b: body.clone()}
+		let lifetime := r.u16() << 16 | r.u16()
+		let age_add := r.u16() << 16 | r.u16()
+		let nonce := r.vec8()
+		let identity := r.vec16()
+		let _ := r.vec16()
+		if r.bad or not r.done() or len(identity) == 0 {
+			return TlsError.Protocol("a malformed NewSessionTicket (decode_error)", 50)
+		}
+		let t := tickets.Ticket{identity: identity, suite: self.suite.id, psk: ticket_secret(self.suite, self.secret, nonce), age_add: age_add, came: time.Time.now().unix_millis(), until: 0, certificates: self.certificates.clone()}
+		self.tickets.keep(self.place, t, lifetime)
+	}
+
+	/// What a `print` shows: no secret.
+	pub fn format(self) -> str {
+		"tls.Keep"
+	}
+}
+
+/// The secret of the ticket with `nonce` (RFC 8446 §4.6.1).
+pub fn ticket_secret(suite: Suite, resumption: []u8, nonce: []u8) -> [..]u8 {
+	expand_label(suite.hash, resumption, "resumption", nonce, suite.hash_len())
+}
+
+/// A client's proof that it has the secret `psk` of the ticket it shows
+/// (RFC 8446 §4.2.11.2): over the transcript through its ClientHello without
+/// the proofs themselves.
+pub fn binder(suite: Suite, psk: []u8, transcript: []u8) -> [..]u8 {
+	let h := suite.hash
+	let early := extract(h, zero_bytes(suite.hash_len()), psk)
+	let key := expand_label(h, derive_secret(h, early, "res binder", []), "finished", [], suite.hash_len())
+	crypto.hmac(h, key, h.sum(transcript))
+}
+
+/// The one byte of a ChangeCipherSpec, in its record.
+pub const CCS: [6]u8 = [20, 3, 3, 0, 1, 1]
+
+/// A handshake message of type `t`.
+pub fn message(t: i64, body: []u8) -> [..]u8 {
+	let mut msg: [..]u8 = [t as u8, (len(body) >> 16) as u8, (len(body) >> 8) as u8, (len(body) & 0xff) as u8]
+	msg.append_all(body)
+	msg
+}
+
+/// What a CertificateVerify signs (RFC 8446 §4.4.3): the server's, over the
+/// hash of the transcript through its Certificate.
+pub fn signed_content(h: Algorithm, transcript: []u8) -> [..]u8 {
+	let mut content: [..]u8
+	content.resize(64, 0x20)
+	content.append_all("TLS 1.3, server CertificateVerify".bytes())
+	content.append(0)
+	content.append_all(h.sum(transcript))
+	content
+}
+
+/// The transcript after a HelloRetryRequest begins with a hash of the first
+/// ClientHello in place of it (RFC 8446 §4.4.1).
+pub fn retried_transcript(h: Algorithm, first_hello: []u8, retry: []u8) -> [..]u8 {
+	let mut out := message(MESSAGE_HASH, h.sum(first_hello))
+	out.append_all(retry)
+	out
+}
+
+pub fn extension(t: i64, body: []u8) -> [..]u8 {
+	let mut e: [..]u8 = [(t >> 8) as u8, (t & 0xff) as u8]
+	e.append_all(vec16(body))
+	e
+}
+
+pub fn vec16(b: []u8) -> [..]u8 {
+	let mut out: [..]u8 = [(len(b) >> 8) as u8, (len(b) & 0xff) as u8]
+	out.append_all(b)
+	out
+}
+
+// A plaintext record; the first ClientHello's says TLS 1.0 for old
+// middleboxes (`legacy`).
+pub fn plain_record(kind: i64, body: []u8, legacy: bool = false) -> [..]u8 {
+	let mut out: [..]u8 = [kind as u8, 3, if legacy { 1 } else { 3 }, (len(body) >> 8) as u8, (len(body) & 0xff) as u8]
+	out.append_all(body)
+	out
+}
+
+// SHA-256("HelloRetryRequest"), the random of a HelloRetryRequest.
+pub fn hrr_random() -> [..]u8 {
+	Algorithm.Sha256.sum("HelloRetryRequest".bytes())
+}
+
+/// An alert's name (RFC 8446 §6).
+pub fn alert_name(code: i64) -> str {
+	match code {
+		0 => "close_notify"
+		10 => "unexpected_message"
+		20 => "bad_record_mac"
+		22 => "record_overflow"
+		40 => "handshake_failure"
+		42 => "bad_certificate"
+		43 => "unsupported_certificate"
+		44 => "certificate_revoked"
+		45 => "certificate_expired"
+		46 => "certificate_unknown"
+		47 => "illegal_parameter"
+		48 => "unknown_ca"
+		50 => "decode_error"
+		51 => "decrypt_error"
+		70 => "protocol_version"
+		71 => "insufficient_security"
+		80 => "internal_error"
+		86 => "inappropriate_fallback"
+		90 => "user_canceled"
+		109 => "missing_extension"
+		110 => "unsupported_extension"
+		112 => "unrecognized_name"
+		116 => "certificate_required"
+		120 => "no_application_protocol"
+		_ => "alert {code}"
+	}
+}
+
+pub fn key_curve(k: keys.PublicKey) -> str {
+	match k {
+		Ec(curve, _) => curve
+		_ => ""
+	}
+}
+
+pub fn zero_bytes(n: i64) -> [..]u8 {
+	let mut out: [..]u8
+	out.resize(n, 0)
+	out
+}
+
+// Reads the protocol's numbers and length-prefixed vectors; a read past
+// the end sets `bad` (checked after a message) instead of failing at once.
+pub struct Reader {
+	pub b: [..]u8
+	pub at: i64 = 0
+	pub bad: bool = false
+
+	pub fn done(self) -> bool {
+		self.at >= len(self.b)
+	}
+
+	pub fn take(mut self, n: i64) -> [..]u8 {
+		if n < 0 or self.at + n > len(self.b) {
+			self.bad = true
+			self.at = len(self.b)
+			return []
+		}
+		let out := self.b[self.at..self.at + n].clone()
+		self.at += n
+		out
+	}
+
+	pub fn u8(mut self) -> i64 {
+		let t := self.take(1)
+		if len(t) == 1 { t[0] as i64 } else { 0 }
+	}
+
+	pub fn u16(mut self) -> i64 {
+		let t := self.take(2)
+		if len(t) == 2 { (t[0] as i64) << 8 | t[1] as i64 } else { 0 }
+	}
+
+	pub fn vec8(mut self) -> [..]u8 {
+		let n := self.u8()
+		self.take(n)
+	}
+
+	pub fn vec16(mut self) -> [..]u8 {
+		let n := self.u16()
+		self.take(n)
+	}
+
+	pub fn vec24(mut self) -> [..]u8 {
+		let t := self.take(3)
+		if len(t) != 3 {
+			return []
+		}
+		self.take((t[0] as i64) << 16 | (t[1] as i64) << 8 | t[2] as i64)
+	}
+}

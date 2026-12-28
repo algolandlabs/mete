@@ -1,0 +1,437 @@
+// `std.archive`: tar and zip archives, and
+// putting them on disk and back safely.
+//
+//     const archive := @import("std").archive
+//
+//     let mut r := archive.tar.reader(try fs.open("app.tar"))
+//     let report := try archive.extract_tar(r, "out", archive.ExtractOptions{strip_components: 1})
+//
+//     let z := try archive.zip.Reader.new(try fs.read_file("app.zip"))
+//     try archive.extract_zip(z, "out", archive.ExtractOptions{})
+//
+//     let mut w := archive.tar.writer(try fs.create("src.tar"))
+//     try archive.create_tar(w, "src", "src")
+//     try w.close()
+//
+// What it has:
+//
+//     tar        Reader / Writer: pax, USTAR, GNU, V7; long names, large
+//                numbers, sparse files (read), every entry kind; open_gz
+//     zip        Reader (central directory, or `streaming` from the local
+//                headers) / Writer: Store, Deflate, ZIP64, data
+//                descriptors, UTF-8 names, comments, Unix modes, times
+//     extract_tar extract_zip   an archive into a folder, refusing what
+//                                would land outside it
+//     create_tar create_zip     a folder into an archive
+//
+// Extraction never writes outside the target folder (the zip-slip CVE
+// class): a name that is absolute, has a drive letter or a backslash, or
+// climbs out with `..` is `Unsafe`; so is a link whose target leads
+// outside, and a file whose way in passes through a link (a link made by
+// an earlier entry cannot redirect a later one). Devices and FIFOs are
+// skipped (making them needs privileges); setuid, setgid and sticky bits
+// are dropped.
+
+pub const tar := @import("tar.mete")
+pub const zip := @import("zip.mete")
+
+const fs := @import("std/fs")
+const io := @import("std/io")
+const path := @import("std/path")
+
+/// What can go wrong between an archive and the disk.
+pub error ArchiveError {
+	Tar(err: tar.TarError)
+	Zip(err: zip.ZipError)
+	// A file operation on `path` failed.
+	Io(path: str, err: io.IoError)
+	// An entry that would land outside the folder, or go through a link.
+	Unsafe(name: str, why: str)
+	// The file is there and `overwrite` is off.
+	Exists(path: str)
+}
+
+/// How `extract_tar` / `extract_zip` write.
+pub struct ExtractOptions {
+	/// Leading folders to drop from every name (`tar --strip-components`);
+	/// an entry with no more than that is skipped.
+	pub strip_components: i64 = 0
+	/// Replace files that are there (else `Exists`).
+	pub overwrite: bool = false
+	/// Apply the archive's permission bits (without setuid / setgid /
+	/// sticky) and modification times.
+	pub permissions: bool = true
+	pub times: bool = true
+	/// The largest entry a zip may open to.
+	pub max_size: i64 = 4294967296
+}
+
+/// What an extraction did.
+pub struct ExtractReport {
+	pub files: i64
+	pub dirs: i64
+	pub links: i64
+	/// Entries not written: devices, FIFOs, unknown kinds, and names that
+	/// `strip_components` used up.
+	pub skipped: [..]str
+}
+
+fn io_error(p: str, e: io.IoError) -> ArchiveError {
+	ArchiveError.Io(p, e)
+}
+
+// The cleaned name of an entry inside the folder, or `none` when nothing
+// is left after `strip`. Refuses what would leave the folder.
+fn safe_name(name: str, strip: i64) -> ArchiveError!?str {
+	let nothing: ?str = none
+	if name.contains("\\") {
+		return ArchiveError.Unsafe(name, "a backslash (a Windows path)")
+	}
+	let b := name.bytes()
+	if len(b) >= 2 and b[1] == 58 {
+		return ArchiveError.Unsafe(name, "a drive letter")
+	}
+	// (Names in an archive have `/` on every system.)
+	if path.posix.is_abs(name) {
+		return ArchiveError.Unsafe(name, "an absolute path")
+	}
+	let clean := path.posix.clean(name)
+	if clean == ".." or clean.starts_with("../") {
+		return ArchiveError.Unsafe(name, "it climbs out of the folder")
+	}
+	let parts := path.posix.components(clean)
+	if len(parts) <= strip or clean == "." {
+		return nothing
+	}
+	let rel := path.posix.join(parts[strip..len(parts)])
+	if not path.is_local(rel) {
+		return ArchiveError.Unsafe(name, "not a file's own name on this system")
+	}
+	rel
+}
+
+// A link's target must stay inside: relative, and inside once joined to
+// the link's own folder.
+fn check_link(name: str, rel: str, target: str) -> ArchiveError! {
+	// (`\x` is at the root of the drive on Windows.)
+	if path.posix.is_abs(target) or path.is_abs(target) or (len(target) > 0 and path.is_sep(target.bytes()[0])) {
+		return ArchiveError.Unsafe(name, "a link to an absolute path")
+	}
+	// By the archive's rules, and by the system's: a `\` in it is a
+	// separator to Windows.
+	let joined := path.posix.join([path.posix.dir(rel), target])
+	if not path.posix.is_local(joined) or not path.is_local(joined) {
+		return ArchiveError.Unsafe(name, "a link that leads out of the folder")
+	}
+}
+
+// No folder between `dir` and `rel` may be a link (an earlier entry may
+// have made one to send later files elsewhere).
+fn check_way(dir: str, name: str, rel: str) -> ArchiveError! {
+	let parts := path.posix.components(rel)
+	let mut at := dir
+	for i in 0..len(parts) - 1 {
+		at = path.join([at, parts[i]])
+		if fs.is_symlink(at) {
+			return ArchiveError.Unsafe(name, "the way in passes through the link `{parts[i]}`")
+		}
+	}
+}
+
+// Makes room for a new entry at `dest`: refuses (`Exists`) or removes
+// what is there (without following a link).
+fn make_room(dest: str, overwrite: bool, is_dir: bool) -> ArchiveError! {
+	let there := match fs.lstat(dest) {
+		ok(m) => m
+		err(_) => return
+	}
+	if is_dir and there.is_dir() {
+		return
+	}
+	if not overwrite {
+		return ArchiveError.Exists(dest)
+	}
+	let removed := if there.is_dir() { fs.remove_all(dest) } else { fs.remove_file(dest) }
+	match removed {
+		ok => {}
+		err(e) => return io_error(dest, e)
+	}
+}
+
+// One entry as the extractors see it.
+struct Item {
+	name: str
+	kind: tar.Kind
+	mode: i64
+	mtime: i64
+	link: str
+	data: [..]u8
+}
+
+// Writes one entry under `dir`; `dirs` collects folders for their times.
+fn put_item(dir: str, item: Item, options: ExtractOptions, report: mut ExtractReport, dirs: mut [..](str, i64)) -> ArchiveError! {
+	let rel := (try safe_name(item.name, options.strip_components)) else {
+		report.skipped.append(item.name)
+		return
+	}
+	try check_way(dir, item.name, rel)
+	let dest := path.join([dir, rel])
+	let parent := path.dir(dest)
+	match fs.create_dir_all(parent) {
+		ok => {}
+		err(e) => return io_error(parent, e)
+	}
+	let mode := item.mode & 0o777
+	match item.kind {
+		Dir => {
+			try make_room(dest, options.overwrite, true)
+			match fs.create_dir_all(dest) {
+				ok => {}
+				err(e) => return io_error(dest, e)
+			}
+			if options.permissions and mode != 0 {
+				let _ := fs.set_permissions(dest, mode | 0o700)
+			}
+			dirs.append((dest, item.mtime))
+			report.dirs += 1
+		}
+		File => {
+			try make_room(dest, options.overwrite, false)
+			match fs.write_file(dest, item.data) {
+				ok => {}
+				err(e) => return io_error(dest, e)
+			}
+			if options.permissions and mode != 0 {
+				let _ := fs.set_permissions(dest, mode)
+			}
+			if options.times {
+				let _ := fs.set_times(dest, item.mtime, item.mtime)
+			}
+			report.files += 1
+		}
+		Symlink => {
+			try check_link(item.name, rel, item.link)
+			try make_room(dest, options.overwrite, false)
+			match fs.symlink(item.link, dest) {
+				ok => {}
+				err(e) => return io_error(dest, e)
+			}
+			report.links += 1
+		}
+		Hardlink => {
+			// The target is another entry's name: it must be inside too.
+			let checked := match safe_name(item.link, options.strip_components) {
+				ok(v) => v
+				err(_) => return ArchiveError.Unsafe(item.name, "a hard link to a name outside the folder")
+			}
+			let target := checked else {
+				return ArchiveError.Unsafe(item.name, "a hard link to a stripped name")
+			}
+			try check_way(dir, item.name, target)
+			try make_room(dest, options.overwrite, false)
+			let from := path.join([dir, target])
+			match fs.hard_link(from, dest) {
+				ok => {}
+				err(e) => return io_error(dest, e)
+			}
+			report.links += 1
+		}
+		_ => report.skipped.append(item.name)
+	}
+}
+
+// Folder times last, deepest first: writing into a folder changes its time.
+fn finish_dirs(dirs: [..](str, i64), options: ExtractOptions) {
+	if not options.times {
+		return
+	}
+	let mut i := len(dirs)
+	while i > 0 {
+		i -= 1
+		let d, t := dirs[i]
+		let _ := fs.set_times(d, t, t)
+	}
+}
+
+fn new_report() -> ExtractReport {
+	let skipped: [..]str = []
+	ExtractReport{files: 0, dirs: 0, links: 0, skipped: skipped}
+}
+
+/// Every entry of a tar archive into `dir` (made if missing).
+pub fn extract_tar[R: io.Reader](r: mut tar.Reader[R], dir: str, options: ExtractOptions) -> ArchiveError!ExtractReport {
+	match fs.create_dir_all(dir) {
+		ok => {}
+		err(e) => return io_error(dir, e)
+	}
+	let mut report := new_report()
+	let mut dirs: [..](str, i64)
+	while true {
+		let next := match r.next() {
+			ok(v) => v
+			err(e) => return ArchiveError.Tar(e)
+		}
+		let h := next else break
+		let data := match r.read_entry(options.max_size) {
+			ok(d) => d
+			err(e) => return ArchiveError.Tar(e)
+		}
+		try put_item(dir, Item{name: h.name, kind: h.kind, mode: h.mode, mtime: h.mtime, link: h.link_name, data: data}, options, report, dirs)
+	}
+	finish_dirs(dirs, options)
+	report
+}
+
+/// Every entry of a zip archive into `dir` (made if missing).
+pub fn extract_zip(z: zip.Reader, dir: str, options: ExtractOptions) -> ArchiveError!ExtractReport {
+	match fs.create_dir_all(dir) {
+		ok => {}
+		err(e) => return io_error(dir, e)
+	}
+	let mut report := new_report()
+	let mut dirs: [..](str, i64)
+	for e in z.entries {
+		let data := match z.read(e, options.max_size) {
+			ok(d) => d
+			err(x) => return ArchiveError.Zip(x)
+		}
+		let kind := match e.kind {
+			File => tar.Kind.File
+			Dir => tar.Kind.Dir
+			Symlink => tar.Kind.Symlink
+		}
+		// A zip link's target is its data.
+		let link := if e.kind == zip.Kind.Symlink { str.from_utf8(data) else { "" } } else { "" }
+		try put_item(dir, Item{name: e.name, kind: kind, mode: e.mode, mtime: e.modified, link: link, data: data}, options, report, dirs)
+	}
+	finish_dirs(dirs, options)
+	report
+}
+
+// What is in `dir`, below it, as relative names with `prefix` before
+// them, in walk order (a folder before its contents).
+fn listing(dir: str) -> ArchiveError![..]fs.DirEntry {
+	match fs.walk(dir, fs.WalkOptions{}) {
+		ok(list) => list
+		err(e) => io_error(dir, e)
+	}
+}
+
+fn archive_name(prefix: str, dir: str, p: str) -> str {
+	let rel := path.strip_prefix(p, dir) else { p }
+	path.posix.join([prefix, path.components(rel).join("/")])
+}
+
+/// Everything in `dir` into a tar archive, names starting with `prefix`
+/// (may be ""). Files with several names become one file and hard links.
+pub fn create_tar[W: io.Writer](w: mut tar.Writer[W], dir: str, prefix: str) -> ArchiveError! {
+	let mut seen: map[i64]str = {}
+	// The folder itself, under its new name, so its mode and time travel.
+	if len(prefix) > 0 {
+		let m := match fs.stat(dir) {
+			ok(v) => v
+			err(x) => return io_error(dir, x)
+		}
+		let mut root := tar.Header.dir("{path.posix.clean(prefix)}/")
+		root.mode = m.mode & 0o7777
+		root.mtime = m.modified
+		match w.add(root, []) {
+			ok => {}
+			err(x) => return ArchiveError.Tar(x)
+		}
+	}
+	for e in try listing(dir) {
+		let m := match fs.lstat(e.path) {
+			ok(v) => v
+			err(x) => return io_error(e.path, x)
+		}
+		let name := archive_name(prefix, dir, e.path)
+		let mut h := tar.Header.file(name, 0)
+		h.mode = m.mode & 0o7777
+		h.mtime = m.modified
+		h.uid = m.user
+		h.gid = m.group
+		let mut data: [..]u8
+		if m.is_dir() {
+			h.kind = tar.Kind.Dir
+			h.name = "{name}/"
+		} else if m.is_symlink() {
+			h.kind = tar.Kind.Symlink
+			h.link_name = match fs.read_link(e.path) {
+				ok(t) => t
+				err(x) => return io_error(e.path, x)
+			}
+		} else if m.is_file() {
+			if m.links > 1 and m.inode in seen {
+				h.kind = tar.Kind.Hardlink
+				h.link_name = seen[m.inode]
+			} else {
+				if m.links > 1 {
+					seen[m.inode] = name
+				}
+				data = match fs.read_file(e.path) {
+					ok(d) => d
+					err(x) => return io_error(e.path, x)
+				}
+			}
+		} else {
+			// Devices, FIFOs, sockets: not archived.
+			continue
+		}
+		match w.add(h, data) {
+			ok => {}
+			err(x) => return ArchiveError.Tar(x)
+		}
+	}
+}
+
+/// Everything in `dir` into a zip archive (Deflate), names starting with
+/// `prefix` (may be "").
+pub fn create_zip[W: io.Writer](w: mut zip.Writer[W], dir: str, prefix: str) -> ArchiveError! {
+	if len(prefix) > 0 {
+		let m := match fs.stat(dir) {
+			ok(v) => v
+			err(x) => return io_error(dir, x)
+		}
+		match w.create_with(zip.FileHeader{name: "{path.posix.clean(prefix)}/", kind: zip.Kind.Dir, method: zip.Method.Store, modified: m.modified, mode: m.mode & 0o777}) {
+			ok => {}
+			err(x) => return ArchiveError.Zip(x)
+		}
+	}
+	for e in try listing(dir) {
+		let m := match fs.lstat(e.path) {
+			ok(v) => v
+			err(x) => return io_error(e.path, x)
+		}
+		let name := archive_name(prefix, dir, e.path)
+		let started := if m.is_dir() {
+			w.create_with(zip.FileHeader{name: "{name}/", kind: zip.Kind.Dir, method: zip.Method.Store, modified: m.modified, mode: m.mode & 0o777})
+		} else if m.is_symlink() {
+			let target := match fs.read_link(e.path) {
+				ok(t) => t
+				err(x) => return io_error(e.path, x)
+			}
+			w.add_symlink(name, target)
+		} else if m.is_file() {
+			let data := match fs.read_file(e.path) {
+				ok(d) => d
+				err(x) => return io_error(e.path, x)
+			}
+			match w.create_with(zip.FileHeader{name: name, modified: m.modified, mode: m.mode & 0o777}) {
+				ok => {}
+				err(x) => return ArchiveError.Zip(x)
+			}
+			match w.write(data) {
+				ok(_) => {}
+				err(x) => return io_error(e.path, x)
+			}
+			continue
+		} else {
+			continue
+		}
+		match started {
+			ok => {}
+			err(x) => return ArchiveError.Zip(x)
+		}
+	}
+}

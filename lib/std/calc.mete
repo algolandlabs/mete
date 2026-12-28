@@ -1,0 +1,1223 @@
+// Numerical methods: integrals, derivatives, roots, differential equations,
+// minimisation, interpolation.
+//
+// Input: functions through interfaces, numbers and slices. Output: the
+// results (with error estimates where a method has one), or a CalcError.
+//
+// Functions come through interfaces whose method takes `mut self`, not as
+// closures: a closure may not change what it captures, and a caller such
+// as an interpreter must change its state on every call; a type of one's
+// own satisfies an interface by its `pub` method (std calls it): `at`
+// for `Real`, `rate` for `Field`, `cost` for `Surface` — three names, so
+// one type (an interpreter) can be all three.
+// A plain function goes through the small wrappers `of`, `field`,
+// `surface`, kept in a variable (a `mut` argument must be one):
+//
+//     let mut f := calc.of(fn(x: f64) -> f64 { x * x })
+//     calc.integrate(f, 0.0, 3.0).value          // 9
+//
+// Methods: adaptive Gauss–Kronrod 7/15 (QUADPACK's QAG, QAGI for infinite
+// ends); Ridders' extrapolation; Brent's root finder and minimiser; the
+// companion matrix for polynomial roots (std.nd.dense); Dormand–Prince
+// 5(4) with dense output (Hairer, Nørsett & Wanner, "Solving Ordinary
+// Differential Equations I", II.5–6); BFGS with a backtracking line search
+// and Nelder–Mead (Nocedal & Wright, "Numerical Optimization", 6 and 9);
+// piecewise linear interpolation and cubic splines in slope form (de Boor,
+// "A Practical Guide to Splines", IV).
+
+const math := @import("std/math")
+const dense := @import("std/nd_linalg")
+
+/// Why a method gave no answer.
+pub error CalcError {
+	/// The input cannot be used (sizes, an x outside the data, …).
+	Domain(msg: str)
+	/// `root`: the function has the same sign at both ends.
+	NoSignChange(msg: str)
+	/// An iteration did not reach its tolerance.
+	NoConvergence(msg: str)
+}
+
+/// The machine epsilon of f64.
+const EPS := 2.220446049250313e-16
+
+fn infinity() -> f64 {
+	let big := 1e308
+	big * 10.0
+}
+
+fn finite(x: f64) -> bool {
+	x == x and x < 1e308 * 10.0 and x > -1e308 * 10.0
+}
+
+// --- functions as interfaces ---------------------------------------------------
+
+/// A real function of one real variable.
+pub interface Real {
+	/// The value at `x`.
+	fn at(mut self, x: f64) -> f64
+}
+
+/// The right side of an ODE system: y' = f(t, y).
+pub interface Field {
+	/// y' at time `t` and state `y`, one rate per item of `y`.
+	fn rate(mut self, t: f64, y: []f64) -> [..]f64
+}
+
+/// A real function of several variables (what `minimize` makes small).
+pub interface Surface {
+	/// The value at the point `x`.
+	fn cost(mut self, x: []f64) -> f64
+}
+
+/// A plain function as a `Real`.
+pub struct Of {
+	f: fn(f64) -> f64
+
+	/// The wrapped function at `x`.
+	pub fn at(mut self, x: f64) -> f64 {
+		let g := self.f
+		g(x)
+	}
+}
+
+/// Wraps `f` for the methods: `let mut g := calc.of(f)` then
+/// `calc.integrate(g, 0.0, 1.0).value`.
+pub fn of(f: own fn(f64) -> f64) -> Of {
+	Of{f: f}
+}
+
+/// A plain function as a `Field`.
+pub struct OfField {
+	f: fn(f64, []f64) -> [..]f64
+
+	/// The wrapped function at `t`, `y`.
+	pub fn rate(mut self, t: f64, y: []f64) -> [..]f64 {
+		let g := self.f
+		g(t, y)
+	}
+}
+
+/// Wraps `f` for the ODE solvers as a `Field`.
+pub fn field(f: own fn(f64, []f64) -> [..]f64) -> OfField {
+	OfField{f: f}
+}
+
+/// A plain function as a `Surface`.
+pub struct OfSurface {
+	f: fn([]f64) -> f64
+
+	/// The wrapped function at `x`.
+	pub fn cost(mut self, x: []f64) -> f64 {
+		let g := self.f
+		g(x)
+	}
+}
+
+/// Wraps `f` for `minimize` as a `Surface`.
+pub fn surface(f: own fn([]f64) -> f64) -> OfSurface {
+	OfSurface{f: f}
+}
+
+// --- integrals -----------------------------------------------------------------
+
+/// An integral: its value, the estimated error, how many times the
+/// function was called, and whether the tolerance was reached.
+pub struct Quad {
+	pub value: f64
+	pub err: f64
+	pub evals: i64
+	pub converged: bool
+}
+
+// The 15-point Kronrod rule and its embedded 7-point Gauss rule on
+// [-1, 1] (QUADPACK's qk15): nodes from the largest down to 0.
+const XGK := [0.991455371120812639206854697526329, 0.949107912342758524526189684047851, 0.864864423359769072789712788640926, 0.741531185599394439863864773280788, 0.586087235467691130294144845693013, 0.405845151377397166906606412076961, 0.207784955007898467600689403773245, 0.0]
+const WGK := [0.022935322010529224963732008058970, 0.063092092629978553290700663189204, 0.104790010322250183839876322541518, 0.140653259715525918745189590510238, 0.169004726639267902826583426598550, 0.190350578064785409913256402421014, 0.204432940075298892414161999234649, 0.209482141084727828012999174891714]
+const WG := [0.129484966168869693270611432679082, 0.279705391489276667901467771423780, 0.381830050505118944950369775488975, 0.417959183673469387755102040816327]
+
+// How the integration variable t maps to x (QAGI): `Finite` is x = t;
+// `Above` is [a, ∞): x = a + t/(1-t); `Below` is (-∞, b]: x = b - t/(1-t);
+// `Whole` is (-∞, ∞): x = t/(1-t²). Each with dx/dt as the weight.
+const FINITE := 0
+const ABOVE := 1
+const BELOW := 2
+const WHOLE := 3
+
+// f(x(t)) · dx/dt.
+fn mapped[F: Real](f: mut F, kind: i64, end: f64, t: f64) -> f64 {
+	if kind == FINITE {
+		return f.at(t)
+	}
+	if kind == WHOLE {
+		let d := 1.0 - t * t
+		return f.at(t / d) * (1.0 + t * t) / (d * d)
+	}
+	let d := 1.0 - t
+	let x := if kind == ABOVE { end + t / d } else { end - t / d }
+	f.at(x) / (d * d)
+}
+
+// One interval's Kronrod sum, its error (QUADPACK's scaled estimate) and
+// |f|'s integral (for the absolute floor).
+struct Piece {
+	a: f64
+	b: f64
+	value: f64
+	err: f64
+	abs: f64
+}
+
+fn kronrod[F: Real](f: mut F, kind: i64, end: f64, a: f64, b: f64) -> Piece {
+	let centre := 0.5 * (a + b)
+	let half := 0.5 * (b - a)
+	let fc := mapped(f, kind, end, centre)
+	let mut resk := fc * WGK[7]
+	let mut resg := fc * WG[3]
+	let mut resabs := math.abs(resk)
+	let mut fv1: [..]f64
+	let mut fv2: [..]f64
+	for j in 0..7 {
+		let dx := half * XGK[j]
+		let f1 := mapped(f, kind, end, centre - dx)
+		let f2 := mapped(f, kind, end, centre + dx)
+		fv1.append(f1)
+		fv2.append(f2)
+		resk += WGK[j] * (f1 + f2)
+		resabs += WGK[j] * (math.abs(f1) + math.abs(f2))
+		// The Gauss nodes are the Kronrod nodes 1, 3, 5 (and the centre).
+		if j % 2 == 1 {
+			resg += WG[j / 2] * (f1 + f2)
+		}
+	}
+	// QUADPACK's err: |K - G| scaled by how far f is from its mean.
+	let mean := resk * 0.5
+	let mut resasc := WGK[7] * math.abs(fc - mean)
+	for j in 0..7 {
+		resasc += WGK[j] * (math.abs(fv1[j] - mean) + math.abs(fv2[j] - mean))
+	}
+	let mut err := math.abs((resk - resg) * half)
+	resasc *= math.abs(half)
+	if resasc != 0.0 and err != 0.0 {
+		let scale := math.pow(200.0 * err / resasc, 1.5)
+		err = resasc * (if scale < 1.0 { scale } else { 1.0 })
+	}
+	let floor := 50.0 * EPS * resabs * math.abs(half)
+	if floor > err {
+		err = floor
+	}
+	Piece{a: a, b: b, value: resk * half, err: err, abs: resabs * math.abs(half)}
+}
+
+/// ∫ₐᵇ f(x) dx to the relative tolerance `tol` (ends may be ±∞): the
+/// interval with the largest error is halved until the total error is
+/// below tol · |integral| (or below rounding), at most `limit` pieces.
+pub fn integrate[F: Real](f: mut F, a: f64, b: f64, tol: f64 = 1e-10, limit: i64 = 2000) -> Quad {
+	if a == b {
+		return Quad{value: 0.0, err: 0.0, evals: 0, converged: true}
+	}
+	// Reversed ends change the sign.
+	if a > b {
+		let q := integrate(f, b, a, tol: tol, limit: limit)
+		return Quad{value: -q.value, err: q.err, evals: q.evals, converged: q.converged}
+	}
+	let big := 1e308
+	let mut kind := FINITE
+	let mut end := 0.0
+	let mut lo := a
+	let mut hi := b
+	if a < -big and b > big {
+		kind = WHOLE
+		lo = -1.0
+		hi = 1.0
+	} else if b > big {
+		kind = ABOVE
+		end = a
+		lo = 0.0
+		hi = 1.0
+	} else if a < -big {
+		kind = BELOW
+		end = b
+		lo = 0.0
+		hi = 1.0
+	}
+	let mut pieces: [..]Piece = [kronrod(f, kind, end, lo, hi)]
+	let mut evals := 15
+	while true {
+		let mut total := 0.0
+		let mut err := 0.0
+		let mut worst := 0
+		for i in 0..len(pieces) {
+			total += pieces[i].value
+			err += pieces[i].err
+			if pieces[i].err > pieces[worst].err {
+				worst = i
+			}
+		}
+		if not finite(total) or not finite(err) {
+			return Quad{value: total, err: err, evals: evals, converged: false}
+		}
+		if err <= tol * math.abs(total) or err == 0.0 {
+			return Quad{value: total, err: err, evals: evals, converged: true}
+		}
+		let p := pieces[worst].clone()
+		let mid := 0.5 * (p.a + p.b)
+		// No more room to halve (a singularity), or too many pieces.
+		if len(pieces) >= limit or mid <= p.a or mid >= p.b {
+			return Quad{value: total, err: err, evals: evals, converged: false}
+		}
+		pieces[worst] = kronrod(f, kind, end, p.a, mid)
+		pieces.append(kronrod(f, kind, end, mid, p.b))
+		evals += 30
+	}
+	Quad{value: 0.0, err: 0.0, evals: evals, converged: false}
+}
+
+// --- derivatives ---------------------------------------------------------------
+
+/// A derivative and its estimated error.
+pub struct Slope {
+	pub value: f64
+	pub err: f64
+}
+
+/// f'(x) by Ridders' method: central differences with steps h, h/1.4,
+/// h/1.4², … extrapolated to step 0 (Numerical Recipes' dfridr). `h` is
+/// the first step; 0 means a tenth of |x| (or 0.1 at 0).
+pub fn derivative[F: Real](f: mut F, x: f64, h: f64 = 0.0) -> Slope {
+	let con := 1.4
+	let con2 := con * con
+	let n := 10
+	let mut step := if h > 0.0 { h } else if x != 0.0 { 0.1 * math.abs(x) } else { 0.1 }
+	// A table of extrapolations: row i the step, column j the order.
+	let mut t: [..][..]f64
+	for _ in 0..n {
+		let mut row: [..]f64
+		for _ in 0..n {
+			row.append(0.0)
+		}
+		t.append(row)
+	}
+	t[0][0] = (f.at(x + step) - f.at(x - step)) / (2.0 * step)
+	let mut best := t[0][0]
+	let mut err := infinity()
+	for i in 1..n {
+		step /= con
+		t[0][i] = (f.at(x + step) - f.at(x - step)) / (2.0 * step)
+		let mut fac := con2
+		for j in 1..i + 1 {
+			t[j][i] = (t[j - 1][i] * fac - t[j - 1][i - 1]) / (fac - 1.0)
+			fac *= con2
+			let e1 := math.abs(t[j][i] - t[j - 1][i])
+			let e2 := math.abs(t[j][i] - t[j - 1][i - 1])
+			let e := if e1 > e2 { e1 } else { e2 }
+			if e <= err {
+				err = e
+				best = t[j][i]
+			}
+		}
+		// Higher orders getting worse: rounding has taken over.
+		if math.abs(t[i][i] - t[i - 1][i - 1]) >= 2.0 * err {
+			break
+		}
+	}
+	Slope{value: best, err: err}
+}
+
+// --- roots ---------------------------------------------------------------------
+
+/// A root of f in [a, b] by Brent's method (inverse quadratic
+/// interpolation, secants, bisection): f(a) and f(b) must differ in sign.
+/// `tol` is relative to the size of the ends.
+pub fn root[F: Real](f: mut F, a: f64, b: f64, tol: f64 = 1e-12) -> CalcError!f64 {
+	let mut xa := a
+	let mut xb := b
+	let mut fa := f.at(xa)
+	let mut fb := f.at(xb)
+	if fa == 0.0 {
+		return xa
+	}
+	if fb == 0.0 {
+		return xb
+	}
+	if (fa > 0.0) == (fb > 0.0) {
+		return CalcError.NoSignChange("no sign change between {a} and {b} (no root found)")
+	}
+	let size := if math.abs(a) > math.abs(b) { math.abs(a) } else { math.abs(b) }
+	let abs_tol := tol * (if size > 0.0 { size } else { 1.0 })
+	let mut xc := xb
+	let mut fc := fb
+	let mut d := xb - xa
+	let mut e := d
+	for _ in 0..200 {
+		if (fb > 0.0) == (fc > 0.0) {
+			xc = xa
+			fc = fa
+			d = xb - xa
+			e = d
+		}
+		if math.abs(fc) < math.abs(fb) {
+			xa = xb
+			xb = xc
+			xc = xa
+			fa = fb
+			fb = fc
+			fc = fa
+		}
+		let tol1 := 2.0 * EPS * math.abs(xb) + 0.5 * abs_tol
+		let xm := 0.5 * (xc - xb)
+		if math.abs(xm) <= tol1 or fb == 0.0 {
+			return xb
+		}
+		if math.abs(e) >= tol1 and math.abs(fa) > math.abs(fb) {
+			// Interpolation: a secant (two points) or inverse quadratic.
+			let s := fb / fa
+			let mut p := 0.0
+			let mut q := 0.0
+			if xa == xc {
+				p = 2.0 * xm * s
+				q = 1.0 - s
+			} else {
+				let qq := fa / fc
+				let r := fb / fc
+				p = s * (2.0 * xm * qq * (qq - r) - (xb - xa) * (r - 1.0))
+				q = (qq - 1.0) * (r - 1.0) * (s - 1.0)
+			}
+			if p > 0.0 {
+				q = -q
+			}
+			p = math.abs(p)
+			let min1 := 3.0 * xm * q - math.abs(tol1 * q)
+			let min2 := math.abs(e * q)
+			if 2.0 * p < (if min1 < min2 { min1 } else { min2 }) {
+				e = d
+				d = p / q
+			} else {
+				d = xm
+				e = d
+			}
+		} else {
+			d = xm
+			e = d
+		}
+		xa = xb
+		fa = fb
+		xb += if math.abs(d) > tol1 { d } else if xm > 0.0 { tol1 } else { -tol1 }
+		fb = f.at(xb)
+	}
+	CalcError.NoConvergence("root: no convergence in 200 steps")
+}
+
+/// The roots of the polynomial c[0]·xⁿ + c[1]·xⁿ⁻¹ + … + c[n]: real parts
+/// and imaginary parts (complex ones in conjugate pairs), by the companion
+/// matrix's eigenvalues, each real one polished by Newton's steps.
+pub struct PolyRoots {
+	pub real: [..]f64
+	pub imag: [..]f64
+}
+
+/// The roots of the polynomial with coefficients `c`, highest power first.
+/// `Domain` when it is a constant, `NoConvergence` when the eigenvalues do not settle.
+pub fn poly_roots(c: []f64) -> CalcError!PolyRoots {
+	// Leading zeros do not count; trailing zeros are roots at 0.
+	let mut first := 0
+	while first < len(c) and c[first] == 0.0 {
+		first += 1
+	}
+	if len(c) - first < 2 {
+		return CalcError.Domain("poly_roots: a polynomial of degree 1 or more is needed")
+	}
+	let mut last := len(c) - 1
+	let mut zeros := 0
+	while c[last] == 0.0 {
+		last -= 1
+		zeros += 1
+	}
+	let n := last - first
+	let mut real: [..]f64
+	let mut imag: [..]f64
+	if n > 0 {
+		// The companion matrix: -c[1..]/c[0] in the first row, ones below
+		// the diagonal.
+		let mut m: [..]f64
+		for _ in 0..n * n {
+			m.append(0.0)
+		}
+		for j in 0..n {
+			m[j] = -c[first + 1 + j] / c[first]
+		}
+		for i in 1..n {
+			m[i * n + i - 1] = 1.0
+		}
+		let ev := dense.eigvals(n, m) else {
+			return CalcError.NoConvergence("poly_roots: the eigenvalues did not converge")
+		}
+		for i in 0..n {
+			let mut x := ev.real[i]
+			if ev.imag[i] == 0.0 {
+				// Newton on the polynomial (Horner for p and p').
+				for _ in 0..3 {
+					let mut p := c[first]
+					let mut dp := 0.0
+					for k in first + 1..last + 1 {
+						dp = dp * x + p
+						p = p * x + c[k]
+					}
+					if dp != 0.0 {
+						x -= p / dp
+					}
+				}
+			}
+			real.append(x)
+			imag.append(ev.imag[i])
+		}
+	}
+	for _ in 0..zeros {
+		real.append(0.0)
+		imag.append(0.0)
+	}
+	// By real part, then imaginary.
+	let mut order: [..]i64
+	for i in 0..len(real) {
+		order.append(i)
+	}
+	for i in 1..len(order) {
+		let mut j := i
+		while j > 0 and (real[order[j - 1]] > real[order[j]] or (real[order[j - 1]] == real[order[j]] and imag[order[j - 1]] > imag[order[j]])) {
+			let t := order[j]
+			order[j] = order[j - 1]
+			order[j - 1] = t
+			j -= 1
+		}
+	}
+	let mut r: [..]f64
+	let mut im: [..]f64
+	for k in order {
+		r.append(real[k])
+		im.append(imag[k])
+	}
+	PolyRoots{real: r, imag: im}
+}
+
+// --- differential equations ----------------------------------------------------
+
+// The Dormand–Prince 5(4) tableau (Hairer, Nørsett & Wanner, table II.5.2).
+const C2 := 0.2
+const C3 := 0.3
+const C4 := 0.8
+const C5 := 8.0 / 9.0
+const A21 := 0.2
+const A31 := 3.0 / 40.0
+const A32 := 9.0 / 40.0
+const A41 := 44.0 / 45.0
+const A42 := -56.0 / 15.0
+const A43 := 32.0 / 9.0
+const A51 := 19372.0 / 6561.0
+const A52 := -25360.0 / 2187.0
+const A53 := 64448.0 / 6561.0
+const A54 := -212.0 / 729.0
+const A61 := 9017.0 / 3168.0
+const A62 := -355.0 / 33.0
+const A63 := 46732.0 / 5247.0
+const A64 := 49.0 / 176.0
+const A65 := -5103.0 / 18656.0
+const A71 := 35.0 / 384.0
+const A73 := 500.0 / 1113.0
+const A74 := 125.0 / 192.0
+const A75 := -2187.0 / 6784.0
+const A76 := 11.0 / 84.0
+// The err: the 5th-order weights (A7x) minus the 4th-order ones.
+const E1 := 71.0 / 57600.0
+const E3 := -71.0 / 16695.0
+const E4 := 71.0 / 1920.0
+const E5 := -17253.0 / 339200.0
+const E6 := 22.0 / 525.0
+const E7 := -1.0 / 40.0
+// Dense output (Hairer's dopri5, contd5).
+const D1 := -12715105075.0 / 11282082432.0
+const D3 := 87487479700.0 / 32700410799.0
+const D4 := -10690763975.0 / 1880347072.0
+const D5 := 701980252875.0 / 199316789632.0
+const D6 := -1453857185.0 / 822651844.0
+const D7 := 69997945.0 / 29380423.0
+
+/// An ODE's solution: the times of the steps, the state at each (`ys`,
+/// `n` values per step, row by row), and per step the five vectors of its
+/// continuous extension, for `at`.
+pub struct Solution {
+	pub ts: [..]f64
+	pub ys: [..]f64
+	pub n: i64
+	/// The five vectors of each step's continuous extension, `n` values
+	/// each, step after step (kept by callers that store a solution).
+	pub dense_rows: [..]f64
+
+	/// The state at time `t` (between the first and the last step), by
+	/// the 4th-order continuous extension of the step around it.
+	pub fn at(self, t: f64) -> CalcError![..]f64 {
+		let steps := len(self.ts)
+		let lo_t := if self.ts[0] < self.ts[steps - 1] { self.ts[0] } else { self.ts[steps - 1] }
+		let hi_t := if self.ts[0] < self.ts[steps - 1] { self.ts[steps - 1] } else { self.ts[0] }
+		if t < lo_t or t > hi_t {
+			return CalcError.Domain("{t} is outside the solution ({self.ts[0]} … {self.ts[steps - 1]})")
+		}
+		let n := self.n
+		if steps == 1 {
+			return self.ys[0..n].clone()
+		}
+		// The step [ts[k], ts[k+1]] holding t (forwards or backwards).
+		let forward := self.ts[steps - 1] > self.ts[0]
+		let mut k := 0
+		while k < steps - 2 and (if forward { t > self.ts[k + 1] } else { t < self.ts[k + 1] }) {
+			k += 1
+		}
+		let h := self.ts[k + 1] - self.ts[k]
+		let theta := (t - self.ts[k]) / h
+		let th1 := 1.0 - theta
+		let mut out: [..]f64
+		let base := k * 5 * n
+		for i in 0..n {
+			let r1 := self.dense_rows[base + i]
+			let r2 := self.dense_rows[base + n + i]
+			let r3 := self.dense_rows[base + 2 * n + i]
+			let r4 := self.dense_rows[base + 3 * n + i]
+			let r5 := self.dense_rows[base + 4 * n + i]
+			out.append(r1 + theta * (r2 + th1 * (r3 + theta * (r4 + th1 * r5))))
+		}
+		out
+	}
+}
+
+/// y' = f(t, y) from (t0, y0) to t1 by Dormand–Prince 5(4): each step's
+/// error kept below tol/10 relative to y (the solution's size, and at the
+/// start f·(t1 - t0), gives a scale where y passes near 0).
+pub fn ode[F: Field](f: mut F, t0: f64, t1: f64, y0: []f64, tol: f64 = 1e-10, max_steps: i64 = 100000) -> CalcError!Solution {
+	let n := len(y0)
+	if n == 0 {
+		return CalcError.Domain("ode: the state has no values")
+	}
+	let mut ts: [..]f64 = [t0]
+	let mut ys := y0.clone()
+	let mut rows: [..]f64
+	if t1 == t0 {
+		return Solution{ts: ts, ys: ys, n: n, dense_rows: rows}
+	}
+	let dir := if t1 > t0 { 1.0 } else { -1.0 }
+	let span := math.abs(t1 - t0)
+	let mut y := y0.clone()
+	let mut t := t0
+	let mut k1 := f.rate(t, y)
+	if len(k1) != n {
+		return CalcError.Domain("ode: the function gave {len(k1)} values for a state of {n}")
+	}
+	// The size each value is measured against.
+	let mut scale: [..]f64
+	for i in 0..n {
+		let s := if math.abs(y[i]) > math.abs(k1[i]) * span { math.abs(y[i]) } else { math.abs(k1[i]) * span }
+		scale.append(if s > 0.0 { s } else { 1e-300 })
+	}
+	let mut h := initial_step(scale, k1, span, tol) * dir
+	let mut steps := 0
+	while (t1 - t) * dir > 0.0 {
+		if steps >= max_steps {
+			return CalcError.NoConvergence("ode: more than {max_steps} steps (a stiff equation, or a singularity near t = {t})")
+		}
+		steps += 1
+		// The last step lands on t1.
+		if (t + h - t1) * dir > 0.0 {
+			h = t1 - t
+		}
+		let k2 := f.rate(t + C2 * h, combine(y, h, [k1.clone()], [A21]))
+		let k3 := f.rate(t + C3 * h, combine(y, h, [k1.clone(), k2.clone()], [A31, A32]))
+		let k4 := f.rate(t + C4 * h, combine(y, h, [k1.clone(), k2.clone(), k3.clone()], [A41, A42, A43]))
+		let k5 := f.rate(t + C5 * h, combine(y, h, [k1.clone(), k2.clone(), k3.clone(), k4.clone()], [A51, A52, A53, A54]))
+		let k6 := f.rate(t + h, combine(y, h, [k1.clone(), k2.clone(), k3.clone(), k4.clone(), k5.clone()], [A61, A62, A63, A64, A65]))
+		let y1 := combine(y, h, [k1.clone(), k3.clone(), k4.clone(), k5.clone(), k6.clone()], [A71, A73, A74, A75, A76])
+		let k7 := f.rate(t + h, y1)
+		// The error, scaled per value: tol/10 of |y| (of a thousandth of
+		// the size so far where y passes near 0), so the global error ends
+		// near tol.
+		let mut sum := 0.0
+		for i in 0..n {
+			let e := h * (E1 * k1[i] + E3 * k3[i] + E4 * k4[i] + E5 * k5[i] + E6 * k6[i] + E7 * k7[i])
+			let big := if math.abs(y[i]) > math.abs(y1[i]) { math.abs(y[i]) } else { math.abs(y1[i]) }
+			let floor := 1e-3 * scale[i]
+			let sc := 0.1 * tol * (if big > floor { big } else { floor })
+			sum += (e / sc) * (e / sc)
+		}
+		let err := math.sqrt(sum / n as f64)
+		if not finite(err) {
+			return CalcError.NoConvergence("ode: the solution is not finite near t = {t}")
+		}
+		// The next step: 0.9 · err^(-1/5), kept within 0.2 … 5 times.
+		let mut factor := if err == 0.0 { 5.0 } else { 0.9 * math.pow(err, -0.2) }
+		factor = if factor < 0.2 { 0.2 } else if factor > 5.0 { 5.0 } else { factor }
+		if err <= 1.0 {
+			// Accepted: the step's continuous extension (five vectors:
+			// y, Δy, h·k1 - Δy, Δy - h·k7 - (h·k1 - Δy), and the d-sum),
+			// stored one after another for `Solution.at`.
+			let mut r2: [..]f64
+			let mut r3: [..]f64
+			let mut r4: [..]f64
+			let mut r5: [..]f64
+			for i in 0..n {
+				let dy := y1[i] - y[i]
+				let a := h * k1[i] - dy
+				r2.append(dy)
+				r3.append(a)
+				r4.append(dy - h * k7[i] - a)
+				r5.append(h * (D1 * k1[i] + D3 * k3[i] + D4 * k4[i] + D5 * k5[i] + D6 * k6[i] + D7 * k7[i]))
+			}
+			for part in [y.clone(), r2, r3, r4, r5] {
+				for v in part {
+					rows.append(v)
+				}
+			}
+			t += h
+			y = y1.clone()
+			k1 = k7.clone()
+			ts.append(t)
+			for i in 0..n {
+				ys.append(y[i])
+				if math.abs(y[i]) > scale[i] {
+					scale[i] = math.abs(y[i])
+				}
+			}
+		}
+		h *= factor
+		if math.abs(h) <= 4.0 * EPS * math.abs(t) {
+			return CalcError.NoConvergence("ode: the step became too small near t = {t}")
+		}
+	}
+	Solution{ts: ts, ys: ys, n: n, dense_rows: rows}
+}
+
+// y + h · Σ coef[j] · ks[j].
+fn combine(y: []f64, h: f64, ks: [..][..]f64, coef: []f64) -> [..]f64 {
+	let mut out := y.clone()
+	for j in 0..len(ks) {
+		for i in 0..len(out) {
+			out[i] += h * coef[j] * ks[j][i]
+		}
+	}
+	out
+}
+
+// A first step from the size of y' against the scale (Hairer's rule of
+// thumb, simplified): about tol^(1/5) of the time the slope needs to
+// change y by its scale, at most a tenth of the span.
+fn initial_step(scale: []f64, k1: []f64, span: f64, tol: f64) -> f64 {
+	let mut d := 0.0
+	for i in 0..len(scale) {
+		let r := k1[i] / scale[i]
+		d += r * r
+	}
+	d = math.sqrt(d / len(scale) as f64)
+	let h := if d > 0.0 { math.pow(tol, 0.2) / d } else { span }
+	let most := 0.1 * span
+	let least := span * 1e-10
+	if h > most { most } else if h < least { least } else { h }
+}
+
+// --- minimisation --------------------------------------------------------------
+
+/// A minimum: where, the value there, the iterations used, and whether the
+/// tolerance was reached.
+pub struct Minimum {
+	pub x: [..]f64
+	pub value: f64
+	pub iterations: i64
+	pub converged: bool
+}
+
+/// The smallest value of f on [a, b] by Brent's method (golden sections
+/// and parabolas through three points; Numerical Recipes' brent). The
+/// tolerance on x is relative; below √ε it cannot be met.
+pub fn minimize1[F: Real](f: mut F, a: f64, b: f64, tol: f64 = 1.5e-8) -> Minimum {
+	let golden := 0.3819660112501051
+	let tiny := 1e-21
+	let mut lo := if a < b { a } else { b }
+	let mut hi := if a < b { b } else { a }
+	let mut x := lo + golden * (hi - lo)
+	let mut w := x
+	let mut v := x
+	let mut fx := f.at(x)
+	let mut fw := fx
+	let mut fv := fx
+	let mut d := 0.0
+	let mut e := 0.0
+	for it in 0..500 {
+		let xm := 0.5 * (lo + hi)
+		let tol1 := tol * math.abs(x) + tiny
+		let tol2 := 2.0 * tol1
+		if math.abs(x - xm) <= tol2 - 0.5 * (hi - lo) {
+			return Minimum{x: [x], value: fx, iterations: it, converged: true}
+		}
+		let mut use_golden := true
+		if math.abs(e) > tol1 {
+			// A parabola through x, w, v.
+			let r := (x - w) * (fx - fv)
+			let mut q := (x - v) * (fx - fw)
+			let mut p := (x - v) * q - (x - w) * r
+			q = 2.0 * (q - r)
+			if q > 0.0 {
+				p = -p
+			}
+			q = math.abs(q)
+			let etemp := e
+			e = d
+			if not (math.abs(p) >= math.abs(0.5 * q * etemp) or p <= q * (lo - x) or p >= q * (hi - x)) {
+				d = p / q
+				let u := x + d
+				if u - lo < tol2 or hi - u < tol2 {
+					d = if xm - x >= 0.0 { tol1 } else { -tol1 }
+				}
+				use_golden = false
+			}
+		}
+		if use_golden {
+			e = if x >= xm { lo - x } else { hi - x }
+			d = golden * e
+		}
+		let u := if math.abs(d) >= tol1 { x + d } else if d >= 0.0 { x + tol1 } else { x - tol1 }
+		let fu := f.at(u)
+		if fu <= fx {
+			if u >= x {
+				lo = x
+			} else {
+				hi = x
+			}
+			v = w
+			fv = fw
+			w = x
+			fw = fx
+			x = u
+			fx = fu
+		} else {
+			if u < x {
+				lo = u
+			} else {
+				hi = u
+			}
+			if fu <= fw or w == x {
+				v = w
+				fv = fw
+				w = u
+				fw = fu
+			} else if fu <= fv or v == x or v == w {
+				v = u
+				fv = fu
+			}
+		}
+	}
+	Minimum{x: [x], value: fx, iterations: 500, converged: false}
+}
+
+/// The minimum of a smooth f of several variables from x0 by BFGS: the
+/// gradient by central differences, the inverse Hessian built from the
+/// steps, a backtracking (Armijo) line search; stops when the gradient is
+/// below `tol` relative to f.
+pub fn minimize[F: Surface](f: mut F, x0: []f64, tol: f64 = 1e-8, max_iterations: i64 = 1000) -> Minimum {
+	let n := len(x0)
+	let mut x := x0.clone()
+	let mut fx := f.cost(x)
+	let mut g := gradient(f, x)
+	let mut hinv := identity(n)
+	for it in 0..max_iterations {
+		if norm_inf(g) <= tol * (1.0 + math.abs(fx)) {
+			return Minimum{x: x, value: fx, iterations: it, converged: true}
+		}
+		// The direction -H g; back to steepest descent if it goes uphill.
+		let mut p := times(hinv, g, n)
+		for i in 0..n {
+			p[i] = -p[i]
+		}
+		let mut slope := dot(g, p)
+		if slope >= 0.0 {
+			hinv = identity(n)
+			for i in 0..n {
+				p[i] = -g[i]
+			}
+			slope = dot(g, p)
+		}
+		// Halve the step until f falls enough (Armijo, c = 1e-4).
+		let mut alpha := 1.0
+		let mut xn := step(x, p, alpha)
+		let mut fnew := f.cost(xn)
+		let mut tries := 0
+		while not (fnew <= fx + 1e-4 * alpha * slope) and tries < 60 {
+			alpha *= 0.5
+			xn = step(x, p, alpha)
+			fnew = f.cost(xn)
+			tries += 1
+		}
+		if tries == 60 {
+			// No step lowers f: as close as rounding allows.
+			return Minimum{x: x, value: fx, iterations: it, converged: norm_inf(g) <= 1e-5 * (1.0 + math.abs(fx))}
+		}
+		let gn := gradient(f, xn)
+		let mut s: [..]f64
+		let mut yv: [..]f64
+		for i in 0..n {
+			s.append(xn[i] - x[i])
+			yv.append(gn[i] - g[i])
+		}
+		let sy := dot(s, yv)
+		// The BFGS update, when the curvature is positive:
+		// H ← (I - ρ s yᵀ) H (I - ρ y sᵀ) + ρ s sᵀ, ρ = 1 / sᵀy.
+		if sy > 1e-12 * math.sqrt(dot(s, s) * dot(yv, yv)) {
+			if it == 0 {
+				// The first scale: H = (sᵀy / yᵀy) I.
+				let gamma := sy / dot(yv, yv)
+				for i in 0..n {
+					hinv[i * n + i] = gamma
+				}
+			}
+			let rho := 1.0 / sy
+			let hy := times(hinv, yv, n)
+			let yhy := dot(yv, hy)
+			for i in 0..n {
+				for j in 0..n {
+					hinv[i * n + j] += -rho * (hy[i] * s[j] + s[i] * hy[j]) + (rho * rho * yhy + rho) * s[i] * s[j]
+				}
+			}
+		}
+		let change := math.abs(fnew - fx)
+		x = xn
+		fx = fnew
+		g = gn
+		if change <= EPS * (1.0 + math.abs(fx)) and norm_inf(s) <= EPS * (1.0 + norm_inf(x)) {
+			return Minimum{x: x, value: fx, iterations: it + 1, converged: norm_inf(g) <= 1e-5 * (1.0 + math.abs(fx))}
+		}
+	}
+	Minimum{x: x, value: fx, iterations: max_iterations, converged: false}
+}
+
+// The gradient by central differences, steps ∛ε · |x_i| (or ∛ε at 0).
+fn gradient[F: Surface](f: mut F, x: []f64) -> [..]f64 {
+	let mut g: [..]f64
+	let mut xs := x.clone()
+	for i in 0..len(x) {
+		let h := 6.055454452393343e-6 * (if x[i] != 0.0 { math.abs(x[i]) } else { 1.0 })
+		xs[i] = x[i] + h
+		let up := f.cost(xs)
+		xs[i] = x[i] - h
+		let down := f.cost(xs)
+		xs[i] = x[i]
+		g.append((up - down) / (2.0 * h))
+	}
+	g
+}
+
+fn identity(n: i64) -> [..]f64 {
+	let mut m: [..]f64
+	for i in 0..n {
+		for j in 0..n {
+			m.append(if i == j { 1.0 } else { 0.0 })
+		}
+	}
+	m
+}
+
+fn times(m: []f64, v: []f64, n: i64) -> [..]f64 {
+	let mut out: [..]f64
+	for i in 0..n {
+		let mut s := 0.0
+		for j in 0..n {
+			s += m[i * n + j] * v[j]
+		}
+		out.append(s)
+	}
+	out
+}
+
+fn dot(a: []f64, b: []f64) -> f64 {
+	let mut s := 0.0
+	for i in 0..len(a) {
+		s += a[i] * b[i]
+	}
+	s
+}
+
+fn norm_inf(v: []f64) -> f64 {
+	let mut m := 0.0
+	for x in v {
+		m = if math.abs(x) > m { math.abs(x) } else { m }
+	}
+	m
+}
+
+fn step(x: []f64, p: []f64, alpha: f64) -> [..]f64 {
+	let mut out := x.clone()
+	for i in 0..len(out) {
+		out[i] += alpha * p[i]
+	}
+	out
+}
+
+/// The minimum of f from x0 by Nelder–Mead's simplex (reflect 1, expand 2,
+/// contract ½, shrink ½): no derivatives, for functions that are not
+/// smooth. Stops when the values at the simplex's corners agree to `tol`.
+pub fn nelder_mead[F: Surface](f: mut F, x0: []f64, tol: f64 = 1e-10, max_iterations: i64 = 0) -> Minimum {
+	let n := len(x0)
+	let limit := if max_iterations > 0 { max_iterations } else { 400 * n }
+	// The first simplex: x0 and a 5 % step along each axis.
+	let mut pts: [..][..]f64 = [x0.clone()]
+	for i in 0..n {
+		let mut p := x0.clone()
+		p[i] = if x0[i] != 0.0 { 1.05 * x0[i] } else { 0.00025 }
+		pts.append(p)
+	}
+	let mut vals: [..]f64
+	for p in pts {
+		vals.append(f.cost(p))
+	}
+	for it in 0..limit {
+		// Order the corners by value.
+		for i in 1..n + 1 {
+			let mut j := i
+			while j > 0 and vals[j - 1] > vals[j] {
+				let tv := vals[j]
+				vals[j] = vals[j - 1]
+				vals[j - 1] = tv
+				let tp := pts[j].clone()
+				pts[j] = pts[j - 1].clone()
+				pts[j - 1] = tp
+				j -= 1
+			}
+		}
+		let mut spread := 0.0
+		for i in 1..n + 1 {
+			for k in 0..n {
+				let dd := math.abs(pts[i][k] - pts[0][k])
+				spread = if dd > spread { dd } else { spread }
+			}
+		}
+		// Values and corners close (relative, with a floor of 1 where the
+		// minimum is near 0, as SciPy's fatol/xatol).
+		if math.abs(vals[n] - vals[0]) <= tol * (1.0 + math.abs(vals[0])) and spread <= math.sqrt(tol) * (1.0 + norm_inf(pts[0])) {
+			return Minimum{x: pts[0].clone(), value: vals[0], iterations: it, converged: true}
+		}
+		// The centroid of all corners but the worst.
+		let mut c: [..]f64
+		for k in 0..n {
+			let mut s := 0.0
+			for i in 0..n {
+				s += pts[i][k]
+			}
+			c.append(s / n as f64)
+		}
+		let xr := affine(c, pts[n], -1.0)
+		let fr := f.cost(xr)
+		if fr < vals[0] {
+			let xe := affine(c, pts[n], -2.0)
+			let fe := f.cost(xe)
+			if fe < fr {
+				pts[n] = xe
+				vals[n] = fe
+			} else {
+				pts[n] = xr
+				vals[n] = fr
+			}
+			continue
+		}
+		if fr < vals[n - 1] {
+			pts[n] = xr
+			vals[n] = fr
+			continue
+		}
+		// Contract: outside when the reflection beat the worst, else inside.
+		let outside := fr < vals[n]
+		let xc := if outside { affine(c, pts[n], -0.5) } else { affine(c, pts[n], 0.5) }
+		let fc := f.cost(xc)
+		if (outside and fc <= fr) or (not outside and fc < vals[n]) {
+			pts[n] = xc
+			vals[n] = fc
+			continue
+		}
+		// Shrink toward the best corner.
+		for i in 1..n + 1 {
+			let mut p: [..]f64
+			for k in 0..n {
+				p.append(pts[0][k] + 0.5 * (pts[i][k] - pts[0][k]))
+			}
+			vals[i] = f.cost(p)
+			pts[i] = p
+		}
+	}
+	Minimum{x: pts[0].clone(), value: vals[0], iterations: limit, converged: false}
+}
+
+// c + t · (p - c).
+fn affine(c: []f64, p: []f64, t: f64) -> [..]f64 {
+	let mut out: [..]f64
+	for k in 0..len(c) {
+		out.append(c[k] + t * (p[k] - c[k]))
+	}
+	out
+}
+
+// --- interpolation -------------------------------------------------------------
+
+// The data must be xs strictly increasing, as many ys, at least `least`.
+fn check_data(name: str, xs: []f64, ys: []f64, least: i64) -> str {
+	if len(xs) != len(ys) {
+		return "{name}: {len(xs)} xs and {len(ys)} ys"
+	}
+	if len(xs) < least {
+		return "{name}: at least {least} points are needed, given {len(xs)}"
+	}
+	for i in 1..len(xs) {
+		if not (xs[i] > xs[i - 1]) {
+			return "{name}: the xs must increase (at {i}: {xs[i - 1]} then {xs[i]})"
+		}
+	}
+	""
+}
+
+// The piece [xs[k], xs[k+1]] for x (the end pieces beyond the data), or
+// -1 when x is outside and extrapolation was not asked for.
+fn piece(xs: []f64, x: f64, extrapolate: bool) -> i64 {
+	let n := len(xs)
+	if (x < xs[0] or x > xs[n - 1]) and not extrapolate {
+		return -1
+	}
+	// Binary search: the last k with xs[k] <= x, within 0 … n-2.
+	let mut lo := 0
+	let mut hi := n - 1
+	while hi - lo > 1 {
+		let mid := (lo + hi) / 2
+		if xs[mid] <= x {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	lo
+}
+
+/// y at x on straight lines between the points (xs increasing).
+pub fn interp(xs: []f64, ys: []f64, x: f64, extrapolate: bool = false) -> CalcError!f64 {
+	let why := check_data("interp", xs, ys, 2)
+	if why != "" {
+		return CalcError.Domain(why)
+	}
+	let k := piece(xs, x, extrapolate)
+	if k < 0 {
+		return CalcError.Domain("{x} is outside the data ({xs[0]} … {xs[len(xs) - 1]})")
+	}
+	let t := (x - xs[k]) / (xs[k + 1] - xs[k])
+	ys[k] + t * (ys[k + 1] - ys[k])
+}
+
+/// A cubic spline: the points and the slope at each; between two points
+/// the cubic with those values and slopes (Hermite form).
+pub struct Spline {
+	pub xs: [..]f64
+	pub ys: [..]f64
+	pub slopes: [..]f64
+
+	/// The spline's value at x; outside the data only when `extrapolate`
+	/// (the end cubic continued).
+	pub fn at(self, x: f64, extrapolate: bool = false) -> CalcError!f64 {
+		let k := piece(self.xs, x, extrapolate)
+		if k < 0 {
+			return CalcError.Domain("{x} is outside the data ({self.xs[0]} … {self.xs[len(self.xs) - 1]})")
+		}
+		let h := self.xs[k + 1] - self.xs[k]
+		let t := (x - self.xs[k]) / h
+		let t2 := t * t
+		let t3 := t2 * t
+		(2.0 * t3 - 3.0 * t2 + 1.0) * self.ys[k] + (t3 - 2.0 * t2 + t) * h * self.slopes[k] + (-2.0 * t3 + 3.0 * t2) * self.ys[k + 1] + (t3 - t2) * h * self.slopes[k + 1]
+	}
+}
+
+/// The cubic spline through the points with continuous second
+/// derivatives: `natural` ends (second derivative 0) or not-a-knot (the
+/// default: the third derivative continuous at the second and the
+/// second-last points, as SciPy's CubicSpline and MATLAB's spline). Two
+/// points give a line; three with not-a-knot the parabola through them.
+pub fn spline(xs: []f64, ys: []f64, natural: bool = false) -> CalcError!Spline {
+	let why := check_data("spline", xs, ys, 2)
+	if why != "" {
+		return CalcError.Domain(why)
+	}
+	let n := len(xs)
+	let mut h: [..]f64
+	let mut del: [..]f64
+	for i in 0..n - 1 {
+		h.append(xs[i + 1] - xs[i])
+		del.append((ys[i + 1] - ys[i]) / h[i])
+	}
+	if n == 2 {
+		return Spline{xs: xs.clone(), ys: ys.clone(), slopes: [del[0], del[0]]}
+	}
+	if n == 3 and not natural {
+		// The parabola through three points: its slopes at each.
+		let c := (del[1] - del[0]) / (h[0] + h[1])
+		let s0 := del[0] - c * h[0]
+		let s1 := del[0] + c * h[0]
+		let s2 := del[1] + c * h[1]
+		return Spline{xs: xs.clone(), ys: ys.clone(), slopes: [s0, s1, s2]}
+	}
+	// A tridiagonal system for the slopes s (de Boor, IV.9): rows
+	// sub[i] s[i-1] + diag[i] s[i] + sup[i] s[i+1] = rhs[i].
+	let mut sub: [..]f64
+	let mut diag: [..]f64
+	let mut sup: [..]f64
+	let mut rhs: [..]f64
+	if natural {
+		sub.append(0.0)
+		diag.append(2.0)
+		sup.append(1.0)
+		rhs.append(3.0 * del[0])
+	} else {
+		let s := h[0] + h[1]
+		sub.append(0.0)
+		diag.append(h[1])
+		sup.append(s)
+		rhs.append(((h[0] + 2.0 * s) * h[1] * del[0] + h[0] * h[0] * del[1]) / s)
+	}
+	for i in 1..n - 1 {
+		sub.append(h[i])
+		diag.append(2.0 * (h[i - 1] + h[i]))
+		sup.append(h[i - 1])
+		rhs.append(3.0 * (h[i] * del[i - 1] + h[i - 1] * del[i]))
+	}
+	if natural {
+		sub.append(1.0)
+		diag.append(2.0)
+		sup.append(0.0)
+		rhs.append(3.0 * del[n - 2])
+	} else {
+		let s := h[n - 2] + h[n - 3]
+		sub.append(s)
+		diag.append(h[n - 3])
+		sup.append(0.0)
+		rhs.append((h[n - 2] * h[n - 2] * del[n - 3] + (2.0 * s + h[n - 2]) * h[n - 3] * del[n - 2]) / s)
+	}
+	// Thomas's algorithm: eliminate below the diagonal, then back.
+	for i in 1..n {
+		let m := sub[i] / diag[i - 1]
+		diag[i] -= m * sup[i - 1]
+		rhs[i] -= m * rhs[i - 1]
+	}
+	let mut s: [..]f64
+	for _ in 0..n {
+		s.append(0.0)
+	}
+	s[n - 1] = rhs[n - 1] / diag[n - 1]
+	let mut i := n - 2
+	while i >= 0 {
+		s[i] = (rhs[i] - sup[i] * s[i + 1]) / diag[i]
+		i -= 1
+	}
+	Spline{xs: xs.clone(), ys: ys.clone(), slopes: s}
+}
+
+// The methods with a function made on the spot (a `mut` argument must be
+// a variable).
+fn q(f: own Of, a: f64, b: f64) -> Quad {
+	let mut g := f
+	integrate(g, a, b)
+}

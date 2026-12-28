@@ -1,0 +1,358 @@
+// Signals on Windows, which has none: it tells a console's programs of Ctrl+C,
+// Ctrl+Break and the end of the console, of the user's session or of the
+// system. Those become `std.os.Signal`'s INT, QUIT, HUP, TERM and TERM. The
+// other signals can be subscribed to, and never come. What is set before `main`
+// is a fault's report and the panic of a stack overflow (faults_windows.mete).
+//
+// The system calls the handler on a thread it makes for it, not in the
+// middle of another's work, so it may take a lock. Each subscriber has a
+// queue under that lock.
+
+const blocking := @import("blocking_windows.mete")
+const e := @import("errno_windows.mete")
+const faults := @import("faults_windows.mete")
+const spawn := @import("spawn_windows.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_time_now_ns() -> i64
+// term_windows.mete's.
+extern fn mete_term_emergency_restore()
+extern fn AcquireSRWLockExclusive(m: *u64)
+extern fn ReleaseSRWLockExclusive(m: *u64)
+extern fn SleepConditionVariableSRW(c: *u64, m: *u64, ms: u32, flags: u32) -> i32
+extern fn WakeAllConditionVariable(c: *u64)
+extern fn SetConsoleCtrlHandler(handler: ?extern fn(u32) -> i32, add: i32) -> i32
+extern fn GetCurrentProcessId() -> u32
+extern fn GetCurrentProcess() -> usize
+extern fn TerminateProcess(h: usize, code: u32) -> i32
+extern fn Sleep(ms: u32)
+
+/// How many signals `std.os.Signal` has.
+const COUNT: i32 = 14
+// The last two cannot be caught: KILL, STOP.
+const CATCHABLE: i32 = 12
+const SLOTS: i64 = 64
+// A queue holds as many; more are dropped, as from a full pipe elsewhere.
+const QUEUE: i64 = 64
+
+const INT: i32 = 0
+const TERM: i32 = 1
+const HUP: i32 = 2
+const QUIT: i32 = 3
+const KILL: i32 = 12
+
+// The numbers programs know the signals by; Windows' C has the same for
+// those it has. INT TERM HUP QUIT USR1 USR2 PIPE CHLD ALRM WINCH CONT TSTP
+// KILL STOP.
+const NUMBERS: [14]i32 = [2, 15, 1, 3, 10, 12, 13, 17, 14, 28, 18, 20, 9, 19]
+
+// STATUS_CONTROL_C_EXIT: how a program ends that does not catch them.
+const BY_CONTROL_C: u32 = 0xC000013A
+const FOREVER: u32 = 0xFFFFFFFF
+
+extern struct Slot {
+	active: i32
+	mask: u32
+	// The queue: `n` indexes from `first` on, round the end.
+	first: i64
+	n: i64
+	queue: [64]u8
+}
+
+extern struct State {
+	slots: [64]Slot
+	// The signals `os.ignore` turned off, a bit each.
+	ignored: u32
+	// The system knows our handler.
+	installed: i32
+}
+
+// The state, made at its first use under the lock; its lock (an SRWLOCK)
+// and what the waiting sleep on (a CONDITION_VARIABLE): zero is new.
+let state_at := atomic.Atomic[usize].new(0)
+let lock_word := atomic.Atomic[u64].new(0)
+let news := atomic.Atomic[u64].new(0)
+
+fn lock() {
+	AcquireSRWLockExclusive(&lock_word as *any as *u64)
+}
+
+fn unlock() {
+	ReleaseSRWLockExclusive(&lock_word as *any as *u64)
+}
+
+// Under the lock. Null when memory ran out.
+fn state() -> *State {
+	let cell := &state_at as *any as *usize
+	if cell.* == 0 {
+		cell.* = @intFromPtr(mete_heap_zero(@sizeOf(State) as usize))
+	}
+	@ptr(cell.*)
+}
+
+pub fn number_of(idx: i32) -> i32 {
+	if idx >= 0 and idx < COUNT { NUMBERS[idx as i64] } else { -1 }
+}
+
+pub fn index_of(number: i32) -> i32 {
+	for i in 0..COUNT as i64 {
+		if NUMBERS[i] == number {
+			return i as i32
+		}
+	}
+	-1
+}
+
+fn catchable(idx: i32) -> bool {
+	idx >= 0 and idx < CATCHABLE
+}
+
+// --- What comes ----------------------------------------------------------------------
+
+// Gives the signal `idx` to its subscribers. Whether it is dealt with: a
+// subscriber has it, or it is ignored.
+fn deliver(idx: i32) -> bool {
+	let bit: u32 = 1 << (idx as u32)
+	let mut taken := false
+	lock()
+	let s := state()
+	if @intFromPtr(s) != 0 {
+		taken = s.*.ignored & bit != 0
+		for i in 0..SLOTS {
+			let sl := &s.*.slots[i]
+			if sl.*.active == 0 or sl.*.mask & bit == 0 {
+				continue
+			}
+			taken = true
+			if sl.*.n < QUEUE {
+				sl.*.queue[(sl.*.first + sl.*.n) % QUEUE] = idx as u8
+				sl.*.n += 1
+			}
+		}
+	}
+	unlock()
+	WakeAllConditionVariable(&news as *any as *u64)
+	taken
+}
+
+// The signal a console's event is, or -1.
+fn signal_of(event: u32) -> i32 {
+	match event {
+		// CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
+		0 => INT
+		1 => QUIT
+		2 => HUP
+		// CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT.
+		5, 6 => TERM
+		_ => -1
+	}
+}
+
+extern fn on_event(event: u32) -> i32 {
+	let idx := signal_of(event)
+	if idx < 0 or not deliver(idx) {
+		// The system's default: the program ends. A console in raw mode
+		// (`std.term`) would stay so for the shell.
+		mete_term_emergency_restore()
+		return 0
+	}
+	if idx == HUP or idx == TERM {
+		// The system ends the program as soon as this returns; until then it
+		// has some seconds to end by itself.
+		Sleep(FOREVER)
+	}
+	1
+}
+
+// Under the lock: the system calls `on_event` from now on.
+fn install(s: *State) {
+	if s.*.installed == 0 {
+		s.*.installed = 1
+		SetConsoleCtrlHandler(on_event, 1)
+	}
+}
+
+// --- Subscribers ---------------------------------------------------------------------
+
+// A subscription is named by its slot, past the standard descriptors.
+const FIRST: i64 = 3
+
+/// See `signal_unix.mete`; the result names the subscription and is no
+/// descriptor.
+pub fn subscribe(idx: *i32, n: i64) -> i64 {
+	let mut mask: u32 = 0
+	for k in 0..n {
+		let one := idx.offset(k).*
+		if not catchable(one) {
+			return -e.EINVAL
+		}
+		mask |= 1 << (one as u32)
+	}
+	lock()
+	let s := state()
+	let mut r := -e.ENOMEM
+	if @intFromPtr(s) != 0 {
+		r = -e.EAGAIN
+		for i in 0..SLOTS {
+			let sl := &s.*.slots[i]
+			if sl.*.active == 0 {
+				sl.*.active = 1
+				sl.*.mask = mask
+				sl.*.first = 0
+				sl.*.n = 0
+				r = FIRST + i
+				break
+			}
+		}
+		install(s)
+	}
+	unlock()
+	if r > 0 and mask & 1 != 0 {
+		// Started by a program that ignores Ctrl+C, this one would not be
+		// told of it.
+		SetConsoleCtrlHandler(none, 0)
+	}
+	r
+}
+
+// Under the lock: the slot of the subscription `rfd`; null for none.
+fn slot_of(rfd: i32) -> *Slot {
+	let i := rfd as i64 - FIRST
+	let s := state()
+	if i < 0 or i >= SLOTS or @intFromPtr(s) == 0 or s.*.slots[i].active == 0 {
+		return @ptr(0)
+	}
+	&s.*.slots[i]
+}
+
+pub fn unsubscribe(rfd: i32) -> i64 {
+	lock()
+	let sl := slot_of(rfd)
+	let there := @intFromPtr(sl) != 0
+	if there {
+		sl.*.active = 0
+	}
+	unlock()
+	// Who still waits on it sees that it is gone.
+	WakeAllConditionVariable(&news as *any as *u64)
+	if there { 0 } else { -e.EBADF }
+}
+
+// A call of `next_here`, made on another thread.
+extern struct Next {
+	rfd: i32
+	wait: i32
+	deadline: i64
+	r: i64
+}
+
+extern fn next_call(arg: *any) {
+	let one := arg as *Next
+	one.*.r = next_here(one.*.rfd, one.*.wait, one.*.deadline)
+}
+
+/// The next signal's index from the subscription `rfd`: `wait` and
+/// `deadline` as `mete_os_signal_next` says. A green task that has to wait
+/// leaves its worker free.
+pub fn next(rfd: i32, wait: i32, deadline: i64) -> i64 {
+	let r := next_here(rfd, 0, 0)
+	if wait == 0 or r != -e.EAGAIN {
+		return r
+	}
+	let mut one := Next{rfd: rfd, wait: wait, deadline: deadline, r: 0}
+	blocking.run(next_call, &one as *any)
+	one.r
+}
+
+fn next_here(rfd: i32, wait: i32, deadline: i64) -> i64 {
+	lock()
+	let mut r: i64 = 0
+	while true {
+		let sl := slot_of(rfd)
+		if @intFromPtr(sl) == 0 {
+			r = -e.EBADF
+			break
+		}
+		if sl.*.n > 0 {
+			r = sl.*.queue[sl.*.first] as i64
+			sl.*.first = (sl.*.first + 1) % QUEUE
+			sl.*.n -= 1
+			break
+		}
+		if wait == 0 {
+			r = -e.EAGAIN
+			break
+		}
+		let mut ms := FOREVER
+		if wait == 2 {
+			let left := deadline - mete_time_now_ns()
+			if left <= 0 {
+				r = -e.ETIMEDOUT
+				break
+			}
+			// Whole milliseconds, not fewer than are left; a longer wait
+			// comes round again.
+			let up := (left - 1) / 1000000 + 1
+			ms = if up > 1000000000 { 1000000000 } else { up as u32 }
+		}
+		SleepConditionVariableSRW(&news as *any as *u64, &lock_word as *any as *u64, ms, 0)
+	}
+	unlock()
+	r
+}
+
+// --- What a signal does --------------------------------------------------------------
+
+fn set_ignored(idx: i32, off: bool) -> i64 {
+	if not catchable(idx) {
+		return -e.EINVAL
+	}
+	let bit: u32 = 1 << (idx as u32)
+	lock()
+	let s := state()
+	if @intFromPtr(s) != 0 {
+		s.*.ignored = if off { s.*.ignored | bit } else { s.*.ignored & ~bit }
+		install(s)
+	}
+	unlock()
+	if @intFromPtr(s) == 0 { -e.ENOMEM } else { 0 }
+}
+
+pub fn ignore(idx: i32) -> i64 {
+	set_ignored(idx, true)
+}
+
+pub fn reset(idx: i32) -> i64 {
+	set_ignored(idx, false)
+}
+
+/// Sends the signal `idx` to the process `pid`. Windows can only end
+/// another process: that is KILL, and any other signal is ENOSYS (a TERM
+/// that lets nothing be saved would be worse than none). To this process
+/// the four that can come are given as if they had.
+pub fn send(pid: i64, idx: i32) -> i64 {
+	if idx < 0 or idx >= COUNT {
+		return -e.EINVAL
+	}
+	let here := pid == GetCurrentProcessId() as i64
+	if idx == KILL {
+		if here {
+			TerminateProcess(GetCurrentProcess(), 1)
+		}
+		return spawn.end_process(pid)
+	}
+	if not here or idx > QUIT {
+		return -e.ENOSYS
+	}
+	if not deliver(idx) {
+		mete_term_emergency_restore()
+		TerminateProcess(GetCurrentProcess(), BY_CONTROL_C)
+	}
+	0
+}
+
+/// Before the program's `main`.
+pub fn main_begin() {
+	faults.install()
+}

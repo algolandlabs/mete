@@ -1,0 +1,760 @@
+// Starting programs on Windows, waiting for them, and pipes. See
+// `spawn_macos.mete` for the same functions elsewhere.
+//
+// - A program is started by `CreateProcessW` with the path found here, never
+//   by a name alone: the system would look in the current folder first.
+// - Of our handles it gets the three standard ones and no others, whatever
+//   another thread opens meanwhile (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+// - A process is waited for by a handle, not by its id. The handles of the
+//   programs we started are kept in a list until they are waited for; while
+//   one is held, the system gives the id to no other process.
+//
+// Pipes block: a green task reads and writes them on another thread
+// (blocking_windows.mete).
+
+const blocking := @import("blocking.mete")
+const cmdline := @import("cmdline_windows.mete")
+const env := @import("env_windows.mete")
+const e := @import("errno_windows.mete")
+const files := @import("files_windows.mete")
+const pty := @import("pty_windows.mete")
+const atomic := @import("std/atomic")
+const utf16 := @import("utf16.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn AcquireSRWLockExclusive(m: *u64)
+extern fn ReleaseSRWLockExclusive(m: *u64)
+extern fn CreateProcessW(program: *u16, line: *u16, process: *any, thread: *any, inherit: i32, flags: u32, env: *u16, dir: *u16, start: *any, out: *any) -> i32
+extern fn InitializeProcThreadAttributeList(list: *any, count: u32, zero: u32, size: *usize) -> i32
+extern fn UpdateProcThreadAttribute(list: *any, zero: u32, what: usize, value: *any, size: usize, old: *any, old_size: *any) -> i32
+extern fn DeleteProcThreadAttributeList(list: *any)
+extern fn GetCurrentProcess() -> usize
+extern fn DuplicateHandle(from: usize, h: usize, to: usize, out: *usize, access: u32, inherit: i32, options: u32) -> i32
+extern fn CreatePipe(read: *usize, write: *usize, security: *any, size: u32) -> i32
+extern fn CreateFileW(path: *u16, access: u32, share: u32, security: *any, how: u32, flags: u32, like: usize) -> usize
+extern fn CloseHandle(h: usize) -> i32
+extern fn WaitForSingleObject(h: usize, ms: u32) -> u32
+extern fn GetExitCodeProcess(h: usize, code: *u32) -> i32
+extern fn TerminateProcess(h: usize, code: u32) -> i32
+extern fn OpenProcess(access: u32, inherit: i32, id: u32) -> usize
+extern fn GetFileAttributesW(path: *u16) -> u32
+extern fn GetFullPathNameW(path: *u16, cap: u32, out: *u16, last: *any) -> u32
+extern fn GetSystemDirectoryW(out: *u16, cap: u32) -> u32
+
+// ERROR_WAIT_NO_CHILDREN.
+const ECHILD: i64 = 128
+// ERROR_BAD_EXE_FORMAT: a file that is no program.
+const NO_PROGRAM: i64 = 193
+
+const NO_ATTRIBUTES: u32 = 0xFFFFFFFF
+const DIRECTORY: u32 = 0x10
+const FOREVER: u32 = 0xFFFFFFFF
+const NONE: usize = ~(0 as usize)
+
+// --- Finding a program ----------------------------------------------------------
+
+// The endings of the names the system runs, in the order they are tried
+// (`PATHEXT` as Windows sets it; what else may stand there needs a shell).
+const ENDINGS: [4]str = [".com", ".exe", ".bat", ".cmd"]
+
+fn is_file(w: *u16) -> bool {
+	let a := GetFileAttributesW(w)
+	a != NO_ATTRIBUTES and a & DIRECTORY == 0
+}
+
+// The file `text[0..n]` (room for 5 bytes more), when it is there.
+fn file_at(text: *u8, n: i64) -> *u16 {
+	text.offset(n).* = 0
+	let w := files.wide(text)
+	if @intFromPtr(w) == 0 or is_file(w) {
+		return w
+	}
+	mete_heap_put(w as *any)
+	@ptr(0)
+}
+
+// The program `text[0..n]` (room for 5 bytes more) means: that file when its
+// name ends as a program's does, else the first there is with an ending
+// added; with `any_name` at last a file of just that name. Null for none.
+fn program_at(text: *u8, n: i64, any_name: bool) -> *u16 {
+	text.offset(n).* = 0
+	if files.is_program(text) {
+		let w := file_at(text, n)
+		if @intFromPtr(w) != 0 {
+			return w
+		}
+	}
+	for ending in ENDINGS {
+		let b := ending.bytes()
+		for i in 0..4 {
+			text.offset(n + i).* = b[i]
+		}
+		let w := file_at(text, n + 4)
+		if @intFromPtr(w) != 0 {
+			return w
+		}
+	}
+	if any_name { file_at(text, n) } else { @ptr(0) }
+}
+
+/// The file that `name` runs: a path when it has a `\`, a `/` or a `:`, else
+/// looked up in the folders of `PATH` (not in the current one, unlike
+/// `cmd.exe`: a file left in a folder must not run instead of a program).
+/// The caller frees it; null, and the error's number in `why`, when there
+/// is none.
+pub fn find(name: *u8, why: *i64) -> *u16 {
+	why.* = e.ENOENT
+	let n := files.text_len(name)
+	let nothing: *u16 = @ptr(0)
+	let mut is_path := false
+	for i in 0..n {
+		let c := name.offset(i).*
+		if c == '\\' or c == '/' or c == ':' {
+			is_path = true
+		}
+	}
+	if n == 0 {
+		return nothing
+	}
+	let key := "PATH\0".bytes()
+	let mut none_: u8 = 0
+	let known := if is_path { 0 as i64 } else { env.env_get(&key[0] as *u8, &none_, 0) }
+	let size := if known > 0 { known } else { 0 }
+	// `PATH`, then a folder of it with the name.
+	let list := mete_heap_get((2 * size + n + 16) as usize) as *u8
+	if @intFromPtr(list) == 0 {
+		why.* = e.ENOMEM
+		return nothing
+	}
+	let text := list.offset(size + 1)
+	if is_path {
+		memcpy(text as *any, name as *any, n as usize)
+		let w := program_at(text, n, true)
+		mete_heap_put(list as *any)
+		return w
+	}
+	// (Another thread may have made it longer since.)
+	let got := env.env_get(&key[0] as *u8, list, size + 1)
+	let end := if got < 0 or got > size { 0 } else { got }
+	let mut at: i64 = 0
+	let mut found := nothing
+	while at < end and @intFromPtr(found) == 0 {
+		// One folder, up to a `;`; quotes around it (or a part) go.
+		let mut k: i64 = 0
+		let mut quoted := false
+		while at < end and (quoted or list.offset(at).* != ';') {
+			if list.offset(at).* == '"' {
+				quoted = not quoted
+			} else {
+				text.offset(k).* = list.offset(at).*
+				k += 1
+			}
+			at += 1
+		}
+		at += 1
+		// An empty entry would be the current folder.
+		if k > 0 {
+			text.offset(k).* = '\\'
+			memcpy(text.offset(k + 1) as *any, name as *any, n as usize)
+			found = program_at(text, k + 1 + n, false)
+		}
+	}
+	mete_heap_put(list as *any)
+	found
+}
+
+// `w` as UTF-8, zero-terminated; the caller frees it; null when memory ran
+// out.
+fn narrow(w: *u16) -> *u8 {
+	let n := files.units_len(w)
+	let out := mete_heap_get((3 * n + 1) as usize) as *u8
+	if @intFromPtr(out) != 0 {
+		out.offset(utf16.to_utf8(w, n, out)).* = 0
+	}
+	out
+}
+
+/// The path `os.which` gives for `name`, into `buf` (`cap` bytes): its
+/// length, also when it does not fit; or -error.
+extern fn mete_os_find_program(name: *u8, len: u64, buf: *u8, cap: u64) -> i64 {
+	let text := mete_heap_get((len + 1) as usize) as *u8
+	if @intFromPtr(text) == 0 {
+		return -e.ENOMEM
+	}
+	memcpy(text as *any, name as *any, len as usize)
+	text.offset(len as i64).* = 0
+	let mut why: i64 = 0
+	let w := find(text, &why)
+	mete_heap_put(text as *any)
+	if @intFromPtr(w) == 0 {
+		return -why
+	}
+	let path := narrow(w)
+	mete_heap_put(w as *any)
+	if @intFromPtr(path) == 0 {
+		return -e.ENOMEM
+	}
+	let n := files.text_len(path)
+	if n as u64 <= cap {
+		memcpy(buf as *any, path as *any, n as usize)
+	}
+	mete_heap_put(path as *any)
+	n
+}
+
+// Whether the file `w` is a `.bat` or `.cmd`: 1 and its whole path as UTF-8
+// at `path` (the caller frees it), 0, or -error: one that cannot be told
+// must not be started, as the system itself would give it to `cmd.exe`,
+// with a line that is not made for it. Asked of the whole path: the system
+// takes blanks and dots off a name's end, and `a.bat. .` is `a.bat`
+// (CVE-2024-43402).
+fn is_script(w: *u16, path: **u8) -> i64 {
+	path.* = @ptr(0)
+	let cap := GetFullPathNameW(w, 0, @ptr(0), @ptr(0))
+	if cap == 0 {
+		return e.failed()
+	}
+	let full := files.units_new(cap as i64)
+	if @intFromPtr(full) == 0 {
+		return -e.ENOMEM
+	}
+	let got := GetFullPathNameW(w, cap, full, @ptr(0))
+	// (The current folder may have become longer since.)
+	if got == 0 or got >= cap {
+		mete_heap_put(full as *any)
+		return -e.ENOENT
+	}
+	let text := narrow(full)
+	mete_heap_put(full as *any)
+	if @intFromPtr(text) == 0 {
+		return -e.ENOMEM
+	}
+	// `.bat` and `.cmd` are the programs whose last letter is not that of
+	// `.exe` or `.com`.
+	let n := files.text_len(text)
+	let last := if n > 0 { text.offset(n - 1).* | 0x20 } else { 0 }
+	if files.is_program(text) and (last == 't' or last == 'd') {
+		path.* = text
+		return 1
+	}
+	mete_heap_put(text as *any)
+	0
+}
+
+// --- Starting a program ---------------------------------------------------------
+
+// `STARTUPINFOEXW`.
+extern struct Start {
+	size: u32
+	reserved: usize
+	desktop: usize
+	title: usize
+	place: [4]u32
+	chars: [2]u32
+	fill: u32
+	flags: u32
+	show: u16
+	reserved2: u16
+	reserved3: usize
+	std: [3]usize
+	attributes: usize
+}
+
+// `PROCESS_INFORMATION`.
+extern struct Made {
+	process: usize
+	thread: usize
+	id: u32
+	thread_id: u32
+}
+
+const USE_STD_HANDLES: u32 = 0x100
+const UNICODE_ENVIRONMENT: u32 = 0x400
+const EXTENDED_START: u32 = 0x80000
+const HANDLE_LIST: usize = 0x20002
+const PSEUDO_CONSOLE: usize = 0x20016
+const SAME_ACCESS: u32 = 2
+
+// A copy of the handle `h` in this process, which a program we start gets
+// when `inherit`; 0 when it could not be made.
+fn copy_of(h: usize, inherit: bool) -> usize {
+	let mut out: usize = 0
+	let me := GetCurrentProcess()
+	if DuplicateHandle(me, h, me, &out, 0, if inherit { 1 } else { 0 }, SAME_ACCESS) == 0 { 0 } else { out }
+}
+
+fn close_if(h: usize) {
+	if h != 0 and h != NONE {
+		CloseHandle(h)
+	}
+}
+
+// The program's descriptor `i` as `stdio[i]` = `how` asks (see
+// `spawn_start`): its handle into `theirs`, our end of a pipe into `ours`.
+// 0, or -error.
+fn connect(i: i64, how: i32, given: i64, theirs: *usize, ours: *i64) -> i64 {
+	if how == 1 {
+		let mut read: usize = 0
+		let mut write: usize = 0
+		if CreatePipe(&read, &write, @ptr(0), 0) == 0 {
+			return e.failed()
+		}
+		let their_end := if i == 0 { read } else { write }
+		theirs.* = copy_of(their_end, true)
+		CloseHandle(their_end)
+		ours.* = (if i == 0 { write } else { read }) as i64
+		return if theirs.* == 0 { e.failed() } else { 0 }
+	}
+	if how == 2 {
+		let mut nul: [4]u16 = ['N' as u16, 'U' as u16, 'L' as u16, 0]
+		// Read and written, shared, as it is there.
+		let opened := CreateFileW(&nul[0], 0xC0000000, 3, @ptr(0), 3, 0, 0)
+		if opened == NONE {
+			return e.failed()
+		}
+		theirs.* = copy_of(opened, true)
+		CloseHandle(opened)
+		return if theirs.* == 0 { e.failed() } else { 0 }
+	}
+	let h := files.handle_of((if how == 3 { given } else { i }) as i32)
+	// A program with windows only has no standard streams to pass on.
+	if h == 0 {
+		return if how == 3 { -e.EBADF } else { 0 }
+	}
+	theirs.* = copy_of(h, true)
+	if theirs.* == 0 { e.failed() } else { 0 }
+}
+
+// The texts at `envp` (addresses, a null after the last) as the block
+// `CreateProcessW` takes: UTF-16, a zero after each, one more at the end.
+// The caller frees it; null when memory ran out.
+fn block_of(envp: *usize) -> *u16 {
+	let mut size: i64 = 4
+	let mut i: i64 = 0
+	while envp.offset(i).* != 0 {
+		size += files.text_len(@ptr(envp.offset(i).*)) + 3
+		i += 1
+	}
+	let out := files.units_new(size)
+	if @intFromPtr(out) == 0 {
+		return out
+	}
+	let mut at: i64 = 0
+	i = 0
+	while envp.offset(i).* != 0 {
+		let text: *u8 = @ptr(envp.offset(i).*)
+		let n := files.text_len(text)
+		let mut used: i64 = 0
+		at += utf16.from_utf8(text, n, out.offset(at), n + 2, &used)
+		out.offset(at).* = 0
+		at += 1
+		i += 1
+	}
+	// Two zeros when there is nothing else.
+	out.offset(at).* = 0
+	out.offset(at + 1).* = 0
+	out
+}
+
+/// Windows has no call that puts another program in a process's place.
+pub fn become(args: *any, envp: *any, dir: *u8) -> i64 {
+	-e.ENOSYS
+}
+
+/// Starts the program `args[0]` (`find`) with the environment `envp` (null:
+/// this process's) in the folder `dir` (null: this one). `args`, `stdio`
+/// and `fds` as `spawn_macos.mete` says; our ends of pipes block. 0, or
+/// -error (ENOENT: no such program or folder; EACCES: a file that is no
+/// program; EINVAL: an argument a script cannot be given).
+pub fn spawn_start(args: *any, envp: *any, dir: *u8, stdio: *i32, fds: *i64, pid_out: *i64) -> i64 {
+	let list := args as *usize
+	let mut theirs: [3]usize = [0, 0, 0]
+	let mut ours: [3]i64 = [-1, -1, -1]
+	let mut r: i64 = 0
+	let mut i: i64 = 0
+	// On a console of its own (`open_terminal`): the system gives it the three
+	// streams.
+	let on_console := stdio.* == 4
+	let console := if on_console { pty.console_of(fds.* as i32) } else { 0 }
+	if on_console and console == 0 {
+		return -e.EBADF
+	}
+	while i < 3 and r == 0 and not on_console {
+		r = connect(i, stdio.offset(i).*, fds.offset(i).*, &theirs[i], &ours[i])
+		i += 1
+	}
+	if r == 0 {
+		r = start_with(list, envp as *usize, dir, &theirs[0], console, pid_out)
+	}
+	if on_console and r == 0 {
+		lock()
+		let c: *Child = @ptr(place_of(pid_out.*).*)
+		pty.watch(fds.* as i32, c.*.process)
+		unlock()
+	}
+	for k in 0..3 {
+		close_if(theirs[k])
+		if r != 0 and ours[k] >= 0 {
+			CloseHandle(ours[k] as usize)
+			ours[k] = -1
+		}
+		fds.offset(k).* = ours[k]
+	}
+	r
+}
+
+// `spawn_start` with the three handles made, or on the pseudo console
+// `console` (0: this program's console).
+fn start_with(args: *usize, envp: *usize, dir: *u8, std: *usize, console: usize, pid_out: *i64) -> i64 {
+	let mut why: i64 = e.ENOMEM
+	let mut program := find(@ptr(args.*), &why)
+	if @intFromPtr(program) == 0 {
+		return -why
+	}
+	let mut script: *u8 = @ptr(0)
+	let kind := is_script(program, &script)
+	if kind < 0 {
+		mete_heap_put(program as *any)
+		return kind
+	}
+	why = e.ENOMEM
+	let line := if kind == 0 { cmdline.for_program(args) } else { cmdline.for_script(script, args, &why) }
+	if kind == 1 {
+		mete_heap_put(script as *any)
+		mete_heap_put(program as *any)
+		program = shell()
+	}
+	let mut units: *u16 = @ptr(0)
+	let mut folder: *u16 = @ptr(0)
+	let mut block: *u16 = @ptr(0)
+	let mut r: i64 = 0
+	if @intFromPtr(line) == 0 {
+		r = -why
+	} else {
+		units = widened(line)
+		mete_heap_put(line as *any)
+		if @intFromPtr(units) == 0 or @intFromPtr(program) == 0 {
+			r = -e.ENOMEM
+		}
+	}
+	if r == 0 and @intFromPtr(dir) != 0 {
+		folder = files.wide(dir)
+		r = folder_error(folder)
+	}
+	if r == 0 and @intFromPtr(envp) != 0 {
+		block = block_of(envp)
+		if @intFromPtr(block) == 0 {
+			r = -e.ENOMEM
+		}
+	}
+	if r == 0 {
+		r = create(program, units, block, folder, std, console, pid_out)
+	}
+	mete_heap_put(program as *any)
+	mete_heap_put(units as *any)
+	mete_heap_put(folder as *any)
+	mete_heap_put(block as *any)
+	r
+}
+
+// The zero-terminated `text` as UTF-16; the caller frees it.
+fn widened(text: *u8) -> *u16 {
+	let n := files.text_len(text)
+	let w := files.units_new(n + 2)
+	if @intFromPtr(w) != 0 {
+		let mut used: i64 = 0
+		w.offset(utf16.from_utf8(text, n, w, n + 2, &used)).* = 0
+	}
+	w
+}
+
+// Why the folder `w` cannot be a program's: 0 when it can. The system would
+// say "the directory name is invalid" also of one that is not there.
+fn folder_error(w: *u16) -> i64 {
+	if @intFromPtr(w) == 0 {
+		return -e.ENOMEM
+	}
+	let a := GetFileAttributesW(w)
+	if a == NO_ATTRIBUTES {
+		return e.failed()
+	}
+	if a & DIRECTORY == 0 { -e.ENOTDIR } else { 0 }
+}
+
+// The path of `cmd.exe`: the system's own, not what `%COMSPEC%` or `PATH`
+// says.
+fn shell() -> *u16 {
+	let name := "\\cmd.exe\0".bytes()
+	let cap := GetSystemDirectoryW(@ptr(0), 0) as i64
+	let w := files.units_new(cap + len(name))
+	if @intFromPtr(w) != 0 {
+		let n := GetSystemDirectoryW(w, cap as u32) as i64
+		for i in 0..len(name) {
+			w.offset(n + i).* = name[i] as u16
+		}
+	}
+	w
+}
+
+fn create(program: *u16, line: *u16, block: *u16, folder: *u16, std: *usize, console: usize, pid_out: *i64) -> i64 {
+	// The handles the program gets.
+	let mut given: [3]usize = [0, 0, 0]
+	let mut n: i64 = 0
+	for i in 0..3 {
+		if std.offset(i).* != 0 {
+			given[n] = std.offset(i).*
+			n += 1
+		}
+	}
+	// (A list of one attribute takes 48 bytes.)
+	let mut room: [16]usize = [0; 16]
+	let attributes := &room[0] as *any
+	let mut size: usize = 128
+	if InitializeProcThreadAttributeList(attributes, 1, 0, &size) == 0 {
+		return e.failed()
+	}
+	// One of the two: on a console of its own a program gets no handles.
+	let mut set: i32 = 1
+	if console != 0 {
+		set = UpdateProcThreadAttribute(attributes, 0, PSEUDO_CONSOLE, @ptr(console), 8, @ptr(0), @ptr(0))
+	} else if n > 0 {
+		set = UpdateProcThreadAttribute(attributes, 0, HANDLE_LIST, &given[0] as *any, n as usize * 8, @ptr(0), @ptr(0))
+	}
+	if set == 0 {
+		let r := e.failed()
+		DeleteProcThreadAttributeList(attributes)
+		return r
+	}
+	let mut start := Start{
+		size: @sizeOf(Start) as u32,
+		reserved: 0,
+		desktop: 0,
+		title: 0,
+		place: [0; 4],
+		chars: [0; 2],
+		fill: 0,
+		flags: USE_STD_HANDLES,
+		show: 0,
+		reserved2: 0,
+		reserved3: 0,
+		std: [std.*, std.offset(1).*, std.offset(2).*],
+		attributes: @intFromPtr(attributes),
+	}
+	let mut made := Made{process: 0, thread: 0, id: 0, thread_id: 0}
+	let none_: *any = @ptr(0)
+	let done := CreateProcessW(program, line, none_, none_, if n > 0 { 1 } else { 0 }, UNICODE_ENVIRONMENT | EXTENDED_START, block, folder, &start as *any, &made as *any)
+	let why := if done == 0 { e.failed() } else { 0 }
+	DeleteProcThreadAttributeList(attributes)
+	if done == 0 {
+		// As elsewhere: a file that cannot be run is "permission denied".
+		return if why == -NO_PROGRAM { -e.EACCES } else { why }
+	}
+	CloseHandle(made.thread)
+	if not keep(made.id as i64, made.process) {
+		// Nobody could wait for it.
+		TerminateProcess(made.process, KILLED)
+		CloseHandle(made.process)
+		return -e.ENOMEM
+	}
+	pid_out.* = made.id as i64
+	0
+}
+
+// --- The programs we started ------------------------------------------------------
+
+extern struct Child {
+	next: usize
+	id: i64
+	process: usize
+	// We ended it (`end_process`).
+	killed: i32
+}
+
+// The first of the list, and its lock (an SRWLOCK: zero is free).
+let children := atomic.Atomic[usize].new(0)
+let children_lock := atomic.Atomic[u64].new(0)
+
+fn lock() {
+	AcquireSRWLockExclusive(&children_lock as *any as *u64)
+}
+
+fn unlock() {
+	ReleaseSRWLockExclusive(&children_lock as *any as *u64)
+}
+
+// Under the lock: where the address of the child `id` stands; that place
+// holds 0 when there is no such child.
+fn place_of(id: i64) -> *usize {
+	let mut at := &children as *any as *usize
+	while at.* != 0 {
+		let c: *Child = @ptr(at.*)
+		if c.*.id == id {
+			break
+		}
+		at = &c.*.next
+	}
+	at
+}
+
+fn keep(id: i64, process: usize) -> bool {
+	let c := mete_heap_get(@sizeOf(Child) as usize) as *Child
+	if @intFromPtr(c) == 0 {
+		return false
+	}
+	lock()
+	let first := &children as *any as *usize
+	c.* = Child{next: first.*, id: id, process: process, killed: 0}
+	first.* = @intFromPtr(c)
+	unlock()
+	true
+}
+
+// The exit code of a program ended by `end_process` (Go's and Rust's).
+const KILLED: u32 = 1
+// STATUS_CONTROL_C_EXIT: what Ctrl+C and its kin end a program with that
+// does not catch them.
+const BY_CONTROL_C: u32 = 0xC000013A
+
+/// How the child `pid` is: see `mete_os_wait`. Windows has no signals; still
+/// a program ended by Ctrl+C is said to have ended by INT (2), and one we
+/// ended by KILL (9).
+pub fn spawn_wait(pid: i64, block: bool, kind: *i32, value: *i32) -> i64 {
+	// Waited for by a handle of our own: another thread may wait for the
+	// same child, and let the list's handle go.
+	lock()
+	let at := place_of(pid)
+	let mut h: usize = 0
+	if at.* != 0 {
+		let c: *Child = @ptr(at.*)
+		h = copy_of(c.*.process, false)
+	}
+	let there := at.* != 0
+	unlock()
+	if h == 0 {
+		return if there { e.failed() } else { -ECHILD }
+	}
+	let waited := WaitForSingleObject(h, if block { FOREVER } else { 0 })
+	let mut code: u32 = 0
+	let asked := waited == 0 and GetExitCodeProcess(h, &code) != 0
+	let why := e.failed()
+	CloseHandle(h)
+	if waited == 258 {
+		// WAIT_TIMEOUT: it still runs.
+		kind.* = 0
+		value.* = 0
+		return 0
+	}
+	if not asked {
+		return why
+	}
+	// Waited for once: it is no child any more.
+	lock()
+	let now := place_of(pid)
+	if now.* == 0 {
+		unlock()
+		return -ECHILD
+	}
+	let c: *Child = @ptr(now.*)
+	now.* = c.*.next
+	unlock()
+	if c.*.killed != 0 and code == KILLED {
+		kind.* = 2
+		value.* = 9
+	} else if code == BY_CONTROL_C {
+		kind.* = 2
+		value.* = 2
+	} else {
+		kind.* = 1
+		value.* = code as i32
+	}
+	CloseHandle(c.*.process)
+	mete_heap_put(c as *any)
+	0
+}
+
+/// Ends the process `pid` at once: 0, or -error (ESRCH: there is none).
+pub fn end_process(pid: i64) -> i64 {
+	lock()
+	let at := place_of(pid)
+	if at.* != 0 {
+		let c: *Child = @ptr(at.*)
+		let mut r: i64 = 0
+		// One that has ended and was not waited for: nothing to do, and no
+		// error, as elsewhere.
+		if WaitForSingleObject(c.*.process, 0) != 0 {
+			if TerminateProcess(c.*.process, KILLED) != 0 {
+				c.*.killed = 1
+			} else {
+				r = e.failed()
+			}
+		}
+		unlock()
+		return r
+	}
+	unlock()
+	if pid <= 0 or pid > 0xFFFFFFFF {
+		return -e.ESRCH
+	}
+	// PROCESS_TERMINATE.
+	let h := OpenProcess(1, 0, pid as u32)
+	if h == 0 {
+		let r := e.failed()
+		// "The parameter is incorrect": no process has this id.
+		return if r == -e.EINVAL { -e.ESRCH } else { r }
+	}
+	let r := if TerminateProcess(h, KILLED) == 0 { e.failed() } else { 0 }
+	CloseHandle(h)
+	r
+}
+
+// --- Pipes --------------------------------------------------------------------------
+
+pub fn make_pipe(ends: *i32) -> i64 {
+	let mut read: usize = 0
+	let mut write: usize = 0
+	if CreatePipe(&read, &write, @ptr(0), 0) == 0 {
+		return e.failed()
+	}
+	ends.* = read as i32
+	ends.offset(1).* = write as i32
+	0
+}
+
+pub fn copy_end(fd: i32) -> i64 {
+	let terminal := pty.copy(fd)
+	if terminal != -e.EBADF {
+		return terminal
+	}
+	let h := copy_of(files.handle_of(fd), false)
+	if h == 0 { e.failed() } else { h as i64 }
+}
+
+/// A pipe's reads and writes wait: a green task's worker is free meanwhile.
+pub fn pipe_read(fd: i32, buf: *u8, n: usize) -> i64 {
+	blocking.read(fd, buf, n)
+}
+
+pub fn pipe_write(fd: i32, buf: *u8, n: usize) -> i64 {
+	blocking.write(pty.writer_of(fd), buf, n)
+}
+
+/// Closes one of our ends of a pipe or a terminal: 0, or -error.
+pub fn close_end(fd: i32) -> i64 {
+	if pty.close(fd) or CloseHandle(files.handle_of(fd)) != 0 { 0 } else { e.failed() }
+}
+
+/// A console of a program's own (pty_windows.mete).
+pub fn open_terminal(ends: *i32, cols: i64, rows: i64) -> i64 {
+	pty.open(ends, cols, rows)
+}
+
+pub fn size_terminal(fd: i32, cols: i64, rows: i64) -> i64 {
+	pty.resize(fd, cols, rows)
+}
+
+/// Windows has no process groups to ask for.
+pub fn terminal_foreground(fd: i32) -> i64 {
+	-e.ENOSYS
+}

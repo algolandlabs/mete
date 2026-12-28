@@ -1,0 +1,946 @@
+// The bytes a terminal sends, turned into
+// `Event`s and `Reply`s.
+//
+// A pure state machine: `feed` takes whatever bytes were read (a key's
+// sequence may be split over two reads), and `next_event` / `next_reply`
+// give what is complete. Reading is somebody else's job (`Tty`), so every
+// encoding is tested with a byte string and no terminal.
+//
+// What it understands:
+//
+//     plain bytes        UTF-8 characters; C0 controls as Ctrl+letter, Enter,
+//                        Tab, Backspace
+//     ESC x              Alt+x (also ESC before a sequence: Alt+Up)
+//     CSI ... final      xterm keys with modifier parameters (`CSI 1;5A`),
+//                        `CSI n ~` keys, rxvt variants (`$` `^` `@`, `CSI a`),
+//                        the Linux console's `CSI [ A`, kitty keys
+//                        (`CSI code:shifted:base ; mods:kind ; text u`),
+//                        xterm's modifyOtherKeys (`CSI 27;m;code ~`),
+//                        mouse (SGR `CSI < b;x;y M/m`, urxvt `CSI b;x;y M`,
+//                        X10 `CSI M bxy`), focus (`CSI I` / `CSI O`),
+//                        bracketed paste (`CSI 200~` ... `CSI 201~`), replies
+//                        (`CSI r;c R`, `CSI ? flags u`, `CSI ? ... c`,
+//                        `CSI ? mode;value $ y`)
+//     SS3 (ESC O x)      F1-F4, arrows, the keypad in application mode
+//     OSC ... BEL / ST   colour replies (`OSC 10/11 ; rgb:...`, `OSC 4`)
+//     DCS, APC, PM, SOS  skipped up to their ST
+//
+// The one ambiguity a parser cannot settle alone: ESC on its own is the Esc
+// key, but it is also how every sequence starts. A lone ESC (or a sequence
+// cut short) waits in the parser; when no more bytes come within a short
+// time, the reader calls `timeout` and it becomes Esc (or Alt+key). A
+// sequence that never ends (garbage) is dropped after 4096 bytes.
+
+const utf8 := @import("std/unicode").utf8
+const event := @import("event.mete")
+
+const Event := event.Event
+const Reply := event.Reply
+const KeyEvent := event.KeyEvent
+const KeyCode := event.KeyCode
+const KeyKind := event.KeyKind
+const Mods := event.Mods
+const MouseEvent := event.MouseEvent
+const MouseKind := event.MouseKind
+const MouseButton := event.MouseButton
+const MediaKey := event.MediaKey
+const ModifierKey := event.ModifierKey
+
+const ESC: u8 = 0x1b
+const MAX_SEQ: i64 = 4096
+// `CSI 201 ~`: the end of a bracketed paste.
+const PASTE_END := "\u{1b}[201~"
+
+/// The bytes-to-events state machine.
+pub struct Parser {
+	// Bytes of an incomplete sequence, waiting for the rest.
+	buf: [..]u8
+	// Parsed and not yet taken; `*_head` is the next one to give.
+	events: [..]Event
+	ev_head: i64 = 0
+	replies: [..]Reply
+	rp_head: i64 = 0
+	// Inside a bracketed paste: bytes are text until `CSI 201~`.
+	in_paste: bool = false
+	paste: [..]u8
+	// Cursor position reports asked for and not yet answered: while one is
+	// expected, `CSI r;c R` is the answer, not Ctrl/Shift+F3 (the same
+	// bytes).
+	cpr_wanted: i64 = 0
+
+	/// A parser with no bytes, events or replies waiting.
+	pub fn new() -> Parser {
+		Parser{buf: [], events: [], replies: [], paste: []}
+	}
+
+	/// Takes the next bytes read from the terminal.
+	pub fn feed(mut self, bytes: []u8) {
+		// The waiting bytes and the new ones, as one input.
+		let mut data: [..]u8
+		for b in self.buf {
+			data.append(b)
+		}
+		for b in bytes {
+			data.append(b)
+		}
+		self.buf.clear()
+		let mut pos := 0
+		while pos < len(data) {
+			let n := self.step(data[pos..])
+			if n == 0 {
+				break
+			}
+			pos += n
+		}
+		for b in data[pos..] {
+			self.buf.append(b)
+		}
+	}
+
+	/// The next complete event, oldest first.
+	pub fn next_event(mut self) -> ?Event {
+		if self.ev_head >= len(self.events) {
+			return none
+		}
+		let e := self.events[self.ev_head]
+		self.ev_head += 1
+		if self.ev_head == len(self.events) {
+			self.events.clear()
+			self.ev_head = 0
+		}
+		e
+	}
+
+	/// The next reply to a query, oldest first.
+	pub fn next_reply(mut self) -> ?Reply {
+		if self.rp_head >= len(self.replies) {
+			return none
+		}
+		let r := self.replies[self.rp_head]
+		self.rp_head += 1
+		if self.rp_head == len(self.replies) {
+			self.replies.clear()
+			self.rp_head = 0
+		}
+		r
+	}
+
+	/// Are bytes waiting for the rest of a sequence (or a lone ESC)? The
+	/// reader then waits a short time and calls `timeout` when nothing came.
+	pub fn has_pending(self) -> bool {
+		len(self.buf) > 0 and not self.in_paste
+	}
+
+	/// The next `CSI r;c R` is a cursor position report (the reader sent
+	/// `CSI 6n`).
+	pub fn expect_cursor_report(mut self) {
+		self.cpr_wanted += 1
+	}
+
+	/// No more bytes came for what is waiting: a lone ESC is the Esc key,
+	/// ESC ESC is Alt+Esc, ESC and one byte is Alt and that key (`ESC [` is
+	/// Alt+[), an rxvt key ending in `$` is complete; anything else that was
+	/// cut short is dropped.
+	pub fn timeout(mut self) {
+		if self.in_paste or len(self.buf) == 0 {
+			return
+		}
+		let mut data: [..]u8
+		for b in self.buf {
+			data.append(b)
+		}
+		self.buf.clear()
+		let n := len(data)
+		if data[0] != ESC {
+			// A UTF-8 character cut short: nothing to report.
+			return
+		}
+		if n == 1 {
+			self.key(KeyCode.Esc, 0)
+		} else if n == 2 and data[1] == ESC {
+			self.key(KeyCode.Esc, Mods.ALT)
+		} else if n == 2 {
+			let _ := self.plain(data[1..], Mods.ALT)
+		} else if data[1] == '[' and data[n - 1] == '$' {
+			self.csi_dispatch(data[2..n - 1], '$')
+		}
+	}
+
+	// --- one step -----------------------------------------------------------------------
+
+	// Parses what starts `b`: the bytes used, or 0 when `b` is the start of
+	// something that needs more bytes.
+	fn step(mut self, b: []u8) -> i64 {
+		if self.in_paste {
+			return self.paste_step(b)
+		}
+		if b[0] == ESC {
+			return self.escape(b)
+		}
+		self.plain(b, 0)
+	}
+
+	// Inside a paste: text up to `CSI 201~`. The last five bytes are kept
+	// back while no end was seen, because the end marker may be split over
+	// two reads.
+	fn paste_step(mut self, b: []u8) -> i64 {
+		let end := PASTE_END.bytes()
+		let k := find(b, end)
+		if k >= 0 {
+			for x in b[0..k] {
+				self.paste.append(x)
+			}
+			self.events.append(Event.Paste(utf8.from_bytes_lossy(self.paste)))
+			self.paste.clear()
+			self.in_paste = false
+			return k + len(end)
+		}
+		let keep := len(end) - 1
+		if len(b) <= keep {
+			return 0
+		}
+		for x in b[0..len(b) - keep] {
+			self.paste.append(x)
+		}
+		len(b) - keep
+	}
+
+	// A key that is not an escape sequence: a control byte or a UTF-8
+	// character. `alt` is `Mods.ALT` after an ESC prefix.
+	fn plain(mut self, b: []u8, alt: u8) -> i64 {
+		let c := b[0]
+		// In raw mode Enter sends `\r`; in cbreak mode the terminal turns it
+		// into `\n`. Both are Enter (Ctrl+J, which also sends `\n`, cannot be
+		// told apart without the kitty protocol).
+		if c == 0x0d or c == 0x0a {
+			self.key(KeyCode.Enter, alt)
+		} else if c == 0x09 {
+			self.key(KeyCode.Tab, alt)
+		} else if c == 0x7f {
+			self.key(KeyCode.Backspace, alt)
+		} else if c == 0x08 {
+			// ^H: Ctrl+Backspace on most terminals (Backspace itself sends
+			// DEL, 0x7f).
+			self.key(KeyCode.Backspace, alt | Mods.CTRL)
+		} else if c == 0x00 {
+			self.key(KeyCode.Char(' '), alt | Mods.CTRL)
+		} else if c < 0x1b {
+			// 0x01 ... 0x1a: Ctrl+A ... Ctrl+Z, reported as the lower-case
+			// letter with Ctrl.
+			self.key(KeyCode.Char((c - 1 + 'a') as char), alt | Mods.CTRL)
+		} else if c >= 0x1c and c < 0x20 {
+			// 0x1c ... 0x1f: Ctrl+\ Ctrl+] Ctrl+^ Ctrl+_ (xterm).
+			let chars := ['\\', ']', '^', '_']
+			self.key(KeyCode.Char(chars[(c - 0x1c) as i64]), alt | Mods.CTRL)
+		} else {
+			if not utf8.full_char(b) {
+				return 0
+			}
+			let d := utf8.decode(b)
+			// An upper-case ASCII letter was typed with Shift (crossterm does
+			// the same; other scripts carry no such promise).
+			let shift := if d.ch >= 'A' and d.ch <= 'Z' { Mods.SHIFT } else { 0 }
+			self.key(KeyCode.Char(d.ch), alt | shift)
+			return d.width
+		}
+		1
+	}
+
+	// `b` starts with ESC.
+	fn escape(mut self, b: []u8) -> i64 {
+		if len(b) == 1 {
+			return 0
+		}
+		let c := b[1]
+		if c == '[' {
+			return self.csi(b)
+		}
+		if c == 'O' {
+			return self.ss3(b)
+		}
+		if c == ']' {
+			return self.osc(b)
+		}
+		if c == 'P' or c == '_' or c == '^' or c == 'X' {
+			// DCS, APC, PM, SOS: strings no key ever sends (replies to
+			// queries this package does not make); skipped.
+			return skip_string(b)
+		}
+		if c == ESC {
+			// ESC ESC ...: Alt and whatever follows the first ESC. Some
+			// terminals send Alt+Up as `ESC ESC [ A`.
+			if len(b) == 2 {
+				return 0
+			}
+			let from := len(self.events)
+			let n := self.escape(b[1..])
+			if n == 0 {
+				return 0
+			}
+			self.add_alt(from)
+			return n + 1
+		}
+		let n := self.plain(b[1..], Mods.ALT)
+		if n == 0 {
+			return 0
+		}
+		n + 1
+	}
+
+	// Adds Alt to the key events parsed since index `from`.
+	fn add_alt(mut self, from: i64) {
+		for i in from..len(self.events) {
+			if let Key(k) := self.events[i] {
+				let mut alt := k
+				alt.mods = k.mods.with(Mods.ALT)
+				self.events[i] = Event.Key(alt)
+			}
+		}
+	}
+
+	// --- CSI -----------------------------------------------------------------------
+
+	// `b` starts with `ESC [`.
+	fn csi(mut self, b: []u8) -> i64 {
+		let n := len(b)
+		// X10 mouse: `CSI M` and three raw bytes (button, column, row,
+		// each plus 32).
+		if n >= 3 and b[2] == 'M' {
+			if n < 6 {
+				return 0
+			}
+			self.mouse(b[3] as i64 - 32, b[4] as i64 - 33, b[5] as i64 - 33, false, false)
+			return 6
+		}
+		// Linux console: F1 ... F5 are `CSI [ A` ... `CSI [ E`.
+		if n >= 3 and b[2] == '[' {
+			if n < 4 {
+				return 0
+			}
+			if b[3] >= 'A' and b[3] <= 'E' {
+				self.key(KeyCode.F((b[3] - 'A' + 1) as u8), 0)
+			}
+			return 4
+		}
+		// The final byte ends the sequence. Parameters and intermediates
+		// before it are 0x20 ... 0x3f; a control byte inside means the
+		// sequence was cut (a key pressed in the middle of a reply): what
+		// came before it is dropped and parsing goes on from the control.
+		let mut j := 2
+		while j < n {
+			let x := b[j]
+			if x == '$' {
+				// rxvt's Shift+key ends in `$` (`CSI 2 $`, not a valid final
+				// byte); elsewhere `$` is an intermediate (`CSI ? 2026;2 $ y`).
+				if j + 1 >= n {
+					return 0
+				}
+				if b[j + 1] != 'y' and b[j + 1] != 'p' {
+					break
+				}
+			} else if x >= 0x40 and x <= 0x7e {
+				break
+			} else if x < 0x20 or x > 0x7e {
+				return j
+			}
+			j += 1
+		}
+		if j >= n {
+			if n > MAX_SEQ {
+				return n
+			}
+			return 0
+		}
+		self.csi_dispatch(b[2..j], b[j])
+		j + 1
+	}
+
+	// A complete CSI sequence: `body` is what is between `CSI` and the
+	// final byte.
+	fn csi_dispatch(mut self, body: []u8, final: u8) {
+		let mut prefix: u8 = 0
+		let mut rest := body
+		if len(body) > 0 and body[0] >= '<' and body[0] <= '?' {
+			prefix = body[0]
+			rest = body[1..]
+		}
+		let p := params(rest)
+		if prefix == '<' {
+			if final == 'M' or final == 'm' {
+				self.mouse(arg(p, 0, 0, 0), arg(p, 1, 0, 1) - 1, arg(p, 2, 0, 1) - 1, true, final == 'm')
+			}
+			return
+		}
+		if prefix == '?' {
+			self.private_reply(p, rest, final)
+			return
+		}
+		if prefix != 0 {
+			// `CSI > ...`: secondary device attributes and the like; not used.
+			return
+		}
+		let mods := mods_of(p)
+		let kind := kind_of(arg(p, 1, 1, 1))
+		if final == 'A' {
+			self.key_kind(KeyCode.Up, mods, kind)
+		} else if final == 'B' {
+			self.key_kind(KeyCode.Down, mods, kind)
+		} else if final == 'C' {
+			self.key_kind(KeyCode.Right, mods, kind)
+		} else if final == 'D' {
+			self.key_kind(KeyCode.Left, mods, kind)
+		} else if final == 'H' {
+			self.key_kind(KeyCode.Home, mods, kind)
+		} else if final == 'F' {
+			self.key_kind(KeyCode.End, mods, kind)
+		} else if final == 'E' {
+			self.key_kind(KeyCode.Begin, mods, kind)
+		} else if final == 'Z' {
+			self.key_kind(KeyCode.BackTab, mods | Mods.SHIFT, kind)
+		} else if final == 'P' {
+			self.key_kind(KeyCode.F(1), mods, kind)
+		} else if final == 'Q' {
+			self.key_kind(KeyCode.F(2), mods, kind)
+		} else if final == 'S' {
+			self.key_kind(KeyCode.F(4), mods, kind)
+		} else if final == 'R' {
+			// A cursor position report when one is expected, else F3 (the
+			// kitty protocol sends F3 as `CSI 13~` to avoid this clash).
+			if self.cpr_wanted > 0 and len(p) == 2 {
+				self.cpr_wanted -= 1
+				self.replies.append(Reply.CursorPos(arg(p, 1, 0, 1) - 1, arg(p, 0, 0, 1) - 1))
+			} else {
+				self.key_kind(KeyCode.F(3), mods, kind)
+			}
+		} else if final == 'I' {
+			self.events.append(Event.FocusGained)
+		} else if final == 'O' {
+			self.events.append(Event.FocusLost)
+		} else if final == 'M' {
+			// urxvt's mouse (mode 1015): `CSI b;x;y M`, the button plus 32.
+			self.mouse(arg(p, 0, 0, 32) - 32, arg(p, 1, 0, 1) - 1, arg(p, 2, 0, 1) - 1, false, false)
+		} else if final == '~' {
+			self.tilde(p, mods, kind)
+		} else if final == 'u' {
+			self.kitty(p)
+		} else if final >= 'a' and final <= 'd' {
+			// rxvt: Shift+Up/Down/Right/Left are `CSI a` ... `CSI d`.
+			let arrows := [KeyCode.Up, KeyCode.Down, KeyCode.Right, KeyCode.Left]
+			self.key(arrows[(final - 'a') as i64], Mods.SHIFT)
+		} else if final == '$' or final == '^' or final == '@' {
+			// rxvt: `CSI n $` Shift, `CSI n ^` Ctrl, `CSI n @` Ctrl+Shift.
+			let m := if final == '$' { Mods.SHIFT } else if final == '^' { Mods.CTRL } else { Mods.CTRL | Mods.SHIFT }
+			self.tilde(p, m, KeyKind.Press)
+		}
+	}
+
+	// Replies that start with `CSI ?`.
+	fn private_reply(mut self, p: [..][..]i64, rest: []u8, final: u8) {
+		if final == 'u' {
+			self.replies.append(Reply.KittyFlags(arg(p, 0, 0, 0)))
+		} else if final == 'c' {
+			self.replies.append(Reply.DeviceAttrs(utf8.from_bytes_lossy(rest)))
+		} else if final == 'R' {
+			// DECXCPR: `CSI ? row ; col R` (some terminals add a page).
+			if self.cpr_wanted > 0 {
+				self.cpr_wanted -= 1
+			}
+			self.replies.append(Reply.CursorPos(arg(p, 1, 0, 1) - 1, arg(p, 0, 0, 1) - 1))
+		} else if final == 'y' {
+			self.replies.append(Reply.Mode(arg(p, 0, 0, 0), arg(p, 1, 0, 0)))
+		}
+	}
+
+	// `CSI n ~` (and rxvt's `$ ^ @` forms): the keys with numbers.
+	fn tilde(mut self, p: [..][..]i64, mods: u8, kind: KeyKind) {
+		let n := arg(p, 0, 0, 0)
+		if n == 200 {
+			self.in_paste = true
+			self.paste.clear()
+			return
+		}
+		if n == 27 {
+			// xterm's modifyOtherKeys: `CSI 27 ; mods ; code ~`.
+			if let c := char_of(arg(p, 2, 0, -1)) {
+				self.key_kind(char_code(c), mods, kind)
+			}
+			return
+		}
+		if let code := tilde_code(n) {
+			self.key_kind(code, mods, kind)
+		}
+	}
+
+	// The kitty keyboard protocol: `CSI code[:shifted[:base]] [; mods[:kind]
+	// [; text]] u`.
+	fn kitty(mut self, p: [..][..]i64) {
+		let code := arg(p, 0, 0, -1)
+		let mut k := KeyEvent.new(KeyCode.Esc)
+		k.mods = Mods.from_param(arg(p, 1, 0, 1))
+		k.kind = kind_of(arg(p, 1, 1, 1))
+		k.shifted = char_of(arg(p, 0, 1, -1)) else '\0'
+		k.base = char_of(arg(p, 0, 2, -1)) else '\0'
+		if len(p) > 2 {
+			let mut text: [..]char
+			for v in p[2] {
+				if let c := char_of(v) {
+					text.append(c)
+				}
+			}
+			k.text = utf8.from_chars(text)
+		}
+		if let f := kitty_functional(code) {
+			k.code = f.code
+			k.keypad = f.keypad
+		} else if code >= 57344 and code <= 57454 {
+			// The private-use range the protocol keeps for its functional
+			// keys: a code it has not assigned is no character to type.
+			return
+		} else if let c := char_of(code) {
+			k.code = KeyCode.Char(c)
+		} else {
+			return
+		}
+		self.events.append(Event.Key(k))
+	}
+
+	// --- mouse -----------------------------------------------------------------------
+
+	// A mouse report: `cb` is the button byte (minus 32 in the legacy
+	// encodings), `col` / `row` count from 0. `sgr`: the SGR encoding, which
+	// says which button was released (`released`); the legacy ones report a
+	// release as button 3 without saying which.
+	fn mouse(mut self, cb: i64, col: i64, row: i64, sgr: bool, released: bool) {
+		let mut mods: u8 = 0
+		if (cb & 4) != 0 {
+			mods |= Mods.SHIFT
+		}
+		if (cb & 8) != 0 {
+			mods |= Mods.ALT
+		}
+		if (cb & 16) != 0 {
+			mods |= Mods.CTRL
+		}
+		let low := cb & 3
+		let mut m := MouseEvent{kind: MouseKind.Down, col: col, row: row, mods: Mods.of(mods)}
+		if (cb & 64) != 0 and (cb & 128) == 0 {
+			// The wheel: 64 up, 65 down, 66 left, 67 right.
+			let wheel := [MouseKind.ScrollUp, MouseKind.ScrollDown, MouseKind.ScrollLeft, MouseKind.ScrollRight]
+			m.kind = wheel[low]
+			self.events.append(Event.Mouse(m))
+			return
+		}
+		if (cb & 128) != 0 {
+			// The extra buttons: 128 is button 8 (back), 129 button 9.
+			m.button = if low == 0 { MouseButton.Back } else { MouseButton.Forward }
+		} else {
+			let buttons := [MouseButton.Left, MouseButton.Middle, MouseButton.Right, MouseButton.None]
+			m.button = buttons[low]
+		}
+		if (cb & 32) != 0 {
+			m.kind = if m.button == MouseButton.None { MouseKind.Move } else { MouseKind.Drag }
+		} else if sgr {
+			m.kind = if released { MouseKind.Up } else { MouseKind.Down }
+		} else if low == 3 {
+			m.kind = MouseKind.Up
+		}
+		self.events.append(Event.Mouse(m))
+	}
+
+	// --- SS3 and OSC -----------------------------------------------------------------
+
+	// `b` starts with `ESC O`: keys in application mode. Some terminals put
+	// a modifier number before the final byte (`ESC O 5 A`).
+	fn ss3(mut self, b: []u8) -> i64 {
+		let n := len(b)
+		let mut j := 2
+		let mut num: i64 = 0
+		while j < n and ((b[j] >= '0' and b[j] <= '9') or b[j] == ';') {
+			num = if b[j] == ';' { 0 } else { num * 10 + (b[j] - '0') as i64 }
+			j += 1
+		}
+		if j >= n {
+			return 0
+		}
+		let final := b[j]
+		let mods := Mods.from_param(num).bits
+		if let code := cursor_code(final) {
+			self.key(code, mods)
+		} else if final >= 'P' and final <= 'S' {
+			self.key(KeyCode.F((final - 'P' + 1) as u8), mods)
+		} else if final >= 'a' and final <= 'd' {
+			// rxvt: Ctrl+Up/Down/Right/Left.
+			let arrows := [KeyCode.Up, KeyCode.Down, KeyCode.Right, KeyCode.Left]
+			self.key(arrows[(final - 'a') as i64], Mods.CTRL)
+		} else if let c := ss3_keypad(final) {
+			let mut k := KeyEvent.with_mods(if c == '\n' { KeyCode.Enter } else { KeyCode.Char(c) }, mods)
+			k.keypad = true
+			self.events.append(Event.Key(k))
+		}
+		j + 1
+	}
+
+	// `b` starts with `ESC ]`: an operating system command, ended by BEL or
+	// ST (`ESC \`).
+	fn osc(mut self, b: []u8) -> i64 {
+		let n := len(b)
+		let mut j := 2
+		while j < n {
+			if b[j] == 0x07 {
+				self.osc_dispatch(b[2..j])
+				return j + 1
+			}
+			if b[j] == ESC {
+				if j + 1 >= n {
+					return 0
+				}
+				if b[j + 1] == '\\' {
+					self.osc_dispatch(b[2..j])
+					return j + 2
+				}
+				// ESC inside: the OSC was cut; drop it, go on from the ESC.
+				return j
+			}
+			j += 1
+		}
+		if n > MAX_SEQ {
+			return n
+		}
+		0
+	}
+
+	// The colour replies: `10;rgb:...`, `11;rgb:...`, `4;n;rgb:...`.
+	fn osc_dispatch(mut self, body: []u8) {
+		let parts := utf8.from_bytes_lossy(body).split(";")
+		if len(parts) == 2 and (parts[0] == "10" or parts[0] == "11") {
+			if let c := parse_xrgb(parts[1]) {
+				let r, g, b := c
+				self.replies.append(if parts[0] == "10" { Reply.Foreground(r, g, b) } else { Reply.Background(r, g, b) })
+			}
+		} else if len(parts) == 3 and parts[0] == "4" {
+			let idx := parts[1].parse_int() else return
+			if let c := parse_xrgb(parts[2]) {
+				let r, g, b := c
+				self.replies.append(Reply.Palette(idx, r, g, b))
+			}
+		}
+	}
+
+	// --- helpers -----------------------------------------------------------------------
+
+	fn key(mut self, code: KeyCode, mods: u8) {
+		self.events.append(Event.Key(KeyEvent.with_mods(code, mods)))
+	}
+
+	fn key_kind(mut self, code: KeyCode, mods: u8, kind: KeyKind) {
+		let mut k := KeyEvent.with_mods(code, mods)
+		k.kind = kind
+		self.events.append(Event.Key(k))
+	}
+}
+
+/// The parameters of a CSI body: `1;5:3` is `[[1], [5, 3]]` (`;` separates
+/// parameters, `:` sub-parameters). A missing number is -1; bytes that are
+/// not digits or separators (intermediates) are skipped.
+pub fn params(s: []u8) -> [..][..]i64 {
+	let mut out: [..][..]i64
+	let mut cur: [..]i64
+	let mut v: i64 = -1
+	for b in s {
+		if b >= '0' and b <= '9' {
+			v = (if v < 0 { 0 } else { v }) * 10 + (b - '0') as i64
+			// A number too long to be real: kept from overflowing.
+			if v > 0xFFFFFF {
+				v = 0xFFFFFF
+			}
+		} else if b == ':' {
+			cur.append(v)
+			v = -1
+		} else if b == ';' {
+			cur.append(v)
+			out.append(cur)
+			cur = []
+			v = -1
+		}
+	}
+	cur.append(v)
+	out.append(cur)
+	out
+}
+
+// Parameter `i`, sub-parameter `j`, or `default` when missing.
+fn arg(p: [..][..]i64, i: i64, j: i64, default: i64) -> i64 {
+	if i >= len(p) or j >= len(p[i]) or p[i][j] < 0 {
+		return default
+	}
+	p[i][j]
+}
+
+// The modifier bits of a key sequence's second parameter.
+fn mods_of(p: [..][..]i64) -> u8 {
+	Mods.from_param(arg(p, 1, 0, 1)).bits
+}
+
+// The kitty protocol's event type: 1 press, 2 repeat, 3 release.
+fn kind_of(n: i64) -> KeyKind {
+	if n == 2 {
+		KeyKind.Repeat
+	} else if n == 3 {
+		KeyKind.Release
+	} else {
+		KeyKind.Press
+	}
+}
+
+// A Unicode scalar value, or none (negative, a surrogate, past U+10FFFF).
+fn char_of(v: i64) -> ?char {
+	if v < 0 or v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF) {
+		return none
+	}
+	(v as u32) as char
+}
+
+// The key for a character code from modifyOtherKeys: the C0 codes some
+// keys have (Enter, Tab, Esc, Backspace) are those keys.
+fn char_code(c: char) -> KeyCode {
+	if c == '\r' {
+		KeyCode.Enter
+	} else if c == '\t' {
+		KeyCode.Tab
+	} else if c == '\u{1b}' {
+		KeyCode.Esc
+	} else if c == '\u{7f}' or c == '\u{8}' {
+		KeyCode.Backspace
+	} else {
+		KeyCode.Char(c)
+	}
+}
+
+// The keys of `CSI n ~` (xterm, VT220, rxvt numbering).
+fn tilde_code(n: i64) -> ?KeyCode {
+	if n == 1 or n == 7 {
+		return KeyCode.Home
+	}
+	if n == 2 {
+		return KeyCode.Insert
+	}
+	if n == 3 {
+		return KeyCode.Delete
+	}
+	if n == 4 or n == 8 {
+		return KeyCode.End
+	}
+	if n == 5 {
+		return KeyCode.PageUp
+	}
+	if n == 6 {
+		return KeyCode.PageDown
+	}
+	if n == 29 {
+		return KeyCode.Menu
+	}
+	// F1-F20: the numbers skip 16, 22, 27 and 30 (gaps from the VT220).
+	let fkeys := [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34]
+	for i in 0..len(fkeys) {
+		if fkeys[i] == n {
+			return KeyCode.F((i + 1) as u8)
+		}
+	}
+	none
+}
+
+// Arrows, Home, End and Begin by their final byte (CSI and SS3 share them).
+fn cursor_code(final: u8) -> ?KeyCode {
+	if final == 'A' {
+		return KeyCode.Up
+	}
+	if final == 'B' {
+		return KeyCode.Down
+	}
+	if final == 'C' {
+		return KeyCode.Right
+	}
+	if final == 'D' {
+		return KeyCode.Left
+	}
+	if final == 'H' {
+		return KeyCode.Home
+	}
+	if final == 'F' {
+		return KeyCode.End
+	}
+	if final == 'E' {
+		return KeyCode.Begin
+	}
+	none
+}
+
+// The keypad in application mode (`ESC O x`): the character it types,
+// '\n' for its Enter.
+fn ss3_keypad(final: u8) -> ?char {
+	if final == 'M' {
+		return '\n'
+	}
+	if final >= 'p' and final <= 'y' {
+		return (final - 'p' + '0') as char
+	}
+	let finals := "jklmnoX "
+	let chars := ['*', '+', ',', '-', '.', '/', '=', ' ']
+	for i in 0..len(finals) {
+		if finals[i] == final {
+			return chars[i]
+		}
+	}
+	none
+}
+
+// A kitty functional key: the key and whether it is on the keypad.
+struct Functional {
+	code: KeyCode
+	keypad: bool
+}
+
+// The kitty protocol's codes for keys that are not characters (its
+// "functional key definitions" table); none for a character.
+fn kitty_functional(code: i64) -> ?Functional {
+	if code == 27 {
+		return Functional{code: KeyCode.Esc, keypad: false}
+	}
+	if code == 13 {
+		return Functional{code: KeyCode.Enter, keypad: false}
+	}
+	if code == 9 {
+		return Functional{code: KeyCode.Tab, keypad: false}
+	}
+	if code == 127 {
+		return Functional{code: KeyCode.Backspace, keypad: false}
+	}
+	if code < 57358 or code > 57454 {
+		return none
+	}
+	let locks := [KeyCode.CapsLock, KeyCode.ScrollLock, KeyCode.NumLock, KeyCode.PrintScreen, KeyCode.Pause, KeyCode.Menu]
+	if code <= 57363 {
+		return Functional{code: locks[code - 57358], keypad: false}
+	}
+	if code >= 57376 and code <= 57398 {
+		return Functional{code: KeyCode.F((code - 57376 + 13) as u8), keypad: false}
+	}
+	if code >= 57399 and code <= 57408 {
+		return Functional{code: KeyCode.Char(((code - 57399) as u32 + 0x30) as char), keypad: true}
+	}
+	// 57409 ... 57427: the rest of the keypad.
+	let pad := [
+		KeyCode.Char('.'), KeyCode.Char('/'), KeyCode.Char('*'), KeyCode.Char('-'), KeyCode.Char('+'),
+		KeyCode.Enter, KeyCode.Char('='), KeyCode.Char(','), KeyCode.Left, KeyCode.Right, KeyCode.Up,
+		KeyCode.Down, KeyCode.PageUp, KeyCode.PageDown, KeyCode.Home, KeyCode.End, KeyCode.Insert,
+		KeyCode.Delete, KeyCode.Begin,
+	]
+	if code >= 57409 and code <= 57427 {
+		return Functional{code: pad[code - 57409], keypad: true}
+	}
+	let media := [
+		MediaKey.Play, MediaKey.Pause, MediaKey.PlayPause, MediaKey.Reverse, MediaKey.Stop,
+		MediaKey.FastForward, MediaKey.Rewind, MediaKey.TrackNext, MediaKey.TrackPrevious,
+		MediaKey.Record, MediaKey.LowerVolume, MediaKey.RaiseVolume, MediaKey.MuteVolume,
+	]
+	if code >= 57428 and code <= 57440 {
+		return Functional{code: KeyCode.Media(media[code - 57428]), keypad: false}
+	}
+	let mods := [
+		ModifierKey.LeftShift, ModifierKey.LeftCtrl, ModifierKey.LeftAlt, ModifierKey.LeftSuper,
+		ModifierKey.LeftHyper, ModifierKey.LeftMeta, ModifierKey.RightShift, ModifierKey.RightCtrl,
+		ModifierKey.RightAlt, ModifierKey.RightSuper, ModifierKey.RightHyper, ModifierKey.RightMeta,
+		ModifierKey.IsoLevel3Shift, ModifierKey.IsoLevel5Shift,
+	]
+	if code >= 57441 {
+		return Functional{code: KeyCode.Modifier(mods[code - 57441]), keypad: false}
+	}
+	// 57364 ... 57375 are not assigned.
+	none
+}
+
+/// X11's colour form in OSC replies: `rgb:R/G/B` with 1 to 4 hex digits per
+/// part, each scaled to 8 bits (`ffff` and `ff` and `f` are all 255).
+pub fn parse_xrgb(s: str) -> ?(u8, u8, u8) {
+	let mut text := s
+	if text.starts_with("rgba:") {
+		text = text[5..]
+	} else if text.starts_with("rgb:") {
+		text = text[4..]
+	} else {
+		return none
+	}
+	let parts := text.split("/")
+	if len(parts) < 3 {
+		return none
+	}
+	let r := hex_part(parts[0]) else return none
+	let g := hex_part(parts[1]) else return none
+	let b := hex_part(parts[2]) else return none
+	(r, g, b)
+}
+
+// One part of `rgb:`: 1-4 hex digits scaled to 0 ... 255.
+fn hex_part(s: str) -> ?u8 {
+	let n := len(s)
+	if n < 1 or n > 4 {
+		return none
+	}
+	let mut v: i64 = 0
+	for b in s.bytes() {
+		let d := hex_digit(b) else return none
+		v = v * 16 + d
+	}
+	let max := (1 << (4 * n)) - 1
+	((v * 255 + max / 2) / max) as u8
+}
+
+fn hex_digit(b: u8) -> ?i64 {
+	if b >= '0' and b <= '9' {
+		return (b - '0') as i64
+	}
+	if b >= 'a' and b <= 'f' {
+		return (b - 'a') as i64 + 10
+	}
+	if b >= 'A' and b <= 'F' {
+		return (b - 'A') as i64 + 10
+	}
+	none
+}
+
+// Skips a control string (DCS, APC, PM, SOS) up to its ST: the bytes it
+// takes, or 0 while its end has not come.
+fn skip_string(b: []u8) -> i64 {
+	let n := len(b)
+	let mut j := 2
+	while j + 1 < n {
+		if b[j] == ESC and b[j + 1] == '\\' {
+			return j + 2
+		}
+		j += 1
+	}
+	if n > MAX_SEQ {
+		return n
+	}
+	0
+}
+
+// Where `needle` first starts in `hay`, or -1.
+fn find(hay: []u8, needle: []u8) -> i64 {
+	let n := len(needle)
+	let mut i := 0
+	while i + n <= len(hay) {
+		let mut same := true
+		for j in 0..n {
+			if hay[i + j] != needle[j] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return i
+		}
+		i += 1
+	}
+	-1
+}

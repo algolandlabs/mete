@@ -1,0 +1,347 @@
+// TCP sockets for `net.listen` and `net.connect` on macOS and Linux, and on
+// Windows over its own sockabi.mete (tcp_windows.mete): what `context.io`'s
+// network functions do. Two ways, as there are two profiles: blocking (`app`:
+// the thread waits in the system; a deadline is kept with `poll`) and by events
+// (`server`: the socket never blocks, and a task that would wait parks in the
+// poller).
+//
+// Results: a descriptor or a count; -1 for a failure; -2 when the
+// deadline (monotonic ns, 0 for none) came first.
+
+const iptext := @import("iptext.mete")
+const names := @import("names.mete")
+const abi := @import("sockabi.mete")
+const sock := @import("socket.mete")
+const sys := @import("sys.mete")
+
+// The scheduler's: waits for `fd` in a direction until `deadline`: 1 ready, 0
+// the deadline came first, 2 closed; the poller forgets a closed descriptor.
+extern fn mete_wait_fd_until(fd: i32, write: i32, deadline: i64) -> i32
+extern fn mete_fd_forget(fd: i32)
+// Closes it, and wakes the threads that wait for it.
+extern fn mete_fd_close(fd: i32)
+
+// The most addresses of one host that are tried.
+const MAX_ADDRS: i64 = 16
+
+// Waits for a non-blocking connect in progress to end: 1 connected, 0
+// failed, -2 the deadline came first.
+//
+// Writable means done, but a wait on a green task may end early: the scheduler
+// keeps readiness per descriptor number, and an event of a connection just
+// closed with this number can still arrive. SO_ERROR is 0 while the connect is
+// still in progress, so that alone would let a send run into "not connected"
+// (one request in twenty failed under eight crawling tasks). The peer's name
+// tells the two apart: "not connected" means wait again.
+fn finish_connect(fd: i32, deadline: i64) -> i64 {
+	while true {
+		let w := mete_wait_fd_until(fd, 1, deadline)
+		if w != 1 {
+			return if w == 0 { -2 } else { 0 }
+		}
+		let mut e: i32 = 0
+		let mut el: u32 = 4
+		if abi.get_opt(fd, abi.SOL_SOCKET, abi.SO_ERROR, &e as *any, &el) != 0 or e != 0 {
+			return 0
+		}
+		let mut peer: [128]u8 = [0; 128]
+		let mut pl: u32 = 128
+		let p := abi.peer_name(fd, &peer[0], &pl)
+		if p == 0 {
+			return 1
+		}
+		if p != -abi.ENOTCONN {
+			return 0
+		}
+	}
+	0
+}
+
+/// A TCP socket for `listen` (bound, listening) or `connect`, at `host`
+/// (zero-terminated; a name where the system resolves, see
+/// `names.RESOLVES`) and `port`: every address of the host is tried.
+/// `nonblocking` sockets are for the poller. With a `deadline` a
+/// connection that is not made by then gives -2.
+extern fn mete_tcp_open(host: *u8, port: i32, listening: i32, nonblocking: i32, deadline: i64) -> i64 {
+	let mut hlen: i64 = 0
+	while host.offset(hlen).* != 0 {
+		hlen += 1
+	}
+	let mut addrs: [384]u8 = [0; 384]
+	let n := names.tcp_addresses(host, hlen, port as i64, listening != 0, &addrs[0], MAX_ADDRS)
+	let mut fd: i64 = -1
+	let mut timed_out := false
+	let mut i: i64 = 0
+	while i < n and fd < 0 and not timed_out {
+		let a := &addrs[i * 24] as *u8
+		i += 1
+		let mut sa: [128]u8 = [0; 128]
+		let len := sock.sa_from(a, a, 0, &sa[0])
+		// A connection with a deadline is made without blocking, and
+		// waited for.
+		let no_block := nonblocking != 0 or (listening == 0 and deadline != 0)
+		fd = abi.tcp_socket(if a.* == 4 { abi.AF_INET } else { abi.AF_INET6 }, no_block)
+		if fd < 0 {
+			fd = -1
+			continue
+		}
+		let mut one: i32 = 1
+		let mut ok := false
+		if listening != 0 {
+			if abi.REUSE_LISTEN {
+				abi.set_opt(fd as i32, abi.SOL_SOCKET, abi.SO_REUSEADDR, &one as *any, 4)
+			}
+			// The queue of connections not yet accepted: as long as the
+			// system allows. It cuts a larger number down to its own limit
+			// without an error (`kern.ipc.somaxconn` on macOS, 128 unless
+			// raised; `net.core.somaxconn` on Linux, 4096), so a server
+			// gets what the machine is set up for, not a fixed 128.
+			ok = abi.bind_to(fd as i32, &sa[0], len) == 0 and abi.listen_on(fd as i32, 4096) == 0
+		} else {
+			let mut r := abi.connect_to(fd as i32, &sa[0], len)
+			while r == -sys.EINTR {
+				r = abi.connect_to(fd as i32, &sa[0], len)
+			}
+			ok = r == 0
+			if not ok and no_block and r == -abi.EINPROGRESS {
+				let done := finish_connect(fd as i32, deadline)
+				ok = done == 1
+				timed_out = done == -2
+			}
+			if ok {
+				// Small writes go out at once (as Go and Rust's tokio do).
+				abi.set_opt(fd as i32, abi.IPPROTO_TCP, abi.TCP_NODELAY, &one as *any, 4)
+			}
+		}
+		if not ok {
+			// (The poller must not take the next socket with this number for
+			// one it knows.)
+			mete_fd_forget(fd as i32)
+			abi.close_socket(fd as i32)
+			fd = -1
+		}
+	}
+	if timed_out {
+		return -2
+	}
+	if fd >= 0 {
+		abi.set_nonblocking(fd as i32, nonblocking != 0)
+	}
+	fd
+}
+
+// The result of an operation whose wait ended without "ready": the deadline
+// (0), or a close (2), after which the number may be another socket's.
+fn no_wait(w: i32) -> i64 {
+	if w == 0 { -2 } else { -1 }
+}
+
+// Whether the handle was closed before its descriptor was asked for: there is
+// nothing to wait for, and a wait without a descriptor is a sleep to the
+// deadline.
+fn is_closed(fd: i64) -> bool {
+	fd < 0
+}
+
+/// The next connection of the listener `fd`: `event` parks until there is
+/// one (the listener does not block), else the thread waits in the system
+/// (with a deadline: in `poll` first).
+extern fn mete_tcp_accept(fd: i64, deadline: i64, event: i32) -> i64 {
+	if is_closed(fd) {
+		return -1
+	}
+	while true {
+		if event == 0 and deadline != 0 {
+			let w := mete_wait_fd_until(fd as i32, 0, deadline)
+			if w != 1 {
+				return no_wait(w)
+			}
+		}
+		let c := abi.tcp_accept(fd as i32, event != 0)
+		if c >= 0 {
+			let mut one: i32 = 1
+			abi.set_opt(c as i32, abi.IPPROTO_TCP, abi.TCP_NODELAY, &one as *any, 4)
+			return c
+		}
+		if c == -sys.EINTR {
+			continue
+		}
+		if event != 0 and c == -sys.EAGAIN {
+			let w := mete_wait_fd_until(fd as i32, 0, deadline)
+			if w != 1 {
+				return no_wait(w)
+			}
+			continue
+		}
+		return -1
+	}
+	-1
+}
+
+/// Reads: the bytes, 0 at the end, -1 on an error, -2 when the deadline
+/// came first.
+extern fn mete_tcp_read(fd: i64, buf: *u8, len: i64, deadline: i64, event: i32) -> i64 {
+	if is_closed(fd) {
+		return -1
+	}
+	while true {
+		if event == 0 and deadline != 0 {
+			let w := mete_wait_fd_until(fd as i32, 0, deadline)
+			if w != 1 {
+				return no_wait(w)
+			}
+		}
+		let n := abi.tcp_read(fd as i32, buf, len)
+		if n >= 0 {
+			return n
+		}
+		if n == -sys.EINTR {
+			continue
+		}
+		if event != 0 and n == -sys.EAGAIN {
+			let w := mete_wait_fd_until(fd as i32, 0, deadline)
+			if w != 1 {
+				return no_wait(w)
+			}
+			continue
+		}
+		return -1
+	}
+	-1
+}
+
+/// Writes all `len` bytes: the count, -1 on an error, -2 when the deadline
+/// passed. `event` says the socket is known not to block (`server`: every
+/// socket), so the socket is waited for when it is full and no call is spent on
+/// asking its mode (two system calls a response before).
+extern fn mete_tcp_write(fd: i64, buf: *u8, len: i64, deadline: i64, event: i32) -> i64 {
+	// A blocking socket would wait inside the send for room for all of `buf`,
+	// past any deadline: each send says that it does not wait (an HTTP answer
+	// has a deadline), or, where a send cannot say it, the socket does not
+	// block for the time of this call.
+	let now := abi.SENDS_NOW and event == 0 and deadline != 0
+	let made := not now and event == 0 and deadline != 0 and abi.is_nonblocking(fd as i32) == 0
+	if made {
+		abi.set_nonblocking(fd as i32, true)
+	}
+	let may_wait := event != 0 or deadline != 0
+	let no: *u8 = @ptr(0)
+	let mut done: i64 = 0
+	let mut result: i64 = -1
+	while done < len {
+		let n := if now { abi.send_now(fd as i32, buf.offset(done), len - done) } else { abi.send_to(fd as i32, buf.offset(done), len - done, no, 0) }
+		if n >= 0 {
+			done += n
+		} else if n == -sys.EINTR {
+			continue
+		} else if may_wait and n == -sys.EAGAIN {
+			let w := mete_wait_fd_until(fd as i32, 1, deadline)
+			if w != 1 {
+				result = no_wait(w)
+				break
+			}
+		} else {
+			break
+		}
+	}
+	if done == len {
+		result = done
+	}
+	if made {
+		abi.set_nonblocking(fd as i32, false)
+	}
+	result
+}
+
+// This end's (`which` 0) or the peer's (1) address of `fd` as 24 bytes at
+// `a`: false when the socket has none.
+fn address(fd: i64, which: i64, a: *u8) -> bool {
+	let mut sa: [128]u8 = [0; 128]
+	let mut len: u32 = 128
+	let r := if which == 0 { abi.sock_name(fd as i32, &sa[0], &len) } else { abi.peer_name(fd as i32, &sa[0], &len) }
+	if r != 0 {
+		return false
+	}
+	let null_len: *i64 = @ptr(0)
+	sock.sa_to(&sa[0], len as i64, a, a, 0, null_len)
+	a.* == 4 or a.* == 6
+}
+
+/// The local port of a socket (a listener on port 0 gets one from the
+/// system); -1 when it has none.
+extern fn mete_tcp_port(fd: i64) -> i64 {
+	let mut a: [24]u8 = [0; 24]
+	if not address(fd, 0, &a[0]) {
+		return -1
+	}
+	((a[2] as i64) << 8) | (a[3] as i64)
+}
+
+/// The address of a socket as text: `which` 0 is this side, 1 the other
+/// (`127.0.0.1:8080`, `[::1]:8080`). The length of the text put in `buf`;
+/// -1 when the socket has none (not connected) or `buf` is too small.
+extern fn mete_tcp_addr(fd: i64, which: i64, buf: *u8, cap: i64) -> i64 {
+	let mut a: [24]u8 = [0; 24]
+	if not address(fd, which, &a[0]) {
+		return -1
+	}
+	let n := iptext.format(&a[0], buf, cap)
+	if n > cap { -1 } else { n }
+}
+
+/// The settings of a socket that are the system's (`mete_net_ctl`'s `op`):
+/// 5 shutdown (`arg` 0 read, 1 write, 2 both), 7 TCP no-delay (0 or 1),
+/// 8 keep-alive (seconds between probes; 0 off): 0, or -errno. And 9: 1 when
+/// a read would not wait (bytes, the end, an error, a closed socket), else 0;
+/// 10: the same of a write (there is room).
+extern fn mete_tcp_ctl(fd: i64, op: i64, arg: i64) -> i64 {
+	let mut v: i32 = if arg != 0 { 1 } else { 0 }
+	if op == 5 {
+		return abi.shut(fd as i32, if arg == 0 or arg == 1 { arg as i32 } else { 2 })
+	}
+	if op == 7 {
+		return abi.set_opt(fd as i32, abi.IPPROTO_TCP, abi.TCP_NODELAY, &v as *any, 4)
+	}
+	if op == 8 {
+		v = if arg > 0 { 1 } else { 0 }
+		let r := abi.set_opt(fd as i32, abi.SOL_SOCKET, abi.SO_KEEPALIVE, &v as *any, 4)
+		if r != 0 {
+			return r
+		}
+		if arg > 0 {
+			let mut secs: i32 = arg as i32
+			abi.set_opt(fd as i32, abi.IPPROTO_TCP, abi.TCP_KEEP_SECS, &secs as *any, 4)
+		}
+		return 0
+	}
+	if op == 9 or op == 10 {
+		return if fd < 0 or abi.ready(fd as i32, op == 10) { 1 } else { 0 }
+	}
+	-sys.EINVAL
+}
+
+/// Ends the connection and wakes who waits for it, but keeps the number: it
+/// is closed by the last one that still uses it.
+extern fn mete_tcp_end(fd: i64) {
+	abi.shut(fd as i32, 2)
+	mete_fd_forget(fd as i32)
+}
+
+/// Closes a socket now, for every copy of its handle (`mete_net_ctl`'s close):
+/// the others find it closed. The poller's record goes too (and a task waiting
+/// on it wakes): the next socket with this number must be registered anew, or
+/// its events never come.
+extern fn mete_tcp_close_now(fd: i64) {
+	abi.shut(fd as i32, 2)
+	mete_fd_forget(fd as i32)
+	mete_fd_close(fd as i32)
+}
+
+/// Whether names in `host:port` are resolved by the runtime (macOS: the
+/// system's resolver) or must come as addresses in numbers (Linux:
+/// `std.net` resolves them first).
+extern fn mete_net_resolves_names() -> i32 {
+	if names.RESOLVES { 1 } else { 0 }
+}
+
+extern fn mete_time_now_ns() -> i64

@@ -1,0 +1,399 @@
+// What the scheduler (core_unix.mete) asks of its system, on macOS and Linux
+// (it was in core_unix.mete before): the stack of signal handlers, the wake of
+// a worker blocked in the kernel, an OS thread's wait for a descriptor, the
+// stack overflow. Windows' is host_windows.mete, with the same functions.
+
+const sigsys := @import("../sys/sigsys.mete")
+const abi := @import("../sys/sockabi.mete")
+const sys := @import("../sys/sys.mete")
+const thread := @import("../sys/thread.mete")
+const tty := @import("../sys/tty.mete")
+const overflow := @import("overflow.mete")
+const stacks := @import("stacks.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_time_now_ns() -> i64
+extern fn mete_poll_add(q: i32, fd: i32, tag: *any, edge: i32) -> i32
+// core_unix.mete's: the running green task's stack, or 0.
+extern fn mete_green_stack() -> usize
+
+// --- Threads ------------------------------------------------------------------
+
+// The bytes of a thread's stack for signal handlers.
+const ALTSTACK: usize = 262144
+
+/// The calling thread is going to run Mete code: a stack for its signal
+/// handlers, which `thread_over` takes back (null: there was no memory).
+pub fn thread_ready() -> *any {
+	let alt := mete_heap_get(ALTSTACK)
+	if @intFromPtr(alt) != 0 {
+		thread.altstack_set(@intFromPtr(alt), ALTSTACK)
+	}
+	alt
+}
+
+/// The calling thread ends: `kept` is what `thread_ready` gave it.
+pub fn thread_over(kept: *any) {
+	if @intFromPtr(kept) != 0 {
+		// The thread stops using the stack before its memory goes.
+		thread.altstack_off()
+		mete_heap_put(kept)
+	}
+}
+
+// --- Stacks -------------------------------------------------------------------
+
+/// The task whose first frame is at `sp` will run on the `size` bytes at
+/// `stack`: nobody has to know here.
+pub fn stack_first(stack: usize, size: usize, sp: *any) {
+	@inline(true)
+}
+
+/// The task that was left at `sp` for good ran on that stack, which the
+/// next one gets as it is.
+pub fn stack_left(stack: usize, size: usize, sp: *any) {
+	@inline(true)
+}
+
+// --- The wake of a worker blocked in the kernel -------------------------------
+//
+// A pipe: its read end is in the kernel's queue, reported for as long as
+// there is a byte in it.
+
+/// Makes the wake of the queue `q` in the two words at `wake`: its events
+/// carry their address.
+pub fn wake_open(q: i32, wake: *i32) {
+	let mut ends: [2]i32 = [-1, -1]
+	if sigsys.pipe_pair(&ends[0]) == 0 {
+		mete_poll_add(q, ends[0], wake as *any, 0)
+	}
+	wake.* = ends[0]
+	wake.offset(1).* = ends[1]
+}
+
+/// Wakes the worker blocked in the kernel, or the next one to block.
+pub fn wake_post(wake: *i32) {
+	// A full pipe: the blocker is awake, or about to be.
+	let mut c: [1]u8 = [1]
+	sys.sys_write(wake.offset(1).*, &c[0], 1)
+}
+
+/// The blocked worker is awake: the wakes posted so far are answered.
+pub fn wake_take(wake: *i32) {
+	let mut sink: [64]u8 = [0; 64]
+	while sys.sys_read(wake.*, &sink[0], 64) > 0 {
+	}
+}
+
+// --- Descriptors in the queue -------------------------------------------------
+
+/// Tells the kernel about `fd`, both directions, edge-triggered: its events
+/// carry `tag`. False when it is not open. `kept` is a word of the host's
+/// beside the descriptor's record, 0 at first (Windows').
+pub fn watch(q: i32, fd: i32, tag: *any, kept: *usize) -> bool {
+	mete_poll_add(q, fd, tag, 1) == 0
+}
+
+/// A task is about to wait for the direction `mode` of a descriptor told
+/// about by `watch`. False when that cannot be: it is closed.
+pub fn wait_begins(kept: *usize, mode: i64) -> bool {
+	@inline(true)
+	true
+}
+
+/// The descriptor is about to be closed: the kernel forgets it by itself.
+pub fn unwatch(kept: *usize) {
+	@inline(true)
+}
+
+// --- An OS thread's wait ------------------------------------------------------
+
+const POLLIN: u64 = 0x1
+const POLLOUT: u64 = 0x4
+
+// One `pollfd` as a word: the descriptor, the events asked for above it.
+fn poll_entry(fd: i32, write: bool) -> u64 {
+	((fd as u32) as u64) | ((if write { POLLOUT } else { POLLIN }) << 32)
+}
+
+// The threads in `poll` for a descriptor, so that one who closes it can wake
+// them: macOS forgets a closed descriptor without a word to the `poll` that
+// waits for it, which then sleeps on to its deadline, or for ever.
+//
+// All of them also wait for one pipe. Who closes marks the waits of its
+// descriptor and puts a byte there; every thread looks up, the marked ones
+// leave, the last of them takes the byte out, and the others wait on.
+extern struct Wait {
+	fd: i32
+	// Its descriptor was closed.
+	gone: i32
+	next: *Wait
+	prev: *Wait
+}
+
+// Held for a few pointer moves and a `close`: a spin.
+let waits_lock := atomic.Atomic[i32].new(0)
+// The list's first `Wait`, on its thread's stack.
+let waits := atomic.Atomic[usize].new(0)
+// The marked ones that have not left, and the pipe's two ends as one word
+// (0: not made yet).
+let leaving := atomic.Atomic[i64].new(0)
+let bell := atomic.Atomic[i64].new(0)
+
+fn lock_waits() {
+	while not waits_lock.compare_exchange(0, 1) {
+	}
+}
+
+fn unlock_waits() {
+	waits_lock.store(0)
+}
+
+// Puts `w` on the list; the pipe's read end, -1 when there is no pipe.
+fn list_wait(w: *Wait) -> i32 {
+	lock_waits()
+	if bell.load() == 0 {
+		let mut ends: [2]i32 = [0, 0]
+		if sigsys.pipe_pair(&ends[0]) == 0 {
+			bell.store((ends[0] as i64) << 32 | ends[1] as i64)
+		}
+	}
+	let first: *Wait = @ptr(waits.load())
+	w.*.next = first
+	if @intFromPtr(first) != 0 {
+		first.*.prev = w
+	}
+	waits.store(@intFromPtr(w))
+	let ends := bell.load()
+	unlock_waits()
+	if ends == 0 { -1 } else { (ends >> 32) as i32 }
+}
+
+// Takes `w` off it.
+fn unlist_wait(w: *Wait) {
+	lock_waits()
+	if @intFromPtr(w.*.prev) != 0 {
+		w.*.prev.*.next = w.*.next
+	} else {
+		waits.store(@intFromPtr(w.*.next))
+	}
+	if @intFromPtr(w.*.next) != 0 {
+		w.*.next.*.prev = w.*.prev
+	}
+	if w.*.gone != 0 {
+		leaving.store(leaving.load() - 1)
+		if leaving.load() == 0 {
+			let mut byte: [8]u8 = [0; 8]
+			sys.sys_read((bell.load() >> 32) as i32, &byte[0], 8)
+		}
+	}
+	unlock_waits()
+}
+
+/// Closes the socket `fd` and wakes the threads that wait for it. (Closed
+/// under the lock: the next socket with this number is not the one they
+/// waited for, and who waits for that one comes on the list later.)
+pub fn close_waited(fd: i32) {
+	lock_waits()
+	abi.close_socket(fd)
+	let before := leaving.load()
+	let mut w: *Wait = @ptr(waits.load())
+	while @intFromPtr(w) != 0 {
+		if w.*.fd == fd and w.*.gone == 0 {
+			w.*.gone = 1
+			leaving.store(leaving.load() + 1)
+		}
+		w = w.*.next
+	}
+	if before == 0 and leaving.load() > 0 and bell.load() != 0 {
+		let mut byte: [1]u8 = [1]
+		sys.sys_write((bell.load() & 0x7fffffff) as i32, &byte[0], 1)
+	}
+	unlock_waits()
+}
+
+/// `mete_wait_fd_until` on an OS thread: it blocks in `poll`. 2 when the
+/// descriptor was closed meanwhile.
+pub fn wait_thread(fd: i32, write: bool, deadline: i64) -> i32 {
+	if fd < 0 {
+		return poll_until(fd, write, deadline, @ptr(0), -1)
+	}
+	let mut w := Wait{fd: fd, gone: 0, next: @ptr(0), prev: @ptr(0)}
+	let bell_end := list_wait(&w)
+	let r := poll_until(fd, write, deadline, &w, bell_end)
+	unlist_wait(&w)
+	r
+}
+
+// Waits in `poll` for `fd`, and for the pipe's end `bell_end` that tells of
+// closed descriptors, among them `w`'s.
+fn poll_until(fd: i32, write: bool, deadline: i64, w: *Wait, bell_end: i32) -> i32 {
+	while true {
+		let mut ms: i64 = -1
+		if deadline != 0 {
+			let left := deadline - mete_time_now_ns()
+			if left <= 0 {
+				return 0
+			}
+			ms = (left + 999999) / 1000000
+		}
+		let mut entries: [2]u64 = [poll_entry(fd, write), poll_entry(bell_end, false)]
+		let r := tty.poll_fds(&entries[0], if fd < 0 { 0 } else if bell_end < 0 { 1 } else { 2 }, ms)
+		if r > 0 and bell_end >= 0 and entries[0] >> 48 == 0 {
+			// Only the pipe: a descriptor was closed, this one or another's.
+			// (Its byte stays for the few moments until those have left.)
+			lock_waits()
+			let mine := w.*.gone != 0
+			unlock_waits()
+			if mine {
+				return 2
+			}
+			continue
+		}
+		// Ready; or an error, which the caller's read or write reports.
+		if r > 0 or (r < 0 and r != -sys.EINTR) {
+			return 1
+		}
+	}
+	1
+}
+
+/// Whether a blocking read (or write) of `fd` would not wait now: it is
+/// ready, at its end, or an error the call will report.
+pub fn is_ready(fd: i32, write: bool) -> bool {
+	while true {
+		let mut entry: [1]u64 = [poll_entry(fd, write)]
+		let r := tty.poll_fds(&entry[0], 1, 0)
+		if r != -sys.EINTR {
+			return r != 0
+		}
+	}
+	true
+}
+
+/// The two ends of a pipe a task can wait for (the scheduler's tests).
+pub fn pipe_pair(ends: *i32) -> bool {
+	sigsys.pipe_pair(ends) == 0
+}
+
+pub fn pipe_read(fd: i32, p: *u8, n: i64) -> i64 {
+	sys.sys_read(fd, p, n as usize)
+}
+
+pub fn pipe_write(fd: i32, p: *u8, n: i64) -> i64 {
+	sys.sys_write(fd, p, n as usize)
+}
+
+pub fn pipe_close(fd: i32) {
+	sys.sys_close(fd)
+}
+
+// --- Stack overflow ---------------------------------------------------
+//
+// A frame that reaches a stack's guard faults. The handler runs on an alternate
+// stack of the thread and, when the address is in the guard of the running
+// green task or near the bottom of this thread's own stack, ends the task with
+// a panic: `join` sees `Panicked("stack overflow in task")`, the program goes
+// on. Any other fault keeps its default action.
+//
+// The handler does not end the task itself: it changes where the thread goes on
+// (overflow.mete, on the middle of the stack that overflowed: what is on it is
+// the ended task's) and returns, so the kernel puts the signal's state back as
+// after any handler. The panic then runs as ordinary code.
+
+/// Gives the calling thread an alternate signal stack, for as long as
+/// the thread lives (a worker, the main thread).
+extern fn mete_thread_altstack() {
+	thread_ready()
+}
+
+// A megabyte: how near the reported bottom of a thread's stack a fault is
+// an overflow. Near on both sides: the bottom the thread library reports
+// is not exact (in a Rust program, `mete run`, the main thread's lies
+// 32 KB above it), and the guard below is the kernel's, of a size it does
+// not tell.
+const NEAR: usize = 1048576
+
+extern fn gs_overflow_handler(sig: i32, info: *any, context: *any) {
+	let addr := sigsys.fault_address(info)
+	let pc := overflow.landing()
+	let green := mete_green_stack()
+	if green != 0 {
+		if addr >= green and addr < green + stacks.GUARD {
+			// The task's stack is spent: the panic runs on its middle.
+			sigsys.resume_at(context, pc, (green + stacks.GUARD + (stacks.STACK - stacks.GUARD) / 2) & ~(15 as usize))
+			return
+		}
+	} else {
+		// This thread's own stack (`main`, or a task on a thread of its
+		// own): a panic of the task, or of the program when it is `main`.
+		let mut lo: usize = 0
+		let mut hi: usize = 0
+		if thread.stack_bounds(&lo, &hi) and addr < lo + NEAR and addr + NEAR >= lo {
+			sigsys.resume_at(context, pc, (lo + (hi - lo) / 2) & ~(15 as usize))
+			return
+		}
+	}
+	// Not an overflow of ours: the default action, on the retry.
+	sigsys.set_action(sig, 0, false)
+}
+
+/// Installs the handler (once, at the program's start).
+extern fn mete_install_overflow_handler() {
+	let mut handler: [1]extern fn(i32, *any, *any) = [gs_overflow_handler]
+	let at := (&handler[0] as *any as *usize).*
+	sigsys.fault_action(sigsys.SEGV, at)
+	sigsys.fault_action(sigsys.BUS, at)
+	mete_thread_altstack()
+}
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_mark(buf: *usize) -> i64
+extern fn mete_resume(buf: *usize)
+extern fn pthread_mutex_init(m: *u64, attr: *any) -> i32
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+// Calls itself until the stack is full.
+fn fall(n: i64) -> i64 {
+	let mut pad: [32]i64 = [n; 32]
+	pad[1] = fall(n + 1)
+	pad[0] + pad[1]
+}
+
+// What the overflowing thread and the test share.
+extern struct Fall {
+	lock: [8]u64
+	cond: [8]u64
+	done: i64
+	// How often the thread came back from an overflow.
+	landed: i64
+	mark: [24]usize
+}
+
+let fall_at := atomic.Atomic[usize].new(0)
+
+// In place of the panic: back to the mark of the thread that overflowed.
+extern fn gs_test_land() {
+	let f: *Fall = @ptr(@intrinsic("atomic_load_at", &fall_at as *any as *usize, atomic.Order.Acquire))
+	mete_resume(&f.*.mark[0])
+}
+
+// Overflows its stack three times, each time coming back to its mark.
+extern fn gs_test_overflow(arg: *any) -> *any {
+	let f := arg as *Fall
+	mete_thread_altstack()
+	if mete_mark(&f.*.mark[0]) != 0 {
+		f.*.landed += 1
+	}
+	if f.*.landed < 3 {
+		fall(0)
+	}
+	pthread_mutex_lock(&f.*.lock[0])
+	f.*.done = 1
+	thread.cond_signal(&f.*.cond[0])
+	pthread_mutex_unlock(&f.*.lock[0])
+	@ptr(0)
+}

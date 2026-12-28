@@ -1,0 +1,365 @@
+// The pieces of a neural network on `nd.GpuArray` (`#ndarray.gpu`; in `std.nn`,
+// not `std.nd`).
+//
+// Each function queues kernels and returns at once, as GpuArray's
+// operators do; shapes are checked before. Items are `f32`; ids and
+// targets `i32` or `u32`. The kernels fold one lane each (a row of a
+// model): fine for the many short lanes of a model's activations.
+
+const gpu := @import("./gpu")
+const math := @import("math.mete")
+const nd := @import("nd.mete")
+
+// --- Kernels --------------------------------------------------------------------------
+
+// The softmax of each lane of `x` seen as `[outer, along, inner]`.
+@gpu fn softmax_lanes(id: gpu.GlobalId, lanes: u32, along: u32, inner: u32, x: []f32, out: []mut f32) {
+	if id.x < lanes {
+		let base := (id.x / inner) * along * inner + id.x % inner
+		// Lanes and sizes come from shapes checked before the kernel is queued.
+		@checks(false)
+		// The largest item first: exp of the others minus it never overflows.
+		let mut top := x[base]
+		for k in 1 as u32..along {
+			top = math.max(top, x[base + k * inner])
+		}
+		let mut total: f32 = 0.0
+		for k in 0 as u32..along {
+			total += math.exp(x[base + k * inner] - top)
+		}
+		for k in 0 as u32..along {
+			let at := base + k * inner
+			out[at] = math.exp(x[at] - top) / total
+		}
+	}
+}
+
+// Each row of `x` (`rows x width`) to mean 0 and variance 1, then
+// scaled by `gamma` and moved by `beta`.
+@gpu fn layer_norm_rows(id: gpu.GlobalId, rows: u32, width: u32, eps: f32, x: []f32, gamma: []f32, beta: []f32, out: []mut f32) {
+	if id.x < rows {
+		let base := id.x * width
+		// Lanes and sizes come from shapes checked before the kernel is queued.
+		@checks(false)
+		let mut mean: f32 = 0.0
+		for k in 0 as u32..width {
+			mean += x[base + k]
+		}
+		mean = mean / width as f32
+		let mut var: f32 = 0.0
+		for k in 0 as u32..width {
+			let d := x[base + k] - mean
+			var += d * d
+		}
+		let scale := 1.0 / math.sqrt(var / width as f32 + eps)
+		for k in 0 as u32..width {
+			out[base + k] = (x[base + k] - mean) * scale * gamma[k] + beta[k]
+		}
+	}
+}
+
+// GPT-2's GELU: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))).
+@gpu fn gelu_items(id: gpu.GlobalId, x: []f32, out: []mut f32) {
+	if id.x < len(out) as u32 {
+		let v := x[id.x]
+		let inner := 0.7978846 * (v + 0.044715 * v * v * v)
+		// tanh as 1 - 2 / (e^2u + 1): +-1 at the ends, no inf / inf.
+		let t := 1.0 - 2.0 / (math.exp(2.0 * inner) + 1.0)
+		out[id.x] = 0.5 * v * (1.0 + t)
+	}
+}
+
+// Row `ids[r]` of `table` (`rows x width`) as row `r` of `out`.
+@gpu fn take_rows[I: Integer](id: gpu.GlobalId, rows: u32, width: u32, table: []f32, ids: []I, out: []mut f32) {
+	if id.x < len(out) as u32 {
+		let r := id.x / width
+		let row := ids[r]
+		if row < 0 as I or row as u32 >= rows {
+			panic("nn.take: an id is out of range for the table")
+		}
+		out[id.x] = table[row as u32 * width + id.x % width]
+	}
+}
+
+// The loss of each row of `logits` (`rows x width`): log of the sum of
+// exp, less the logit of the target.
+@gpu fn cross_entropy_rows[I: Integer](id: gpu.GlobalId, rows: u32, width: u32, logits: []f32, targets: []I, out: []mut f32) {
+	if id.x < rows {
+		let base := id.x * width
+		let target := targets[id.x]
+		if target < 0 as I or target as u32 >= width {
+			panic("nn.cross_entropy: a target is out of range for the classes")
+		}
+		let mut top := logits[base]
+		for k in 1 as u32..width {
+			top = math.max(top, logits[base + k])
+		}
+		let mut total: f32 = 0.0
+		for k in 0 as u32..width {
+			total += math.exp(logits[base + k] - top)
+		}
+		out[id.x] = top + math.log(total) - logits[base + target as u32]
+	}
+}
+
+// --- Functions ------------------------------------------------------------------------
+
+/// `exp(x) / sum(exp(x))` along `axis`: each lane sums to 1.
+pub fn softmax[N: i64](x: nd.GpuArray[f32, N], axis: i64) -> nd.GpuArray[f32, N] {
+	if axis < 0 or axis >= N {
+		panic("axis {axis} is out of range for {N} axes")
+	}
+	let shape := x.shape()
+	let mut inner := 1
+	for k in axis + 1..N {
+		inner *= shape[k]
+	}
+	let along := shape[axis]
+	let n := x.size()
+	let dev := x.device()
+	let out := nd.buffer_for[f32](dev, n)
+	if n > 0 and along > 0 {
+		let lanes := n / along
+		dev.run(softmax_lanes, lanes, lanes: lanes as u32, along: along as u32, inner: inner as u32, x: x.buffer(), out: out)
+	}
+	nd.from_buffer[f32, N](dev, out, shape)
+}
+
+/// Each lane of the last axis to mean 0 and variance 1 (`eps` keeps the
+/// division finite), then `* gamma + beta` (each as long as the lane).
+pub fn layer_norm[N: i64](x: nd.GpuArray[f32, N], gamma: nd.GpuArray[f32, 1], beta: nd.GpuArray[f32, 1], eps: f32 = 0.00001) -> nd.GpuArray[f32, N] {
+	let shape := x.shape()
+	let width := shape[N - 1]
+	if gamma.len() != width or beta.len() != width {
+		panic("layer_norm: lanes of {width} items, gamma of {gamma.len()}, beta of {beta.len()}")
+	}
+	let n := x.size()
+	let dev := x.device()
+	let out := nd.buffer_for[f32](dev, n)
+	if n > 0 and width > 0 {
+		let rows := n / width
+		dev.run(layer_norm_rows, rows, rows: rows as u32, width: width as u32, eps: eps, x: x.buffer(), gamma: gamma.buffer(), beta: beta.buffer(), out: out)
+	}
+	nd.from_buffer[f32, N](dev, out, shape)
+}
+
+/// GELU of every item (GPT-2's tanh form).
+pub fn gelu[N: i64](x: nd.GpuArray[f32, N]) -> nd.GpuArray[f32, N] {
+	let n := x.size()
+	let dev := x.device()
+	let out := nd.buffer_for[f32](dev, n)
+	if n > 0 {
+		dev.run(gelu_items, n, x: x.buffer(), out: out)
+	}
+	nd.from_buffer[f32, N](dev, out, x.shape())
+}
+
+/// The rows of `table` named by `ids`, in order: an embedding. An id past
+/// the table panics at the next wait.
+pub fn take[I](table: nd.GpuArray[f32, 2], ids: nd.GpuArray[I, 1]) -> nd.GpuArray[f32, 2] {
+	let rows := table.shape()[0]
+	let width := table.shape()[1]
+	let count := ids.len()
+	let dev := table.device()
+	let out := nd.buffer_for[f32](dev, count * width)
+	if count * width > 0 {
+		dev.run(take_rows[I], count * width, rows: rows as u32, width: width as u32, table: table.buffer(), ids: ids.buffer(), out: out)
+	}
+	nd.from_buffer[f32, 2](dev, out, [count, width])
+}
+
+/// The mean cross-entropy of `logits` (`rows x classes`, not yet a
+/// softmax) against the class of each row in `targets`.
+pub fn cross_entropy[I](logits: nd.GpuArray[f32, 2], targets: nd.GpuArray[I, 1]) -> nd.GpuArray[f32, 0] {
+	let rows := logits.shape()[0]
+	let width := logits.shape()[1]
+	if targets.len() != rows {
+		panic("cross_entropy: {rows} rows of logits, {targets.len()} targets")
+	}
+	if rows == 0 {
+		panic("cross_entropy of no rows")
+	}
+	let dev := logits.device()
+	let out := nd.buffer_for[f32](dev, rows)
+	dev.run(cross_entropy_rows[I], rows, rows: rows as u32, width: width as u32, logits: logits.buffer(), targets: targets.buffer(), out: out)
+	nd.from_buffer[f32, 1](dev, out, [rows]).mean()
+}
+
+// --- Gradients (grad.md) ----------------------------------------------------
+//
+// `@derivative` rules: fused backward kernels, so `@grad` never follows
+// these functions' loops. Each takes the arguments, the result and `dy`.
+
+// dx = y * (dy - sum(dy * y)) along each lane.
+@gpu fn softmax_back_lanes(id: gpu.GlobalId, lanes: u32, along: u32, inner: u32, y: []f32, dy: []f32, out: []mut f32) {
+	if id.x < lanes {
+		let base := (id.x / inner) * along * inner + id.x % inner
+		// Lanes and sizes come from shapes checked before the kernel is queued.
+		@checks(false)
+		let mut dot: f32 = 0.0
+		for k in 0 as u32..along {
+			let at := base + k * inner
+			dot += dy[at] * y[at]
+		}
+		for k in 0 as u32..along {
+			let at := base + k * inner
+			out[at] = y[at] * (dy[at] - dot)
+		}
+	}
+}
+
+// Per row: dx; and each row's share of dgamma and dbeta (summed after).
+@gpu fn layer_norm_back_rows(id: gpu.GlobalId, rows: u32, width: u32, eps: f32, x: []f32, gamma: []f32, dy: []f32, dx: []mut f32, dgamma_rows: []mut f32, dbeta_rows: []mut f32) {
+	if id.x < rows {
+		let base := id.x * width
+		// Lanes and sizes come from shapes checked before the kernel is queued.
+		@checks(false)
+		let n := width as f32
+		let mut mean: f32 = 0.0
+		for k in 0 as u32..width {
+			mean += x[base + k]
+		}
+		mean = mean / n
+		let mut var: f32 = 0.0
+		for k in 0 as u32..width {
+			let d := x[base + k] - mean
+			var += d * d
+		}
+		var = var / n
+		let rstd := 1.0 / math.sqrt(var + eps)
+		// g = dy * gamma: the gradient of the normalized row.
+		let mut sum_g: f32 = 0.0
+		let mut sum_gx: f32 = 0.0
+		for k in 0 as u32..width {
+			let xh := (x[base + k] - mean) * rstd
+			let g := dy[base + k] * gamma[k]
+			sum_g += g
+			sum_gx += g * xh
+			dgamma_rows[base + k] = dy[base + k] * xh
+			dbeta_rows[base + k] = dy[base + k]
+		}
+		for k in 0 as u32..width {
+			let xh := (x[base + k] - mean) * rstd
+			let g := dy[base + k] * gamma[k]
+			dx[base + k] = rstd * (g - sum_g / n - xh * sum_gx / n)
+		}
+	}
+}
+
+// d gelu(x) / dx, GPT-2's tanh form.
+@gpu fn gelu_back_items(id: gpu.GlobalId, x: []f32, dy: []f32, out: []mut f32) {
+	if id.x < len(out) as u32 {
+		let v := x[id.x]
+		let u := 0.7978846 * (v + 0.044715 * v * v * v)
+		let t := 1.0 - 2.0 / (math.exp(2.0 * u) + 1.0)
+		let du := 0.7978846 * (1.0 + 3.0 * 0.044715 * v * v)
+		out[id.x] = dy[id.x] * (0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * du)
+	}
+}
+
+// d table: each item of the table sums the rows of `dy` whose id names
+// its row (one call per item: no atomics for floats).
+@gpu fn take_back_items[I: Integer](id: gpu.GlobalId, width: u32, count: u32, ids: []I, dy: []f32, out: []mut f32) {
+	if id.x < len(out) as u32 {
+		let row := id.x / width
+		let col := id.x % width
+		let mut sum: f32 = 0.0
+		for r in 0 as u32..count {
+			if ids[r] as u32 == row {
+				sum += dy[r * width + col]
+			}
+		}
+		out[id.x] = sum
+	}
+}
+
+// d logits = (softmax(logits) - onehot(target)) * dy / rows.
+@gpu fn cross_entropy_back_rows[I: Integer](id: gpu.GlobalId, rows: u32, width: u32, logits: []f32, targets: []I, dy: []f32, out: []mut f32) {
+	if id.x < rows {
+		let base := id.x * width
+		let mut top := logits[base]
+		for k in 1 as u32..width {
+			top = math.max(top, logits[base + k])
+		}
+		let mut total: f32 = 0.0
+		for k in 0 as u32..width {
+			total += math.exp(logits[base + k] - top)
+		}
+		let scale := dy[0] / rows as f32
+		let target := targets[id.x] as u32
+		for k in 0 as u32..width {
+			let p := math.exp(logits[base + k] - top) / total
+			let one: f32 = if k == target { 1.0 } else { 0.0 }
+			out[base + k] = (p - one) * scale
+		}
+	}
+}
+
+@derivative(softmax) fn softmax_back[N: i64](x: nd.GpuArray[f32, N], axis: i64, y: nd.GpuArray[f32, N], dy: nd.GpuArray[f32, N]) -> nd.GpuArray[f32, N] {
+	let shape := x.shape()
+	let mut inner := 1
+	for k in axis + 1..N {
+		inner *= shape[k]
+	}
+	let along := shape[axis]
+	let n := x.size()
+	let dev := x.device()
+	let out := nd.buffer_for[f32](dev, n)
+	if n > 0 and along > 0 {
+		let lanes := n / along
+		dev.run(softmax_back_lanes, lanes, lanes: lanes as u32, along: along as u32, inner: inner as u32, y: y.buffer(), dy: dy.buffer(), out: out)
+	}
+	nd.from_buffer[f32, N](dev, out, shape)
+}
+
+@derivative(layer_norm) fn layer_norm_back[N: i64](x: nd.GpuArray[f32, N], gamma: nd.GpuArray[f32, 1], _beta: nd.GpuArray[f32, 1], eps: f32, _y: nd.GpuArray[f32, N], dy: nd.GpuArray[f32, N]) -> (nd.GpuArray[f32, N], nd.GpuArray[f32, 1], nd.GpuArray[f32, 1]) {
+	let shape := x.shape()
+	let width := shape[N - 1]
+	let n := x.size()
+	let rows := if width > 0 { n / width } else { 0 }
+	let dev := x.device()
+	let dx := nd.buffer_for[f32](dev, n)
+	let dg := nd.buffer_for[f32](dev, n)
+	let db := nd.buffer_for[f32](dev, n)
+	if rows > 0 {
+		dev.run(layer_norm_back_rows, rows, rows: rows as u32, width: width as u32, eps: eps, x: x.buffer(), gamma: gamma.buffer(), dy: dy.buffer(), dx: dx, dgamma_rows: dg, dbeta_rows: db)
+	}
+	let per_row := [rows, width]
+	let dgamma := nd.from_buffer[f32, 2](dev, dg, per_row).sum(axis: 0)
+	let dbeta := nd.from_buffer[f32, 2](dev, db, per_row).sum(axis: 0)
+	// `eps`'s gradient is left out (a rule may, for a plain number):
+	// reading it back would wait for the GPU at every call.
+	(nd.from_buffer[f32, N](dev, dx, shape), dgamma, dbeta)
+}
+
+@derivative(gelu) fn gelu_back[N: i64](x: nd.GpuArray[f32, N], _y: nd.GpuArray[f32, N], dy: nd.GpuArray[f32, N]) -> nd.GpuArray[f32, N] {
+	let n := x.size()
+	let dev := x.device()
+	let out := nd.buffer_for[f32](dev, n)
+	if n > 0 {
+		dev.run(gelu_back_items, n, x: x.buffer(), dy: dy.buffer(), out: out)
+	}
+	nd.from_buffer[f32, N](dev, out, x.shape())
+}
+
+@derivative(take) fn take_back[I](table: nd.GpuArray[f32, 2], ids: nd.GpuArray[I, 1], _y: nd.GpuArray[f32, 2], dy: nd.GpuArray[f32, 2]) -> nd.GpuArray[f32, 2] {
+	let rows := table.shape()[0]
+	let width := table.shape()[1]
+	let dev := table.device()
+	let out := nd.buffer_for[f32](dev, rows * width)
+	if rows * width > 0 {
+		dev.run(take_back_items[I], rows * width, width: width as u32, count: ids.len() as u32, ids: ids.buffer(), dy: dy.buffer(), out: out)
+	}
+	nd.from_buffer[f32, 2](dev, out, [rows, width])
+}
+
+@derivative(cross_entropy) fn cross_entropy_back[I](logits: nd.GpuArray[f32, 2], targets: nd.GpuArray[I, 1], _y: nd.GpuArray[f32, 0], dy: nd.GpuArray[f32, 0]) -> nd.GpuArray[f32, 2] {
+	let rows := logits.shape()[0]
+	let width := logits.shape()[1]
+	let dev := logits.device()
+	let out := nd.buffer_for[f32](dev, rows * width)
+	if rows > 0 {
+		dev.run(cross_entropy_back_rows[I], rows, rows: rows as u32, width: width as u32, logits: logits.buffer(), targets: targets.buffer(), dy: dy.buffer(), out: out)
+	}
+	nd.from_buffer[f32, 2](dev, out, logits.shape())
+}

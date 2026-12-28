@@ -1,0 +1,825 @@
+// Serving an application over TCP.
+//
+//     try http.serve("0.0.0.0:8080", app)
+//
+// or, to control it:
+//
+//     let server := try http.Server.listen("127.0.0.1:0", app, http.ServerOptions{})
+//     task.spawn(fn() { server.run() })
+//     ... server.port() ...
+//     server.stop()
+//
+// Every connection is a task (`task.spawn`): an OS thread in the `app`
+// profile, a green task in `server`. A connection serves requests one after
+// another (keep-alive, and pipelined requests are answered in order). Memory
+// per connection is one read buffer (`read_buffer`, 16 KiB) plus the request
+// being handled; bodies, headers and the number of connections are limited
+// (`ServerOptions`, `parse.Limits`).
+//
+// Over TLS a client may choose HTTP/2 (`serve_two`): then the requests of a
+// connection come side by side, and each is a task of its own. What happens
+// to a request between its head and its answer is the same.
+
+const app_lib := @import("app.mete")
+const h2 := @import("h2/connection.mete")
+const h2_errors := @import("h2/error.mete")
+const h2_fields := @import("h2/fields.mete")
+const headers := @import("headers.mete")
+const message := @import("message.mete")
+const parse := @import("parse.mete")
+const proxy := @import("proxy.mete")
+const status := @import("status.mete")
+const fs := @import("std/fs")
+const io := @import("std/io")
+const net := @import("std/net")
+const task := @import("std/task")
+const time := @import("std/time")
+const tls := @import("std/tls")
+const sys := @import("sys.mete")
+const timeouts := @import("timeouts.mete")
+const wires := @import("wire.mete")
+const write := @import("write.mete")
+const Wire := wires.Wire
+
+/// How the server behaves; every field has a default.
+pub struct ServerOptions {
+	/// The certificates to answer `https://` with; none is plain HTTP. With
+	/// them every connection is TLS: plain HTTP beside it is a second server.
+	/// (Its `alpn` is not looked at: the server names what it speaks.) A client
+	/// that can then speaks HTTP/2.
+	pub tls: ?tls.ServerConfig = none
+	/// How long a client has for the whole TLS handshake; then it is dropped.
+	pub handshake_timeout: time.Duration = timeouts.HANDSHAKE
+	/// What one client may send.
+	pub limits: parse.Limits = parse.Limits{}
+	/// More connections than this get `503 Service Unavailable` and are closed
+	/// at once, so a flood cannot use up the memory; over TLS they are closed
+	/// without a word.
+	pub max_connections: i64 = 10000
+	/// A connection is closed after this many requests (so a long-lived one
+	/// does not hold buffers for ever).
+	pub max_requests: i64 = 100000
+	/// How many requests one HTTP/2 connection may have at once, each a task of
+	/// its own; one more is refused, and the client asks again later. 0: no
+	/// HTTP/2.
+	pub max_streams: i64 = 100
+	/// Bytes read from the socket at a time; also the room for the head of a
+	/// request that arrives in one piece.
+	pub read_buffer: i64 = 16384
+	/// The `Server` header; "" leaves it out.
+	pub server_name: str = "mete"
+	/// The three time limits below default to 60 s, 10 s and 30 s (`timeouts.mete`);
+	/// `Duration.zero()` takes a limit off.
+	///
+	/// How long a connection may wait, with no request begun, for the next
+	/// one (keep-alive). Then it is closed without a word.
+	pub idle_timeout: time.Duration = timeouts.IDLE
+	/// From the first byte of a request to the end of its head. A slower client
+	/// (the "slowloris" attack: a byte at a time, for ever) gets 408 and is cut off.
+	pub head_timeout: time.Duration = timeouts.HEAD
+	/// How long a read of the body, or a write of the response, may stall
+	/// (each one, not all together): the client sends nothing, or reads nothing.
+	pub stall_timeout: time.Duration = timeouts.STALL
+	/// Addresses and ranges of the proxies in front of this server
+	/// (`["10.0.0.0/8", "127.0.0.1"]`): only from these is `X-Forwarded-For` and
+	/// `X-Forwarded-Proto` believed (see `proxy.mete`). A range that is not one
+	/// stops the program at `listen`.
+	pub trusted_proxies: [..]str = []
+	/// After `stop`, `run` waits this long for the requests that have begun;
+	/// `Duration.zero()` does not wait.
+	pub stop_timeout: time.Duration = timeouts.STOP
+}
+
+// What the tasks of one server share. `Atomic` fields change through a
+// shared handle.
+struct State {
+	stopping: task.Atomic[i64]
+	active: task.Atomic[i64]
+	served: task.Atomic[i64]
+	// Connections with a request that has begun and is not answered yet.
+	busy: task.Atomic[i64]
+	// The proxies whose `X-Forwarded-*` headers are believed.
+	proxies: [..]proxy.Network
+	// The TLS connections, by a number of their own: `stop` says goodbye to
+	// those nobody else will. (Plain ones have no goodbye and are not here.)
+	secure: task.Mutex[map[i64]Open]
+	numbers: task.Atomic[i64]
+
+	// The connection `number` is not `stop`'s to end any more.
+	fn forget(self, number: i64) {
+		let mut open := self.secure.lock()
+		open.remove(number)
+	}
+
+	// Tells the HTTP/2 clients that this server takes no more (GOAWAY); each
+	// connection ends after the requests it has.
+	fn drain_all(self) {
+		let mut all: [..]h2.Connection
+		{
+			let mut open := self.secure.lock()
+			for _, o in open.* {
+				if let two := o.two {
+					all.append(two)
+				}
+			}
+		}
+		for c in all {
+			// (One that reads nothing would hold up the others.)
+			if c.is_writable() {
+				c.drain()
+			} else {
+				c.cut()
+			}
+		}
+	}
+
+	// Ends the TLS connections that wait for a request.
+	fn close_idle(self) {
+		let mut idle: [..]Wire
+		{
+			let mut open := self.secure.lock()
+			for _, o in open.* {
+				if o.two == none and o.started.load() == 0 {
+					idle.append(o.wire.clone())
+				}
+			}
+		}
+		for w in idle {
+			// A client that does not even read has no room for the goodbye,
+			// and must not hold up the others.
+			if w.socket().writable() {
+				w.close()
+			} else {
+				w.socket().close()
+			}
+		}
+	}
+}
+
+// An open TLS connection; `started` is 1 while it has a request. One that
+// speaks HTTP/2 is ended through `two`.
+struct Open {
+	wire: Wire
+	started: task.Atomic[i64]
+	two: ?h2.Connection = none
+}
+
+/// An HTTP server: a listener and the app it serves.
+pub struct Server {
+	listener: net.Listener
+	app: task.Shared[app_lib.Compiled]
+	state: task.Shared[State]
+	opts: ServerOptions
+
+	/// Starts listening on `addr` (`host:port`, port 0 for any free one) and
+	/// builds the application. Nothing is served until `run`.
+	pub fn listen(addr: str, app: app_lib.App, opts: own ServerOptions) -> net.NetError!Server {
+		let listener := try net.listen(addr)
+		listener.set_accept_timeout(time.Duration.millis(500))
+		let mut proxies: [..]proxy.Network
+		for text in opts.trusted_proxies {
+			let net := proxy.parse_network(text) else {
+				panic("trusted_proxies: `{text}` is not an address or a range like 10.0.0.0/8")
+			}
+			proxies.append(net)
+		}
+		let state := State{stopping: task.Atomic[i64].new(0), active: task.Atomic[i64].new(0), served: task.Atomic[i64].new(0), busy: task.Atomic[i64].new(0), proxies: proxies, secure: task.Mutex[map[i64]Open].new({}), numbers: task.Atomic[i64].new(0)}
+		let mut opts := opts
+		if let t := opts.tls {
+			// What we speak; a client that wants something else only is told so.
+			let mut ours := t.clone()
+			ours.alpn = if opts.max_streams > 0 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+			opts.tls = ours
+		}
+		Server{listener: listener, app: task.Shared.new(app.compile()), state: task.Shared.new(state), opts: opts}
+	}
+
+	/// The port it listens on.
+	pub fn port(self) -> i64 {
+		self.listener.port()
+	}
+
+	/// How many connections are open now.
+	pub fn connections(self) -> i64 {
+		self.state.active.load()
+	}
+
+	/// How many requests have been answered.
+	pub fn requests_served(self) -> i64 {
+		self.state.served.load()
+	}
+
+	/// Accepts connections until `stop`, then closes the listening socket: a
+	/// client that comes later is refused at once. The requests that have begun
+	/// are answered first, for `stop_timeout` at most. Each connection runs in
+	/// a task of its own.
+	pub fn run(self) {
+		while self.state.stopping.load() == 0 {
+			// A wait with a limit, so that `stop` is seen even when the wake-up
+			// connection cannot be made (a listener on another interface).
+			let conn := self.listener.accept() else {
+				continue
+			}
+			if self.state.stopping.load() != 0 {
+				break
+			}
+			if self.state.active.load() >= self.opts.max_connections {
+				// (Over TLS the words would need a handshake each, the very
+				// work a flood is made of: the connection just ends.)
+				if self.opts.tls == none {
+					refuse(conn)
+				}
+				continue
+			}
+			self.state.active.add(1)
+			let app := self.app.clone()
+			let state := self.state.clone()
+			let opts := self.opts.clone()
+			task.spawn(fn() {
+				// (A `defer`: a panic must not leave the connection counted,
+				// or enough of them would fill `max_connections` for good.)
+				defer state.active.sub(1)
+				serve_connection(conn, app, state, opts)
+			})
+		}
+		// Copies of the server keep the handle: the port would take connections
+		// nobody answers.
+		self.listener.close()
+		self.state.drain_all()
+		self.state.close_idle()
+		// The program often ends when `run` returns: an answer on its way would
+		// be cut off.
+		let start := time.Instant.now()
+		while self.state.busy.load() > 0 and start.elapsed().as_nanos() < self.opts.stop_timeout.as_nanos() {
+			time.sleep(time.Duration.millis(5))
+		}
+		// Those that ended a request as we looked.
+		self.state.close_idle()
+	}
+
+	/// Stops accepting and asks the open connections to end after the request
+	/// they are on; then `run` returns. A connection that waits for its next
+	/// request, or that was upgraded, is not waited for.
+	pub fn stop(self) {
+		self.state.stopping.store(1)
+		// `accept` is blocked: a connection to ourselves wakes it up.
+		let wake := net.connect("127.0.0.1:{self.port()}") else {
+			return
+		}
+		sys.send_all(wake, "".bytes())
+	}
+}
+
+/// Listens and serves for ever (until the process ends or `Server.stop`).
+pub fn serve(addr: str, app: app_lib.App) -> net.NetError! {
+	try serve_with(addr, app, ServerOptions{})
+}
+
+/// Serves `app` on `addr` with `opts` until the server stops.
+pub fn serve_with(addr: str, app: app_lib.App, opts: own ServerOptions) -> net.NetError! {
+	let server := try Server.listen(addr, app, opts)
+	server.run()
+}
+
+// Tells a client there is no room, and lets the connection go.
+fn refuse(conn: net.Conn) {
+	let res := message.Response.text("the server is busy\n").status(status.SERVICE_UNAVAILABLE).header("Retry-After", "1")
+	let sent := write.render(res, 1, false, false, time.unix_now() / 1000000000, "")
+	sys.send_all(conn, sent.bytes.bytes())
+}
+
+// Serves one connection: requests, one after another, until the client
+// closes it, a request cannot be read, or the server stops.
+fn serve_connection(tcp: net.Conn, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions) {
+	let mut two := false
+	let conn := match opts.tls {
+		some(config) => begin_tls(tcp, config, opts.handshake_timeout, two) else return
+		none => Wire.Plain(tcp)
+	}
+	let number := state.numbers.add(1)
+	if two {
+		serve_two(conn, app, state, opts, number)
+		return
+	}
+	let started := task.Atomic[i64].new(0)
+	if conn.is_secure() {
+		let mut open := state.secure.lock()
+		open[number] = Open{wire: conn.clone(), started: started}
+	}
+	defer state.forget(number)
+	let clock := sys.ServerReader{conn: conn, idle: opts.idle_timeout, head: opts.head_timeout, stall: opts.stall_timeout, started: started, busy: state.busy}
+	// Whatever ends the connection, its request is over: `run` waits for
+	// those that are not.
+	defer clock.done()
+	tcp.set_write_timeout(opts.stall_timeout)
+	let mut reader := io.buf_reader_with_capacity(opts.read_buffer, clock)
+	// Asked once: the peer does not change, and asking is a syscall (it was one
+	// per request).
+	let remote := tcp.peer_addr()
+	let mut count := 0
+	let mut pending := Pending{run: none}
+	while true {
+		clock.begin()
+		let outcome := serve_one(conn, reader, app, state, opts, count, started, pending, remote)
+		if not outcome {
+			break
+		}
+		count += 1
+		if count >= opts.max_requests or state.stopping.load() != 0 {
+			break
+		}
+	}
+	if let run := pending.run {
+		clock.done()
+		// The program's from here on: `stop` leaves it alone.
+		state.forget(number)
+		run_upgraded(conn, reader, run)
+		return
+	}
+	// The goodbye goes out before the request counts as over: the program may
+	// end right after the last one.
+	if conn.is_secure() {
+		conn.close()
+	}
+}
+
+// TLS over a connection that has just come; none when it did not come to it
+// within `limit` (zero: no limit), and the connection has ended. `two`:
+// whether HTTP/2 was agreed on.
+fn begin_tls(tcp: net.Conn, config: tls.ServerConfig, limit: time.Duration, two: mut bool) -> ?Wire {
+	if limit.as_nanos() > 0 {
+		// One limit for all of it: a byte a second does not stretch it.
+		tcp.set_deadline(time.Instant.now().add(limit))
+	}
+	let mut buf := mem_array(4096)
+	let n := tcp.read(buf) else 0
+	if n <= 0 {
+		return none
+	}
+	// A method's name, `GET`: TLS begins with the byte 22. Somebody wrote
+	// `http://` with this port; the answer can only be plain too.
+	if buf[0] >= 65 and buf[0] <= 90 {
+		let res := message.Response.text("this port speaks HTTPS: use https:// in the address\n").status(status.BAD_REQUEST)
+		let sent := write.render(res, 1, false, false, time.unix_now() / 1000000000, "")
+		sys.send_all(tcp, sent.bytes.bytes())
+		return none
+	}
+	let mut c := tls.server(tcp, config, first: buf[..n]) else return none
+	tcp.clear_deadlines()
+	two = c.alpn() == "h2"
+	Wire.Secure(c.into_duplex())
+}
+
+// Runs the function of an upgraded connection in a task of its own (a panic
+// ends only it), with what the client sent after the head already in hand.
+fn run_upgraded(conn: Wire, reader: mut io.buffered.BufReader[sys.ServerReader], run: own fn(own message.Upgraded)) {
+	let mut ahead: [..]u8
+	for b in reader.buffered() {
+		ahead.append(b)
+	}
+	// The program sets its own limits from here on.
+	conn.socket().clear_deadlines()
+	conn.socket().set_read_timeout(time.Duration.zero())
+	let upgraded := message.Upgraded.new(conn, ahead)
+	let h := task.spawn(fn() {
+		run(upgraded.clone())
+	})
+	match h.join() {
+		ok => {}
+		Panicked(msg) => io.eprintln("http: panic in an upgraded connection: {msg}")
+	}
+	conn.close()
+}
+
+// A connection that was upgraded (101): what runs on it after the head.
+struct Pending {
+	run: ?fn(own message.Upgraded)
+}
+
+// Reads one request, answers it. False when the connection must close.
+fn serve_one[B: io.BufRead](conn: Wire, reader: mut B, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, served: i64, started: task.Atomic[i64], pending: mut Pending, remote: str) -> bool {
+	let mut req := match parse.read_head(reader, opts.limits) {
+		ok(r) => r
+		Closed => return false
+		Failed(_) => return false
+		Timeout => {
+			// Silence for the whole idle time is just the end of the
+			// connection; a request that began and stopped is told so.
+			if started.load() != 0 {
+				fail_with(conn, app, parse.ParseError.Timeout)
+			}
+			return false
+		}
+		err(e) => {
+			fail_with(conn, app, e)
+			return false
+		}
+	}
+	// A request that came along with the one before it began without a read.
+	if started.load() == 0 {
+		started.store(1)
+		state.busy.add(1)
+	}
+	// The head is in: the deadline for it is over. A body is read with the
+	// stall time of each read.
+	conn.socket().clear_deadlines()
+	about_client(req, remote, state.proxies, conn.is_secure())
+	// `Expect: 100-continue`: the client waits for a go-ahead before it
+	// sends the body; a body that will be refused anyway is refused first.
+	if req.headers.has_token("expect", "100-continue") {
+		match parse.framing_of(req.headers, opts.limits) {
+			ok(_) => {}
+			err(e) => {
+				fail_with(conn, app, e)
+				return false
+			}
+		}
+		conn.write_all("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+	} else if req.headers.has("expect") {
+		fail_with(conn, app, parse.ParseError.ExpectationFailed)
+		return false
+	}
+	match parse.read_body(reader, req, opts.limits) {
+		ok => {}
+		err(e) => {
+			fail_with(conn, app, e)
+			// The client has sent (or is sending) the body we refused. Closing
+			// with it unread makes TCP reset the connection, and the reset
+			// can destroy the answer before the client reads it: so the
+			// body is read and thrown away first, as many bytes as the
+			// client said, if that is not a lot. (Never "whatever comes":
+			// the client waits for us to close, and we would wait for it.)
+			if parse.code_of(e) == status.PAYLOAD_TOO_LARGE {
+				if let promised := req.headers.content_length() {
+					if promised <= 1048576 {
+						drain(reader, promised)
+					}
+				}
+			}
+			return false
+		}
+	}
+	let is_head := req.method == status.Method.Head
+	let wants_keep := req.keep_alive() and state.stopping.load() == 0 and served + 1 < opts.max_requests
+	let minor := req.minor
+	let res := answer(app, req)
+	state.served.add(1)
+	// An upgrade (WebSocket): the head goes out, and the connection is the
+	// program's from then on (`serve_connection` runs it).
+	if let run := upgrade_of(res) {
+		let sent := write.render(res, minor, false, false, time.unix_now() / 1000000000, opts.server_name)
+		if conn.write_all(sent.bytes.bytes()) {
+			pending.run = run
+		}
+		return false
+	}
+	respond(conn, res, minor, wants_keep, is_head, opts)
+}
+
+// --- HTTP/2 -------------------------------------------------------------------------------
+
+// Serves a connection that speaks HTTP/2: each stream is a request, in a task
+// of its own, `max_streams` of them at once.
+fn serve_two(wire: Wire, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, number: i64) {
+	let limits := opts.limits
+	let conn := h2.Connection.server(wire, two_options(opts))
+	let remote := conn.peer()
+	{
+		let mut open := state.secure.lock()
+		open[number] = Open{wire: wire, started: task.Atomic[i64].new(0), two: conn}
+	}
+	defer state.forget(number)
+	// (`stop` tells those it finds in the list; one that came after it looked
+	// tells itself.)
+	if state.stopping.load() != 0 {
+		conn.drain()
+	}
+	// How much of bodies the requests of this connection hold together: a
+	// client with a hundred uploads has the memory of some.
+	let most := if limits.max_body < 1 { 1 } else if limits.max_body > 1 << 50 { 1 << 50 } else { limits.max_body }
+	let room := task.Semaphore.new(most * BODIES)
+	let running := task.WaitGroup.new()
+	let mut count := 0
+	while true {
+		let s := conn.accept() else break
+		count += 1
+		if count == opts.max_requests {
+			conn.drain()
+		}
+		state.busy.add(1)
+		let app := app.clone()
+		let state := state.clone()
+		let opts := opts.clone()
+		running.spawn(fn() {
+			// (A `defer`: a panic, `recover_panics` off, is one stream's end.)
+			defer state.busy.sub(1)
+			defer s.close()
+			serve_stream(s, app, state, opts, remote, room, most)
+		})
+	}
+	// Its handlers may still work for a client that has gone: until they end
+	// the connection counts, or coming and going would start any number.
+	running.wait()
+}
+
+// How many bodies of the largest size one connection may bring at once.
+const BODIES: i64 = 8
+
+// The limits of the server as those of an HTTP/2 connection.
+fn two_options(opts: ServerOptions) -> h2.Options {
+	// A stream's window is the smallest there is, for a body is read as it
+	// comes; the connection's has room for all of them, so that one that
+	// waits (`room`) does not keep the others from theirs.
+	let window := 65535
+	let all := if opts.max_streams > 30000 { (1 << 31) - 1 } else { (opts.max_streams + 1) * window }
+	let mut o := h2.Options{max_streams: opts.max_streams, window: window, connection_window: all}
+	// (HTTP/2 counts 32 bytes more a field. One past the server's own limit,
+	// which `parse.request_of` looks at, is answered 431; past this, cut.)
+	o.max_header_list = 2 * opts.limits.max_head + 32 * opts.limits.max_headers
+	o.stall = opts.stall_timeout
+	o.head = opts.head_timeout
+	o.idle = opts.idle_timeout
+	o
+}
+
+// One request over HTTP/2, from its head to the end of its answer.
+fn serve_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], state: task.Shared[State], opts: ServerOptions, remote: str, room: task.Semaphore, most: i64) {
+	let head := s.request() else return
+	let mut req := match parse.request_of(head.method, head.path, head.fields.clone(), opts.limits) {
+		ok(r) => r
+		err(e) => {
+			fail_stream(s, app, e)
+			return
+		}
+	}
+	about_client(req, remote, state.proxies, true)
+	if req.headers.has_token("expect", "100-continue") {
+		s.send(h2_fields.reply(100, headers.Headers.new())) else return
+	} else if req.headers.has("expect") {
+		fail_stream(s, app, parse.ParseError.ExpectationFailed)
+		return
+	}
+	// The place for the body is taken before any of it is read, so that no
+	// two of them wait for each other in the middle.
+	let mut held := 0
+	defer {
+		if held > 0 {
+			room.release(n: held)
+		}
+	}
+	if not s.is_whole() {
+		let want := head.length else most
+		held = if want < 1 { 1 } else { want }
+		room.acquire(n: held)
+		match s.read_all(opts.limits.max_body) {
+			ok(body) => {
+				let need := if len(body) < 1 { 1 } else { len(body) }
+				if held > need {
+					room.release(n: held - need)
+				}
+				held = need
+				req.body = body
+			}
+			err(e) => {
+				match e {
+					Timeout => fail_stream(s, app, parse.ParseError.Timeout)
+					TooLarge => fail_stream(s, app, parse.ParseError.BodyTooLarge)
+					_ => {}
+				}
+				return
+			}
+		}
+	}
+	let is_head := req.method == status.Method.Head
+	let res := answer(app, req)
+	state.served.add(1)
+	send_two(s, res, is_head, opts.server_name) else {}
+}
+
+// What the program is told of who asks.
+fn about_client(req: mut message.Request, remote: str, proxies: []proxy.Network, secure: bool) {
+	req.remote = remote
+	let client := proxy.resolve(remote, req.headers.get_all("x-forwarded-for"), req.headers.get_or("x-forwarded-proto", ""), proxies, tls: secure)
+	req.client_ip = client.ip
+	req.scheme = if client.secure { "https" } else { "http" }
+}
+
+// Answers a stream whose request could not be read.
+fn fail_stream(s: h2.Stream, app: task.Shared[app_lib.Compiled], e: parse.ParseError) {
+	let code := parse.code_of(e)
+	if code == 0 {
+		return
+	}
+	let probe := message.Request.new(status.Method.Get, "/")
+	send_two(s, app.error_response(probe, code, parse.describe(e)), false, "") else {}
+}
+
+// Sends the response as the client's windows let it.
+fn send_two(s: h2.Stream, res: message.Response, is_head: bool, name: str) -> h2.StreamError! {
+	let list := h2_fields.reply(res.code, write.reply_fields(res, time.unix_now() / 1000000000, name))
+	if is_head or status.has_no_body(res.code) {
+		match res.body {
+			// Another protocol on this connection: only HTTP/1.1 can, and a
+			// client that is told so asks again by it (RFC 9113 §8.6).
+			Upgrade(_) => s.reset(h2_errors.HTTP_1_1_REQUIRED)
+			_ => try s.send(list, end: true)
+		}
+		return
+	}
+	match res.body {
+		Empty => try s.send(list, end: true)
+		Text(text) => try s.send(list, body: text.bytes(), end: true)
+		Bytes(data) => try s.send(list, body: data, end: true)
+		File(path, start, length) => {
+			try s.send(list)
+			let whole := file_pieces(path, start, length, fn(piece: []u8) -> bool {
+				s.write(piece) else return false
+				true
+			})
+			if whole {
+				try s.write([], end: true)
+			} else {
+				// The client must not take what it has for the file.
+				s.reset(h2_errors.INTERNAL_ERROR)
+			}
+		}
+		Stream(run) => {
+			try s.send(list)
+			let mut writer := message.BodyWriter.new(fn(data: []u8) -> bool {
+				s.write(data) else return false
+				true
+			})
+			run(writer)
+			if writer.open() {
+				try s.write([], end: true)
+			}
+		}
+		Upgrade(_) => s.reset(h2_errors.HTTP_1_1_REQUIRED)
+	}
+}
+
+// --- The answer ---------------------------------------------------------------------------
+
+// The function of an `Upgrade` body.
+fn upgrade_of(res: message.Response) -> ?fn(own message.Upgraded) {
+	match res.body {
+		Upgrade(run) => run
+		_ => none
+	}
+}
+
+// Reads and drops up to `max` bytes of what the client sends.
+fn drain[B: io.BufRead](reader: mut B, max: i64) {
+	let mut left := max
+	while left > 0 {
+		let taken := drain_round(reader, left)
+		if taken <= 0 {
+			break
+		}
+		left -= taken
+	}
+}
+
+fn drain_round[B: io.BufRead](reader: mut B, most: i64) -> i64 {
+	let view := match reader.fill_buf() {
+		ok(v) => v
+		err(_) => return 0
+	}
+	let n := if len(view) < most { len(view) } else { most }
+	reader.consume(n)
+	n
+}
+
+// The answer of the application, with a panic in a handler turned into a
+// 500 when `recover_panics` is on.
+fn answer(app: task.Shared[app_lib.Compiled], req: own message.Request) -> message.Response {
+	if not app.options.recover_panics {
+		let mut r := req
+		return app.handle(r)
+	}
+	// A request for the error answer, in case the handler panics and takes
+	// the real one with it.
+	let mut probe := message.Request.new(req.method, req.target)
+	probe.headers.add("Accept", req.headers.get_or("accept", ""))
+	// The handler runs in this task under `task.catch`: a panic unwinds to
+	// here; before, each request paid a spawn and a join for the same boundary.
+	// The request reaches the closure through a channel (a closure only reads
+	// what it captures).
+	let inbox := task.Channel[message.Request].new(capacity: 1)
+	inbox.send(req)
+	let caught := task.catch(fn() -> message.Response {
+		let mut r := inbox.recv() else {
+			return message.Response.new(status.INTERNAL_ERROR)
+		}
+		app.handle(r)
+	})
+	match caught {
+		ok(res) => res
+		Panicked(msg) => {
+			io.eprintln("http: panic in a handler for {probe.target}: {msg}")
+			app.error_response(probe, status.INTERNAL_ERROR, "the handler failed")
+		}
+	}
+}
+
+// Answers a message that could not be read, and says the connection ends.
+fn fail_with(conn: Wire, app: task.Shared[app_lib.Compiled], e: parse.ParseError) {
+	let code := parse.code_of(e)
+	if code == 0 {
+		return
+	}
+	let probe := message.Request.new(status.Method.Get, "/")
+	let res := app.error_response(probe, code, parse.describe(e)).header("Connection", "close")
+	let sent := write.render(res, 1, false, false, time.unix_now() / 1000000000, "")
+	conn.write_all(sent.bytes.bytes())
+}
+
+// Sends the response. True if the connection can serve another request.
+fn respond(conn: Wire, res: message.Response, minor: i64, wants_keep: bool, is_head: bool, opts: ServerOptions) -> bool {
+	let sent := write.render(res, minor, wants_keep, is_head, time.unix_now() / 1000000000, opts.server_name)
+	if not conn.write_all(sent.bytes.bytes()) {
+		return false
+	}
+	let mut ok_so_far := true
+	match sent.framing {
+		NoBody => {}
+		Inline => {}
+		Fixed(length) => {
+			match res.body {
+				File(path, start, _) => {
+					ok_so_far = file_pieces(path, start, length, fn(piece: []u8) -> bool { conn.write_all(piece) })
+				}
+				_ => {}
+			}
+		}
+		Chunked => {
+			ok_so_far = stream_body(conn, res, true)
+		}
+		UntilClose => {
+			ok_so_far = stream_body(conn, res, false)
+		}
+	}
+	ok_so_far and sent.keep_alive
+}
+
+// Gives `length` bytes of a file from `start` to `send`, in pieces. False if the file
+// cannot be read to the end (the response is cut short: the connection
+// must close) or the client has gone.
+fn file_pieces(path: str, start: i64, length: i64, send: fn([]u8) -> bool) -> bool {
+	let mut file := fs.open(path) else {
+		return false
+	}
+	if start > 0 {
+		file.seek(io.Seek.Start(start)) else {
+			return false
+		}
+	}
+	let mut piece := mem_array(65536)
+	let mut left := length
+	while left > 0 {
+		let want := if left < len(piece) { left } else { len(piece) }
+		let n := file.read(piece[0..want]) else {
+			return false
+		}
+		if n <= 0 {
+			return false
+		}
+		if not send(piece[0..n]) {
+			return false
+		}
+		left -= n
+	}
+	file.close() else {}
+	true
+}
+
+fn mem_array(n: i64) -> [..]u8 {
+	let mut a: [..]u8
+	a.reserve(n)
+	for _ in 0..n {
+		a.append(0)
+	}
+	a
+}
+
+// Runs a streaming body: each write is sent at once, as a chunk when
+// `chunked`. False if the client went away.
+fn stream_body(conn: Wire, res: message.Response, chunked: bool) -> bool {
+	match res.body {
+		Stream(run) => {
+			let mut writer := message.BodyWriter.new(fn(data: []u8) -> bool {
+				if chunked {
+					conn.write_all(write.chunk(data).bytes())
+				} else {
+					conn.write_all(data)
+				}
+			})
+			run(writer)
+			if chunked and writer.open() {
+				return conn.write_all(write.last_chunk().bytes())
+			}
+			writer.open()
+		}
+		_ => true
+	}
+}

@@ -1,0 +1,1128 @@
+// Floats, the runtime's in Mete: the default text of a float (the shortest that
+// reads back, by Ryu), a precision (`{:.3}`, `{:.2e}`) rounded from the exact
+// value, and reading a decimal back (`str.parse_float`). No `snprintf` and no
+// `strtod`: every digit is worked out here, exactly, so the text is the same on
+// every system. Compiled code calls `mete_write_float` with fixed arguments, as
+// it always had; the prelude calls `mete_parse_f64`.
+
+const fmt := @import("fmt.mete")
+const ryu := @import("ryu_tables.mete")
+
+// The `flags` radix of `{x:e}` (`METE_RADIX_SCI`).
+const RADIX_SCI: u32 = 3
+
+// --- A float's fields ---------------------------------------------------------
+
+// The fields of an IEEE 754 binary16, binary32 or binary64 number.
+struct Fields {
+	negative: bool
+	/// The stored fraction bits, without the hidden leading one.
+	mantissa: u64
+	/// The biased exponent field: 0 for zero and the subnormals.
+	exponent: u32
+	mantissa_bits: u32
+	bias: i32
+}
+
+// `v`, a value of the `bits`-bit type that compiled code widened to `f64`,
+// in the fields of that type: narrowing it back is exact.
+fn fields(v: f64, bits: i32) -> Fields {
+	if bits == 16 {
+		let b := @bitCast[u16](v as f16) as u64
+		return Fields{negative: b >> 15 != 0, mantissa: b & 0x3FF, exponent: (b >> 10 & 0x1F) as u32, mantissa_bits: 10, bias: 15}
+	}
+	if bits == 32 {
+		let b := @bitCast[u32](v as f32) as u64
+		return Fields{negative: b >> 31 != 0, mantissa: b & 0x7FFFFF, exponent: (b >> 23 & 0xFF) as u32, mantissa_bits: 23, bias: 127}
+	}
+	let b := @bitCast[u64](v)
+	Fields{negative: b >> 63 != 0, mantissa: b & 0xFFFFFFFFFFFFF, exponent: (b >> 52 & 0x7FF) as u32, mantissa_bits: 52, bias: 1023}
+}
+
+// --- The shortest digits: Ryu -----------------------------------------
+//
+// Ryu (Ulf Adams, "Ryu: fast float-to-string conversion", PLDI 2018) finds
+// the shortest decimal that reads back as `v`, the closest to `v` among
+// those, without big numbers: `v` and the halfway points to its two
+// neighbours are multiplied by a power of ten (a power of five from
+// `ryu_tables.mete` and a shift) in 128 bits, and digits are dropped while
+// the three still differ. This is Ryu's `d2s` for every width: a `f32` or
+// `f16` has fewer mantissa bits and a smaller exponent, which the same
+// tables and bounds cover (the bounds of `d2s` hold for any mantissa below
+// 2^55), so all three find their shortest text the same way.
+
+const RYU_BITS: i32 = 125
+
+// A decimal: `digits` x 10^`exp10`.
+struct Decimal {
+	digits: u64
+	exp10: i32
+}
+
+// The bits of 5^e, floor(log10(2^e)) and floor(log10(5^e)), by
+// multiplications that are exact for every exponent a float has.
+fn pow5bits(e: i32) -> i32 {
+	(e as u32 * 1217359 >> 19) as i32 + 1
+}
+
+fn log10_pow2(e: i32) -> u32 {
+	e as u32 * 78913 >> 18
+}
+
+fn log10_pow5(e: i32) -> u32 {
+	e as u32 * 732923 >> 20
+}
+
+// Whether 5^p divides `value` (not 0).
+fn multiple_of_pow5(value: u64, p: u32) -> bool {
+	let mut v := value
+	let mut count: u32 = 0
+	while v % 5 == 0 {
+		v /= 5
+		count += 1
+	}
+	count >= p
+}
+
+// Whether 2^p divides `value` (p < 64).
+fn multiple_of_pow2(value: u64, p: u32) -> bool {
+	value & ((1 as u64 << p as u64) - 1) == 0
+}
+
+// (m * the 128-bit number `hi`:`lo`) >> j, for j >= 64.
+fn mul_shift(m: u64, lo: u64, hi: u64, j: i32) -> u64 {
+	let low := m as u128 * lo as u128
+	let high := m as u128 * hi as u128
+	((low >> 64) + high >> (j - 64) as u128) as u64
+}
+
+// The shortest decimal of the finite, non-zero float `f` (its sign aside),
+// without the trailing zeros it does not need.
+fn shortest(f: Fields) -> Decimal {
+	// v = m2 * 2^e2, with two more bits below, so that the halfway points
+	// to the neighbours are whole numbers too.
+	let mut e2: i32 = 1 - f.bias - f.mantissa_bits as i32 - 2
+	let mut m2 := f.mantissa
+	if f.exponent != 0 {
+		e2 = f.exponent as i32 - f.bias - f.mantissa_bits as i32 - 2
+		m2 = 1 as u64 << f.mantissa_bits as u64 | f.mantissa
+	}
+	// The halfway points themselves read back as `v` when its mantissa is
+	// even (ties go to even).
+	let accept_bounds := m2 & 1 == 0
+	let mv := 4 * m2
+	// The neighbour below is half as far when `v` is a power of two.
+	let mm_shift := (f.mantissa != 0 or f.exponent <= 1) as u64
+	// vr, vp, vm: `v`, the upper and the lower halfway point, times
+	// 10^-e10, cut to whole numbers.
+	let mut vr: u64 = 0
+	let mut vp: u64 = 0
+	let mut vm: u64 = 0
+	let mut e10: i32 = 0
+	let mut vm_trailing_zeros := false
+	let mut vr_trailing_zeros := false
+	if e2 >= 0 {
+		let q := log10_pow2(e2) - (e2 > 3) as u32
+		e10 = q as i32
+		let k := RYU_BITS + pow5bits(q as i32) - 1
+		let i := -e2 + q as i32 + k
+		let lo := ryu.POW5_INV[2 * q as i64]
+		let hi := ryu.POW5_INV[2 * q as i64 + 1]
+		vr = mul_shift(mv, lo, hi, i)
+		vp = mul_shift(mv + 2, lo, hi, i)
+		vm = mul_shift(mv - 1 - mm_shift, lo, hi, i)
+		if q <= 21 {
+			// Only then can 5^q divide a 64-bit number: whether what was
+			// cut off is exactly zero decides ties.
+			if mv % 5 == 0 {
+				vr_trailing_zeros = multiple_of_pow5(mv, q)
+			} else if accept_bounds {
+				vm_trailing_zeros = multiple_of_pow5(mv - 1 - mm_shift, q)
+			} else {
+				vp -= multiple_of_pow5(mv + 2, q) as u64
+			}
+		}
+	} else {
+		let q := log10_pow5(-e2) - (-e2 > 1) as u32
+		e10 = q as i32 + e2
+		let i := -e2 - q as i32
+		let k := pow5bits(i) - RYU_BITS
+		let j := q as i32 - k
+		let lo := ryu.POW5[2 * i as i64]
+		let hi := ryu.POW5[2 * i as i64 + 1]
+		vr = mul_shift(mv, lo, hi, j)
+		vp = mul_shift(mv + 2, lo, hi, j)
+		vm = mul_shift(mv - 1 - mm_shift, lo, hi, j)
+		if q <= 1 {
+			// mv is a multiple of 4: nothing was cut off of vr.
+			vr_trailing_zeros = true
+			if accept_bounds {
+				vm_trailing_zeros = mm_shift == 1
+			} else {
+				vp -= 1
+			}
+		} else if q < 63 {
+			vr_trailing_zeros = multiple_of_pow2(mv, q)
+		}
+	}
+	let removed := if vm_trailing_zeros or vr_trailing_zeros {
+		drop_digits_exactly(&vr, &vp, &vm, vm_trailing_zeros, vr_trailing_zeros, accept_bounds)
+	} else {
+		drop_digits(&vr, &vp, &vm)
+	}
+	Decimal{digits: vr, exp10: e10 + removed}
+}
+
+// Drops digits while a shorter number still lies between vm and vp, and
+// rounds vr by the last one dropped; how many. The usual case.
+fn drop_digits(vr: *u64, vp: *u64, vm: *u64) -> i32 {
+	let mut removed: i32 = 0
+	let mut round_up := false
+	while vp.* / 10 > vm.* / 10 {
+		round_up = vr.* % 10 >= 5
+		vr.* /= 10
+		vp.* /= 10
+		vm.* /= 10
+		removed += 1
+	}
+	vr.* += (vr.* == vm.* or round_up) as u64
+	removed
+}
+
+// The same in the rare general case, when vm or vr may be exact: the
+// dropped digits are remembered exactly, for the bounds and for a tie.
+fn drop_digits_exactly(vr: *u64, vp: *u64, vm: *u64, vm_zeros: bool, vr_zeros: bool, accept_bounds: bool) -> i32 {
+	let mut vm_trailing_zeros := vm_zeros
+	let mut vr_trailing_zeros := vr_zeros
+	let mut removed: i32 = 0
+	let mut last_removed: u64 = 0
+	while vp.* / 10 > vm.* / 10 {
+		vm_trailing_zeros = vm_trailing_zeros and vm.* % 10 == 0
+		vr_trailing_zeros = vr_trailing_zeros and last_removed == 0
+		last_removed = vr.* % 10
+		vr.* /= 10
+		vp.* /= 10
+		vm.* /= 10
+		removed += 1
+	}
+	if vm_trailing_zeros {
+		// The lower bound is exact and itself allowed: drop its zeros too.
+		while vm.* % 10 == 0 {
+			vr_trailing_zeros = vr_trailing_zeros and last_removed == 0
+			last_removed = vr.* % 10
+			vr.* /= 10
+			vp.* /= 10
+			vm.* /= 10
+			removed += 1
+		}
+	}
+	if vr_trailing_zeros and last_removed == 5 and vr.* % 2 == 0 {
+		// Exactly halfway: to the even digit.
+		last_removed = 4
+	}
+	let up := (vr.* == vm.* and (not accept_bounds or not vm_trailing_zeros)) or last_removed >= 5
+	vr.* += up as u64
+	removed
+}
+
+// --- The default text ---------------------------------------------------------
+
+// The default text of a finite float: the shortest decimal that reads back as
+// the same value of its type. Plain when 1e-6 <= |v| < 1e21, always with a
+// fraction part (`2.5`, `100.0`); scientific outside that range, or always when
+// `sci_only` (`{x:e}`): `6.022e23`. Into `out`; the length.
+fn shortest_text(out: []mut u8, v: f64, bits: i32, sci_only: bool) -> i64 {
+	let f := fields(v, bits)
+	let mut w: i64 = 0
+	if f.negative {
+		out[w] = '-'
+		w += 1
+	}
+	let zero := f.mantissa == 0 and f.exponent == 0
+	let d := if zero { Decimal{digits: 0, exp10: 0} } else { shortest(f) }
+	// The digits, most significant first, at the end of `digits`.
+	let mut digits: [20]u8 = [0; 20]
+	let mut n: i64 = 0
+	let mut value := d.digits
+	while true {
+		n += 1
+		digits[20 - n] = '0' + (value % 10) as u8
+		value /= 10
+		if value == 0 {
+			break
+		}
+	}
+	let first := 20 - n
+	// The power of ten of the first digit.
+	let exp := d.exp10 as i64 + n - 1
+	if sci_only or not (zero or (exp >= -6 and exp < 21)) {
+		out[w] = digits[first]
+		w += 1
+		if n > 1 {
+			out[w] = '.'
+			w += 1
+			w = copy_digits(out, w, digits[..], first + 1, n - 1)
+		}
+		out[w] = 'e'
+		return write_exponent(out, w + 1, exp)
+	}
+	if exp < 0 {
+		// 0.000ddd
+		out[w] = '0'
+		out[w + 1] = '.'
+		w = repeat(out, w + 2, '0', -exp - 1)
+		w = copy_digits(out, w, digits[..], first, n)
+	} else if n > exp + 1 {
+		// dd.ddd
+		w = copy_digits(out, w, digits[..], first, exp + 1)
+		out[w] = '.'
+		w = copy_digits(out, w + 1, digits[..], first + exp + 1, n - exp - 1)
+	} else {
+		// A whole number: the digits, zeros up to the point, `.0`.
+		w = copy_digits(out, w, digits[..], first, n)
+		w = repeat(out, w, '0', exp + 1 - n)
+		out[w] = '.'
+		out[w + 1] = '0'
+		w += 2
+	}
+	w
+}
+
+// `n` bytes of `from` at `start`, into `out` at `at`; where they end.
+fn copy_digits(out: []mut u8, at: i64, from: []u8, start: i64, n: i64) -> i64 {
+	for i in 0..n {
+		out[at + i] = from[start + i]
+	}
+	at + n
+}
+
+// `n` copies of `c` into `out` at `at` (none when `n` <= 0); where they end.
+fn repeat(out: []mut u8, at: i64, c: u8, n: i64) -> i64 {
+	let mut w := at
+	for _ in 0..n {
+		out[w] = c
+		w += 1
+	}
+	w
+}
+
+// An exponent after its `e`: a minus when negative, no `+`, no leading
+// zeros (`1.5e7`, `1e-9`).
+fn write_exponent(out: []mut u8, at: i64, e: i64) -> i64 {
+	let mut w := at
+	let mut x := e
+	if x < 0 {
+		out[w] = '-'
+		w += 1
+		x = -x
+	}
+	let mut d: [8]u8 = [0; 8]
+	let mut n: i64 = 0
+	while true {
+		n += 1
+		d[8 - n] = '0' + (x % 10) as u8
+		x /= 10
+		if x == 0 {
+			break
+		}
+	}
+	copy_digits(out, w, d[..], 8 - n, n)
+}
+
+// --- Big numbers --------------------------------------------------------------
+//
+// A precision and reading a decimal need numbers past 128 bits: the exact
+// value of a `f64` (up to 2^53 x 5^1074, 2 600 bits) and a decimal of up
+// to 801 digits by a power of ten (3 800 bits). `Big` holds them, 32 bits
+// a limb, the lowest first, on the stack.
+
+const LIMBS: i64 = 160
+
+struct Big {
+	limbs: [160]u32
+	/// The limbs in use; the top one is not zero.
+	n: i64
+}
+
+fn big_from(v: u64) -> Big {
+	let mut b := Big{limbs: [0; 160], n: 2}
+	b.limbs[0] = v as u32
+	b.limbs[1] = (v >> 32) as u32
+	big_trim(&b)
+	b
+}
+
+fn big_trim(b: *Big) {
+	while b.*.n > 0 and b.*.limbs[b.*.n - 1] == 0 {
+		b.*.n -= 1
+	}
+}
+
+// Room for `n` limbs. Every number here has a bound well below `LIMBS`
+// (the comment above): more is a bug of this file.
+fn big_room(n: i64) {
+	if n > LIMBS {
+		let msg := "a big number of the float runtime overflowed".bytes()
+		let at := "runtime".bytes()
+		fmt.mete_panic(&msg[0] as *u8, len(msg), &at[0] as *u8, len(at))
+	}
+}
+
+// b = b * k + add.
+fn big_mul_add(b: *Big, k: u32, add: u32) {
+	let mut carry := add as u64
+	for i in 0..b.*.n {
+		let x := b.*.limbs[i] as u64 * k as u64 + carry
+		b.*.limbs[i] = x as u32
+		carry = x >> 32
+	}
+	if carry != 0 {
+		big_room(b.*.n + 1)
+		b.*.limbs[b.*.n] = carry as u32
+		b.*.n += 1
+	}
+}
+
+// b = b * 5^k: 5^13 is the largest power of five in a limb.
+fn big_mul_pow5(b: *Big, k: i64) {
+	let mut left := k
+	while left >= 13 {
+		big_mul_add(b, 1220703125, 0)
+		left -= 13
+	}
+	let mut last: u32 = 1
+	for _ in 0..left {
+		last *= 5
+	}
+	big_mul_add(b, last, 0)
+}
+
+// b = b * 2^bits.
+fn big_shl(b: *Big, bits: i64) {
+	let n := b.*.n
+	if n == 0 or bits == 0 {
+		return
+	}
+	let words := bits / 32
+	let s := (bits % 32) as u64
+	big_room(n + words + 1)
+	// From the top down, so no limb is overwritten before it is read.
+	b.*.limbs[n + words] = if s == 0 { 0 } else { (b.*.limbs[n - 1] as u64 >> (32 - s)) as u32 }
+	let mut k := n - 1
+	while k >= 0 {
+		let below := if s != 0 and k > 0 { b.*.limbs[k - 1] as u64 >> (32 - s) } else { 0 }
+		b.*.limbs[k + words] = (b.*.limbs[k] as u64 << s | below) as u32
+		k -= 1
+	}
+	for i in 0..words {
+		b.*.limbs[i] = 0
+	}
+	b.*.n = n + words + 1
+	big_trim(b)
+}
+
+// b = b / 2, the lowest bit dropped.
+fn big_shr1(b: *Big) {
+	for i in 0..b.*.n {
+		let above := if i + 1 < b.*.n { b.*.limbs[i + 1] << 31 } else { 0 }
+		b.*.limbs[i] = b.*.limbs[i] >> 1 | above
+	}
+	big_trim(b)
+}
+
+// -1, 0 or 1 as a < b, a == b, a > b.
+fn big_cmp(a: *Big, b: *Big) -> i32 {
+	if a.*.n != b.*.n {
+		return if a.*.n < b.*.n { -1 } else { 1 }
+	}
+	let mut i := a.*.n - 1
+	while i >= 0 {
+		if a.*.limbs[i] != b.*.limbs[i] {
+			return if a.*.limbs[i] < b.*.limbs[i] { -1 } else { 1 }
+		}
+		i -= 1
+	}
+	0
+}
+
+// a = a - b, for a >= b.
+fn big_sub(a: *Big, b: *Big) {
+	let mut borrow: u64 = 0
+	for i in 0..a.*.n {
+		let sub := (if i < b.*.n { b.*.limbs[i] as u64 } else { 0 }) + borrow
+		let x := a.*.limbs[i] as u64
+		a.*.limbs[i] = (x + (1 as u64 << 32) - sub) as u32
+		borrow = (x < sub) as u64
+	}
+	big_trim(a)
+}
+
+// b = b / k; the remainder.
+fn big_div_small(b: *Big, k: u32) -> u32 {
+	let mut rem: u64 = 0
+	let mut i := b.*.n - 1
+	while i >= 0 {
+		let x := rem << 32 | b.*.limbs[i] as u64
+		b.*.limbs[i] = (x / k as u64) as u32
+		rem = x % k as u64
+		i -= 1
+	}
+	big_trim(b)
+	rem as u32
+}
+
+// How many bits `b` has (0 for zero).
+fn big_bits(b: *Big) -> i64 {
+	if b.*.n == 0 {
+		return 0
+	}
+	let mut top := b.*.limbs[b.*.n - 1]
+	let mut bits := (b.*.n - 1) * 32
+	while top != 0 {
+		bits += 1
+		top >>= 1
+	}
+	bits
+}
+
+// --- A precision: the exact value, rounded ------------------------------------
+
+// The exact decimal of a finite |v|: `n` digits (ASCII, the first not a
+// zero unless v is 0) in `ds`, and the power of ten of the last one.
+struct Exact {
+	n: i64
+	exp10: i64
+}
+
+// Every float is m x 2^e exactly, so its decimal ends: for e >= 0 it is
+// the whole number m x 2^e, for e < 0 it is m x 5^-e x 10^e.
+fn exact_digits(ds: []mut u8, v: f64) -> Exact {
+	let bits := @bitCast[u64](v)
+	let raw := (bits >> 52 & 0x7FF) as i64
+	let mut m := bits & 0xFFFFFFFFFFFFF
+	let mut e: i64 = -1074
+	if raw != 0 {
+		m |= 1 as u64 << 52
+		e = raw - 1075
+	}
+	let mut b := big_from(m)
+	let mut exp10: i64 = 0
+	if e >= 0 {
+		big_shl(&b, e)
+	} else {
+		big_mul_pow5(&b, -e)
+		exp10 = e
+	}
+	// Nine digits at a time, the lowest group first (at most 86 groups:
+	// 767 digits).
+	let mut groups: [96]u32 = [0; 96]
+	let mut g: i64 = 0
+	while b.n > 0 {
+		groups[g] = big_div_small(&b, 1000000000)
+		g += 1
+	}
+	if g == 0 {
+		ds[0] = '0'
+		return Exact{n: 1, exp10: 0}
+	}
+	// The top group without its leading zeros, the others with all nine.
+	let mut top: [10]u8 = [0; 10]
+	let mut t: i64 = 0
+	let mut x := groups[g - 1]
+	while x != 0 {
+		t += 1
+		top[10 - t] = '0' + (x % 10) as u8
+		x /= 10
+	}
+	let mut n := copy_digits(ds, 0, top[..], 10 - t, t)
+	let mut i := g - 2
+	while i >= 0 {
+		let mut y := groups[i]
+		let mut k: i64 = 8
+		while k >= 0 {
+			ds[n + k] = '0' + (y % 10) as u8
+			y /= 10
+			k -= 1
+		}
+		n += 9
+		i -= 1
+	}
+	Exact{n: n, exp10: exp10}
+}
+
+// Whether a digit after `from` in `ds[..n]` is not zero.
+fn any_nonzero(ds: []u8, from: i64, n: i64) -> bool {
+	for i in from..n {
+		if ds[i] != '0' {
+			return true
+		}
+	}
+	false
+}
+
+// The first `keep` (>= 1) of the `n` digits of `ds`, zeros after them when
+// `keep` > `n`, rounded by the rest to the nearest, a tie to the even
+// digit: `printf` rounds the exact value so. Into `r`; their count, `keep`,
+// or `keep` + 1 when the rounding carries (9.99 to 10.0).
+fn round_digits(r: []mut u8, ds: []u8, n: i64, keep: i64) -> i64 {
+	for i in 0..keep {
+		r[i] = if i < n { ds[i] } else { '0' }
+	}
+	if keep >= n {
+		return keep
+	}
+	let next := ds[keep]
+	let odd := (r[keep - 1] - '0') % 2 == 1
+	let up := next > '5' or (next == '5' and (odd or any_nonzero(ds, keep + 1, n)))
+	if not up {
+		return keep
+	}
+	let mut i := keep - 1
+	while i >= 0 and r[i] == '9' {
+		r[i] = '0'
+		i -= 1
+	}
+	if i >= 0 {
+		r[i] += 1
+		return keep
+	}
+	// All nines: a one and `keep` zeros.
+	r[0] = '1'
+	r[keep] = '0'
+	keep + 1
+}
+
+// `{v:.p}`: |v| with exactly `p` places, rounded as `printf`'s `%.*f`, a
+// minus for a negative v (also -0.0: `-0.00`). Into `out`; the length.
+fn fixed_text(out: []mut u8, v: f64, p: i64) -> i64 {
+	let w := sign(out, v)
+	let fast := fixed_fast(out, w, v, p)
+	if fast >= 0 {
+		return fast
+	}
+	fixed_exact(out, v, p)
+}
+
+// A minus for a negative v (also -0.0, as `printf`); where the digits start.
+fn sign(out: []mut u8, v: f64) -> i64 {
+	if @bitCast[u64](v) >> 63 != 0 {
+		out[0] = '-'
+		return 1
+	}
+	0
+}
+
+// `fixed_text` from the exact value, for any v and p.
+fn fixed_exact(out: []mut u8, v: f64, p: i64) -> i64 {
+	let mut w := sign(out, v)
+	let mut ds: [800]u8 = [0; 800]
+	let x := exact_digits(ds[..], v)
+	// round(|v| x 10^p) has `keep` digits before the rounding.
+	let keep := x.n + x.exp10 + p
+	let mut r: [1400]u8 = [0; 1400]
+	let mut rn: i64 = 0
+	if keep > 0 {
+		rn = round_digits(r[..], ds[..], x.n, keep)
+	} else if keep == 0 and (ds[0] > '5' or (ds[0] == '5' and any_nonzero(ds[..], 1, x.n))) {
+		// |v| x 10^p < 1 rounds to 1 above a half (a half goes to 0, even).
+		r[0] = '1'
+		rn = 1
+	}
+	// The `rn` digits of round(|v| x 10^p): the whole part, then `p` places.
+	if rn > p {
+		w = copy_digits(out, w, r[..], 0, rn - p)
+	} else {
+		out[w] = '0'
+		w += 1
+	}
+	if p > 0 {
+		out[w] = '.'
+		w += 1
+		for i in 0..p {
+			let k := rn - p + i
+			out[w] = if k >= 0 { r[k] } else { '0' }
+			w += 1
+		}
+	}
+	w
+}
+
+// The usual case of `fixed_text` without big numbers: at most 9 places and |v|
+// < 2^53. |v| is m x 2^e; its digits are m x 10^p x 2^e rounded to a whole
+// number in 128 bits (m < 2^53, 10^9 < 2^30), a tie to even. Written at `at`;
+// the end, or -1 to leave the value to the exact way.
+fn fixed_fast(out: []mut u8, at: i64, v: f64, p: i64) -> i64 {
+	if p > 9 or not (v < 9007199254740992.0 and v > -9007199254740992.0) {
+		return -1
+	}
+	let bits := @bitCast[u64](v)
+	let raw := (bits >> 52 & 0x7FF) as i64
+	let mut m := bits & 0xFFFFFFFFFFFFF
+	let mut e: i64 = -1074
+	if raw != 0 {
+		m |= 1 as u64 << 52
+		e = raw - 1075
+	}
+	let mut scale: u64 = 1
+	for _ in 0..p {
+		scale *= 10
+	}
+	let n := m as u128 * scale as u128
+	let mut q: u128 = 0
+	if e >= 0 {
+		// |v| < 2^53: no overflow.
+		q = n << e as u128
+	} else if e > -128 {
+		let sh := (-e) as u128
+		q = n >> sh
+		let rest := n - (q << sh)
+		let half := 1 as u128 << (sh - 1)
+		if rest > half or (rest == half and q & 1 == 1) {
+			q += 1
+		}
+	}
+	// (n < 2^83, so for e <= -128 the value is below 2^-45: never a half.)
+	let whole := (q / scale as u128) as u64
+	let mut frac := (q % scale as u128) as u64
+	let mut buf: [24]u8 = [0; 24]
+	let mut d: i64 = 0
+	let mut x := whole
+	while true {
+		d += 1
+		buf[24 - d] = '0' + (x % 10) as u8
+		x /= 10
+		if x == 0 {
+			break
+		}
+	}
+	let mut w := copy_digits(out, at, buf[..], 24 - d, d)
+	if p > 0 {
+		out[w] = '.'
+		let mut i := p
+		while i >= 1 {
+			out[w + i] = '0' + (frac % 10) as u8
+			frac /= 10
+			i -= 1
+		}
+		w += p + 1
+	}
+	w
+}
+
+// `{v:.pe}`: p + 1 significant digits of |v| rounded as `printf`'s
+// `%.*e`, the exponent as the default text writes it (`1.50e-7`).
+fn sci_text(out: []mut u8, v: f64, p: i64) -> i64 {
+	let mut w := sign(out, v)
+	let mut ds: [800]u8 = [0; 800]
+	let x := exact_digits(ds[..], v)
+	let mut r: [1100]u8 = [0; 1100]
+	// The power of ten of the first digit; one more when 9.99 rounds to 10.0
+	// (the digit dropped is the extra zero). For 0: `0.000e0`.
+	let mut exp := x.exp10 + x.n - 1
+	if round_digits(r[..], ds[..], x.n, p + 1) > p + 1 {
+		exp += 1
+	}
+	out[w] = r[0]
+	w += 1
+	if p > 0 {
+		out[w] = '.'
+		w = copy_digits(out, w + 1, r[..], 1, p)
+	}
+	out[w] = 'e'
+	write_exponent(out, w + 1, exp)
+}
+
+// --- Writing a float ----------------------------------------------------------
+
+// The text of `v` (a float of `bits` bits) for a format spec's `flags` and
+// `precision` (-1: none), without the width. Into `out` (1400 bytes: a
+// precision is at most 1000); the length.
+fn float_text(out: []mut u8, v: f64, bits: i32, flags: u32, precision: i32) -> i64 {
+	let sci := flags >> fmt.RADIX_SHIFT & 3 == RADIX_SCI
+	let raw := @bitCast[u64](v)
+	if raw >> 52 & 0x7FF == 0x7FF {
+		let text := if raw & 0xFFFFFFFFFFFFF != 0 { "nan" } else if raw >> 63 != 0 { "-inf" } else { "inf" }
+		let b := text.bytes()
+		return copy_digits(out, 0, b, 0, len(b))
+	}
+	if precision >= 0 and sci {
+		return sci_text(out, v, precision as i64)
+	}
+	if precision >= 0 {
+		return fixed_text(out, v, precision as i64)
+	}
+	shortest_text(out, v, bits, sci)
+}
+
+/// A float (widened to `f64`; `bits` is its type's width, for the shortest
+/// text that reads back as that type): `{x}`, `{x:e}`, `{x:.3}`, `{x:.2e}`,
+/// padded to `width`.
+pub extern fn mete_write_float(o: *fmt.MeteOut, v: f64, bits: i32, flags: u32, width: i32, precision: i32) {
+	let mut text: [1400]u8 = [0; 1400]
+	let n := float_text(text[..], v, bits, flags, precision)
+	fmt.emit(o, &text[0], n as usize, flags, width)
+}
+
+// The probe's line about a float array (06, Debug probe on collections):
+// `min`, `max` and `mean` over the items that are not NaN (nan when none
+// is), shown at the items' width, and how many are NaN. Nothing for an
+// empty array.
+extern fn mete_write_float_stats(o: *fmt.MeteOut, data: *any, n: i64, bits: i32) {
+	if n <= 0 {
+		return
+	}
+	let nan := 0.0 / 0.0
+	let mut min := nan
+	let mut max := nan
+	let mut sum := 0.0
+	let mut count: i64 = 0
+	let mut nans: i64 = 0
+	for i in 0..n {
+		let v := float_item(data, i, bits)
+		if v != v {
+			nans += 1
+			continue
+		}
+		if count == 0 or v < min {
+			min = v
+		}
+		if count == 0 or v > max {
+			max = v
+		}
+		sum += v
+		count += 1
+	}
+	// The mean at the items' width, so an `f32` array does not get `f64`
+	// digits its items cannot hold.
+	let mut mean := if count > 0 { sum / count as f64 } else { nan }
+	if bits == 32 {
+		mean = mean as f32 as f64
+	} else if bits == 16 {
+		mean = mean as f16 as f64
+	}
+	put(o, "\n    min ")
+	mete_write_float(o, min, bits, 0, -1, -1)
+	put(o, "  max ")
+	mete_write_float(o, max, bits, 0, -1, -1)
+	put(o, "  mean ")
+	mete_write_float(o, mean, bits, 0, -1, -1)
+	put(o, "  nan ")
+	fmt.mete_write_int64(o, nans as u64, 64, 1, 0, -1)
+}
+
+// Item `i` of an array of `bits`-bit floats, widened.
+fn float_item(data: *any, i: i64, bits: i32) -> f64 {
+	if bits == 16 {
+		return (data as *f16).offset(i).* as f64
+	}
+	if bits == 32 {
+		return (data as *f32).offset(i).* as f64
+	}
+	(data as *f64).offset(i).*
+}
+
+fn put(o: *fmt.MeteOut, text: str) {
+	let b := text.bytes()
+	fmt.mete_out_bytes(o, &b[0] as *u8, len(b) as usize)
+}
+
+// --- Reading a decimal --------------------------------------------------------
+//
+// `mete_parse_f64` gives the `f64` nearest to the decimal, a tie to the
+// even mantissa (what `strtod` gives), in three ways, the fastest that
+// applies:
+//
+// - Clinger (1990): at most 15 digits are exact in a `f64`, and so are the
+//   powers of ten to 10^22, so one multiplication or division rounds once,
+//   correctly.
+// - Eisel-Lemire (Lemire, "Number parsing at a gigabyte per second",
+//   2021), for up to 19 digits w and any power q: w x 5^q from a 128-bit
+//   table in one or two 64 x 64-bit products, the power of two apart.
+//   Mushtak and Lemire ("Fast number parsing without fallback", 2023)
+//   proved that it is always right with that table, ties included. More
+//   digits: w is their first 19, and the result is known when w and w + 1
+//   round to the same float.
+// - Otherwise exactly: the decimal is digits x 10^e, a fraction of two big
+//   numbers: 55 bits of its quotient, the remainder, and the rounding to
+//   the 53 bits (fewer for a subnormal) of the result.
+
+// The significant digits kept. Two neighbours' halfway point has at most
+// 767 significant digits, so the digits after 800 only tell whether the
+// decimal is above the cut: one `1` at the end says so, and keeps every
+// rounding the same.
+const MAX_DIGITS: i64 = 800
+
+/// `s` (`n` bytes: `[+-]digits[.digits][(e|E)[+-]digits]`, the prelude
+/// checks the form) as the nearest `f64`; infinity when too large, a zero
+/// when too small.
+extern fn mete_parse_f64(s: *any, n: i64) -> f64 {
+	let p := s as *u8
+	let mut i: i64 = 0
+	let mut negative := false
+	if n > 0 and (p.* == '+' or p.* == '-') {
+		negative = p.* == '-'
+		i = 1
+	}
+	// The value is digits[..count] x 10^exp10.
+	let mut digits: [801]u8 = [0; 801]
+	let mut count: i64 = 0
+	let mut exp10: i64 = 0
+	let mut point := false
+	let mut cut_nonzero := false
+	while i < n {
+		let c := p.offset(i).*
+		if c == '.' {
+			point = true
+		} else if c < '0' or c > '9' {
+			break
+		} else if c == '0' and count == 0 {
+			// A leading zero only moves the point.
+			exp10 -= point as i64
+		} else if count < MAX_DIGITS {
+			digits[count] = c - '0'
+			count += 1
+			exp10 -= point as i64
+		} else {
+			cut_nonzero = cut_nonzero or c != '0'
+			exp10 += (not point) as i64
+		}
+		i += 1
+	}
+	if cut_nonzero {
+		digits[count] = 1
+		count += 1
+		exp10 -= 1
+	}
+	if i < n and (p.offset(i).* == 'e' or p.offset(i).* == 'E') {
+		exp10 += read_exponent(p, i + 1, n)
+	}
+	// Trailing zeros only make the numbers bigger.
+	while count > 0 and digits[count - 1] == 0 {
+		count -= 1
+		exp10 += 1
+	}
+	let sign: u64 = (negative as u64) << 63
+	// 0 <= value < 10^(count + exp10): below 10^-324 it rounds to zero
+	// (the smallest subnormal is 4.9e-324); at 10^309 and above it is
+	// infinite (the largest float is 1.8e308).
+	if count == 0 or count + exp10 <= -324 {
+		return @bitCast[f64](sign)
+	}
+	if count + exp10 > 309 {
+		return @bitCast[f64](sign | 0x7FF0000000000000)
+	}
+	let fast := parse_fast(digits[..], count, exp10)
+	if fast >= 0 {
+		return @bitCast[f64](sign | fast as u64)
+	}
+	// The first 19 digits (or all): below 10^19 < 2^64.
+	let mut w: u64 = 0
+	for k in 0..(if count < 19 { count } else { 19 }) {
+		w = w * 10 + digits[k] as u64
+	}
+	if count <= 19 {
+		return @bitCast[f64](sign | eisel_lemire(w, exp10))
+	}
+	// The digits after the 19th are not all zeros (trailing zeros are
+	// gone): the decimal lies strictly between w and w + 1 x 10^q.
+	let q := exp10 + count - 19
+	let below := eisel_lemire(w, q)
+	let bits := if below == eisel_lemire(w + 1, q) { below } else { parse_exact(digits[..], count, exp10) }
+	@bitCast[f64](sign | bits)
+}
+
+// The bits of the `f64` nearest to w x 10^q, a tie to even (w > 0, below
+// 2^64), by Eisel-Lemire; the steps and their names are fast_float's
+// (`compute_float`), which the proof is about.
+fn eisel_lemire(w0: u64, q: i64) -> u64 {
+	if q < -342 {
+		// Below 2^64 x 10^-343 < 2.4e-324: zero.
+		return 0
+	}
+	if q > 308 {
+		return 0x7FF0000000000000
+	}
+	// w with its top bit set.
+	let lz: i64 = @intrinsic("bits_leading_zeros", w0)
+	let w := w0 << lz as u64
+	// The top 64 bits of w x 5^q (the table's number), and 64 below them;
+	// 55 bits are needed, so the table's low word matters only when the
+	// bits below the 55 are all ones (a carry may reach them).
+	let at := 2 * (q + 342)
+	let first := w as u128 * ryu.POW5_128[at] as u128
+	let mut high := (first >> 64) as u64
+	let mut low := first as u64
+	let mask: u64 = 0x1FF
+	if high & mask == mask {
+		let second := w as u128 * ryu.POW5_128[at + 1] as u128
+		let sum := low as u128 + (second >> 64)
+		low = sum as u64
+		high += (sum >> 64) as u64
+	}
+	// 54 bits of the mantissa: 53 and one to round by; the product's top
+	// bit decides where they start.
+	let upper := high >> 63
+	let shift := upper + 9
+	let mut mantissa := high >> shift
+	// The biased exponent: floor(log2(10^q)) + 63 is `power`.
+	let mut power2 := (217706 * q >> 16) + 63 + upper as i64 - lz + 1023
+	if power2 <= 0 {
+		// A subnormal (or zero), rounded half up: a tie cannot happen here
+		// with at most 19 digits.
+		if -power2 + 1 >= 64 {
+			return 0
+		}
+		mantissa >>= (-power2 + 1) as u64
+		mantissa += mantissa & 1
+		mantissa >>= 1
+		// Rounding up may make it the smallest normal: the same bits.
+		return mantissa
+	}
+	// Exactly halfway (only possible when 5^q fits in 64 bits, q in
+	// -4..=23, and nothing but zeros was dropped): to even, not up.
+	if low <= 1 and q >= -4 and q <= 23 and mantissa & 3 == 1 and mantissa << shift == high {
+		mantissa &= ~(1 as u64)
+	}
+	mantissa += mantissa & 1
+	mantissa >>= 1
+	if mantissa >= 2 as u64 << 52 {
+		mantissa = 1 as u64 << 52
+		power2 += 1
+	}
+	if power2 >= 0x7FF {
+		return 0x7FF0000000000000
+	}
+	power2 as u64 << 52 | mantissa & 0xFFFFFFFFFFFFF
+}
+
+// The exponent's value at `p[i..n]`: `[+-]digits`. Saturates far beyond
+// any float (it only has to say "too large" or "too small").
+fn read_exponent(p: *u8, from: i64, n: i64) -> i64 {
+	let mut i := from
+	let mut negative := false
+	if i < n and (p.offset(i).* == '+' or p.offset(i).* == '-') {
+		negative = p.offset(i).* == '-'
+		i += 1
+	}
+	let mut e: i64 = 0
+	while i < n and p.offset(i).* >= '0' and p.offset(i).* <= '9' {
+		if e < 100000 {
+			e = e * 10 + (p.offset(i).* - '0') as i64
+		}
+		i += 1
+	}
+	if negative { -e } else { e }
+}
+
+// Clinger's fast way: the bits, or -1 when it does not apply (more than
+// 15 digits, or a power of ten past 10^22).
+fn parse_fast(digits: []u8, count: i64, exp10: i64) -> i64 {
+	if count > 15 or exp10 > 22 or exp10 < -22 {
+		return -1
+	}
+	let mut d: u64 = 0
+	for i in 0..count {
+		d = d * 10 + digits[i] as u64
+	}
+	let mut power := 1.0
+	for _ in 0..(if exp10 < 0 { -exp10 } else { exp10 }) {
+		power *= 10.0
+	}
+	let v := if exp10 < 0 { d as f64 / power } else { d as f64 * power }
+	@bitCast[u64](v) as i64
+}
+
+// The exact way: num / den = digits x 10^exp10, as 55 bits of a quotient
+// q x 2^-s and a remainder, rounded to the result's bits.
+fn parse_exact(digits: []u8, count: i64, exp10: i64) -> u64 {
+	let mut num := big_from(0)
+	let mut i: i64 = 0
+	while i < count {
+		// Nine digits a step.
+		let mut chunk: u32 = 0
+		let mut scale: u32 = 1
+		let mut k: i64 = 0
+		while k < 9 and i < count {
+			chunk = chunk * 10 + digits[i] as u32
+			scale *= 10
+			k += 1
+			i += 1
+		}
+		big_mul_add(&num, scale, chunk)
+	}
+	let mut den := big_from(1)
+	if exp10 >= 0 {
+		big_mul_pow5(&num, exp10)
+		big_shl(&num, exp10)
+	} else {
+		big_mul_pow5(&den, -exp10)
+		big_shl(&den, -exp10)
+	}
+	// num / den lies in (2^(bn - bd - 1), 2^(bn - bd + 1)), so with
+	// s = 54 - (bn - bd) the quotient of num x 2^s / den lies in
+	// (2^53, 2^55): one bit more when it is below 2^54.
+	let mut s := 54 - (big_bits(&num) - big_bits(&den))
+	if s >= 0 {
+		big_shl(&num, s)
+	} else {
+		big_shl(&den, -s)
+	}
+	let mut d := den
+	big_shl(&d, 54)
+	if big_cmp(&num, &d) < 0 {
+		big_shl(&num, 1)
+		s += 1
+	}
+	// The 55 bits of the quotient, the highest first: d is den x 2^54,
+	// then halved each step.
+	let mut q: u64 = 0
+	for _ in 0..55 {
+		q <<= 1
+		if big_cmp(&num, &d) >= 0 {
+			big_sub(&num, &d)
+			q |= 1
+		}
+		big_shr1(&d)
+	}
+	round_bits(q, s, num.n != 0)
+}
+
+// The bits of the `f64` nearest to q x 2^-s, q in [2^54, 2^55), `sticky`
+// when a little more than that (the division left a remainder).
+fn round_bits(q: u64, s: i64, sticky: bool) -> u64 {
+	// The power of two of q's top bit in the value.
+	let top := 54 - s
+	// A normal float keeps 53 bits; below 2^-1022 fewer, down to none.
+	let drop := if top >= -1022 { 2 } else { 2 + (-1022 - top) }
+	if drop > 55 {
+		// Below a quarter of the smallest subnormal: zero.
+		return 0
+	}
+	let mut m := q >> drop as u64
+	let rest := q & ((1 as u64 << drop as u64) - 1)
+	let half := 1 as u64 << (drop - 1) as u64
+	if rest > half or (rest == half and (sticky or m & 1 == 1)) {
+		m += 1
+	}
+	if top < -1022 {
+		// A subnormal: its bits are its mantissa; one that rounded up to
+		// 2^52 is the smallest normal, the same bits.
+		return m
+	}
+	// A normal: m in [2^52, 2^53]; 2^53 moves to the next power of two.
+	let mut exp := top
+	if m == 1 as u64 << 53 {
+		m >>= 1
+		exp += 1
+	}
+	if exp > 1023 {
+		return 0x7FF0000000000000
+	}
+	(exp + 1023) as u64 << 52 | m & 0xFFFFFFFFFFFFF
+}
+
+fn text(v: f64, bits: i32, flags: u32, precision: i32) -> str {
+	let mut out: [1400]u8 = [0; 1400]
+	let n := float_text(out[..], v, bits, flags, precision)
+	str.from_utf8(out[..n]) else ""
+}

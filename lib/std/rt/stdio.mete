@@ -1,0 +1,285 @@
+// Stdout and stderr, the runtime's own (on every system, not C's stdio):
+// `print`, the probe, `std.io`'s writes to 1 and 2 and the runtime's reports
+// all go through these two streams, so they keep their order.
+//
+// stdout is written line by line to a terminal and in blocks of 8 KiB into
+// a pipe or a file (as C does); stderr is not buffered. A stream has a
+// lock that one thread holds at a time, again and again (a panic's report is
+// one block: `mete_stderr_lock` at its start, `mete_stderr_unlock` at its
+// end, and the values of a failed `assert` written between; the holder is
+// a thread). Output of
+// `[c]` code through C's stdio is a stream of its own (as in Rust).
+
+const counts := @import("counts.mete")
+const fmt := @import("fmt.mete")
+const atomic := @import("std/atomic")
+const sys := @import("sys/sys.mete")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn memchr(p: *any, c: i32, n: usize) -> *any
+extern fn mete_untaken_report()
+// Registers stdout's flush for the end of the process (`atexit`).
+extern fn mete_stdio_at_exit()
+
+const CAP: i64 = 8192
+
+// How a stream writes.
+const UNBUFFERED: i32 = 0
+const LINES: i32 = 1
+const BLOCKS: i32 = 2
+
+/// A standard stream. `out` comes first: `mete_stream` gives its address
+/// as the `MeteOut` the writers fill, and its `file` points back here
+/// (`mete_out_bytes` then writes through `mete_stdio_out`).
+extern struct Stream {
+	out: fmt.MeteOut
+	fd: i32
+	mode: i32
+	// A write failed (a full disk, a closed descriptor): `mete_main_end`
+	// reports it for stdout.
+	failed: i32
+	// 1 while a task holds the stream (atomic).
+	lock: i32
+	owner: usize
+	depth: i64
+	len: i64
+	buf: [8192]u8
+}
+
+let stdout_at := atomic.Atomic[usize].new(0)
+let stderr_at := atomic.Atomic[usize].new(0)
+
+// The stream of `fd` (1 or 2), made at its first use: a global cannot hold
+// the buffer itself (only atomics change inside globals). Two first uses at
+// once: one stream wins, the other is freed.
+fn stream(fd: i32) -> *Stream {
+	@inline(true)
+	let slot := if fd == 2 { &stderr_at } else { &stdout_at }
+	let at := counts.load_usize(slot, atomic.Order.Acquire)
+	if at != 0 {
+		return @ptr(at)
+	}
+	make_stream(slot, fd)
+}
+
+fn make_stream(slot: *atomic.Atomic[usize], fd: i32) -> *Stream {
+	@inline(false)
+	let s := mete_heap_zero(@sizeOf(Stream) as usize) as *Stream
+	if @intFromPtr(s) == 0 {
+		// No memory for the stream a panic's report would go through: said
+		// straight to the descriptor, and the program ends.
+		let msg := "panic: out of memory\n".bytes()
+		sys.sys_write(2, &msg[0] as *u8, len(msg) as usize)
+		sys.sys_abort()
+	}
+	s.*.out.file = s as *any
+	s.*.fd = fd
+	s.*.mode = if fd == 2 { UNBUFFERED } else if sys.sys_is_terminal(fd) { LINES } else { BLOCKS }
+	let cell := slot as *any as *usize
+	if @intrinsic("atomic_cas_at", cell, 0 as usize, @intFromPtr(s), atomic.Order.AcqRel) {
+		// What is buffered goes out at `exit` too (C's stdio did so).
+		if fd == 1 {
+			mete_stdio_at_exit()
+		}
+		return s
+	}
+	mete_heap_put(s as *any)
+	@ptr(counts.load_usize(slot, atomic.Order.Acquire))
+}
+
+// --- The lock -----------------------------------------------------------------
+
+// The holder is a thread, not a task: an idle worker, which runs no task,
+// flushes stdout before it waits (`mete_flush_before_wait`), and a task's
+// record would make it the main task's twin. Code under the lock never switches
+// tasks (the runtime is not preempted), so the thread says who holds it.
+fn lock(s: *Stream) {
+	let me := sys.sys_thread_id()
+	if s.*.owner == me and s.*.depth > 0 {
+		s.*.depth += 1
+		return
+	}
+	while not @intrinsic("atomic_cas_at", &s.*.lock, 0 as i32, 1 as i32, atomic.Order.Acquire) {
+		sys.sys_yield()
+	}
+	s.*.owner = me
+	s.*.depth = 1
+}
+
+fn unlock(s: *Stream) {
+	s.*.depth -= 1
+	if s.*.depth == 0 {
+		s.*.owner = 0
+		@intrinsic("atomic_store_at", &s.*.lock, 0 as i32, atomic.Order.Release)
+	}
+}
+
+// --- Writing ------------------------------------------------------------------
+
+// All of the `n` bytes at `p` to `fd`; 0, or -errno (the stream then
+// remembers that it failed).
+fn write_all(s: *Stream, p: *u8, n: i64) -> i64 {
+	// Out of line: it ends in a system call, so a copy of its loop at each use
+	// buys no time, and cost a small web module 0.7 KB.
+	@inline(false)
+	let mut done: i64 = 0
+	while done < n {
+		let r := sys.sys_write(s.*.fd, p.offset(done), (n - done) as usize)
+		if r == -sys.EINTR {
+			continue
+		}
+		if r <= 0 {
+			s.*.failed = 1
+			return if r < 0 { r } else { -5 }
+		}
+		done += r
+	}
+	0
+}
+
+// The buffer out to the descriptor (lock held).
+fn flush_locked(s: *Stream) -> i64 {
+	let n := s.*.len
+	s.*.len = 0
+	if n == 0 {
+		return 0
+	}
+	write_all(s, &s.*.buf[0], n)
+}
+
+// `n` bytes into the stream (lock held): `n`, or -errno.
+fn put(s: *Stream, p: *u8, n: i64) -> i64 {
+	if s.*.mode == UNBUFFERED {
+		let r := write_all(s, p, n)
+		return if r < 0 { r } else { n }
+	}
+	if s.*.len + n > CAP {
+		let r := flush_locked(s)
+		if r < 0 {
+			return r
+		}
+		if n > CAP {
+			// Larger than the buffer: straight out.
+			let w := write_all(s, p, n)
+			return if w < 0 { w } else { n }
+		}
+	}
+	memcpy(&s.*.buf[s.*.len] as *any, p as *any, n as usize)
+	s.*.len += n
+	// A terminal sees each line when it ends.
+	if s.*.mode == LINES and @intFromPtr(memchr(p as *any, '\n' as i32, n as usize)) != 0 {
+		let r := flush_locked(s)
+		if r < 0 {
+			return r
+		}
+	}
+	n
+}
+
+// `n` bytes into the stream, under its lock: `n`, or -errno. One copy for both
+// ways in (a descriptor's number, a `MeteOut` that is a stream): inlined into
+// each, the lock and the buffer's code were in a module twice (0.25 KB of a
+// small web module).
+fn put_locked(s: *Stream, p: *u8, n: i64) -> i64 {
+	@inline(false)
+	lock(s)
+	let r := put(s, p, n)
+	unlock(s)
+	r
+}
+
+/// `n` bytes to stdout (`fd` 1) or stderr (2), in their order with every
+/// other write there: `n`, or -errno (`std.io`'s `Stdout.write`).
+extern fn mete_stdio_write(fd: i32, p: *u8, n: i64) -> i64 {
+	put_locked(stream(fd), p, n)
+}
+
+/// What `mete_out_bytes` does with a `MeteOut` that is a stream.
+extern fn mete_stdio_out(s: *any, p: *u8, n: usize) {
+	put_locked(s as *Stream, p, n as i64)
+}
+
+/// What stdout (1) or stderr (2) holds goes out: 0, or -errno.
+extern fn mete_stdio_flush(fd: i32) -> i64 {
+	let s := stream(fd)
+	lock(s)
+	let r := flush_locked(s)
+	unlock(s)
+	r
+}
+
+/// stdout's buffer out (before stderr is written, before the program
+/// waits or ends, before a child or the terminal takes the output).
+extern fn mete_stdout_flush() {
+	if counts.load_usize(&stdout_at, atomic.Order.Acquire) != 0 {
+		mete_stdio_flush(1)
+	}
+}
+
+/// The runtime output for stream 1 (stdout) or 2 (stderr) (compiled code
+/// writes a probe's pieces into it).
+extern fn mete_stream(fd: i32) -> *fmt.MeteOut {
+	let s := stream(fd)
+	&s.*.out
+}
+
+/// The end of a `print(...)`: the line, built in the caller's scratch like an
+/// interpolated string (`mete_fmt_init`), goes to stdout at once, never mixed
+/// with another task's.
+extern fn mete_print_done(b: *fmt.MeteOut) {
+	mete_stdio_write(1, b.*.buf, b.*.len as i64)
+	if b.*.scratch == 0 {
+		mete_heap_put(b.*.buf as *any)
+	}
+}
+
+/// A caller's scratch that is full (fmt.mete): here it grows into the
+/// heap (orda-os's runtime, which has none, writes it out instead).
+extern fn mete_out_spill(o: *fmt.MeteOut, p: *u8, n: usize) -> i32 {
+	0
+}
+
+/// Before a probe writes to stderr: what `print` wrote comes first.
+extern fn mete_probe_begin() {
+	mete_stdout_flush()
+}
+
+/// Before a thread blocks (a sleep, an idle worker, a wait for a task or an
+/// event): what `print` wrote goes out. A server's start-up and log lines
+/// otherwise stayed in the buffer until it exited; flushing only before a wait
+/// keeps the hot path free of system calls.
+extern fn mete_flush_before_wait() {
+	mete_stdout_flush()
+}
+
+/// A panic's report is one block on stderr (until `mete_stderr_unlock`),
+/// even when several tasks panic at once.
+extern fn mete_stderr_lock() {
+	lock(stream(2))
+}
+
+extern fn mete_stderr_unlock() {
+	unlock(stream(2))
+}
+
+// --- The end of `main` --------------------------------------------------------
+
+/// After the program's `main` returned: `print` never panics, but a failed
+/// write to stdout (a full disk, a closed descriptor) must not go unnoticed:
+/// said once, and the exit code is 1, as GNU coreutils do. The panics of tasks
+/// no `join` took come before. The exit code.
+extern fn mete_main_end() -> i32 {
+	mete_stdout_flush()
+	let out := stream(1)
+	mete_untaken_report()
+	if out.*.failed != 0 {
+		let text := "error: write to stdout failed\n".bytes()
+		mete_stdio_write(2, &text[0] as *u8, len(text))
+		return 1
+	}
+	0
+}
+
+extern fn pipe(fds: *i32) -> i32

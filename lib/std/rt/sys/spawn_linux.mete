@@ -1,0 +1,558 @@
+// Starting programs on Linux: system calls, no libc (`posix_spawn` is the C
+// library's).
+//
+// A program is started the way Go and musl do it. The process is cloned
+// with CLONE_VM | CLONE_VFORK: the child borrows the parent's memory (no
+// page tables are copied, however large the parent is) and the parent's
+// thread waits until the child has become the new program or ended. In
+// between the child may only make system calls on memory prepared before
+// the clone: it cannot take a lock (another thread of the parent may hold
+// it for ever) and every write it makes is the parent's too. Whether the
+// program started is told through a pipe that closes by itself on a
+// successful `execve`: nothing read means it runs, otherwise the eight
+// bytes are the error number. (A pipe, not a shared variable: it also
+// works where the clone is emulated as a copy.)
+
+const sysenv := @import("env.mete")
+const raw := @import("raw.mete")
+const sys := @import("sys.mete")
+const tty := @import("tty.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+
+// `clone`: share the memory; hold the parent until `execve` or the end; SIGCHLD
+// to the parent when the child ends.
+const CLONE_VM: u64 = 0x100
+const CLONE_VFORK: u64 = 0x4000
+const SIGCHLD: u64 = 17
+
+// `rt_sigprocmask`: replace the mask.
+const SIG_SETMASK: u64 = 2
+// The kernel's set of signals: 64 of them, 8 bytes.
+const SIGSET_BYTES: u64 = 8
+const SIGPIPE_BIT: u64 = 0x1000
+
+// `fcntl`.
+const F_SETFD: u64 = 2
+const F_DUPFD_CLOEXEC: u64 = 1030
+const F_GETFL: u64 = 3
+const F_SETFL: u64 = 4
+const O_NONBLOCK: u64 = 0x800
+
+// `ioctl`: this terminal is the session's controlling one.
+const TIOCSCTTY: u64 = 0x540E
+
+// `wait4`: do not wait.
+const WNOHANG: u64 = 1
+
+fn addr(p: *u8) -> u64 {
+	@intFromPtr(p) as u64
+}
+
+// The length of the zero-terminated text at `p`.
+fn text_len(p: *u8) -> i64 {
+	let mut n: i64 = 0
+	while p.offset(n).* != 0 {
+		n += 1
+	}
+	n
+}
+
+fn close_if(fd: i64) {
+	if fd >= 0 {
+		sys.sys_close(fd as i32)
+	}
+}
+
+// --- Where the program is -----------------------------------------------------
+
+// The paths to try for `name`, each ended by a zero, one after the other
+// with an empty one at the end: `name` itself when it has a `/`, else
+// `name` in each folder of the parent's `PATH` (as `execvp`: the search is
+// the starting program's, whatever environment the new one gets). The
+// caller frees it; null when memory ran out.
+fn candidates(name: *u8) -> *u8 {
+	let n := text_len(name)
+	let mut slash := false
+	let mut i: i64 = 0
+	while i < n {
+		if name.offset(i).* == '/' {
+			slash = true
+		}
+		i += 1
+	}
+	let var := "PATH\0".bytes()
+	let fallback := "/usr/local/bin:/bin:/usr/bin".bytes()
+	// `PATH`, read with room for it (asked for twice: its length first).
+	let mut path_len: i64 = 0
+	let mut path: *u8 = @ptr(0)
+	if not slash {
+		path_len = sysenv.env_get(&var[0] as *u8, path, 0)
+		if path_len > 0 {
+			path = mete_heap_get(path_len as usize) as *u8
+			if @intFromPtr(path) == 0 {
+				return path
+			}
+			path_len = sysenv.env_get(&var[0] as *u8, path, path_len)
+		}
+		if path_len <= 0 {
+			// Not set (or changed to nothing in between): the usual folders.
+			mete_heap_put(path as *any)
+			path_len = len(fallback)
+			path = mete_heap_get(path_len as usize) as *u8
+			if @intFromPtr(path) == 0 {
+				return path
+			}
+			memcpy(path as *any, &fallback[0] as *any, path_len as usize)
+		}
+	}
+	// Room: every folder with a slash, the name and a zero; folders are at
+	// most as many as `PATH` has bytes, plus one.
+	let out := mete_heap_get(((path_len + 2) * (n + 2) + n + 4) as usize) as *u8
+	if @intFromPtr(out) == 0 {
+		mete_heap_put(path as *any)
+		return out
+	}
+	let mut at: i64 = 0
+	if slash {
+		memcpy(out as *any, name as *any, (n + 1) as usize)
+		at = n + 1
+	} else {
+		let mut start: i64 = 0
+		let mut k: i64 = 0
+		while k <= path_len {
+			if k == path_len or path.offset(k).* == ':' {
+				// An empty folder is the current one.
+				let d := k - start
+				if d > 0 {
+					memcpy(out.offset(at) as *any, path.offset(start) as *any, d as usize)
+					at += d
+					out.offset(at).* = '/'
+					at += 1
+				}
+				memcpy(out.offset(at) as *any, name as *any, (n + 1) as usize)
+				at += n + 1
+				start = k + 1
+			}
+			k += 1
+		}
+	}
+	out.offset(at).* = 0
+	mete_heap_put(path as *any)
+	out
+}
+
+// --- The child ----------------------------------------------------------------
+
+// What the child needs, made before the clone.
+extern struct Plan {
+	// The paths to try (`candidates`), the arguments, the environment and
+	// the folder to start in (null: the parent's).
+	paths: *u8
+	args: *any
+	envp: *any
+	dir: *u8
+	// For the child's descriptors 0, 1, 2: the descriptor to put there, -1
+	// to leave it, -2 for /dev/null.
+	fd0: i64
+	fd1: i64
+	fd2: i64
+	// Where the child says that it failed.
+	report: i64
+	// Descriptor 0 is a terminal to be the controlling one of a new
+	// session.
+	terminal: bool
+	// The program begins a process group.
+	group: bool
+}
+
+// The child's side, from the clone to the new program. It runs in the
+// parent's memory while the parent waits (see the top of the file): only
+// system calls, no allocation, no lock. Ends by becoming the program, or
+// by writing the error to the pipe and ending the process.
+extern fn mete_spawn_child(plan: *Plan) -> never {
+	let mut e := child_setup(plan)
+	if e == 0 {
+		e = child_exec(plan)
+	}
+	// The error number itself (above zero): what the parent reads.
+	let mut code: [1]i64 = [-e]
+	raw.syscall3(raw.SYS_WRITE, plan.*.report as u64, @intFromPtr(&code[0]) as u64, 8)
+	while true {
+		raw.syscall1(raw.SYS_EXIT, 127)
+	}
+}
+
+// Descriptors, the folder, signals. 0, or -errno.
+fn child_setup(plan: *Plan) -> i64 {
+	let null := "/dev/null\0".bytes()
+	let mut i: i64 = 0
+	while i < 3 {
+		let want := if i == 0 { plan.*.fd0 } else if i == 1 { plan.*.fd1 } else { plan.*.fd2 }
+		let mut r: i64 = 0
+		if want == -2 {
+			// Opened where it lands, then moved: reading for 0, writing
+			// for 1 and 2.
+			let flags := if i == 0 { sys.O_RDONLY } else { sys.O_WRONLY }
+			let fd := sys.sys_open(&null[0] as *u8, flags, 0)
+			if fd < 0 {
+				return fd
+			}
+			if fd != i {
+				r = raw.syscall3(raw.SYS_DUP3, fd as u64, i as u64, 0)
+				sys.sys_close(fd as i32)
+			}
+		} else if want == i {
+			// Already there: it must only stay open in the program.
+			r = raw.syscall3(raw.SYS_FCNTL, i as u64, F_SETFD, 0)
+		} else if want >= 0 {
+			r = raw.syscall3(raw.SYS_DUP3, want as u64, i as u64, 0)
+		}
+		if r < 0 {
+			return r
+		}
+		i += 1
+	}
+	if plan.*.terminal {
+		let mut r := raw.syscall1(raw.SYS_SETSID, 0)
+		if r >= 0 {
+			r = raw.syscall3(raw.SYS_IOCTL, 0, TIOCSCTTY, 0)
+		}
+		if r < 0 {
+			return r
+		}
+	}
+	if plan.*.group {
+		let r := raw.syscall3(raw.SYS_SETPGID, 0, 0, 0)
+		if r < 0 {
+			return r
+		}
+	}
+	if @intFromPtr(plan.*.dir) != 0 {
+		let r := sys.sys_chdir(plan.*.dir)
+		if r < 0 {
+			return r
+		}
+	}
+	// The program starts with every signal at its default and none
+	// blocked, whatever `std.os.signal` set up here (Rust and Go do the
+	// same). A kernel `sigaction` of zeros is "the default"; the two
+	// signals that cannot be set answer with an error that is not one.
+	let mut dfl: [4]u64 = [0; 4]
+	let mut sig: u64 = 1
+	while sig <= 64 {
+		raw.syscall4(raw.SYS_RT_SIGACTION, sig, @intFromPtr(&dfl[0]) as u64, 0, SIGSET_BYTES)
+		sig += 1
+	}
+	let mut none_: [1]u64 = [0]
+	raw.syscall4(raw.SYS_RT_SIGPROCMASK, SIG_SETMASK, @intFromPtr(&none_[0]) as u64, 0, SIGSET_BYTES)
+	0
+}
+
+// Becomes the program: the first of the paths that is one. Comes back
+// only when none is, with the error to report: "permission denied" when
+// one was there and could not be run, else the last "not found".
+fn child_exec(plan: *Plan) -> i64 {
+	let mut p := plan.*.paths
+	let mut seen_denied := false
+	let mut last: i64 = -sys.ENOENT
+	while p.* != 0 {
+		let r := raw.syscall3(raw.SYS_EXECVE, addr(p), @intFromPtr(plan.*.args) as u64, @intFromPtr(plan.*.envp) as u64)
+		if r == -sys.EACCES {
+			seen_denied = true
+		} else if r != -sys.ENOENT and r != -sys.ENOTDIR {
+			// Any other error is about a file that is there: said as it is.
+			return r
+		} else {
+			last = r
+		}
+		p = p.offset(text_len(p) + 1)
+	}
+	if seen_denied { -sys.EACCES } else { last }
+}
+
+// The child's stack: it only makes system calls.
+const CHILD_STACK: usize = 65536
+
+// Starts the child, on a stack of its own: on the parent's it would write over
+// the frames of the call that the parent is still in, and the parent would not
+// find its way back. The child's id, or -errno.
+fn clone_child(plan: *Plan) -> i64 {
+	let base := @intFromPtr(mete_heap_get(CHILD_STACK))
+	if base == 0 {
+		return -sys.ENOMEM
+	}
+	let top := (base + CHILD_STACK) / 16 * 16
+	// Its first two words: the function it runs and what that gets.
+	let first: *usize = @ptr(top - 16)
+	first.* = child_address()
+	first.offset(1).* = @intFromPtr(plan)
+	let pid := raw.mete_clone(CLONE_VM | CLONE_VFORK | SIGCHLD, top - 16, 0)
+	// The child is another program by now, or has ended.
+	mete_heap_put(@ptr(base))
+	pid
+}
+
+// `mete_spawn_child` as a number.
+fn child_address() -> usize {
+	let f: extern fn(*Plan) -> never = mete_spawn_child
+	let mut slot := f
+	(&slot as *any as *usize).*
+}
+
+// --- Starting -----------------------------------------------------------------
+
+// Makes a pipe whose ends close by themselves in a new program: the read
+// end and the write end into `ends`. 0, or -errno.
+fn pipe(ends: *i32) -> i64 {
+	raw.syscall3(raw.SYS_PIPE2, @intFromPtr(ends) as u64, sys.O_CLOEXEC as u64, 0)
+}
+
+/// A pipe of the program's own (`os.pipe`): `pipe2` with close-on-exec,
+/// blocking. 0, or -errno.
+pub fn make_pipe(ends: *i32) -> i64 {
+	pipe(ends)
+}
+
+/// This process becomes the program `args[0]` (`args`, `envp`, `dir`: as for
+/// `spawn_start`). Comes back only when it cannot: -errno.
+pub fn become(args: *any, envp: *any, dir: *u8) -> i64 {
+	let first: *usize = @ptr(@intFromPtr(args))
+	let paths := candidates(@ptr(first.*))
+	if @intFromPtr(paths) == 0 {
+		return -sys.ENOMEM
+	}
+	let ours := @intFromPtr(envp) == 0
+	let mut plan := Plan{paths: paths, args: args, envp: envp, dir: dir, fd0: -1, fd1: -1, fd2: -1, report: -1, terminal: false, group: false}
+	if ours {
+		plan.envp = sysenv.env_hold()
+	}
+	let mut r := child_setup(&plan)
+	if r == 0 {
+		r = child_exec(&plan)
+	}
+	if ours {
+		sysenv.env_release()
+	}
+	mete_heap_put(paths as *any)
+	r
+}
+
+/// Starts the program `args[0]` (`args`: zero-terminated texts, a null
+/// after the last; looked up in `PATH` when it has no `/`) with the
+/// environment `envp` (the same form; null: the runtime's own) in the
+/// folder `dir` (null: this one). `stdio[i]` for the program's descriptors
+/// 0, 1, 2: 0 inherit, 1 a pipe to the parent, 2 `/dev/null`, 3 the
+/// parent's descriptor `fds[i]`; `stdio[0]` 4: `fds[0]` is the terminal's
+/// side of a pseudo-terminal, which becomes all three and the program's
+/// controlling terminal, in a session of its own. `stdio[3]` 1: the program
+/// begins a process group. On return `fds[i]` is the parent's end of
+/// the pipe asked for (non-blocking, not passed on to other programs) or
+/// -1, and `pid_out` the program's id. 0, or -errno (ENOENT: no such
+/// program).
+pub fn spawn_start(args: *any, envp: *any, dir: *u8, stdio: *i32, fds: *i64, pid_out: *i64) -> i64 {
+	let first: *usize = @ptr(@intFromPtr(args))
+	let name: *u8 = @ptr(first.*)
+	let paths := candidates(name)
+	if @intFromPtr(paths) == 0 {
+		return -sys.ENOMEM
+	}
+	// The pipes: the parent's ends and the child's.
+	let mut parent: [3]i64 = [-1, -1, -1]
+	let mut theirs: [3]i64 = [-1, -1, -1]
+	let mut r: i64 = 0
+	let mut i: i64 = 0
+	while i < 3 and r == 0 {
+		let how := stdio.offset(i).*
+		if how == 1 {
+			let mut ends: [2]i32 = [-1, -1]
+			r = pipe(&ends[0])
+			if r == 0 {
+				// The program reads its input and writes its output and
+				// errors.
+				theirs[i] = if i == 0 { ends[0] as i64 } else { ends[1] as i64 }
+				parent[i] = if i == 0 { ends[1] as i64 } else { ends[0] as i64 }
+				// The parent's end does not block: a green task waits for
+				// it in the poller.
+				let flags := raw.syscall3(raw.SYS_FCNTL, parent[i] as u64, F_GETFL, 0)
+				r = if flags < 0 { flags } else { raw.syscall3(raw.SYS_FCNTL, parent[i] as u64, F_SETFL, flags as u64 | O_NONBLOCK) }
+			}
+		} else if how == 2 {
+			theirs[i] = -2
+		} else if how == 3 {
+			theirs[i] = fds.offset(i).*
+		} else if how == 4 {
+			theirs = [fds.*, fds.*, fds.*]
+			break
+		}
+		i += 1
+	}
+	let mut report: [2]i32 = [-1, -1]
+	if r == 0 {
+		r = pipe(&report[0])
+	}
+	if r == 0 {
+		let mut plan := Plan{paths: paths, args: args, envp: envp, dir: dir, fd0: theirs[0], fd1: theirs[1], fd2: theirs[2], report: report[1] as i64, terminal: stdio.* == 4, group: stdio.offset(3).* == 1}
+		// The runtime's own environment stays as it is until the program
+		// has taken it.
+		let ours := @intFromPtr(envp) == 0
+		if ours {
+			plan.envp = sysenv.env_hold()
+		}
+		// No signal reaches the child while it is in the parent's memory
+		// (a handler there would run as the parent's).
+		let mut all: [1]u64 = [0xFFFFFFFFFFFFFFFF]
+		let mut old: [1]u64 = [0]
+		raw.syscall4(raw.SYS_RT_SIGPROCMASK, SIG_SETMASK, @intFromPtr(&all[0]) as u64, @intFromPtr(&old[0]) as u64, SIGSET_BYTES)
+		let pid := clone_child(&plan)
+		raw.syscall4(raw.SYS_RT_SIGPROCMASK, SIG_SETMASK, @intFromPtr(&old[0]) as u64, 0, SIGSET_BYTES)
+		if ours {
+			sysenv.env_release()
+		}
+		// Our copy of the child's end: with it open the read below would
+		// never see the pipe close.
+		sys.sys_close(report[1])
+		report[1] = -1
+		if pid < 0 {
+			r = pid
+		} else {
+			// Nothing: the program runs. Eight bytes: why it does not.
+			let mut code: [1]i64 = [0]
+			let mut got := sys.sys_read(report[0], &code[0] as *any as *u8, 8)
+			while got == -sys.EINTR {
+				got = sys.sys_read(report[0], &code[0] as *any as *u8, 8)
+			}
+			if got == 8 and code[0] > 0 {
+				r = -code[0]
+				// The child that failed is gone: taken, so it does not
+				// stay as a zombie.
+				let mut status: [1]i32 = [0]
+				let mut w := raw.syscall4(raw.SYS_WAIT4, pid as u64, @intFromPtr(&status[0]) as u64, 0, 0)
+				while w == -sys.EINTR {
+					w = raw.syscall4(raw.SYS_WAIT4, pid as u64, @intFromPtr(&status[0]) as u64, 0, 0)
+				}
+			} else {
+				pid_out.* = pid
+			}
+		}
+	}
+	close_if(report[0] as i64)
+	close_if(report[1] as i64)
+	mete_heap_put(paths as *any)
+	i = 0
+	while i < 3 {
+		// The child's ends are the program's now; a pipe of a start that
+		// failed is not handed out.
+		if stdio.offset(i).* == 1 {
+			close_if(theirs[i])
+		}
+		if r != 0 {
+			close_if(parent[i])
+			parent[i] = -1
+		}
+		fds.offset(i).* = parent[i]
+		i += 1
+	}
+	r
+}
+
+/// A new pseudo-terminal of `cols` by `rows`: the program's side (which
+/// does not block) and the terminal's into `ends`; neither is passed on to
+/// programs started. 0, or -errno.
+pub fn open_terminal(ends: *i32, cols: i64, rows: i64) -> i64 {
+	let mut r := tty.open_pty(ends)
+	if r == 0 {
+		let flags := raw.syscall3(raw.SYS_FCNTL, ends.* as u64, F_GETFL, 0)
+		r = if flags < 0 { flags } else { raw.syscall3(raw.SYS_FCNTL, ends.* as u64, F_SETFL, flags as u64 | O_NONBLOCK) }
+		if r >= 0 {
+			r = tty.set_size(ends.*, cols, rows)
+		}
+		if r < 0 {
+			sys.sys_close(ends.*)
+			sys.sys_close(ends.offset(1).*)
+		}
+	}
+	r
+}
+
+/// Gives the terminal another size; its programs are told (SIGWINCH).
+pub fn size_terminal(fd: i32, cols: i64, rows: i64) -> i64 {
+	tty.set_size(fd, cols, rows)
+}
+
+/// The process group in the terminal's foreground, or -errno.
+pub fn terminal_foreground(fd: i32) -> i64 {
+	tty.foreground(fd)
+}
+
+/// A second descriptor of the same pipe or terminal, not passed on to
+/// programs started; or -errno.
+pub fn copy_end(fd: i32) -> i64 {
+	raw.syscall3(raw.SYS_FCNTL, fd as u64, F_DUPFD_CLOEXEC, 0)
+}
+
+/// Closes one of our ends of a pipe or a terminal: 0, or -errno.
+pub fn close_end(fd: i32) -> i64 {
+	raw.syscall1(raw.SYS_CLOSE, fd as u64)
+}
+
+// --- Waiting ------------------------------------------------------------------
+
+/// How the child `pid` is: `kind` 0 still running (only without `block`),
+/// 1 exited with `value` as its code, 2 ended by the signal `value` (the
+/// system's number). 0, or -errno (ECHILD: no such child).
+pub fn spawn_wait(pid: i64, block: bool, kind: *i32, value: *i32) -> i64 {
+	let mut status: [1]i32 = [0]
+	let options: u64 = if block { 0 } else { WNOHANG }
+	let mut r := raw.syscall4(raw.SYS_WAIT4, pid as u64, @intFromPtr(&status[0]) as u64, options, 0)
+	while r == -sys.EINTR {
+		r = raw.syscall4(raw.SYS_WAIT4, pid as u64, @intFromPtr(&status[0]) as u64, options, 0)
+	}
+	if r < 0 {
+		return r
+	}
+	// The status: the low seven bits are the signal that ended it (0: it
+	// exited, with the code in the next byte; 127: stopped, not an end).
+	let st := status[0]
+	let sig := st & 0x7f
+	kind.* = 0
+	value.* = 0
+	if r != 0 and sig == 0 {
+		kind.* = 1
+		value.* = (st >> 8) & 0xff
+	} else if r != 0 and sig != 0x7f {
+		kind.* = 2
+		value.* = sig
+	}
+	0
+}
+
+// --- The parent's pipes -------------------------------------------------------
+
+/// One read from a pipe: the count, 0 at its end, or -errno (EAGAIN: it
+/// would block).
+pub fn pipe_read(fd: i32, buf: *u8, n: usize) -> i64 {
+	sys.sys_read(fd, buf, n)
+}
+
+/// One write to a pipe: the count, or -errno (EAGAIN: it would block). A
+/// write to a pipe whose reader is gone gives EPIPE, not the SIGPIPE that
+/// would end the program (it stays at its default for stdout, 00): the
+/// signal is blocked for this thread around the write, and a pending one
+/// is taken away before the block is lifted.
+pub fn pipe_write(fd: i32, buf: *u8, n: usize) -> i64 {
+	let mut set: [1]u64 = [SIGPIPE_BIT]
+	let mut old: [1]u64 = [0]
+	// SIG_BLOCK (0): add to the mask.
+	raw.syscall4(raw.SYS_RT_SIGPROCMASK, 0, @intFromPtr(&set[0]) as u64, @intFromPtr(&old[0]) as u64, SIGSET_BYTES)
+	let r := sys.sys_write(fd, buf, n)
+	if r == -sys.EPIPE {
+		// With no time to wait: only what is pending already.
+		let mut zero: [2]i64 = [0, 0]
+		raw.syscall4(raw.SYS_RT_SIGTIMEDWAIT, @intFromPtr(&set[0]) as u64, 0, @intFromPtr(&zero[0]) as u64, SIGSET_BYTES)
+	}
+	raw.syscall4(raw.SYS_RT_SIGPROCMASK, SIG_SETMASK, @intFromPtr(&old[0]) as u64, 0, SIGSET_BYTES)
+	r
+}

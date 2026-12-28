@@ -1,0 +1,521 @@
+// `str`, the runtime's in Mete: its three forms, making one, the counts of its
+// buffer, taking over a `[..]u8`, slices and their checks, the byte scans.
+// Compiled code, the prelude and the rest of the runtime call these by their C
+// names with fixed arguments. A `str` is 24 bytes, three words:
+//
+//   static (literals)           heap (runtime strings > 23 bytes)
+//   +---------+                 +---------+
+//   | ptr  ---+--> binary       | ptr  ---+-------------+  (may point into
+//   | len     |                 | len     |             |   the middle of the
+//   | buf = 0 |                 | buf  ---+--> MeteBuf: refs | cap | data...
+//   +---------+                 +---------+                         ^
+//                                                         ptr ------+
+//   inline (runtime strings of at most 23 bytes)
+//   +-----------------------------------------------+
+//   | 23 bytes of text ...                    | tag |   tag = 0x80 | len
+//   +-----------------------------------------------+
+//    byte 0                                  byte 23
+//
+// - static: `buf` is null; the bytes live in the binary, never freed.
+// - inline (64-bit targets, at most 23 bytes): the text in the `str`
+//   itself, its last byte the tag 0x80 | length. On a little-endian target
+//   that is the top byte of `buf`, and a heap pointer has a zero top bit
+//   in user space, so bit 63 of word 2 tells the two apart. A 32-bit
+//   target (wasm32) has none: byte 23 is padding after `buf`
+//   there, which a copy need not keep, so every runtime string is a heap
+//   one.
+// - heap: `buf` points at a counted buffer (`MeteBuf`) that copies and
+//   slices share; the last release frees it.
+
+// The counts of a buffer (counts.mete): plain while one thread runs,
+// atomic after (`threads_started`).
+extern fn mete_rc_inc_u(count: *u64)
+extern fn mete_rc_dec_u(count: *u64) -> i32
+extern fn mete_buffer_alloc(size: i64) -> *any
+extern fn mete_buffer_free(p: *any)
+extern fn mete_mem_free(p: *any)
+extern fn mete_mem_resize(p: *any, size: i64) -> *any
+extern fn mete_dyn_release(a: *MeteDyn) -> i32
+extern fn mete_panic(msg: *u8, msg_len: i64, at: *u8, at_len: i64) -> never
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+extern fn memset(dst: *any, c: i32, n: usize) -> *any
+extern fn memchr(p: *any, c: i32, n: usize) -> *any
+extern fn strlen(p: *u8) -> usize
+// For the tests: the --dev statistics (stats.mete) and a block of the
+// current allocator.
+extern fn mete_count_memory()
+extern fn mete_str_live_buffers() -> i64
+extern fn mete_mem_alloc(size: i64) -> *any
+
+/// A `str` (`mete_str`): three words, or 24 bytes of inline text.
+pub extern struct MeteStr {
+	ptr: *u8
+	len: u64
+	buf: *MeteBuf
+}
+
+/// The counted buffer of a heap string (`mete_buf`); its bytes follow.
+pub extern struct MeteBuf {
+	refs: u64
+	/// The room for bytes after the header, or `TAKEN`: the bytes are a
+	/// block of their own whose address is the first word after it (a
+	/// `[..]u8` taken over by `mete_str_take`).
+	cap: u64
+}
+
+/// A dynamic array's header (`mete_dyn`, the prelude's `DynHeader`).
+pub extern struct MeteDyn {
+	pub refs: i64
+	pub generation: i64
+	pub len: i64
+	pub cap: i64
+	pub data: *u8
+}
+
+const INLINE_MAX: u64 = 23
+// The byte of an inline string's tag: the last of the 24.
+const TAG: i64 = 23
+const TAKEN: u64 = 0xFFFFFFFFFFFFFFFF
+// Where a buffer's bytes start, after `refs` and `cap`.
+const BUF_DATA: i64 = 16
+// The first items of an array made by compiled code may sit in the header's own
+// block, this far from its start (`data` pointing there is the mark); they are
+// not a block a string can keep.
+const DYN_INLINE_AT: i64 = 48
+
+// Inline strings exist only where pointers are 64 bits: on wasm32 byte 23
+// is padding after `buf`, which a copy need not keep.
+fn has_inline() -> bool {
+	@sizeOf(usize) == 8
+}
+
+fn fits_inline(n: u64) -> bool {
+	has_inline() and n <= INLINE_MAX
+}
+
+fn buf_data(b: *MeteBuf) -> *u8 {
+	(b as *any as *u8).offset(BUF_DATA)
+}
+
+// --- The forms ----------------------------------------------------------------
+
+/// Whether `s` is an inline string (its tag bit is set).
+extern fn mete_str_is_inline(s: *MeteStr) -> i32 {
+	@inline(true)
+	(has_inline() and (s as *any as *u8).offset(TAG).* & 0x80 != 0) as i32
+}
+
+/// Where the bytes of `s` start.
+extern fn mete_str_data(s: *MeteStr) -> *u8 {
+	@inline(true)
+	if mete_str_is_inline(s) != 0 { s as *any as *u8 } else { s.*.ptr }
+}
+
+/// How many bytes `s` has.
+extern fn mete_str_len(s: *MeteStr) -> u64 {
+	@inline(true)
+	if mete_str_is_inline(s) != 0 {
+		return ((s as *any as *u8).offset(TAG).* & 0x7F) as u64
+	}
+	s.*.len
+}
+
+/// A heap buffer with room for `cap` bytes and one reference, counted for the
+/// leak report; the caller fills it (also the `read_sized`).
+extern fn mete_str_buf_new(cap: u64) -> *MeteBuf {
+	let b := mete_buffer_alloc(BUF_DATA + cap as i64) as *MeteBuf
+	b.*.refs = 1
+	b.*.cap = cap
+	b
+}
+
+/// Frees a buffer from `mete_str_buf_new` that never became a string.
+extern fn mete_str_buf_free(b: *MeteBuf) {
+	mete_buffer_free(b as *any)
+}
+
+/// `out` becomes the first `n` bytes of `b`, taking its reference.
+extern fn mete_str_adopt(out: *MeteStr, b: *MeteBuf, n: u64) {
+	out.*.ptr = buf_data(b)
+	out.*.len = n
+	out.*.buf = b
+}
+
+/// A string of the `n` bytes at `p`: inline when they fit, else a copy in
+/// a new buffer.
+extern fn mete_str_from(out: *MeteStr, p: *u8, n: u64) {
+	if fits_inline(n) {
+		let bytes := out as *any as *u8
+		memset(bytes as *any, 0, 24)
+		if n > 0 {
+			memcpy(bytes as *any, p as *any, n as usize)
+		}
+		bytes.offset(TAG).* = (0x80 | n) as u8
+		return
+	}
+	let b := mete_str_buf_new(n)
+	memcpy(buf_data(b) as *any, p as *any, n as usize)
+	mete_str_adopt(out, b, n)
+}
+
+/// `str.from_c(p)`: a copy of C's zero-terminated bytes.
+extern fn mete_str_from_c(out: *MeteStr, p: *u8) {
+	mete_str_from(out, p, strlen(p) as u64)
+}
+
+// --- Counts -------------------------------------------------------------------
+
+// Word 2 (`buf`) is a heap buffer when it is not zero and bit 63, the
+// inline tag, is clear.
+fn heap_buf(word2: u64) -> *MeteBuf {
+	@inline(true)
+	if word2 == 0 or word2 >> 63 != 0 {
+		return @ptr(0)
+	}
+	@ptr(word2 as usize)
+}
+
+/// One more reference to the buffer of the string whose word 2 this is.
+extern fn mete_str_retain(word2: u64) {
+	@inline(true)
+	let b := heap_buf(word2)
+	if @intFromPtr(b) != 0 {
+		mete_rc_inc_u(&b.*.refs)
+	}
+}
+
+/// One reference less; the last one frees the buffer.
+extern fn mete_str_release(word2: u64) {
+	@inline(true)
+	let b := heap_buf(word2)
+	if @intFromPtr(b) != 0 and mete_rc_dec_u(&b.*.refs) != 0 {
+		str_free(b)
+	}
+}
+
+/// Lets the string `s` go: its buffer's reference, if it has one (the
+/// web glue's results, glue_web.mete).
+pub fn release(s: *MeteStr) {
+	mete_str_release(@intFromPtr(s.*.buf) as u64)
+}
+
+// The last reference is gone: out of line, so the release that inlines
+// into the program stays a test and a decrement.
+fn str_free(b: *MeteBuf) {
+	@inline(false)
+	// A taken-over array's bytes are a block of their own (`mete_str_take`).
+	if b.*.cap == TAKEN {
+		mete_mem_free(@ptr((buf_data(b) as *any as *usize).*))
+	}
+	mete_buffer_free(b as *any)
+}
+
+/// Frees an array of plain bytes (nothing in it to release), as the
+/// prelude's `rt_dyn_free` does (also the web glue's, glue_web.mete).
+extern fn mete_dyn_free_bytes(a: *MeteDyn) {
+	if not dyn_is_inline(a) {
+		mete_mem_free(a.*.data as *any)
+	}
+	mete_buffer_free(a as *any)
+}
+
+fn dyn_is_inline(a: *MeteDyn) -> bool {
+	@intFromPtr(a.*.data) == @intFromPtr(a) + DYN_INLINE_AT as usize
+}
+
+/// `str.from_utf8(bytes)` and the like hand an array over: the string
+/// keeps its bytes when it can (05: no copy of a large text).
+extern fn mete_str_take(out: *MeteStr, a: *MeteDyn) {
+	// A never-allocated array (null header): the empty string.
+	if @intFromPtr(a) == 0 {
+		mete_str_from(out, @ptr(0), 0)
+		return
+	}
+	let n := a.*.len as u64
+	// Short text is inline, which needs no block at all; a shared array keeps
+	// its bytes for the other owner; bytes in the header's own block are not a
+	// block a string can keep. All three copy and let this reference go.
+	if fits_inline(n) or a.*.refs != 1 or dyn_is_inline(a) {
+		mete_str_from(out, a.*.data, n)
+		if mete_dyn_release(a) != 0 {
+			mete_dyn_free_bytes(a)
+		}
+		return
+	}
+	let mut bytes := a.*.data
+	// A buffer that grew by doubling may be up to half empty (a 51 MiB text in
+	// a 64 MiB array, a string builder program): the slack goes back when it is
+	// more than an eighth. A large block shrinks in place.
+	if a.*.cap as u64 - n > n / 8 {
+		bytes = mete_mem_resize(bytes as *any, n as i64) as *u8
+	}
+	// The header becomes the string's buffer (it is large enough for the
+	// count, `cap` and the bytes' address): one reference, as it had; it
+	// stays counted as one live buffer.
+	let b := a as *any as *MeteBuf
+	b.*.refs = 1
+	b.*.cap = TAKEN
+	let slot := buf_data(b) as *any as *usize
+	slot.* = @intFromPtr(bytes)
+	out.*.ptr = bytes
+	out.*.len = n
+	out.*.buf = b
+}
+
+// --- Byte scans ---------------------------------------------------------------
+
+/// Where byte `c` first is in the `n` bytes at `p`; -1 when nowhere.
+extern fn mete_index_byte(p: *any, n: i64, c: i32) -> i64 {
+	if n <= 0 {
+		return -1
+	}
+	let at := memchr(p, c, n as usize)
+	if @intFromPtr(at) == 0 { -1 } else { (@intFromPtr(at) - @intFromPtr(p)) as i64 }
+}
+
+/// How many of the `n` bytes at `p` are ASCII before the first that is not.
+extern fn mete_ascii_len(p: *any, n: i64) -> i64 {
+	let b := p as *u8
+	let mut i: i64 = 0
+	// Eight bytes at a time: a word with no top bit in any byte is all
+	// ASCII. The copy reads it at any alignment (one load, optimized).
+	let mut w: u64 = 0
+	while i + 8 <= n {
+		memcpy(&w as *any, b.offset(i) as *any, 8)
+		if w & 0x8080808080808080 != 0 {
+			break
+		}
+		i += 8
+	}
+	while i < n and b.offset(i).* < 0x80 {
+		i += 1
+	}
+	i
+}
+
+// --- Panics -------------------------------------------------------------------
+//
+// The messages of the checks compiled code makes, built on the stack: a check
+// that fails must not need the heap.
+
+/// A panic message being built (also `dyn.mete`'s).
+pub struct Msg {
+	text: [160]u8
+	n: i64
+}
+
+pub fn msg_new() -> Msg {
+	Msg{text: [0; 160], n: 0}
+}
+
+/// Where a message's bytes are, and how many (alloc.mete writes a count
+/// with this writer).
+pub fn msg_data(m: *Msg) -> *u8 {
+	&m.*.text[0]
+}
+
+pub fn msg_len(m: *Msg) -> i64 {
+	m.*.n
+}
+
+// Appends what fits (a message is never longer than its room here).
+pub fn put(m: *Msg, s: str) {
+	for c in s.bytes() {
+		put_byte(m, c)
+	}
+}
+
+fn put_byte(m: *Msg, c: u8) {
+	// Out of line: inlined into every digit and letter of every message, it was
+	// most of the panics' code.
+	@inline(false)
+	if m.*.n < 160 {
+		m.*.text[m.*.n] = c
+		m.*.n += 1
+	}
+}
+
+fn put_bytes(m: *Msg, p: *u8, n: i64) {
+	for i in 0..n {
+		put_byte(m, p.offset(i).*)
+	}
+}
+
+fn put_uint(m: *Msg, v: u64) {
+	let mut d: [20]u8 = [0; 20]
+	let mut k: i64 = 0
+	let mut x := v
+	while true {
+		k += 1
+		d[20 - k] = '0' + (x % 10) as u8
+		x /= 10
+		if x == 0 {
+			break
+		}
+	}
+	put_bytes(m, &d[20 - k], k)
+}
+
+pub fn put_int(m: *Msg, v: i64) {
+	if v < 0 {
+		put_byte(m, '-')
+		// As unsigned, so the smallest i64 does not overflow.
+		put_uint(m, ~(v as u64) + 1)
+		return
+	}
+	put_uint(m, v as u64)
+}
+
+pub fn fail(m: *Msg, loc: *u8, loc_len: i64) -> never {
+	mete_panic(&m.*.text[0], m.*.n, loc, loc_len)
+}
+
+// `range A..B is out of bounds for `, the start of a slice's message.
+fn put_range(m: *Msg, start: i64, end: i64) {
+	put(m, "range ")
+	put_int(m, start)
+	put(m, "..")
+	put_int(m, end)
+	put(m, " is out of bounds for ")
+}
+
+/// `xs[i]` out of bounds.
+extern fn mete_panic_index(i: i64, n: i64, loc: *u8, loc_len: i64) -> never {
+	let mut m := msg_new()
+	put(&m, "index ")
+	put_int(&m, i)
+	put(&m, " is out of bounds for ")
+	put_int(&m, n)
+	put(&m, " items")
+	fail(&m, loc, loc_len)
+}
+
+/// `xs[a..b]` out of bounds.
+extern fn mete_panic_slice(start: i64, end: i64, n: i64, loc: *u8, loc_len: i64) -> never {
+	let mut m := msg_new()
+	put_range(&m, start, end)
+	put_int(&m, n)
+	put(&m, " items")
+	fail(&m, loc, loc_len)
+}
+
+/// `s[i]` out of a string's bytes.
+extern fn mete_panic_str_index(i: i64, n: u64, loc: *u8, loc_len: i64) -> never {
+	let mut m := msg_new()
+	put(&m, "index ")
+	put_int(&m, i)
+	put(&m, " is out of bounds for a string of ")
+	put_uint(&m, n)
+	put(&m, " bytes")
+	fail(&m, loc, loc_len)
+}
+
+// --- Characters and slices ----------------------------------------------------
+
+// Whether byte `i` of the `n` at `p` continues a UTF-8 sequence (10xxxxxx).
+fn continuation(p: *u8, n: u64, i: u64) -> bool {
+	@inline(true)
+	i < n and p.offset(i as i64).* & 0xC0 == 0x80
+}
+
+// The character starting at byte `at` (valid UTF-8) and its byte count.
+struct Decoded {
+	c: u32
+	width: i64
+}
+
+fn decode(p: *u8, at: u64) -> Decoded {
+	let s := p.offset(at as i64)
+	let b0 := s.* as u32
+	if b0 < 0x80 {
+		return Decoded{c: b0, width: 1}
+	}
+	let b1 := s.offset(1).* as u32 & 0x3F
+	if b0 < 0xE0 {
+		return Decoded{c: (b0 & 0x1F) << 6 | b1, width: 2}
+	}
+	let b2 := s.offset(2).* as u32 & 0x3F
+	if b0 < 0xF0 {
+		return Decoded{c: (b0 & 0x0F) << 12 | b1 << 6 | b2, width: 3}
+	}
+	let b3 := s.offset(3).* as u32 & 0x3F
+	Decoded{c: (b0 & 0x07) << 18 | b1 << 12 | b2 << 6 | b3, width: 4}
+}
+
+/// The character starting at byte `at` of `p` (`for c in s`, `s.chars()`).
+extern fn mete_str_char_at(p: *u8, at: u64) -> u32 {
+	decode(p, at).c
+}
+
+// Spec: 05 — `word[0..2]`: "PANIC: 2 is in the middle of `ʻ`": names the
+// character a bound cuts through.
+fn middle_of_char(p: *u8, at: u64, loc: *u8, loc_len: i64) -> never {
+	let mut start := at
+	while start > 0 and continuation(p, at + 1, start) {
+		start -= 1
+	}
+	let d := decode(p, start)
+	let mut m := msg_new()
+	put_uint(&m, at)
+	put(&m, " is in the middle of `")
+	put_bytes(&m, p.offset(start as i64), d.width)
+	put(&m, "`")
+	fail(&m, loc, loc_len)
+}
+
+// Why `s[a..b]` cannot be taken: out of bounds, or a cut inside a
+// character. Out of line, so the slice itself stays small.
+fn slice_fail(p: *u8, n: u64, a: i64, b: i64, loc: *u8, loc_len: i64) -> never {
+	@inline(false)
+	if a < 0 or b < a or b as u64 > n {
+		let mut m := msg_new()
+		put_range(&m, a, b)
+		put(&m, "a string of ")
+		put_uint(&m, n)
+		put(&m, " bytes")
+		fail(&m, loc, loc_len)
+	}
+	if continuation(p, n, a as u64) {
+		middle_of_char(p, a as u64, loc, loc_len)
+	}
+	middle_of_char(p, b as u64, loc, loc_len)
+}
+
+// `s[a..b]`, with one more reference to the buffer when `counted`. Inlined into
+// the program: one test of the bounds and the two boundaries, then the slice.
+fn str_slice(out: *MeteStr, s: *MeteStr, a: i64, b: i64, loc: *u8, loc_len: i64, counted: bool) {
+	@inline(true)
+	let is_inline := mete_str_is_inline(s) != 0
+	let p := if is_inline { s as *any as *u8 } else { s.*.ptr }
+	let n := if is_inline { ((s as *any as *u8).offset(TAG).* & 0x7F) as u64 } else { s.*.len }
+	if a < 0 or b < a or b as u64 > n or continuation(p, n, a as u64) or continuation(p, n, b as u64) {
+		slice_fail(p, n, a, b, loc, loc_len)
+	}
+	let len := (b - a) as u64
+	// A piece of an inline string is a copy, inline itself.
+	if is_inline {
+		mete_str_from(out, p.offset(a), len)
+		return
+	}
+	// Static and heap strings: point into the same bytes ("same buffer, no
+	// copy"); a counted slice of a heap buffer holds one more reference.
+	let buf := s.*.buf
+	out.*.ptr = p.offset(a)
+	out.*.len = len
+	out.*.buf = buf
+	if counted and @intFromPtr(buf) != 0 {
+		mete_rc_inc_u(&buf.*.refs)
+	}
+}
+
+/// `s[a..b]` as a value of its own (one more reference).
+extern fn mete_str_slice(out: *MeteStr, s: *MeteStr, a: i64, b: i64, loc: *u8, loc_len: i64) {
+	@inline(true)
+	str_slice(out, s, a, b, loc, loc_len, true)
+}
+
+/// `s[a..b]` as a view that does not outlive `s` (no reference).
+extern fn mete_str_slice_view(out: *MeteStr, s: *MeteStr, a: i64, b: i64, loc: *u8, loc_len: i64) {
+	@inline(true)
+	str_slice(out, s, a, b, loc, loc_len, false)
+}

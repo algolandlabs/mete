@@ -1,0 +1,370 @@
+// A TLS 1.3 connection over TCP: the machines
+// of handshake.mete and server.mete fed from a socket.
+//
+//     let mut c := try tls.connect("example.com:443", "example.com", tls.Config{alpn: ["http/1.1"]})
+//     try c.write_all("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".bytes())
+//     let n := try c.read(buf)                       // 0 when the server is done
+//     c.close()
+
+const handshake := @import("handshake.mete")
+const server_side := @import("server.mete")
+const session := @import("session.mete")
+const io := @import("std/io")
+const mem := @import("std/mem")
+const net := @import("std/net")
+const task := @import("std/task")
+const time := @import("std/time")
+const x509 := @import("x509.mete")
+const Client := handshake.Client
+const Config := handshake.Config
+const Server := server_side.Server
+const ServerConfig := server_side.ServerConfig
+const Session := session.Session
+const TlsError := session.TlsError
+
+// Enough for the largest record at once.
+const MOST_READ := 16384 + 512
+
+extern fn memcpy(dst: *any, src: *any, n: usize) -> *any
+
+// Application data received and not yet read.
+struct Pending {
+	data: [..]u8 = []
+	// How much of `data` was read.
+	at: i64 = 0
+
+	fn is_empty(self) -> bool {
+		self.at == len(self.data)
+	}
+
+	// Moves what fits to `buf`; the count.
+	fn take(mut self, buf: []mut u8) -> i64 {
+		let left := len(self.data) - self.at
+		let n := if len(buf) < left { len(buf) } else { left }
+		if n > 0 {
+			memcpy(&buf[0], &self.data[self.at], n as usize)
+			self.at += n
+		}
+		if self.is_empty() {
+			self.data.clear()
+			self.at = 0
+		}
+		n
+	}
+
+	// More came: `more` is moved in when nothing is left, or added.
+	fn add(mut self, more: own [..]u8) {
+		if self.is_empty() {
+			self.data = more
+			self.at = 0
+		} else {
+			self.data.append_all(more)
+		}
+	}
+}
+
+/// A TLS connection.
+pub struct Conn {
+	tcp: net.Conn
+	session: Session
+	alpn_name: str = ""
+	host: str = ""
+	was_known: bool = false
+	peers: [..]x509.Certificate = []
+	pending: Pending = Pending{}
+	/// Every byte the other side sent, kept when `record` was asked (for tests
+	/// that replay a session).
+	pub inbound: [..]u8 = []
+	record: bool = false
+
+	/// The ALPN protocol agreed ("" for none).
+	pub fn alpn(self) -> str {
+		self.alpn_name
+	}
+
+	/// The name of the server: the one we connected to, or, on the server's
+	/// side, the one the client asked for in small letters, "" for none.
+	pub fn server_name(self) -> str {
+		self.host
+	}
+
+	/// Whether the two knew each other by a ticket, without a certificate.
+	pub fn resumed(self) -> bool {
+		self.was_known
+	}
+
+	/// The server's certificate chain, leaf first; empty on the server's side,
+	/// whose clients show none.
+	pub fn peer_certificates(self) -> [..]x509.Certificate {
+		self.peers.clone()
+	}
+
+	/// Reads application data into `buf`, waiting for some; the count, 0 when
+	/// the other side has closed.
+	pub fn read(mut self, buf: []mut u8) -> TlsError!i64 {
+		while self.pending.is_empty() {
+			if self.session.closed {
+				return 0
+			}
+			let got := try self.pump()
+			if not got {
+				return 0
+			}
+		}
+		self.pending.take(buf)
+	}
+
+	/// Sends all of `data`.
+	pub fn write_all(mut self, data: []u8) -> TlsError! {
+		try self.session.send(data)
+		try self.flush()
+	}
+
+	/// Each read and write may wait `d` at most.
+	pub fn set_timeout(self, d: time.Duration) {
+		self.tcp.set_timeout(d)
+	}
+
+	/// Whether the connection is open and nothing waits to be read: what a
+	/// connection kept for later must be before it is used again. It waits
+	/// for nothing; what the server says about the session itself (new
+	/// tickets, new keys) is taken in on the way.
+	pub fn is_quiet(mut self) -> bool {
+		while self.pending.is_empty() and not self.session.closed {
+			if not self.tcp.readable() {
+				return true
+			}
+			let more := self.pump() else return false
+			if not more {
+				return false
+			}
+		}
+		false
+	}
+
+	/// Sends close_notify and closes the socket.
+	pub fn close(mut self) {
+		self.session.close()
+		let _ := self.flush()
+		self.tcp.close()
+	}
+
+	/// What a `print` shows: no keys.
+	pub fn format(self) -> str {
+		"tls.Conn({self.session})"
+	}
+
+	/// The connection for tasks that read and write at the same time.
+	pub fn into_duplex(own self) -> Duplex {
+		let mut me := self
+		let tcp := me.tcp
+		let pending := mem.take(me.pending)
+		Duplex{tcp: tcp, state: task.Mutex[Shared].new(Shared{session: me.session, pending: pending}), turn: task.Mutex[i64].new(0)}
+	}
+
+	// One read from the socket into the machine; false at the end of the
+	// stream.
+	fn pump(mut self) -> TlsError!bool {
+		let mut buf := mem.uninit_array[u8](MOST_READ)
+		let n := try receive(self.tcp, buf)
+		// (0: the peer hung up. Without a close_notify it may be a truncation;
+		// it is reported as the end, as browsers do for HTTP with lengths.)
+		if n == 0 {
+			return false
+		}
+		if self.record {
+			self.inbound.append_all(buf[0..n])
+		}
+		let r := self.session.feed(buf[0..n])
+		// Whatever the session wants sent (new keys, an alert) goes out even when it then reports an error.
+		let _ := self.flush()
+		try r
+		self.pending.add(mem.take(self.session.received))
+		true
+	}
+
+	fn flush(mut self) -> TlsError! {
+		try send_out(self.tcp, self.session.take_outbox())
+	}
+}
+
+// What the tasks of a `Duplex` share.
+struct Shared {
+	session: Session
+	pending: Pending
+}
+
+/// A TLS connection that one task reads while others write: a handle, its
+/// copies are the same connection (`Conn.into_duplex`). A `Conn` has one
+/// owner, who does one thing at a time.
+///
+/// The machine is held only to seal or to open bytes, never while the socket
+/// waits: a reader with nothing to read does not hold up a writer, nor a
+/// writer whose peer is slow the reader.
+pub struct Duplex {
+	tcp: net.Conn
+	state: task.Mutex[Shared]
+	// Held from the sealing of records to their last byte on the wire: they
+	// are numbered, and must arrive in that order.
+	turn: task.Mutex[i64]
+
+	/// Reads application data into `buf`, waiting for some; the count, 0 when
+	/// the other side has closed. For one task at a time.
+	pub fn read(self, buf: []mut u8) -> TlsError!i64 {
+		let mut raw: [..]u8
+		while true {
+			{
+				let mut st := self.state.lock()
+				if not st.pending.is_empty() {
+					return st.pending.take(buf)
+				}
+				if st.session.closed {
+					return 0
+				}
+			}
+			if len(raw) == 0 {
+				raw = mem.uninit_array[u8](32768)
+			}
+			let n := try receive(self.tcp, raw)
+			if n == 0 {
+				return 0
+			}
+			let mut st := self.state.lock()
+			let r := st.session.feed(raw[0..n])
+			let got := mem.take(st.session.received)
+			st.pending.add(got)
+			// What the machine wants sent, an answer to new keys, waits for
+			// the next write, which it goes before (RFC 8446 §4.6.3): the
+			// reader never writes, so it never waits for a slow peer.
+			try r
+		}
+		0
+	}
+
+	/// Sends all of `data`; writers take turns.
+	pub fn write_all(self, data: []u8) -> TlsError! {
+		let _mine := self.turn.lock()
+		let mut out: [..]u8
+		{
+			let mut st := self.state.lock()
+			try st.session.send(data)
+			out = st.session.take_outbox()
+		}
+		try send_out(self.tcp, out)
+	}
+
+	/// The TCP connection underneath: its limits, its address. Reading or
+	/// writing it directly breaks the session.
+	pub fn socket(self) -> net.Conn {
+		self.tcp
+	}
+
+	/// Sends close_notify and closes the socket; a read that waits ends.
+	pub fn close(self) {
+		let _mine := self.turn.lock()
+		let mut out: [..]u8
+		{
+			let mut st := self.state.lock()
+			st.session.close()
+			out = st.session.take_outbox()
+		}
+		send_out(self.tcp, out) else {}
+		self.tcp.close()
+	}
+}
+
+// What the socket has, into `buf`; 0 at its end.
+fn receive(tcp: net.Conn, buf: []mut u8) -> TlsError!i64 {
+	match tcp.read(buf) {
+		ok(k) => k
+		TimedOut => TlsError.Io("timed out")
+		err(_) => TlsError.Io("the connection failed while reading")
+	}
+}
+
+// All of `out` to the socket.
+fn send_out(tcp: net.Conn, out: []u8) -> TlsError! {
+	let mut sent := 0
+	while sent < len(out) {
+		let n := match tcp.write(out[sent..len(out)]) {
+			ok(k) => k
+			err(_) => return TlsError.Io("the connection failed while writing")
+		}
+		if n <= 0 {
+			return TlsError.Io("the connection failed while writing")
+		}
+		sent += n
+	}
+}
+
+/// A TLS connection to `addr` (`host:port`) for the server `host`.
+pub fn connect(addr: str, host: str, config: Config) -> TlsError!Conn {
+	let tcp := match net.connect(addr) {
+		ok(c) => c
+		err(_) => return TlsError.Io("cannot connect to {addr}")
+	}
+	client(tcp, host, config)
+}
+
+/// TLS over an open TCP connection: the handshake done before returning.
+pub fn client(tcp: net.Conn, host: str, config: Config, record: bool = false) -> TlsError!Conn {
+	let mut c := Client.new(host, config)
+	let mut inbound: [..]u8
+	c.start()
+	try send_out(tcp, c.take_outbox())
+	while not c.session.connected {
+		let mut buf := mem.uninit_array[u8](MOST_READ)
+		let n := try receive(tcp, buf)
+		if n == 0 {
+			return TlsError.Io("the server closed the connection during the handshake")
+		}
+		if record {
+			inbound.append_all(buf[0..n])
+		}
+		let r := c.feed(buf[0..n])
+		let sent := send_out(tcp, c.take_outbox())
+		try r
+		try sent
+	}
+	let pending := Pending{data: mem.take(c.session.received)}
+	Conn{tcp: tcp, alpn_name: c.alpn.clone(), peers: c.peer_certificates.clone(), host: host, was_known: c.resumed, session: c.session, pending: pending, inbound: inbound, record: record}
+}
+
+/// TLS for a client that connected to us: the handshake done before
+/// returning. It waits for the client as long as `tcp`'s time limit lets it:
+/// set one, and call it in the connection's own task, or a client that says
+/// nothing holds up the others. After an error `tcp` is closed. `first`: what
+/// was read of the connection already, to see whether it is TLS at all.
+pub fn server(tcp: net.Conn, config: ServerConfig, first: []u8 = []) -> TlsError!Conn {
+	let c := match accept(tcp, config, first) {
+		ok(c) => c
+		err(e) => {
+			tcp.close()
+			return e
+		}
+	}
+	c
+}
+
+fn accept(tcp: net.Conn, config: ServerConfig, first: []u8) -> TlsError!Conn {
+	let mut s := Server.new(config)
+	if len(first) > 0 {
+		let r := s.feed(first)
+		let sent := send_out(tcp, s.take_outbox())
+		try r
+		try sent
+	}
+	while not s.session.connected {
+		let mut buf := mem.uninit_array[u8](MOST_READ)
+		let n := try receive(tcp, buf)
+		if n == 0 {
+			return TlsError.Io("the client closed the connection during the handshake")
+		}
+		let r := s.feed(buf[0..n])
+		let sent := send_out(tcp, s.take_outbox())
+		try r
+		try sent
+	}
+	let pending := Pending{data: mem.take(s.session.received)}
+	Conn{tcp: tcp, alpn_name: s.alpn.clone(), host: s.host.clone(), was_known: s.resumed, session: s.session, pending: pending}
+}

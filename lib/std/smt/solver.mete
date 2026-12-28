@@ -1,0 +1,1809 @@
+// Terms over the SAT core.
+//
+// `Solver` holds a term store and a SAT solver. Each Bool term asserted
+// is encoded into clauses by Tseitin's method: a literal per term, with
+// clauses that make it equal to the term's operation over its
+// arguments' literals; a term met again reuses its literal.
+//
+// Assertions are kept as terms, with their scope level, and encoded at each
+// check: the live ones are rewritten (rewrite.mete), with the constants that an
+// assertion makes equal to a term substituted away, and each rewritten
+// assertion becomes the clause "this check's activation literal is false, or
+// the term holds"; the check assumes the literal, and the next one makes it
+// false for good (MiniSat's way of retracting clauses). The encodings, keyed by
+// term, stay from check to check, and so does what the SAT core learned; `push`
+// / `pop` only change the list of assertions.
+//
+// Bit-vector terms are bit-blasted: each bit of a term is a literal, and each
+// operation is a circuit over its arguments' bits (gates.mete), so a bit-vector
+// `=` or `bvult` is one Bool literal like any other. Values in a model come
+// from the constants' bits; the value of any other term is computed (bv.mete).
+//
+// Arrays by lemmas on demand (Brummayer and Biere, Bitwuzla): a `select` reads
+// through `store`s, constant arrays and `ite`s by cases down to a declared
+// array, where each read is fresh bits. After a `sat` answer the model is
+// checked: two reads of one array at indexes of one value must give one item
+// (congruence), and an equality of arrays held true must hold at every index
+// read; each lemma it breaks is added as a clause (true in every model) and the
+// search goes on, until the model is consistent or the answer is `unsat`. An
+// equality of arrays held false has, from the start, an index where the two
+// differ (extensionality).
+
+const bv := @import("bv.mete")
+const gates := @import("gates.mete")
+const rewrite := @import("rewrite.mete")
+const sat := @import("sat.mete")
+const fmt := @import("std/fmt")
+const terms := @import("terms.mete")
+
+const Term := terms.Term
+const Op := terms.Op
+const SmtError := terms.SmtError
+
+/// The value of a term in a model.
+pub enum Value {
+	Bool(b: bool)
+	/// A bit-vector's bits, most significant first.
+	Bits(bits: str)
+	/// An array of sort `sort`: `items[k]` at `keys[k]`, `default`
+	/// elsewhere (bits, most significant first; a Bool item is one bit).
+	Array(sort: i64, default: str, keys: [..]str, items: [..]str)
+
+	/// As SMT-LIB writes it: `true`, `#b0101`, `#x1f` (hex when the width
+	/// is a multiple of 4).
+	pub fn text(self) -> str {
+		match self {
+			Bool(b) => if b { "true" } else { "false" }
+			Bits(bits) => bits_text(bits)
+			Array(sort, default, keys, items) => {
+				let elem := terms.elem_width(sort)
+				let item := fn(bits: str) -> str {
+					if elem == 0 { if bits == "1" { "true" } else { "false" } } else { bits_text(bits) }
+				}
+				let mut out := "((as const {terms.sort_name(sort)}) {item(default)})"
+				for k in 0..len(keys) {
+					out = "(store {out} {bits_text(keys[k])} {item(items[k])})"
+				}
+				out
+			}
+		}
+	}
+}
+
+/// Terms and a SAT solver: assert Bool terms, check, read values.
+pub struct Solver {
+	pub terms: terms.Terms
+	// The SAT solver and the circuits over it.
+	gates: gates.Gates
+	// Each Bool term encoded: its literal.
+	lits: map[i64]sat.Lit
+	// Each bit-vector term encoded: where its bits start in `pool`.
+	bits_at: map[i64]i64
+	pool: [..]sat.Lit
+	// Each divider made, by its operands' literals: where its quotient
+	// and remainder start in `pool`.
+	dividers: map[str]i64
+	// The assertions, with the scope level each was made at.
+	assertions: [..](Term, i64)
+	// The open scopes.
+	level: i64
+	// Whether checks rewrite and substitute (`set_simplify`).
+	simplify: bool
+	// The last check's activation literal, retired by the next check.
+	active: ?sat.Lit
+	// The last check's substitution: constants by id, with their terms.
+	subst: map[i64]Term
+	has_model: bool
+	// Each read of a declared array: the array's id, the index, and the
+	// `select` term whose bits are the item.
+	reads: [..](i64, Term, Term)
+	// Of each read, its generation: 0 met in an assertion or assumption,
+	// one more than its index's when met in an instance (Z3's). `gen`:
+	// the generation of the reads met now.
+	read_gens: [..]i64
+	gen: i64
+	// Each equality of arrays met: the term and its literal.
+	array_eqs: [..](Term, sat.Lit)
+	// The lemmas of equalities added: "equality id:index id".
+	lemmas: map[str]bool
+	// The items of each declared array at the indexes not read, chosen
+	// for the model (bits; absent: zeros).
+	defaults: map[i64]str
+	// Whether `eval` reads the model's bits before substitutions: while
+	// lemmas are sought, which must agree with the clauses. (A constant
+	// encoded in an earlier check, then substituted away, has free bits
+	// there; its substitution is for the values `get-value` reports.)
+	by_bits: bool
+	// Each quantifier encoded: the term and its literal.
+	foralls: [..](Term, sat.Lit)
+	// Of each quantifier: the one whose instance it is part of (its
+	// place in `foralls`), -1 for one of an assertion or assumption.
+	origins: [..]i64
+	// While an instance of a quantifier is encoded: its place; else -1.
+	parent: i64
+	// The quantifiers of the current check's assertions and assumptions, by
+	// term id: only these, and those of their instances, are instantiated and
+	// checked. Another's literal is free in this check.
+	rooted: map[i64]bool
+	// The constants that stand for "some index where the body fails" of
+	// quantifiers held false: indexes to instantiate the others at.
+	skolems: [..]Term
+	// The instances made: "quantifier id:index id"; and how many.
+	instanced: map[str]bool
+	instances: i64
+	// Of each quantifier (by its place in `foralls`): how many of
+	// `reads` and of `skolems` it was instantiated at already.
+	reads_done: map[i64]i64
+	skolems_done: map[i64]i64
+	// The reads inside the current check's roots, and how many reads there were
+	// when it began: the reads of other checks (before it, not in it) are no
+	// indexes of its instances.
+	rooted_reads: map[i64]bool
+	check_reads_from: i64
+
+	/// A solver with no assertions.
+	pub fn new() -> Solver {
+		Solver{
+			terms: terms.Terms.new(),
+			gates: gates.Gates.new(),
+			lits: {},
+			bits_at: {},
+			pool: [],
+			dividers: {},
+			assertions: [],
+			level: 0,
+			simplify: true,
+			active: none,
+			subst: {},
+			has_model: false,
+			reads: [],
+			read_gens: [],
+			gen: 0,
+			array_eqs: [],
+			lemmas: {},
+			defaults: {},
+			by_bits: false,
+			foralls: [],
+			origins: [],
+			parent: -1,
+			rooted: {},
+			skolems: [],
+			instanced: {},
+			instances: 0,
+			reads_done: {},
+			rooted_reads: {},
+			check_reads_from: 0,
+			skolems_done: {},
+		}
+	}
+
+	/// Asserts the Bool term `t` in the current scope.
+	pub fn add(mut self, t: Term) -> SmtError! {
+		if not self.terms.is_bool(t) {
+			return fail_unit("`assert` takes a Bool term, not {terms.sort_name(self.terms.width(t))}")
+		}
+		self.assertions.append((t, self.level))
+		self.has_model = false
+	}
+
+	/// Whether checks simplify the assertions first (the default) or
+	/// blast them as they are (for testing the rewriter against them).
+	pub fn set_simplify(mut self, on: bool) {
+		self.simplify = on
+	}
+
+	/// Has the SAT core's steps to each `unsat` checked by something that is
+	/// not the solver (proof.mete): a wrong one makes the check an
+	/// error. Only before the first check.
+	pub fn check_proofs(mut self) -> SmtError! {
+		// The constant `true` is the one variable of new gates.
+		if self.gates.sat.vars() > 1 {
+			return fail_unit("proofs are checked from the first check on, or not at all")
+		}
+		self.gates = gates.Gates.checked()
+	}
+
+	/// Whether the assertions have a model.
+	pub fn check(mut self) -> sat.Answer {
+		let no_terms: [..]Term = []
+		self.check_assuming(no_terms) else sat.Answer.Unknown
+	}
+
+	/// Forgets the last check's model: a value cannot be asked of it.
+	pub fn forget_model(mut self) {
+		self.has_model = false
+	}
+
+	/// Whether the assertions have a model in which every Bool term of
+	/// `assumed` is true too (for this call only).
+	pub fn check_assuming(mut self, assumed: []Term) -> SmtError!sat.Answer {
+		for t in assumed {
+			if not self.terms.is_bool(t) {
+				return fail_answer("an assumption must be Bool")
+			}
+		}
+		let mut rw := self.substitution()
+		if let old := self.active {
+			let _ := self.gates.sat.add_clause([old.negate()])
+		}
+		let act := self.gates.fresh()
+		self.active = act
+		// What a model is to make true.
+		let mut needs: [..]sat.Lit
+		let mut roots: [..]Term
+		for k in 0..len(self.assertions) {
+			let t, _ := self.assertions[k]
+			let r := if self.simplify { rw.rewrite(self.terms, t) } else { t }
+			if self.terms.op(r) != Op.True {
+				roots.append(r)
+				let l := try self.encode(r)
+				let _ := self.gates.sat.add_clause([act.negate(), l])
+				needs.append(l)
+			}
+		}
+		let mut lits: [..]sat.Lit
+		lits.append(act)
+		for t in assumed {
+			let r := if self.simplify { rw.rewrite(self.terms, t) } else { t }
+			roots.append(r)
+			let l := try self.encode(r)
+			lits.append(l)
+			needs.append(l)
+		}
+		self.root_foralls(roots)
+		// The instances of each check are its own (under its literal): those of
+		// an earlier one, of other quantifiers or indexes, would only make its
+		// search longer.
+		self.instanced = {}
+		self.reads_done = {}
+		self.skolems_done = {}
+		self.check_reads_from = len(self.reads)
+		self.subst = rw.subst.clone()
+		// One budget for the check, its refining rounds included.
+		self.gates.sat.begin_run()
+		let refined := self.refine(lits, needs)
+		self.gates.sat.end_run()
+		let answer := try refined
+		if answer == sat.Answer.Unsat and self.gates.sat.proof_error() != "" {
+			return fail_answer("a bug of the solver: its `unsat` was refused: {self.gates.sat.proof_error()}")
+		}
+		self.has_model = answer == sat.Answer.Sat
+		answer
+	}
+
+	/// The SAT answer under `lits`, refined until the model holds the
+	/// array lemmas and the quantifiers.
+	fn refine(mut self, lits: []sat.Lit, needs: []sat.Lit) -> SmtError!sat.Answer {
+		let mut answer := self.gates.sat.solve_first(lits, EASY)
+		// A search that is long already may miss a model that is easy to guess.
+		if answer == sat.Answer.Unknown {
+			if not self.gates.sample(needs, SAMPLES) {
+				// Longer still: more values are worth their time.
+				answer = self.gates.sat.solve_first(lits, HARD)
+				if answer == sat.Answer.Unknown {
+					let _ := self.gates.sample(needs, MANY_SAMPLES)
+				}
+			}
+			if answer == sat.Answer.Unknown {
+				answer = self.gates.sat.solve_assuming(lits)
+			}
+		}
+		// Arrays: a model that breaks a lemma is searched again with it.
+		// Each round adds a lemma, so it ends; the bound only guards
+		// against a slow end (an answer `unknown`, never a wrong one).
+		// Quantifiers: instances at the indexes met, round after round;
+		// then the model checked against each quantifier held true, over
+		// its range: an index that breaks one is its next instance. Past
+		// the bounds, or a range too wide to check, `unknown` (an instance
+		// is a consequence: an `unsat` is never wrong).
+		let mut rounds := 0
+		let mut instance_rounds := 0
+		// The instances of this check: those of earlier checks stay (each a
+		// clause) but are not counted (a long script ran out).
+		let first_instance := self.instances
+		while answer == sat.Answer.Sat {
+			rounds += 1
+			if not self.gates.sat.spend(ROUND_COST) or rounds > LEMMA_ROUNDS or self.instances - first_instance > INSTANCES or instance_rounds > INSTANCE_ROUNDS {
+				answer = sat.Answer.Unknown
+				break
+			}
+			if try self.array_lemmas() {
+				answer = self.gates.sat.solve_assuming(lits)
+				continue
+			}
+			if try self.instantiate() {
+				instance_rounds += 1
+			} else {
+				let checked := try self.check_foralls()
+				if checked == HOLDS {
+					break
+				}
+				if checked == UNKNOWN {
+					answer = sat.Answer.Unknown
+					break
+				}
+			}
+			answer = self.gates.sat.solve_assuming(lits)
+		}
+		answer
+	}
+
+	/// Opens a scope: assertions from here on go at the matching `pop`.
+	pub fn push(mut self) {
+		self.level += 1
+		self.has_model = false
+	}
+
+	/// Closes the innermost `n` scopes.
+	pub fn pop(mut self, n: i64) -> SmtError! {
+		if n > self.level {
+			return fail_unit("`pop {n}`: only {self.level} scopes are open")
+		}
+		self.level -= n
+		let mut kept: [..](Term, i64)
+		for a in self.assertions {
+			let _, at := a
+			if at <= self.level {
+				kept.append(a)
+			}
+		}
+		self.assertions = kept
+		self.has_model = false
+	}
+
+	/// The number of open scopes.
+	pub fn levels(self) -> i64 {
+		self.level
+	}
+
+	/// Stops a check with `Unknown` after `n` more conflicts; `-1`: none.
+	pub fn set_conflict_limit(mut self, n: i64) {
+		self.gates.sat.set_conflict_limit(n)
+	}
+
+	/// Stops a check with `Unknown` once its search took `ms` milliseconds;
+	/// -1: none.
+	pub fn set_time_limit(mut self, ms: i64) {
+		self.gates.sat.set_time_limit(ms)
+	}
+
+	/// What the SAT core did so far.
+	pub fn stats(self) -> sat.Stats {
+		self.gates.sat.stats()
+	}
+
+	/// The value of `t` in the model of the last check (which must have
+	/// been `Sat`). A constant the assertions do not constrain is false
+	/// (all bits 0).
+	pub fn value(mut self, t: Term) -> SmtError!Value {
+		if not self.has_model {
+			return fail_value("no model: the last check was not `sat`")
+		}
+		let mut memo: map[i64]Value = {}
+		self.eval(t, memo)
+	}
+
+	// ---- substitution ----
+
+	/// A rewriter for this check, with the substitution the assertions
+	/// give: an assertion (or a conjunct of one, rewritten) `x = t`, `x`
+	/// a constant, makes `x` the term `t` everywhere; `p` and `not p`
+	/// make the Bool constant `p` true or false. A definition is taken
+	/// unless `x` can be reached from `t` through the ones taken before
+	/// (no constant is defined through itself). Two passes, each linear:
+	/// the definitions are found in the assertions rewritten without
+	/// substituting, then the returned rewriter substitutes them all,
+	/// with an empty memo (a memo cleared at each definition made a file
+	/// of 32 000 assertions quadratic).
+	fn substitution(mut self) -> rewrite.Rewriter {
+		let mut rw := rewrite.Rewriter.new()
+		if not self.simplify {
+			return rw
+		}
+		for k in 0..len(self.assertions) {
+			let t, _ := self.assertions[k]
+			let r := rw.rewrite(self.terms, t)
+			let mut parts: [..]Term
+			if self.terms.op(r) == Op.And {
+				for k in 0..self.terms.arity(r) {
+					parts.append(self.terms.arg(r, k))
+				}
+			} else {
+				parts.append(r)
+			}
+			for c in parts {
+				self.learn(rw, c)
+			}
+		}
+		let mut out := rewrite.Rewriter.new()
+		out.subst = rw.subst.clone()
+		out
+	}
+
+	/// Adds what the conjunct `c` defines to `rw`'s substitution.
+	fn learn(mut self, rw: mut rewrite.Rewriter, c: Term) {
+		let tm := self.terms.op(c)
+		if tm == Op.Var {
+			self.define(rw, c, self.terms.boolean(true))
+			return
+		}
+		if tm == Op.Not {
+			let x := self.terms.arg(c, 0)
+			if self.terms.op(x) == Op.Var {
+				self.define(rw, x, self.terms.boolean(false))
+				return
+			}
+			// `not (p xor t)` is `p = t`.
+			if self.terms.op(x) == Op.Xor {
+				self.equal(rw, self.terms.arg(x, 0), self.terms.arg(x, 1))
+			}
+			return
+		}
+		if tm == Op.Eq {
+			self.equal(rw, self.terms.arg(c, 0), self.terms.arg(c, 1))
+		}
+	}
+
+	fn equal(mut self, rw: mut rewrite.Rewriter, a: Term, b: Term) {
+		if self.terms.op(a) == Op.Var and not (a.id in rw.subst) {
+			self.define(rw, a, b)
+		} else if self.terms.op(b) == Op.Var and not (b.id in rw.subst) {
+			self.define(rw, b, a)
+		}
+	}
+
+	/// `x` becomes `t` (already rewritten), unless that defines `x`
+	/// through itself.
+	fn define(mut self, rw: mut rewrite.Rewriter, x: Term, t: Term) {
+		if x.id in rw.subst or reaches(self.terms, rw.subst, t, x) {
+			return
+		}
+		rw.subst[x.id] = t
+	}
+
+	// ---- encoding ----
+
+	/// The literal equal to the Bool term `t`, making its clauses the
+	/// first time.
+	fn encode(mut self, t: Term) -> SmtError!sat.Lit {
+		if let l := self.lits.get(t.id) {
+			return l
+		}
+		try self.encode_below(t)
+		let l := try self.encode_new(t)
+		self.lits[t.id] = l
+		l
+	}
+
+	fn encode_new(mut self, t: Term) -> SmtError!sat.Lit {
+		let tm := self.terms.op(t)
+		let n := self.terms.arity(t)
+		if tm == Op.Forall {
+			return self.quantifier(t)
+		}
+		if tm == Op.Eq and self.terms.is_array(self.terms.arg(t, 0)) {
+			return self.array_equal(t)
+		}
+		// A Bool item of an array: its one bit.
+		if tm == Op.Select {
+			return (try self.read(t))[0]
+		}
+		// The operations on bit-vectors that give a Bool.
+		if n == 1 and tm == Op.BvNego {
+			let a := try self.encode_bits(self.terms.arg(t, 0))
+			return self.is_min(a)
+		}
+		if n == 2 and not self.terms.is_bool(self.terms.arg(t, 0)) {
+			let a := try self.encode_bits(self.terms.arg(t, 0))
+			let b := try self.encode_bits(self.terms.arg(t, 1))
+			if let l := self.overflow(tm, a, b) {
+				return l
+			}
+			return match tm {
+				Eq => self.gates.equal(a, b)
+				BvUlt => self.gates.less(a, b)
+				BvUgt => self.gates.less(b, a)
+				BvUle => self.gates.less(b, a).negate()
+				BvUge => self.gates.less(a, b).negate()
+				BvSlt => self.gates.less_signed(a, b)
+				BvSgt => self.gates.less_signed(b, a)
+				BvSle => self.gates.less_signed(b, a).negate()
+				BvSge => self.gates.less_signed(a, b).negate()
+				_ => panic("`{terms.op_name(tm)}` on bit-vectors is not Bool")
+			}
+		}
+		let mut xs: [..]sat.Lit
+		for k in 0..n {
+			xs.append(try self.encode(self.terms.arg(t, k)))
+		}
+		match tm {
+			True => self.gates.constant(true)
+			False => self.gates.constant(false)
+			Var => self.gates.fresh()
+			Not => xs[0].negate()
+			And => self.gates.and_all(xs)
+			Or => self.gates.or_all(xs)
+			Implies => self.gates.or2(xs[0].negate(), xs[1])
+			Xor => self.gates.xor2(xs[0], xs[1])
+			Eq => self.gates.xor2(xs[0], xs[1]).negate()
+			Ite => self.gates.mux(xs[0], xs[1], xs[2])
+			_ => panic("`{terms.op_name(tm)}` is not a Bool operation")
+		}
+	}
+
+	/// Encodes the terms below `t` not encoded yet, bottom up, so that
+	/// encoding `t` goes down one level only, however deep it
+	/// nests. Arrays are not encoded (their reads are).
+	fn encode_below(mut self, t: Term) -> SmtError! {
+		let none_replaced: map[i64]Term = {}
+		let below := terms.pending(self.terms, t, self.lits, self.bits_at, none_replaced, false, false)
+		for k in 0..(len(below) - 1) {
+			let s := below[k]
+			if self.terms.is_bool(s) {
+				let _ := try self.encode(s)
+			} else {
+				let _ := try self.encode_bits(s)
+			}
+		}
+	}
+
+	/// The bits of the bit-vector term `t` (least significant first),
+	/// making their clauses the first time. Kept in `pool` from
+	/// `bits_at[t.id]`, `width` of them.
+	fn encode_bits(mut self, t: Term) -> SmtError![..]sat.Lit {
+		if let at := self.bits_at.get(t.id) {
+			return self.pool[at..at + self.terms.width(t)].clone()
+		}
+		try self.encode_below(t)
+		let bits := try self.blast(t)
+		self.bits_at[t.id] = len(self.pool)
+		for b in bits {
+			self.pool.append(b)
+		}
+		bits
+	}
+
+	/// The bit-blaster: the bits of a bit-vector operation from its
+	/// arguments' bits, by the circuits of gates.mete.
+	fn blast(mut self, t: Term) -> SmtError![..]sat.Lit {
+		let tm := self.terms.op(t)
+		let w := self.terms.width(t)
+		match tm {
+			Var => return self.gates.fresh_bits(w)
+			BvConst => return self.gates.literal(self.terms.name(t))
+			Select => return self.read(t)
+			Ite => {
+				let c := try self.encode(self.terms.arg(t, 0))
+				let a := try self.encode_bits(self.terms.arg(t, 1))
+				let b := try self.encode_bits(self.terms.arg(t, 2))
+				return self.gates.mux_bits(c, a, b)
+			}
+			_ => {}
+		}
+		let a := try self.encode_bits(self.terms.arg(t, 0))
+		if self.terms.arity(t) == 1 {
+			let i := self.terms.index(t)
+			return match tm {
+				BvNot => self.gates.not_bits(a)
+				BvNeg => self.gates.negative(a)
+				Extract => a[self.terms.index2(t)..i + 1].clone()
+				ZeroExtend => self.gates.extend(a, i, false)
+				SignExtend => self.gates.extend(a, i, true)
+				Repeat => {
+					let mut out: [..]sat.Lit
+					for _ in 0..i {
+						for x in a {
+							out.append(x)
+						}
+					}
+					out
+				}
+				RotateLeft, RotateRight => {
+					// Left by `s`: bit `k` comes from bit `k - s`.
+					let aw := len(a)
+					let s := if tm == Op.RotateLeft { i % aw } else { aw - i % aw }
+					let mut out: [..]sat.Lit
+					for k in 0..aw {
+						out.append(a[(k - s + aw) % aw])
+					}
+					out
+				}
+				_ => panic("`{terms.op_name(tm)}` is not unary")
+			}
+		}
+		let b := try self.encode_bits(self.terms.arg(t, 1))
+		match tm {
+			BvAnd => self.gates.bitwise(0, a, b)
+			BvOr => self.gates.bitwise(1, a, b)
+			BvXor => self.gates.bitwise(2, a, b)
+			BvNand => {
+				let bits := self.gates.bitwise(0, a, b)
+				self.gates.not_bits(bits)
+			}
+			BvNor => {
+				let bits := self.gates.bitwise(1, a, b)
+				self.gates.not_bits(bits)
+			}
+			BvXnor => {
+				let bits := self.gates.bitwise(2, a, b)
+				self.gates.not_bits(bits)
+			}
+			BvAdd => self.gates.plus(a, b)
+			BvSub => self.gates.minus(a, b)
+			BvMul => self.gates.times(a, b)
+			BvUdiv => self.udivrem(a, b).0
+			BvUrem => self.udivrem(a, b).1
+			BvSdiv => self.signed_div(0, a, b)
+			BvSrem => self.signed_div(1, a, b)
+			BvSmod => self.signed_div(2, a, b)
+			BvShl => self.gates.shift(0, a, b)
+			BvLshr => self.gates.shift(1, a, b)
+			BvAshr => self.gates.shift(2, a, b)
+			BvComp => one_bit(self.gates.equal(a, b))
+			// `(concat a b)`: `a` is the high part.
+			Concat => {
+				let mut out := b.clone()
+				for x in a {
+					out.append(x)
+				}
+				out
+			}
+			_ => panic("`{terms.op_name(tm)}` is not a bit-vector operation")
+		}
+	}
+
+	// ---- arrays ----
+
+	/// The bits of `(select a j)` (one bit for a Bool item): through a
+	/// `store` by the case of its index, through a constant array its
+	/// item, through an `ite` by its condition; at a declared array fresh
+	/// bits, the read recorded for the lemmas.
+	fn read(mut self, t: Term) -> SmtError![..]sat.Lit {
+		let a := self.terms.arg(t, 0)
+		let j := self.terms.arg(t, 1)
+		let no: [..]i64 = []
+		match self.terms.op(a) {
+			Store => {
+				let same := try self.terms.make("=", no, [self.terms.arg(a, 1), j])
+				let rest := try self.terms.make("select", no, [self.terms.arg(a, 0), j])
+				let r := try self.terms.make("ite", no, [same, self.terms.arg(a, 2), rest])
+				return self.item_bits(r)
+			}
+			ConstArray => return self.item_bits(self.terms.arg(a, 0))
+			Ite => {
+				let x := try self.terms.make("select", no, [self.terms.arg(a, 1), j])
+				let y := try self.terms.make("select", no, [self.terms.arg(a, 2), j])
+				let r := try self.terms.make("ite", no, [self.terms.arg(a, 0), x, y])
+				return self.item_bits(r)
+			}
+			Var => {}
+			_ => return fail_bits("`{terms.op_name(self.terms.op(a))}` is not an array operation")
+		}
+		// The index's bits, for the model the lemmas read.
+		let _ := try self.encode_bits(j)
+		let elem := self.terms.width(t)
+		let bits := self.gates.fresh_bits(if elem == 0 { 1 } else { elem })
+		self.reads.append((a.id, j, t))
+		self.read_gens.append(self.gen)
+		bits
+	}
+
+	/// The bits of an item term: a bit-vector's, or a Bool's one.
+	fn item_bits(mut self, t: Term) -> SmtError![..]sat.Lit {
+		if self.terms.is_bool(t) {
+			return one_bit(try self.encode(t))
+		}
+		self.encode_bits(t)
+	}
+
+	/// The literal of an equality of arrays `t`, with the index where the
+	/// two differ when it is false (a fresh constant `@ext<id>`).
+	fn array_equal(mut self, t: Term) -> SmtError!sat.Lit {
+		let a := self.terms.arg(t, 0)
+		let b := self.terms.arg(t, 1)
+		let no: [..]i64 = []
+		let e := self.gates.fresh()
+		let k := self.terms.constant("@ext{t.id}", terms.index_width(self.terms.width(a)))
+		let x := try self.terms.make("select", no, [a, k])
+		let y := try self.terms.make("select", no, [b, k])
+		let same := try self.encode(try self.terms.make("=", no, [x, y]))
+		let _ := self.gates.sat.add_clause([e, same.negate()])
+		self.array_eqs.append((t, e))
+		e
+	}
+
+	/// Checks the model against the lemmas of arrays; adds each one it
+	/// breaks. Whether any was added.
+	fn array_lemmas(mut self) -> SmtError!bool {
+		self.has_model = true
+		self.by_bits = true
+		let added := self.seek_lemmas()
+		self.by_bits = false
+		self.has_model = false
+		added
+	}
+
+	fn seek_lemmas(mut self) -> SmtError!bool {
+		let mut memo: map[i64]Value = {}
+		let mut added := false
+		let no: [..]i64 = []
+		// Congruence: one array, indexes of one value, one item.
+		let mut first: map[str]i64 = {}
+		for k in 0..len(self.reads) {
+			let arr, j, s := self.reads[k]
+			let key := "{arr}:{bits_of(try self.eval(j, memo))}"
+			let f := first.get(key) else {
+				first[key] = k
+				continue
+			}
+			let _, i, r := self.reads[f]
+			if same_value(try self.eval(r, memo), try self.eval(s, memo)) {
+				continue
+			}
+			let at := try self.encode(try self.terms.make("=", no, [i, j]))
+			let eq := try self.encode(try self.terms.make("=", no, [r, s]))
+			let _ := self.gates.sat.add_clause([at.negate(), eq])
+			added = true
+		}
+		added = (try self.default_lemmas()) or added
+		// An equality held true holds at each index read.
+		memo = {}
+		for q in 0..len(self.array_eqs) {
+			let t, e := self.array_eqs[q]
+			if not self.gates.sat.in_model(e) or not self.gates.sat.value(e) {
+				continue
+			}
+			let a := self.terms.arg(t, 0)
+			let b := self.terms.arg(t, 1)
+			let iw := terms.index_width(self.terms.width(a))
+			// The indexes that matter: those read, and those the two
+			// sides store at.
+			let mut at: [..]Term
+			for r in 0..len(self.reads) {
+				let _, j, _ := self.reads[r]
+				at.append(j)
+			}
+			self.store_indexes(a, at)
+			self.store_indexes(b, at)
+			for j in at {
+				let key := "{t.id}:{j.id}"
+				if self.terms.width(j) != iw or key in self.lemmas {
+					continue
+				}
+				let x := try self.terms.make("select", no, [a, j])
+				let y := try self.terms.make("select", no, [b, j])
+				if same_value(try self.eval(x, memo), try self.eval(y, memo)) {
+					continue
+				}
+				self.lemmas[key] = true
+				let eq := try self.encode(try self.terms.make("=", no, [x, y]))
+				let _ := self.gates.sat.add_clause([e.negate(), eq])
+				added = true
+			}
+		}
+		added
+	}
+
+	/// Appends the indexes of the `store`s array term `t` is made of
+	/// (through `ite`s) to `out`. Each term once, by a stack: the arrays
+	/// of a program's joins are `ite`s sharing their branches, thousands
+	/// deep.
+	fn store_indexes(self, t: Term, out: mut [..]Term) {
+		let mut seen: map[i64]bool = {}
+		let mut stack: [..]Term = [t]
+		while len(stack) > 0 {
+			let x := stack[len(stack) - 1]
+			stack.truncate(len(stack) - 1)
+			if x.id in seen {
+				continue
+			}
+			seen[x.id] = true
+			match self.terms.op(x) {
+				Store => {
+					out.append(self.terms.arg(x, 1))
+					stack.append(self.terms.arg(x, 0))
+				}
+				Ite => {
+					stack.append(self.terms.arg(x, 2))
+					stack.append(self.terms.arg(x, 1))
+				}
+				Var => {
+					if let r := self.subst.get(x.id) {
+						stack.append(r)
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	// ---- quantifiers ----
+
+	/// The literal of `forall` term `t`. Held false, its body fails at a
+	/// fresh constant (`@sk<id>`, the clause added now); held true, it is
+	/// instantiated by `instantiate` and `check_foralls`.
+	fn quantifier(mut self, t: Term) -> SmtError!sat.Lit {
+		let l := self.gates.fresh()
+		let sk := self.terms.constant("@sk{t.id}", self.terms.width(self.terms.arg(t, 0)))
+		let q := len(self.foralls)
+		self.foralls.append((t, l))
+		self.origins.append(self.parent)
+		self.skolems.append(sk)
+		let at := try self.instance_of(q, sk)
+		let _ := self.gates.sat.add_clause([l, at.negate()])
+		l
+	}
+
+	/// [`instance`] of quantifier `q` (its place in `foralls`): the
+	/// quantifiers inside are its own.
+	fn instance_of(mut self, q: i64, v: Term) -> SmtError!sat.Lit {
+		let t, _ := self.foralls[q]
+		let outer := self.parent
+		self.parent = q
+		let at := self.instance(t, v)
+		self.parent = outer
+		at
+	}
+
+	/// Notes the quantifiers inside `roots`, the current check's
+	/// assertions and assumptions.
+	fn root_foralls(mut self, roots: []Term) {
+		self.rooted = {}
+		self.rooted_reads = {}
+		let mut seen: map[i64]bool = {}
+		let mut stack := roots.clone()
+		while len(stack) > 0 {
+			let t := stack[len(stack) - 1]
+			stack.truncate(len(stack) - 1)
+			if t.id in seen {
+				continue
+			}
+			seen[t.id] = true
+			if self.terms.op(t) == Op.Forall {
+				self.rooted[t.id] = true
+			} else if self.terms.op(t) == Op.Select {
+				self.rooted_reads[t.id] = true
+			}
+			for k in 0..self.terms.arity(t) {
+				stack.append(self.terms.arg(t, k))
+			}
+		}
+	}
+
+	/// Whether quantifier `q` counts in the current check: one of its
+	/// assertions or assumptions, or of an instance of one that counts.
+	/// Another's literal is free here: what it says is no part of the
+	/// question asked.
+	fn counts(self, q: i64) -> bool {
+		let mut at := q
+		while at >= 0 {
+			let t, _ := self.foralls[at]
+			if t.id in self.rooted {
+				return true
+			}
+			at = self.origins[at]
+		}
+		false
+	}
+
+	/// The literal of the body of quantifier `t` at `v`.
+	fn instance(mut self, t: Term, v: Term) -> SmtError!sat.Lit {
+		let body := self.terms.forall_body(t)
+		let mut rw := rewrite.Rewriter.new()
+		rw.subst[self.terms.arg(t, 0).id] = v
+		let r := rw.rewrite(self.terms, body)
+		self.encode(r)
+	}
+
+	/// Adds the instance of quantifier `q` (of `self.foralls`) at `v`, as
+	/// a clause under its literal, unless made before. Whether it was made.
+	/// `gen` is the generation of `v` (of the read it was met at; 0 for a
+	/// fresh constant or a value of the model).
+	fn add_instance(mut self, q: i64, v: Term, gen: i64) -> SmtError!bool {
+		let t, l := self.foralls[q]
+		let key := "{t.id}:{v.id}"
+		if key in self.instanced {
+			return false
+		}
+		// An index made of the quantifier's own variable (`k + 1`, met in a
+		// term of its body) is no instance: putting it for `k` would define `k`
+		// through itself, with no end.
+		if self.terms.mentions(v, self.terms.arg(t, 0)) {
+			return false
+		}
+		self.instanced[key] = true
+		self.instances += 1
+		let outer := self.gen
+		self.gen = gen + 1
+		let made := self.instance_of(q, v)
+		self.gen = outer
+		let at := try made
+		if let act := self.active {
+			let _ := self.gates.sat.add_clause([act.negate(), l.negate(), at])
+		} else {
+			let _ := self.gates.sat.add_clause([l.negate(), at])
+		}
+		true
+	}
+
+	/// One round of instances: each quantifier held true in the model at
+	/// each index of its sort an array is read at (E-matching on the
+	/// reads, the patterns of SMT-LIB's bounded quantifiers over arrays),
+	/// and at the fresh constants of the quantifiers held false. Whether
+	/// any is new.
+	fn instantiate(mut self) -> SmtError!bool {
+		let mut added := false
+		let n := len(self.foralls)
+		for q in 0..n {
+			let t, l := self.foralls[q]
+			if not self.gates.sat.in_model(l) or not self.gates.sat.value(l) or not self.counts(q) {
+				continue
+			}
+			// A small variable with no range is checked at all its values
+			// (`check_foralls`): instances at the fresh constants of
+			// nested quantifiers would only make more of them.
+			let w := self.terms.width(self.terms.arg(t, 0))
+			if self.terms.arity(t) == 2 and w <= CHECK_BITS {
+				continue
+			}
+			// Only the indexes met since its last round: the ones before
+			// are instantiated (each instance stays, a clause). Not those
+			// past generation MAX_GEN: `P[k + 1] = P[k] + e` met at `k`
+			// meets `k + 1`, and so on with no end (a matching loop); the
+			// model's check (`check_foralls`) finds the indexes that count.
+			let mut at: [..](Term, i64)
+			for r in (self.reads_done.get(q) else 0)..len(self.reads) {
+				let _, j, read := self.reads[r]
+				if r < self.check_reads_from and not (read.id in self.rooted_reads) {
+					continue
+				}
+				if self.terms.width(j) == w and self.read_gens[r] <= MAX_GEN {
+					at.append((j, self.read_gens[r]))
+				}
+			}
+			for r in (self.skolems_done.get(q) else 0)..len(self.skolems) {
+				if self.terms.width(self.skolems[r]) == w and self.counts(r) {
+					at.append((self.skolems[r], 0))
+				}
+			}
+			self.reads_done[q] = len(self.reads)
+			self.skolems_done[q] = len(self.skolems)
+			for p in at {
+				let v, gen := p
+				if try self.add_instance(q, v, gen) {
+					added = true
+				}
+			}
+		}
+		added
+	}
+
+	/// Checks the model against each quantifier held true, at every value
+	/// of its range (a bounded one's `lo..hi`; all of a variable of at
+	/// most CHECK_BITS bits): HOLDS; ADDED, an instance at a value that
+	/// broke one; UNKNOWN, a range too wide or a body it cannot evaluate.
+	fn check_foralls(mut self) -> SmtError!i64 {
+		self.has_model = true
+		self.by_bits = true
+		let r := self.check_each_forall()
+		self.by_bits = false
+		self.has_model = false
+		r
+	}
+
+	fn check_each_forall(mut self) -> SmtError!i64 {
+		let mut added := false
+		let mut unknown := false
+		for q in 0..len(self.foralls) {
+			let t, l := self.foralls[q]
+			if not self.gates.sat.in_model(l) or not self.gates.sat.value(l) or not self.counts(q) {
+				continue
+			}
+			let k := self.terms.arg(t, 0)
+			let w := self.terms.width(k)
+			let range := self.range(t) else {
+				unknown = true
+				continue
+			}
+			let first, count, bias := range
+			if count > CHECK_VALUES {
+				unknown = true
+				continue
+			}
+			let body := self.terms.arg(t, self.terms.arity(t) - 1)
+			// What the body says without the variable has one value in the
+			// model, and an array's is long to make: kept from value to value
+			// (made anew at each, a check took minutes).
+			let varying := self.varying(body, k)
+			let mut memo: map[i64]Value = {}
+			let mut v := first
+			for n in 0..count {
+				// The values looked at are work too, of the check's budget
+				// and time.
+				if n % VALUES_A_CONFLICT == 0 and not self.gates.sat.spend(1) {
+					return if added { ADDED } else { UNKNOWN }
+				}
+				let x := v ^ bias
+				let at := if w == 0 { self.terms.boolean(x == 1) } else { self.terms.bv(x, w) }
+				let value := if w == 0 { Value.Bool(x == 1) } else { Value.Bits(self.terms.name(at)) }
+				for id in varying {
+					memo.remove(id)
+				}
+				memo[k.id] = value
+				// A body it cannot evaluate (a quantifier inside) is
+				// instantiated at the value: its instance is met in the next
+				// round. Made before, the instance holds in this model (its
+				// clause does), and the quantifiers in it are checked as
+				// quantifiers of their own.
+				let holds := self.eval(body, memo) else {
+					if try self.add_instance(q, at, 0) {
+						added = true
+						break
+					}
+					v += 1
+					continue
+				}
+				if not truth(holds) {
+					let _ := try self.add_instance(q, at, 0)
+					added = true
+					break
+				}
+				v += 1
+			}
+		}
+		if added { ADDED } else if unknown { UNKNOWN } else { HOLDS }
+	}
+
+	/// The ids of the terms in `body` that `k` is in: those whose value is
+	/// another at another value of `k`.
+	fn varying(self, body: Term, k: Term) -> [..]i64 {
+		let none_known: map[i64]bool = {}
+		let no_subst: map[i64]Term = {}
+		let mut has: map[i64]bool = {}
+		has[k.id] = true
+		let mut out: [..]i64
+		for t in terms.pending(self.terms, body, none_known, none_known, no_subst, true, true) {
+			for a in 0..self.terms.arity(t) {
+				if self.terms.arg(t, a).id in has {
+					has[t.id] = true
+				}
+			}
+			if t.id in has {
+				out.append(t.id)
+			}
+		}
+		out
+	}
+
+	/// The values of the variable of quantifier `t` to check, in the
+	/// model: the first, how many, and the bits to flip in each (a signed
+	/// range is counted with its sign bit flipped). None when the range is
+	/// not known (a variable of more than CHECK_BITS bits, unbounded) or
+	/// wider than 64 bits.
+	fn range(mut self, t: Term) -> ?(u64, u64, u64) {
+		let w := self.terms.width(self.terms.arg(t, 0))
+		if self.terms.arity(t) == 2 {
+			if w > CHECK_BITS {
+				return none
+			}
+			return (0, if w == 0 { 2 } else { 1 << w }, 0)
+		}
+		if w > 64 {
+			return none
+		}
+		let mut memo: map[i64]Value = {}
+		let lo := self.eval(self.terms.arg(t, 1), memo) else {
+			return none
+		}
+		let hi := self.eval(self.terms.arg(t, 2), memo) else {
+			return none
+		}
+		let bias: u64 = if self.terms.index(t) == 1 { 0 } else { 1 << (w - 1) }
+		let a := bits_u64(bits_of(lo)) ^ bias
+		let b := bits_u64(bits_of(hi)) ^ bias
+		(a, if b > a { b - a } else { 0 }, bias)
+	}
+
+	/// Chooses the items of the declared arrays at the indexes not read
+	/// (`defaults`), so that each equality of arrays held true holds there
+	/// too: a declared array equal to a constant array, or to another one
+	/// whose default is chosen, takes its default (to a fixpoint; each
+	/// pass chooses one more). Where two chosen or constant defaults meet
+	/// and differ, the equality must fail at some index nobody read: a
+	/// lemma at such an index (a literal) is added. Whether any was.
+	fn default_lemmas(mut self) -> SmtError!bool {
+		self.defaults = {}
+		let mut memo: map[i64]Value = {}
+		let mut changed := true
+		while changed {
+			changed = false
+			for q in 0..len(self.array_eqs) {
+				let t, e := self.array_eqs[q]
+				if not self.gates.sat.in_model(e) or not self.gates.sat.value(e) {
+					continue
+				}
+				let a, da := try self.default_of(self.terms.arg(t, 0), memo)
+				let b, db := try self.default_of(self.terms.arg(t, 1), memo)
+				if da == "" and db != "" and a >= 0 {
+					self.defaults[a] = db
+					changed = true
+				} else if db == "" and da != "" and b >= 0 {
+					self.defaults[b] = da
+					changed = true
+				}
+			}
+		}
+		let no: [..]i64 = []
+		let mut added := false
+		memo = {}
+		for q in 0..len(self.array_eqs) {
+			let t, e := self.array_eqs[q]
+			if not self.gates.sat.in_model(e) or not self.gates.sat.value(e) {
+				continue
+			}
+			let a := self.terms.arg(t, 0)
+			let b := self.terms.arg(t, 1)
+			let _, da := try self.default_of(a, memo)
+			let _, db := try self.default_of(b, memo)
+			if da == "" or db == "" or da == db {
+				continue
+			}
+			// An index neither value names: the smallest free one.
+			let mut keys: [..]str
+			for v in [try self.eval(a, memo), try self.eval(b, memo)] {
+				match v {
+					Array(_, _, ks, _) => {
+						for k in ks {
+							keys.append(k)
+						}
+					}
+					_ => {}
+				}
+			}
+			let iw := terms.index_width(self.terms.width(a))
+			let k := free_index(keys, iw) else {
+				continue
+			}
+			let at := self.terms.bits(k)
+			let x := try self.terms.make("select", no, [a, at])
+			let y := try self.terms.make("select", no, [b, at])
+			let eq := try self.encode(try self.terms.make("=", no, [x, y]))
+			let _ := self.gates.sat.add_clause([e.negate(), eq])
+			added = true
+		}
+		added
+	}
+
+	/// The items of array `t` at the indexes not read: the declared array
+	/// it reaches through `store`s and `ite`s (its id; -1 for none) and
+	/// its default (bits; "" while a declared array's is not chosen).
+	fn default_of(mut self, t: Term, memo: mut map[i64]Value) -> SmtError!(i64, str) {
+		// Down one way, by a loop (thousands of `store`s deep).
+		let mut x := t
+		while true {
+			match self.terms.op(x) {
+				Var => {
+					if let r := self.subst.get(x.id) {
+						x = r
+						continue
+					}
+					return (x.id, self.defaults.get(x.id) else "")
+				}
+				ConstArray => return (-1, item_text(try self.eval(self.terms.arg(x, 0), memo)))
+				Store => x = self.terms.arg(x, 0)
+				Ite => {
+					let c := truth(try self.eval(self.terms.arg(x, 0), memo))
+					x = self.terms.arg(x, if c { 1 } else { 2 })
+				}
+				_ => return fail_default("`{terms.op_name(self.terms.op(x))}` is not an array operation")
+			}
+		}
+		fail_default("unreachable")
+	}
+
+	/// The value of a declared array in the model: its reads.
+	fn array_value(mut self, t: Term, memo: mut map[i64]Value) -> SmtError!Value {
+		let sort := self.terms.width(t)
+		let elem := terms.elem_width(sort)
+		let mut keys: [..]str
+		let mut items: [..]str
+		for r in 0..len(self.reads) {
+			let arr, j, s := self.reads[r]
+			if arr != t.id {
+				continue
+			}
+			// A read made after the model (by a lemma) is not in it.
+			let at := self.encoded_read(j) else {
+				continue
+			}
+			let item := self.encoded_read(s) else {
+				continue
+			}
+			let key := bits_of(at)
+			if keys.contains(key) {
+				continue
+			}
+			keys.append(key)
+			items.append(item_text(item))
+		}
+		let zeros := "0".repeat(if elem == 0 { 1 } else { elem })
+		Value.Array(sort, self.defaults.get(t.id) else zeros, keys, items)
+	}
+
+	/// Whether `a` is the least signed value (`100...0`).
+	fn is_min(mut self, a: []sat.Lit) -> sat.Lit {
+		let mut want := self.gates.filled(len(a), false)
+		want[len(a) - 1] = self.gates.constant(true)
+		self.gates.equal(a, want)
+	}
+
+	/// SMT-LIB 2.7's overflow predicates of two bit-vectors; none for
+	/// any other operation.
+	fn overflow(mut self, tm: Op, a: []sat.Lit, b: []sat.Lit) -> ?sat.Lit {
+		let w := len(a)
+		let sa := a[w - 1]
+		let sb := b[w - 1]
+		match tm {
+			// No carry out of the unsigned sum; no borrow of the difference.
+			BvUaddo => {
+				let _, carry := self.gates.add(a, b, self.gates.constant(false))
+				carry
+			}
+			BvUsubo => self.gates.less(a, b)
+			// Signed: the operands' signs allow it (equal for `+`,
+			// different for `-`) and the result's sign is not `a`'s.
+			BvSaddo => {
+				let sum := self.gates.plus(a, b)
+				let same := self.gates.xor2(sa, sb).negate()
+				self.gates.and2(same, self.gates.xor2(sum[w - 1], sa))
+			}
+			BvSsubo => {
+				let diff := self.gates.minus(a, b)
+				let differ := self.gates.xor2(sa, sb)
+				self.gates.and2(differ, self.gates.xor2(diff[w - 1], sa))
+			}
+			BvUmulo => self.gates.times_overflows(a, b)
+			BvSmulo => self.gates.times_overflows_signed(a, b)
+			// The least value divided by -1.
+			BvSdivo => {
+				let ones := self.gates.filled(w, true)
+				let min := self.is_min(a)
+				self.gates.and2(min, self.gates.equal(b, ones))
+			}
+			_ => none
+		}
+	}
+
+	/// `a / b` and `a % b`, unsigned; one divider for each pair of
+	/// operands, shared by `bvudiv` and `bvurem` (and the signed forms).
+	fn udivrem(mut self, a: []sat.Lit, b: []sat.Lit) -> ([..]sat.Lit, [..]sat.Lit) {
+		let key := "{lits_key(a)}/{lits_key(b)}"
+		if let at := self.dividers.get(key) {
+			let w := len(a)
+			return (self.pool[at..at + w].clone(), self.pool[at + w..at + 2 * w].clone())
+		}
+		let q, r := self.gates.udivrem(a, b)
+		self.dividers[key] = len(self.pool)
+		for x in q {
+			self.pool.append(x)
+		}
+		for x in r {
+			self.pool.append(x)
+		}
+		(q, r)
+	}
+
+	/// `bvsdiv`, `bvsrem` and `bvsmod` (`op` 0, 1, 2) by SMT-LIB's
+	/// definitions: the unsigned division of the absolute values, then
+	/// the signs (bv.mete's `signed_div` computes the same on values).
+	fn signed_div(mut self, op: i64, a: []sat.Lit, b: []sat.Lit) -> [..]sat.Lit {
+		let top := len(a) - 1
+		let na := a[top]
+		let nb := b[top]
+		let neg_a := self.gates.negative(a)
+		let neg_b := self.gates.negative(b)
+		let ua := self.gates.mux_bits(na, neg_a, a)
+		let ub := self.gates.mux_bits(nb, neg_b, b)
+		let q, r := self.udivrem(ua, ub)
+		let neg_q := self.gates.negative(q)
+		let neg_r := self.gates.negative(r)
+		match op {
+			0 => self.gates.mux_bits(self.gates.xor2(na, nb), neg_q, q)
+			1 => self.gates.mux_bits(na, neg_r, r)
+			_ => {
+				// r = 0 or both positive: r; a < 0 <= b: b - r;
+				// b < 0 <= a: r + b; both negative: -r.
+				let zero := self.gates.filled(len(a), false)
+				let r_zero := self.gates.equal(r, zero)
+				let minus_r_b := self.gates.plus(neg_r, b)
+				let plus_r_b := self.gates.plus(r, b)
+				let if_neg_a := self.gates.mux_bits(nb, neg_r, minus_r_b)
+				let if_pos_a := self.gates.mux_bits(nb, plus_r_b, r)
+				let signed := self.gates.mux_bits(na, if_neg_a, if_pos_a)
+				self.gates.mux_bits(r_zero, r, signed)
+			}
+		}
+	}
+
+	// ---- evaluation in the model ----
+
+	/// The value of `t` from the model's values of the constants (and
+	/// bv.mete's arithmetic).
+	fn eval(mut self, t: Term, memo: mut map[i64]Value) -> SmtError!Value {
+		if let v := memo.get(t.id) {
+			return v
+		}
+		// The terms below first, bottom up, however deep `t` nests.
+		let below := terms.pending(self.terms, t, memo, memo, self.subst, true, false)
+		for k in 0..(len(below) - 1) {
+			let _ := try self.eval_one(below[k], memo)
+		}
+		self.eval_one(t, memo)
+	}
+
+	/// `eval` of a term whose arguments may not be evaluated yet.
+	fn eval_one(mut self, t: Term, memo: mut map[i64]Value) -> SmtError!Value {
+		if let v := memo.get(t.id) {
+			return v
+		}
+		// A constant substituted away has the value of its term (its
+		// encoding, from an earlier check, is stale), unless lemmas are
+		// sought.
+		if self.terms.op(t) == Op.Var and not (self.by_bits and self.encoded_read(t) != none) {
+			if let r := self.subst.get(t.id) {
+				let v := try self.eval(r, memo)
+				memo[t.id] = v.clone()
+				return v
+			}
+		}
+		// A term the solver encoded has its value in the model's bits.
+		// (For a `select` that is a must: its array's value is made of
+		// such reads, and an index may read the array again.)
+		if let v := self.encoded_read(t) {
+			memo[t.id] = v.clone()
+			return v
+		}
+		if self.terms.op(t) == Op.Forall {
+			return fail_value("a quantifier the solver did not meet has no value")
+		}
+		let n := self.terms.arity(t)
+		let mut args: [..]Value
+		for k in 0..n {
+			args.append(try self.eval(self.terms.arg(t, k), memo))
+		}
+		let v := if self.terms.is_array(t) {
+			try self.eval_array(t, args, memo)
+		} else if self.terms.op(t) == Op.Select {
+			self.eval_select(t, args)
+		} else if self.terms.is_bool(t) {
+			self.eval_bool(t, args)
+		} else {
+			Value.Bits(bv.text(self.eval_bits(t, args)))
+		}
+		memo[t.id] = v.clone()
+		v
+	}
+
+	/// The value of a term the solver encoded, read from its bits or its
+	/// literal; none for a term it did not encode, or encoded after the
+	/// model was found (a lemma's), or an array.
+	fn encoded_read(self, t: Term) -> ?Value {
+		if let at := self.bits_at.get(t.id) {
+			let w := self.terms.width(t)
+			let mut out := bv.zeros(w)
+			for k in 0..w {
+				let l := self.pool[at + k]
+				if not self.gates.sat.in_model(l) {
+					return none
+				}
+				out[k] = self.gates.sat.value(l)
+			}
+			return Value.Bits(bv.text(out))
+		}
+		if let l := self.lits.get(t.id) {
+			if self.gates.sat.in_model(l) {
+				return Value.Bool(self.gates.sat.value(l))
+			}
+		}
+		none
+	}
+
+	/// The value of an array term from its arguments' values.
+	fn eval_array(mut self, t: Term, args: []Value, memo: mut map[i64]Value) -> SmtError!Value {
+		match self.terms.op(t) {
+			Var => return self.array_value(t, memo)
+			ConstArray => return Value.Array(self.terms.width(t), item_text(args[0]), [], [])
+			Ite => return if truth(args[0]) { args[1].clone() } else { args[2].clone() }
+			Store => {
+				let sort, default, keys, items := match args[0] {
+					Array(sort, default, keys, items) => (sort, default, keys, items)
+					_ => return fail_value("`store` of a value that is not an array")
+				}
+				let key := bits_of(args[1])
+				let mut ks := keys.clone()
+				let mut vs := items.clone()
+				let k := position(ks, key)
+				if k >= 0 {
+					vs[k] = item_text(args[2])
+				} else {
+					ks.append(key)
+					vs.append(item_text(args[2]))
+				}
+				return Value.Array(sort, default, ks, vs)
+			}
+			_ => return fail_value("`{terms.op_name(self.terms.op(t))}` is not an array operation")
+		}
+	}
+
+	/// The value of `(select a j)`: the bits the solver gave the read, or
+	/// the array value's item.
+	fn eval_select(self, t: Term, args: []Value) -> Value {
+		let bool := self.terms.is_bool(t)
+		let default, keys, items := match args[0] {
+			Array(_, default, keys, items) => (default, keys, items)
+			_ => panic("`select` of a value that is not an array")
+		}
+		let key := bits_of(args[1])
+		let k := position(keys, key)
+		let bits := if k >= 0 { items[k] } else { default }
+		if bool { Value.Bool(bits == "1") } else { Value.Bits(bits) }
+	}
+
+	fn eval_bool(self, t: Term, args: []Value) -> Value {
+		let tm := self.terms.op(t)
+		// An equality of arrays: the same item at every index.
+		if tm == Op.Eq and self.terms.is_array(self.terms.arg(t, 0)) {
+			return Value.Bool(same_array(args[0], args[1]))
+		}
+		if tm == Op.BvNego {
+			return Value.Bool(bv.holds(tm, bv.of_text(bits_of(args[0])), bv.zeros(0)))
+		}
+		if len(args) == 2 and not self.terms.is_bool(self.terms.arg(t, 0)) {
+			let a := bv.of_text(bits_of(args[0]))
+			let b := bv.of_text(bits_of(args[1]))
+			return Value.Bool(bv.holds(tm, a, b))
+		}
+		Value.Bool(match tm {
+			True => true
+			False => false
+			Var => if let l := self.lits.get(t.id) { self.gates.sat.value(l) } else { false }
+			Not => not truth(args[0])
+			And => {
+				let mut all := true
+				for a in args {
+					all = all and truth(a)
+				}
+				all
+			}
+			Or => {
+				let mut any := false
+				for a in args {
+					any = any or truth(a)
+				}
+				any
+			}
+			Implies => not truth(args[0]) or truth(args[1])
+			Xor => truth(args[0]) != truth(args[1])
+			Eq => truth(args[0]) == truth(args[1])
+			Ite => if truth(args[0]) { truth(args[1]) } else { truth(args[2]) }
+			_ => panic("`{terms.op_name(tm)}` is not a Bool operation")
+		})
+	}
+
+	fn eval_bits(self, t: Term, args: []Value) -> [..]bool {
+		let tm := self.terms.op(t)
+		let w := self.terms.width(t)
+		match tm {
+			Var => {
+				let mut out := bv.zeros(w)
+				if let at := self.bits_at.get(t.id) {
+					for k in 0..w {
+						out[k] = self.gates.sat.value(self.pool[at + k])
+					}
+				}
+				return out
+			}
+			BvConst => return bv.of_text(self.terms.name(t))
+			Ite => return bv.of_text(bits_of(if truth(args[0]) { args[1] } else { args[2] }))
+			_ => {}
+		}
+		let mut values: [..][..]bool
+		for v in args {
+			values.append(bv.of_text(bits_of(v)))
+		}
+		bv.apply(tm, self.terms.index(t), self.terms.index2(t), values)
+	}
+}
+
+fn truth(v: Value) -> bool {
+	match v {
+		Bool(b) => b
+		_ => false
+	}
+}
+
+/// Bits as `#x...` when their count is a multiple of 4, else `#b...`.
+fn bits_text(bits: str) -> str {
+	if len(bits) % 4 != 0 or len(bits) == 0 {
+		return "#b{bits}"
+	}
+	let digits := "0123456789abcdef"
+	let mut out := "#x"
+	let mut k := 0
+	while k < len(bits) {
+		let mut d := 0
+		for m in k..k + 4 {
+			d = d * 2 + (if bits[m] == '1' { 1 } else { 0 })
+		}
+		out = "{out}{digits[d..d + 1]}"
+		k += 4
+	}
+	out
+}
+
+fn fail_unit(message: str) -> SmtError! {
+	SmtError.At(0, 0, message)
+}
+
+fn fail_answer(message: str) -> SmtError!sat.Answer {
+	SmtError.At(0, 0, message)
+}
+
+/// Whether the term `x` is in `t`, or in what a constant in `t` is
+/// defined as by `subst` (and so on).
+fn reaches(tm: terms.Terms, subst: map[i64]Term, t: Term, x: Term) -> bool {
+	let mut seen: map[i64]bool = {}
+	let mut stack: [..]Term
+	stack.append(t)
+	while len(stack) > 0 {
+		let u := stack[len(stack) - 1]
+		stack.truncate(len(stack) - 1)
+		if u.id == x.id {
+			return true
+		}
+		if u.id in seen {
+			continue
+		}
+		seen[u.id] = true
+		if let v := subst.get(u.id) {
+			stack.append(v)
+		}
+		for k in 0..tm.arity(u) {
+			stack.append(tm.arg(u, k))
+		}
+	}
+	false
+}
+
+/// The bits of a bit-vector value.
+fn bits_of(v: Value) -> str {
+	match v {
+		Bool(_) => panic("a Bool where bits were expected")
+		Bits(bits) => bits
+		Array(_, _, _, _) => panic("an array where bits were expected")
+	}
+}
+
+/// An item's value as bits: a Bool as one bit.
+fn item_text(v: Value) -> str {
+	match v {
+		Bool(b) => if b { "1" } else { "0" }
+		Bits(bits) => bits
+		Array(_, _, _, _) => panic("an array as an item")
+	}
+}
+
+/// Whether two values of one sort are equal.
+fn same_value(a: Value, b: Value) -> bool {
+	match a {
+		Array(_, _, _, _) => same_array(a, b)
+		_ => item_text(a) == item_text(b)
+	}
+}
+
+/// Whether two array values are equal: equal defaults, and equal items
+/// at each index either names.
+fn same_array(a: Value, b: Value) -> bool {
+	let sort, da, ka, ia := match a {
+		Array(s, d, k, i) => (s, d, k, i)
+		_ => return false
+	}
+	let db, kb, ib := match b {
+		Array(_, d, k, i) => (d, k, i)
+		_ => return false
+	}
+	// Defaults matter unless the keys name every index.
+	let mut all: [..]str
+	for key in ka {
+		if not all.contains(key) {
+			all.append(key)
+		}
+	}
+	for key in kb {
+		if not all.contains(key) {
+			all.append(key)
+		}
+	}
+	let iw := terms.index_width(sort)
+	let covered := iw < 20 and len(all) == 1 << iw
+	if da != db and not covered {
+		return false
+	}
+	let at := fn(keys: [..]str, items: [..]str, default: str, key: str) -> str {
+		let k := position(keys, key)
+		if k >= 0 { items[k] } else { default }
+	}
+	for key in ka {
+		if at(ka, ia, da, key) != at(kb, ib, db, key) {
+			return false
+		}
+	}
+	for key in kb {
+		if at(ka, ia, da, key) != at(kb, ib, db, key) {
+			return false
+		}
+	}
+	true
+}
+
+/// The bits of the smallest index of `width` bits not in `keys`; none
+/// when they name every index.
+fn free_index(keys: [..]str, width: i64) -> ?str {
+	for v in 0..(len(keys) + 1) {
+		let mut b := fmt.Builder.new()
+		let mut k := width - 1
+		while k >= 0 {
+			b.write(if k < 63 and (v >> k) & 1 == 1 { "1" } else { "0" })
+			k -= 1
+		}
+		let bits := b.done()
+		if width >= 63 or v < 1 << width {
+			if not keys.contains(bits) {
+				return bits
+			}
+		}
+	}
+	none
+}
+
+fn fail_default(message: str) -> SmtError!(i64, str) {
+	SmtError.At(0, 0, message)
+}
+
+// What `check_foralls` answers.
+const HOLDS: i64 = 0
+const ADDED: i64 = 1
+const UNKNOWN: i64 = 2
+
+// The most instances of quantifiers in one solver, the most values of a
+// range the model is checked at, and the widest unbounded variable
+// checked at all its values.
+const INSTANCES: i64 = 10_000
+// The most rounds of instances by the indexes met in one check (a chain
+// of instances, each meeting a new index, ends here).
+const INSTANCE_ROUNDS: i64 = 64
+// The latest generation of reads instances are made at (`read_gens`).
+const MAX_GEN: i64 = 1
+const CHECK_VALUES: u64 = 4096
+// How many of them are the work of one conflict.
+const VALUES_A_CONFLICT: u64 = 64
+const CHECK_BITS: i64 = 12
+
+/// The number bits (most significant first, at most 64) stand for.
+fn bits_u64(bits: str) -> u64 {
+	let mut v: u64 = 0
+	for k in 0..len(bits) {
+		v = (v << 1) | (if bits[k] == '1' { 1 } else { 0 })
+	}
+	v
+}
+
+// What a round of refining takes from the budget of its check, in
+// conflicts: the search after it goes through every clause again.
+const ROUND_COST: i64 = 20
+
+// The conflicts of a search before values are tried instead, and how often
+// 64 of them are; then the same once more, with more of them.
+const EASY: i64 = 100
+const SAMPLES: i64 = 64
+const HARD: i64 = 500
+const MANY_SAMPLES: i64 = 256
+
+// The most rounds of array lemmas in one check.
+const LEMMA_ROUNDS: i64 = 100_000
+
+/// Where `key` is in `keys`; -1 when it is not.
+fn position(keys: [..]str, key: str) -> i64 {
+	for k in 0..len(keys) {
+		if keys[k] == key {
+			return k
+		}
+	}
+	-1
+}
+
+fn fail_bits(message: str) -> SmtError![..]sat.Lit {
+	SmtError.At(0, 0, message)
+}
+
+/// A key of a list of literals (for sharing a divider).
+fn lits_key(xs: []sat.Lit) -> str {
+	let mut b := fmt.Builder.new()
+	for x in xs {
+		b.write("{x},")
+	}
+	b.done()
+}
+
+fn fail_value(message: str) -> SmtError!Value {
+	SmtError.At(0, 0, message)
+}
+
+fn one_bit(x: sat.Lit) -> [..]sat.Lit {
+	let mut out: [..]sat.Lit
+	out.append(x)
+	out
+}
+
+fn mk(s: mut Solver, name: str, indices: [..]i64, args: [..]Term) -> Term {
+	s.terms.make(name, indices, args) else |e| {
+		let mut texts: [..]str
+		for a in args {
+			texts.append(s.terms.text(a))
+		}
+		panic("`{name}` {indices} {texts} could not be made: {e}")
+	}
+}
+
+/// `distinct a b` for the SMT-LIB texts of two terms over `x` and `y`
+/// (8 bits) is unsatisfiable: they are equal for every value.
+fn same(a_text: str, b_text: str) -> bool {
+	let mut s := checked()
+	let x := s.terms.constant("x", 8)
+	let y := s.terms.constant("y", 8)
+	let no: [..]i64 = []
+	let a := build(s, a_text, x, y)
+	let b := build(s, b_text, x, y)
+	s.add(mk(s, "distinct", no, [a, b])) else panic("not Bool")
+	s.check() == sat.Answer.Unsat
+}
+
+/// A tiny builder for the identities below: `op` applied to `x` and `y`
+/// (`x` alone for a unary name), or `x` and `y` themselves.
+fn build(s: mut Solver, text: str, x: Term, y: Term) -> Term {
+	let no: [..]i64 = []
+	match text {
+		"x" => x
+		"y" => y
+		"x+y" => mk(s, "bvadd", no, [x, y])
+		"y+x" => mk(s, "bvadd", no, [y, x])
+		"x*2" => mk(s, "bvmul", no, [x, s.terms.bv(2, 8)])
+		"x<<1" => mk(s, "bvshl", no, [x, s.terms.bv(1, 8)])
+		"x-y" => mk(s, "bvsub", no, [x, y])
+		"x+-y" => mk(s, "bvadd", no, [x, mk(s, "bvneg", no, [y])])
+		"(x/y)*y+x%y" => {
+			let q := mk(s, "bvudiv", no, [x, y])
+			let r := mk(s, "bvurem", no, [x, y])
+			mk(s, "bvadd", no, [mk(s, "bvmul", no, [q, y]), r])
+		}
+		"x|y" => mk(s, "bvor", no, [x, y])
+		"~(~x&~y)" => mk(s, "bvnot", no, [mk(s, "bvand", no, [mk(s, "bvnot", no, [x]), mk(s, "bvnot", no, [y])])])
+		"x*y" => mk(s, "bvmul", no, [x, y])
+		"x*x" => mk(s, "bvmul", no, [x, x])
+		_ => panic("no term `{text}`")
+	}
+}
+
+fn ones(s: mut Solver, w: i64) -> Term {
+	let no: [..]i64 = []
+	mk(s, "bvnot", no, [s.terms.bv(0, w)])
+}
+
+/// A solver whose `unsat`s are checked: `check` gives none of a refused one.
+fn checked() -> Solver {
+	let mut s := Solver.new()
+	s.check_proofs() else {
+		panic("a new solver has no clauses")
+	}
+	s
+}

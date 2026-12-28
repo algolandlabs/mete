@@ -1,0 +1,680 @@
+// Reading CSV (RFC 4180) record by record.
+//
+//     let mut r := csv.Reader.new(text)
+//     while r.more() {
+//         let fields := try r.read()          // [..]str
+//     }
+//
+// What it accepts:
+//
+//   - records end with `\n` or `\r\n`; the last one needs no line end;
+//   - a field is plain text up to the delimiter, or quoted with `"`: then
+//     it may hold delimiters, line breaks (`\r\n` inside becomes `\n`) and
+//     quotes written twice (`""`);
+//   - empty lines are skipped (a line with only spaces is a record);
+//   - lines that start with `comment` (when set) are skipped;
+//   - a UTF-8 byte order mark at the start is skipped;
+//   - fields of a plain field are slices of the text: no copy is made
+//     unless a quoted field has `""` or `\r\n` in it.
+//
+// `StreamReader` reads the same records from any `io.BufRead` (a file
+// through `io.buf_reader`) without holding the whole input:
+//
+//     let mut r := csv.StreamReader.new(io.buf_reader(file))
+//     let mut record: [..]str
+//     while r.more() {
+//         try r.read_into(record)              // one array for every record
+//     }
+
+const io := @import("std/io")
+const Error := @import("error.mete").Error
+
+/// How a reader reads. Every field has a default, so
+/// `ReaderOptions{delimiter: ';'}` changes just the delimiter.
+pub struct ReaderOptions {
+	/// The separator between fields: one ASCII byte, not a line break.
+	pub delimiter: u8 = ','
+	/// The byte that quotes a field.
+	pub quote: u8 = '"'
+	/// Lines starting with this byte are skipped; 0 (the default) means
+	/// there are no comments.
+	pub comment: u8 = 0
+	/// Skip spaces and tabs before a field (before its quote, too).
+	pub trim_leading_space: bool = false
+	/// Be forgiving about quotes: a quote may appear in a plain field, and
+	/// a lone quote may appear in a quoted one; a quoted field that is
+	/// never closed ends with the text.
+	pub lazy_quotes: bool = false
+	/// How many fields every record has: 0 (the default) means as many as
+	/// the first record; a positive number means exactly that many; a
+	/// negative number means any number.
+	pub fields: i64 = 0
+}
+
+/// Reads the records of a CSV text, one at a time.
+pub struct Reader {
+	text: str
+	options: ReaderOptions
+	// Where the next record starts, and its line and the offset where
+	// that line starts (for the columns in errors).
+	pos: i64
+	line: i64
+	line_start: i64
+	// The line where the last record read began, and the byte where it
+	// began.
+	started: i64
+	record_start: i64
+	// The field count the records must have: -1 until the first record
+	// tells it.
+	want: i64
+	// Whether the text ends the input. A `StreamReader`'s piece does not
+	// (until the last): a quote open at its end is then always
+	// `UnterminatedQuote`, even with `lazy_quotes`, so that the record is
+	// parsed again with more input.
+	last: bool
+	// The bytes of a quoted field with `""` or `\r\n` in it, as it is put
+	// together: one buffer for all such fields (a builder for each field was a
+	// third of the reading).
+	scratch: [..]u8
+	// The field count of the last record read: room for that many is made
+	// before the next one is read, so a record does not grow its array while it
+	// is read.
+	width: i64
+
+	/// A reader of `text` with the default options.
+	pub fn new(text: str) -> Reader {
+		Reader.with(text, ReaderOptions{})
+	}
+
+	/// A reader of `text`. Options that cannot work (a delimiter that is
+	/// not ASCII or is a line break, the same byte for two jobs) are a bug
+	/// in the program, so they panic.
+	pub fn with(text: str, options: ReaderOptions) -> Reader {
+		let d := options.delimiter
+		let q := options.quote
+		let c := options.comment
+		if d >= 0x80 or q >= 0x80 or d == '\n' or d == '\r' or q == '\n' or q == '\r' {
+			panic("csv: the delimiter and the quote must be ASCII and not line breaks")
+		}
+		if d == q or (c != 0 and (c == d or c == q or c >= 0x80 or c == '\n' or c == '\r')) {
+			panic("csv: the delimiter, the quote and the comment byte must differ")
+		}
+		Reader.piece(text, options, Carry{line: 1, want: -1, width: 0, first: true, last: true})
+	}
+
+	// A reader of `text`, a piece of a longer input when it is not both
+	// the first and the last (`StreamReader`): it starts a line, line
+	// `carry.line`, and the field counts carry over from the piece before.
+	// Only the first piece may start with a byte order mark.
+	fn piece(text: str, options: ReaderOptions, carry: Carry) -> Reader {
+		let b := text.bytes()
+		let bom := carry.first and len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF
+		let at := if bom { 3 } else { 0 }
+		Reader{
+			text: text
+			options: options
+			pos: at
+			line: carry.line
+			line_start: at
+			started: carry.line
+			record_start: at
+			last: carry.last
+			scratch: []
+			want: carry.want
+			width: carry.width
+		}
+	}
+
+	// What the next piece takes over from this one, which ends at line
+	// `line`.
+	fn carry(self, line: i64, last: bool) -> Carry {
+		Carry{line: line, want: self.want, width: self.width, first: false, last: last}
+	}
+
+	/// Whether a record is left to read. It skips the empty lines and
+	/// comments before it, so `while r.more()` never sees an empty record.
+	pub fn more(mut self) -> bool {
+		self.skip()
+		self.pos < len(self.text)
+	}
+
+	/// The line where the last record read began (1 before any).
+	pub fn record_line(self) -> i64 {
+		self.started
+	}
+
+	/// The next record. At the end of the text it gives an empty array:
+	/// ask `more()` first. After an error the reader stands after the
+	/// record (or, for a quote that never ends, at the end), so reading can
+	/// continue with the next record.
+	pub fn read(mut self) -> Error![..]str {
+		let mut record: [..]str
+		try self.read_into(record)
+		record
+	}
+
+	/// The next record into `record`, which is emptied first: a loop that
+	/// reads every record into one array makes no array per record.
+	/// At the end of the text `record` stays empty. After an
+	/// error `record` is empty and the reader stands as after `read`.
+	pub fn read_into(mut self, record: mut [..]str) -> Error! {
+		record.clear()
+		match self.parse(record) {
+			ok => {
+				// The record is complete, so on a wrong count the reader
+				// already stands at the next record: no `resync`.
+				let _ := try self.check_count(len(record))
+			}
+			err(e) => {
+				record.clear()
+				self.resync()
+				return e
+			}
+		}
+	}
+
+	// Reads the record at the reader's place into the empty `record`.
+	fn parse(mut self, record: mut [..]str) -> Error! {
+		self.skip()
+		let b := self.text.bytes()
+		let n := len(b)
+		if self.pos >= n {
+			return
+		}
+		self.started = self.line
+		self.record_start = self.pos
+		record.reserve(self.width)
+		let d := self.options.delimiter
+		let q := self.options.quote
+		while true {
+			if self.options.trim_leading_space {
+				while self.pos < n and (b[self.pos] == ' ' or b[self.pos] == '\t') {
+					self.pos += 1
+				}
+			}
+			if self.pos < n and b[self.pos] == q {
+				record.append(try self.quoted())
+			} else {
+				record.append(try self.plain())
+			}
+			// Now at the delimiter, a line end, or the end of the text.
+			if self.pos < n and b[self.pos] == d {
+				self.pos += 1
+				continue
+			}
+			self.end_line()
+			break
+		}
+		self.width = len(record)
+	}
+
+	/// All the records left, as an array of arrays.
+	pub fn read_all(mut self) -> Error![..][..]str {
+		let mut out: [..][..]str
+		while self.more() {
+			out.append(try self.read())
+		}
+		out
+	}
+
+	// After an error: moves to the start of the line after the place of the
+	// error, so the next `read` starts a new record. (For a quote that
+	// never ends, `quoted` has already moved to the end of the text.)
+	fn resync(mut self) {
+		let b := self.text.bytes()
+		let n := len(b)
+		let mut i := self.pos
+		while i < n and b[i] != '\n' {
+			i += 1
+		}
+		self.new_line(if i < n { i + 1 } else { n })
+	}
+
+	// Moves to the start of line `next`.
+	fn new_line(mut self, next: i64) {
+		self.pos = next
+		self.line += 1
+		self.line_start = next
+	}
+
+	// Skips empty lines and comment lines.
+	fn skip(mut self) {
+		let b := self.text.bytes()
+		let n := len(b)
+		let comment := self.options.comment
+		while self.pos < n {
+			let c := b[self.pos]
+			if c == '\n' {
+				self.new_line(self.pos + 1)
+			} else if c == '\r' and self.pos + 1 < n and b[self.pos + 1] == '\n' {
+				self.new_line(self.pos + 2)
+			} else if comment != 0 and c == comment {
+				let mut i := self.pos
+				while i < n and b[i] != '\n' {
+					i += 1
+				}
+				self.new_line(if i < n { i + 1 } else { n })
+			} else {
+				break
+			}
+		}
+	}
+
+	// Moves past the line end the record stopped at, if it did not stop at
+	// the end of the text.
+	fn end_line(mut self) {
+		let b := self.text.bytes()
+		if self.pos >= len(b) {
+			return
+		}
+		if b[self.pos] == '\r' {
+			self.new_line(self.pos + 2)
+		} else {
+			self.new_line(self.pos + 1)
+		}
+	}
+
+	// A field without quotes: up to the delimiter or the line end (a `\r`
+	// before `\n` is part of the line end).
+	fn plain(mut self) -> Error!str {
+		let b := self.text.bytes()
+		let n := len(b)
+		let d := self.options.delimiter
+		let q := self.options.quote
+		let start := self.pos
+		let mut i := find3(b, start, d, '\n', q)
+		// A quote: an error, or (with `lazy_quotes`) text of the field.
+		while i < n and b[i] == q {
+			if not self.options.lazy_quotes {
+				self.pos = i
+				return Error.BareQuote(self.line, i - self.line_start + 1)
+			}
+			i = find3(b, i + 1, d, '\n', q)
+		}
+		self.pos = i
+		let end := if i < n and b[i] == '\n' and i > start and b[i - 1] == '\r' { i - 1 } else { i }
+		// The `\r` was left out of the field, so the line end starts there.
+		if end < i {
+			self.pos = end
+		}
+		self.text[start..end]
+	}
+
+	// A quoted field, from its opening quote. The text is copied only when
+	// the field has `""` or `\r\n` in it.
+	fn quoted(mut self) -> Error!str {
+		let b := self.text.bytes()
+		let n := len(b)
+		let q := self.options.quote
+		let lazy := self.options.lazy_quotes
+		let first := self.line
+		let begin := self.pos + 1
+		// `seg` is where the text not yet copied to `scratch` starts.
+		let mut seg := begin
+		let mut copied := false
+		self.scratch.clear()
+		let mut i := begin
+		while true {
+			// Only a quote and the line ends matter inside the field.
+			i = find3(b, i, q, '\n', '\r')
+			if i >= n {
+				self.pos = n
+				if not lazy or not self.last {
+					return Error.UnterminatedQuote(first)
+				}
+				if not copied {
+					return self.text[begin..n]
+				}
+				self.scratch.append_all(b[seg..n])
+				return self.scratched()
+			}
+			let c := b[i]
+			if c == '\n' {
+				self.line += 1
+				self.line_start = i + 1
+				i += 1
+			} else if c == '\r' and i + 1 < n and b[i + 1] == '\n' {
+				// `\r\n` inside a field is one `\n`.
+				self.scratch.append_all(b[seg..i])
+				copied = true
+				seg = i + 1
+				i += 1
+			} else if c != q {
+				// A `\r` that is not part of `\r\n`.
+				i += 1
+			} else if i + 1 < n and b[i + 1] == q {
+				// A doubled quote is one quote of the text.
+				self.scratch.append_all(b[seg..i + 1])
+				copied = true
+				i += 2
+				seg = i
+			} else if self.field_ends(i + 1) {
+				self.pos = i + 1
+				if not copied {
+					return self.text[begin..i]
+				}
+				self.scratch.append_all(b[seg..i])
+				return self.scratched()
+			} else if lazy {
+				i += 1
+			} else {
+				self.pos = i
+				return Error.ExtraQuote(self.line, i - self.line_start + 1)
+			}
+		}
+		""
+	}
+
+	// The field put together in `scratch`, as a string of its own. The
+	// bytes are UTF-8: pieces of the text cut next to ASCII quotes and
+	// line ends.
+	fn scratched(self) -> str {
+		@intrinsic("str_from_bytes", self.scratch[0..len(self.scratch)])
+	}
+
+	// Whether a field may end at byte `at`: at the end of the text, the
+	// delimiter, or a line end.
+	fn field_ends(self, at: i64) -> bool {
+		let b := self.text.bytes()
+		let n := len(b)
+		if at >= n or b[at] == self.options.delimiter or b[at] == '\n' {
+			return true
+		}
+		b[at] == '\r' and (at + 1 >= n or b[at + 1] == '\n')
+	}
+
+	// Checks a record of `got` fields against the field count the options
+	// ask for; the first record sets it when they ask for "as many as the
+	// first".
+	fn check_count(mut self, got: i64) -> Error!bool {
+		let f := self.options.fields
+		if f < 0 {
+			return true
+		}
+		if f == 0 and self.want < 0 {
+			self.want = got
+		}
+		let want := if f > 0 { f } else { self.want }
+		if got != want {
+			return Error.FieldCount(self.started, got, want)
+		}
+		true
+	}
+}
+
+// The offset of the first byte from `i` on in `b` that is `x`, `y` or `z`;
+// `len(b)` when there is none. Eight bytes at a time (a step per byte was most
+// of the reading): a byte of `w ^ x * ONES` is zero where `w` has an `x`, and
+// `(v - ONES) & ~v & HIGHS` sets the top bit of every zero byte of `v`; a
+// borrow can set a wrong bit only above a true zero byte, so the lowest set bit
+// is exact.
+fn find3(b: []u8, i: i64, x: u8, y: u8, z: u8) -> i64 {
+	let n := len(b)
+	let ones: u64 = 0x0101010101010101
+	let highs: u64 = 0x8080808080808080
+	let mx := ones * (x as u64)
+	let my := ones * (y as u64)
+	let mz := ones * (z as u64)
+	let mut at := i
+	// `at + 8 <= n` in the first loop, `at < n` in the second: every byte
+	// read is inside `b`.
+	@checks(false)
+	while at + 8 <= n {
+		let w := (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24) | ((b[at + 4] as u64) << 32) | ((b[at + 5] as u64) << 40) | ((b[at + 6] as u64) << 48) | ((b[at + 7] as u64) << 56)
+		let a := w ^ mx
+		let c := w ^ my
+		let e := w ^ mz
+		let hit := (((a - ones) & ~a) | ((c - ones) & ~c) | ((e - ones) & ~e)) & highs
+		if hit != 0 {
+			return at + @intrinsic("bits_trailing_zeros", hit) / 8
+		}
+		at += 8
+	}
+	while at < n {
+		let v := b[at]
+		if v == x or v == y or v == z {
+			return at
+		}
+		at += 1
+	}
+	n
+}
+
+// The state a `Reader` of a piece of input starts from.
+struct Carry {
+	line: i64
+	want: i64
+	width: i64
+	first: bool
+	last: bool
+}
+
+// How much input a `StreamReader` reads before it parses it: whole lines,
+// at least this many bytes (fewer at the end of the input).
+const PIECE: i64 = 65536
+
+/// Records from an `io.BufRead`, read a piece at a time. The
+/// input is cut into pieces that end at a line end; each piece is parsed by
+/// a `Reader`, so the rules, options and errors are the same, and fields
+/// are slices of the piece (a piece lives while a field of it does). A
+/// quoted field may hold line ends, so a record may go past the end of its
+/// piece: then the reader goes back to the record's start and parses it
+/// again in a longer piece.
+pub struct StreamReader[B: io.BufRead] {
+	source: B
+	options: ReaderOptions
+	// The reader of the current piece.
+	inner: Reader
+	// The bytes read after the last line end of the current piece.
+	rest: [..]u8
+	// The source has no more bytes: the current piece ends the input.
+	ended: bool
+	// Whether the first piece was made (it may start with a byte order
+	// mark).
+	begun: bool
+	// Why the source stopped, when it failed: the next `read` reports it.
+	failure: ?Error
+
+	/// A reader of `source` with the default options.
+	pub fn new(source: own B) -> StreamReader[B] {
+		StreamReader.with(source, ReaderOptions{})
+	}
+
+	/// A reader of `source`. Options that cannot work panic, as for
+	/// `Reader.with`.
+	pub fn with(source: own B, options: ReaderOptions) -> StreamReader[B] {
+		StreamReader{
+			source: source
+			options: options
+			// An empty piece that is not the last: `more()` reads the
+			// first piece.
+			inner: Reader.piece("", options, Carry{line: 1, want: -1, width: 0, first: true, last: false})
+			rest: []
+			ended: false
+			begun: false
+			failure: none
+		}
+	}
+
+	/// Whether a record is left to read (or an error to report). It reads
+	/// from the source as needed and skips empty lines and comments, so
+	/// `while r.more()` never sees an empty record.
+	pub fn more(mut self) -> bool {
+		while true {
+			if self.inner.more() {
+				return true
+			}
+			if self.ended {
+				return self.failure != none
+			}
+			// The piece is used up: nothing of it is kept.
+			self.next_piece(len(self.inner.text), self.inner.line)
+		}
+		false
+	}
+
+	/// The line where the last record read began (1 before any).
+	pub fn record_line(self) -> i64 {
+		self.inner.record_line()
+	}
+
+	/// The next record, in a new array.
+	pub fn read(mut self) -> Error![..]str {
+		let mut record: [..]str
+		try self.read_into(record)
+		record
+	}
+
+	/// The next record into `record`, which is emptied first. At the end of
+	/// the input `record` stays empty. After a CSV error reading goes on as
+	/// for `Reader`. `Io` and `InvalidUtf8` come after the records of the
+	/// whole lines before the failure, and then the reader has stopped.
+	pub fn read_into(mut self, record: mut [..]str) -> Error! {
+		record.clear()
+		while true {
+			if not self.more() {
+				return
+			}
+			if not self.inner.more() {
+				// Only the failure that stopped the reader is left.
+				let e := self.failure else return
+				self.failure = none
+				return e
+			}
+			// `more()` skipped the blank lines: the record starts here.
+			let start := self.inner.pos
+			let line := self.inner.line
+			match self.inner.read_into(record) {
+				ok => return
+				err(e) => {
+					if not self.cut_short(e) {
+						return e
+					}
+					// A quote still open at the end of the piece may close
+					// in the input not read yet: parse the record again in
+					// a longer piece (or report why there is none).
+					self.next_piece(start, line)
+				}
+			}
+		}
+	}
+
+	// Whether `e` only says that the piece ended inside a quoted field
+	// while more input may follow.
+	fn cut_short(self, e: Error) -> bool {
+		if let UnterminatedQuote(_) := e {
+			return not self.inner.last
+		}
+		false
+	}
+
+	// Makes the next piece: the current piece from byte `keep` on (a
+	// record to parse again, or nothing), the bytes left over, and more
+	// from the source, up to the last line end once there are `PIECE`
+	// bytes and a line end that was not in the kept part. `line` is the
+	// line where the kept part starts. On a failure the reader stops with
+	// an empty piece and the failure waits for `read`.
+	fn next_piece(mut self, keep: i64, line: i64) {
+		let old := self.inner.text.bytes()
+		let mut data: [..]u8
+		data.reserve(len(old) - keep + len(self.rest) + PIECE)
+		data.append_all(old[keep..len(old)])
+		// The bytes before here hold no line end of the new input.
+		let fresh := len(data)
+		data.append_all(self.rest)
+		self.rest.clear()
+		// New bytes to read: a piece, or as many as are kept when that is more.
+		// A record longer than a piece (a quoted field with many lines) is
+		// parsed again with each longer piece; growing by at least its own
+		// length keeps that linear. Growing by a piece was quadratic: a 150 KB
+		// field was parsed again after every line.
+		let want := if fresh > PIECE { fresh } else { PIECE }
+		let mut cut := -1
+		while not self.ended {
+			match self.source.fill_buf() {
+				ok(view) => {
+					if len(view) == 0 {
+						self.ended = true
+						break
+					}
+					let from := len(data)
+					data.append_all(view)
+					self.source.consume(len(view))
+					cut = last_line_end(data, from, cut)
+					if cut >= fresh and len(data) - fresh >= want {
+						break
+					}
+				}
+				err(e) => {
+					self.stop(Error.Io(e), line)
+					return
+				}
+			}
+		}
+		// At the end of the input the piece is all that is left; else it
+		// ends after its last line end and the rest waits.
+		let end := if self.ended or cut < 0 { len(data) } else { cut + 1 }
+		self.rest.append_all(data[end..len(data)])
+		self.start_piece(data[0..end], line)
+	}
+
+	// Parses `bytes` next, starting at line `line`.
+	fn start_piece(mut self, bytes: []u8, line: i64) {
+		match str.from_utf8(bytes) {
+			ok(text) => {
+				let mut carry := self.inner.carry(line, self.ended)
+				carry.first = not self.begun
+				self.inner = Reader.piece(text, self.options, carry)
+				self.begun = true
+			}
+			err(e) => {
+				// The line of the bad byte: the line ends before it.
+				let bad := match e {
+					Invalid(pos) => pos
+					Incomplete(pos) => pos
+				}
+				// The line of the bad byte, and where that line starts.
+				let mut at := line
+				let mut good := 0
+				for i in 0..bad {
+					if bytes[i] == '\n' {
+						at += 1
+						good = i + 1
+					}
+				}
+				let first := not self.begun
+				self.stop(Error.InvalidUtf8(at), line)
+				// The whole lines before it are UTF-8: their records come
+				// first, then the error.
+				if good > 0 {
+					let text := str.from_utf8(bytes[0..good]) else ""
+					let mut carry := self.inner.carry(line, true)
+					carry.first = first
+					self.inner = Reader.piece(text, self.options, carry)
+				}
+			}
+		}
+	}
+
+	// Stops reading at line `line`: no record is left, and `failure` is
+	// reported next.
+	fn stop(mut self, failure: Error, line: i64) {
+		self.ended = true
+		self.begun = true
+		self.rest.clear()
+		self.inner = Reader.piece("", self.options, self.inner.carry(line, true))
+		self.failure = failure
+	}
+}
+
+// The offset of the last `\n` in `data` at or after `from`, else `before`.
+fn last_line_end(data: []u8, from: i64, before: i64) -> i64 {
+	let mut i := len(data) - 1
+	while i >= from {
+		if data[i] == '\n' {
+			return i
+		}
+		i -= 1
+	}
+	before
+}

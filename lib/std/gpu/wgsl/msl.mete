@@ -1,0 +1,2671 @@
+// The Metal Shading Language writer (T07-msl-more.md).
+//
+// Input: a `Checked` module without errors and `Options` (the override
+// values). Output: `Msl`: one Metal library with every function and every
+// entry point of the module, per entry point the Metal slots of its
+// resources, and diagnostics.
+//
+// Decided:
+//
+//   * the whole module is translated, naga's way; overrides become
+//     constants with the given values (their initializers, else 0);
+//   * resources get flat slots per entry point, numbered in order of
+//     (group, binding): `[[buffer(n)]]`, `[[texture(n)]]`, `[[sampler(n)]]`;
+//   * every array, vector and matrix index is clamped into range; the
+//     length of a runtime-sized array comes from an extra buffer holding
+//     the byte size of each storage buffer that has one.
+//
+// What MSL needs that WGSL does not say (Tint's and naga's MSL writers
+// solve the same problems the same way):
+//
+//   * MSL has no module-scope variables: a function gets the module-scope
+//     variables it uses (directly or through its callees) as extra
+//     reference parameters; the entry point declares the private and
+//     workgroup ones and receives the buffers and handles in its slots.
+//   * An entry point is a wrapper (`kernel`, `vertex`, `fragment`) around
+//     the WGSL function: it turns Metal's inputs into the WGSL parameters
+//     and the WGSL result into Metal's outputs.
+//   * WGSL defines what C++ leaves undefined: integer division by zero and
+//     MIN / -1, signed overflow, shifts by the bit width or more, and
+//     float to integer conversion of a value out of range. Each gets a
+//     helper or a wrapping form.
+//   * Layouts: a `vec3` member of a structure is a `packed_` vector and the
+//     gaps of WGSL's layout are explicit padding, so a structure has the
+//     same offsets and size in both languages. Arrays are `wgsl_array<T,
+//     N>` (a C array cannot be assigned or returned).
+//   * Names: a WGSL name that is a C++ or Metal word, or not ASCII, is
+//     renamed; locals get names unique in their function (C++ sees
+//     `let x = x + 1;` differently). Library calls are `metal::`
+//     qualified, so a WGSL function may be called `fract`.
+//   * Constant expressions are written as their values.
+
+const ast := @import("ast.mete")
+const bi := @import("builtins.mete")
+const check := @import("check.mete")
+const ce := @import("consteval.mete")
+const diag := @import("diag.mete")
+const lex := @import("lex.mete")
+const types := @import("types.mete")
+const ExprId := ast.ExprId
+const StmtId := ast.StmtId
+const Scalar := types.Scalar
+const Type := types.Type
+const TypeId := types.TypeId
+const AddressSpace := types.AddressSpace
+const Access := types.Access
+const TextureKind := types.TextureKind
+
+/// A checked module.
+pub const Checked := check.Checked
+
+/// How to translate.
+pub struct Options {
+	/// The override values, by `@id` or name (as for a pipeline).
+	pub constants: map[str]f64
+	/// Whether vertex entry points write a point size of 1 (for a
+	/// pipeline that draws a point list: WebGPU's points are one pixel,
+	/// Metal's size is undefined unless the vertex function writes
+	/// it). naga's `allow_and_force_point_size`.
+	pub point_size: bool = false
+	/// Which samples the fragment entry points write (for a pipeline's
+	/// sample mask, WebGPU's `multisample.mask`: Metal has no such state,
+	/// so the mask goes into the fragment function's result, as Tint's
+	/// `fixed_sample_mask`). All bits: nothing is added.
+	pub sample_mask: u32 = 0xFFFFFFFF
+}
+
+/// One resource of an entry point and the Metal slot it is bound to,
+/// with what the shader says it is (for WebGPU's binding rules).
+pub struct Resource {
+	pub group: i64
+	pub binding: i64
+	/// "buffer", "texture" or "sampler".
+	pub kind: str
+	pub slot: i64
+	/// A buffer's address space: "uniform" or "storage".
+	pub space: str = ""
+	/// "read", "write" or "read_write" (storage buffers and textures).
+	pub access: str = ""
+	/// The fewest bytes a buffer bound here may have: its store type's
+	/// size (a runtime-sized array counts one element).
+	pub min_size: i64 = 0
+	/// A texture's kind: "sampled", "multisampled", "depth",
+	/// "depth_multisampled" or "storage"; and a storage texture's format.
+	pub texture: str = ""
+	pub format: str = ""
+	/// A sampler declared `sampler_comparison`.
+	pub comparison: bool = false
+	/// A texture's dimension, with WebGPU's names of a view's: "1d",
+	/// "2d", "2d-array", "cube", "cube-array" or "3d".
+	pub dim: str = ""
+}
+
+fn access_word(a: Access) -> str {
+	match a {
+		Read => "read"
+		Write => "write"
+		ReadWrite => "read_write"
+	}
+}
+
+/// An entry point of the library.
+pub struct EntryPoint {
+	/// Its WGSL name and the name of its Metal function.
+	pub name: str
+	pub msl_name: str
+	/// "compute", "vertex" or "fragment".
+	pub stage: str
+	pub resources: [..]Resource
+	/// The buffer slot of the sizes buffer (-1 when the entry point uses
+	/// no runtime-sized array), and which buffers' byte sizes it holds,
+	/// in order, as (group, binding).
+	pub sizes_slot: i64
+	pub sizes: [..](i64, i64)
+	/// `@workgroup_size` of a compute entry point (zeros otherwise).
+	pub workgroup_size: [3]i64
+	/// A fragment entry point's color outputs: `@location` and what its
+	/// components are, "float", "sint" or "uint" (for WebGPU's rule that a
+	/// color target's format fits what is written to it).
+	pub outputs: [..](i64, str) = []
+}
+
+/// The library.
+pub struct Msl {
+	pub text: str
+	pub entry_points: [..]EntryPoint
+	pub diagnostics: [..]diag.Diagnostic
+
+	/// Whether the text is complete (no error).
+	pub fn ok(self) -> bool {
+		for d in self.diagnostics {
+			if d.severity == diag.Severity.Error {
+				return false
+			}
+		}
+		true
+	}
+}
+
+/// The text every library starts with (the standard library and the
+/// array type): a tool that joins libraries keeps one copy.
+pub fn prelude() -> str {
+	PRELUDE
+}
+
+/// The Metal library of module `c`.
+pub fn to_msl(c: Checked, options: Options) -> Msl {
+	if not c.ok() {
+		return Msl{text: "", entry_points: [], diagnostics: c.errors()}
+	}
+	let again := check.with_overrides(c, options.constants)
+	if not again.ok() {
+		return Msl{text: "", entry_points: [], diagnostics: again.diagnostics.clone()}
+	}
+	let warnings := again.diagnostics.clone()
+	let mut w := new_writer(again)
+	w.point_size = options.point_size
+	w.sample_mask = options.sample_mask
+	w.diagnostics.append_all(warnings)
+	w.run()
+	let text := w.assemble()
+	Msl{text: text, entry_points: w.entries.clone(), diagnostics: w.diagnostics.clone()}
+}
+
+/// The entry points `to_msl` would give for module `c` (names, stages,
+/// resources, workgroup sizes), without the library's text: for a backend
+/// that takes WGSL itself (the browser) but whose checks need the
+/// reflection. The diagnostics are those of the overrides;
+/// what only writing Metal finds is not looked for.
+pub fn reflect(c: Checked, options: Options) -> Msl {
+	if not c.ok() {
+		return Msl{text: "", entry_points: [], diagnostics: c.errors()}
+	}
+	let again := check.with_overrides(c, options.constants)
+	if not again.ok() {
+		return Msl{text: "", entry_points: [], diagnostics: again.diagnostics.clone()}
+	}
+	let warnings := again.diagnostics.clone()
+	let mut w := new_writer(again)
+	w.diagnostics.append_all(warnings)
+	w.reflect()
+	Msl{text: "", entry_points: w.entries.clone(), diagnostics: w.diagnostics.clone()}
+}
+
+// --- Names ---------------------------------------------------------------------------
+
+/// Words a WGSL name may be but a Metal name may not: C++ and Metal
+/// keywords, Metal's types and attributes' words, `main`.
+const RESERVED := ["alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char", "char16_t", "char32_t", "class", "compl", "const", "constexpr", "const_cast", "continue", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "kernel", "vertex", "fragment", "compute", "device", "constant", "thread", "threadgroup", "threadgroup_imageblock", "ray_data", "object_data", "visible", "stitchable", "half", "uchar", "ushort", "uint", "ulong", "bfloat", "size_t", "ptrdiff_t", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "atomic_int", "atomic_uint", "atomic_bool", "atomic_float", "sampler", "texture", "metal", "main", "assert", "NAN", "INFINITY", "HUGE_VALF", "MAXFLOAT", "M_PI_F", "FLT_MAX", "FLT_MIN", "INT_MAX", "INT_MIN", "UINT_MAX", "NULL", "and", "texture1d", "texture2d", "texture3d", "texturecube", "depth2d", "access", "mem_flags", "vec", "matrix", "array", "array_ref", "packed_vec", "simd", "quad", "imageblock", "mesh", "object", "patch", "stage_in", "position", "override"]
+
+/// The C++ scalar type names a name could spell with a size suffix
+/// (`float3`, `half2x2`, `int4`).
+const SCALAR_WORDS := ["bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half", "float", "double", "bfloat"]
+
+/// Whether `name` cannot be a Metal name as it is.
+fn reserved(name: str) -> bool {
+	if RESERVED.contains(name) or name.starts_with("wgsl_") or name.starts_with("packed_") or name.starts_with("simd_") or name.starts_with("_") {
+		return true
+	}
+	for w in SCALAR_WORDS {
+		if name.starts_with(w) {
+			let rest := name[len(w)..]
+			if len(rest) > 0 and all_digits_or_x(rest) {
+				return true
+			}
+		}
+	}
+	for b in name.bytes() {
+		if b >= 128 {
+			return true
+		}
+	}
+	false
+}
+
+fn all_digits_or_x(s: str) -> bool {
+	for b in s.bytes() {
+		if not ((b >= 48 and b <= 57) or b == 120) {
+			return false
+		}
+	}
+	true
+}
+
+/// `name` as an ASCII identifier: bytes beyond ASCII as hex.
+fn ascii(name: str) -> str {
+	let mut out := ""
+	let hex := "0123456789abcdef"
+	for b in name.bytes() {
+		if b < 128 {
+			out = "{out}{str.from_utf8([b]) else "_"}"
+		} else {
+			out = "{out}x{hex[(b >> 4) as i64..(b >> 4) as i64 + 1]}{hex[(b & 15) as i64..(b & 15) as i64 + 1]}"
+		}
+	}
+	out
+}
+
+// --- The writer ------------------------------------------------------------------------
+
+fn new_writer(c: own Checked) -> Writer {
+	Writer{c: c, lines: [], structs: [], helpers: [], helper_keys: [], depth: 0, names: {}, member_names: {}, locals: {}, params: {}, taken: {}, function_taken: {}, fn_vars: [], fn_sizes: [], runtime_vars: [], continuing: [], entries: [], diagnostics: [], struct_done: [], current: -1, builtins: lex.word_set(check.BUILTIN_FUNCTIONS)}
+}
+
+struct Writer {
+	c: Checked
+	// The text of the functions, the structures and the helpers, apart.
+	lines: [..]str
+	structs: [..]str
+	helpers: [..]str
+	helper_keys: [..]str
+	depth: i64
+	// Options.point_size.
+	point_size: bool = false
+	// Options.sample_mask.
+	sample_mask: u32 = 0xFFFFFFFF
+	// The Metal names: module-scope declarations, structure members (by
+	// WGSL name), locals (by statement), parameters ("decl/k").
+	names: map[i64]str
+	member_names: map[str]str
+	locals: map[i64]str
+	params: map[str]str
+	// The names taken at module scope, and in the function being written.
+	taken: map[str]bool
+	function_taken: map[str]bool
+	// Per declaration: the module-scope variables a function uses
+	// (through its callees too), and whether it needs the sizes buffer.
+	fn_vars: [..][..]i64
+	fn_sizes: [..]bool
+	// The storage variables with a runtime-sized array, in order: their
+	// position is their index in the sizes buffer.
+	runtime_vars: [..]i64
+	// Per loop around: its continuing block (or `for` update), written
+	// again before each `continue`.
+	continuing: [..]?StmtId
+	entries: [..]EntryPoint
+	diagnostics: [..]diag.Diagnostic
+	// The structure types already written (by type number).
+	struct_done: [..]i64
+	current: i64
+	// The builtin functions, as a set.
+	builtins: map[str]bool
+
+	fn run(mut self) {
+		self.name_module()
+		self.collect_runtime_vars()
+		let order := self.function_order()
+		for f in order {
+			self.uses_of(f)
+		}
+		for f in order {
+			self.function(f)
+		}
+		for f in order {
+			if is_entry(self.c.module.decls[f].attrs) {
+				self.entry_point(f)
+			}
+		}
+	}
+
+	/// Only what `reflect` needs: the names and uses that decide the
+	/// entry points' resources, and the entry points; no function is
+	/// written.
+	fn reflect(mut self) {
+		self.name_module()
+		self.collect_runtime_vars()
+		let order := self.function_order()
+		for f in order {
+			self.uses_of(f)
+		}
+		for f in order {
+			if is_entry(self.c.module.decls[f].attrs) {
+				let mut io := Io{params: [], attrs: {}, in_members: [], prologue: []}
+				self.entries.append(self.entry_info(f, io))
+			}
+		}
+	}
+
+	/// The library: the preamble, the structures, the helpers, the
+	/// functions.
+	fn assemble(self) -> str {
+		let mut parts: [..]str = [PRELUDE]
+		parts.append_all(self.structs)
+		parts.append_all(self.helpers)
+		parts.append_all(self.lines)
+		"{parts.join("\n")}\n"
+	}
+
+	fn fail(mut self, start: i64, end: i64, message: str) {
+		self.diagnostics.append(diag.Diagnostic{severity: diag.Severity.Error, start: start, end: end, message: message, rule: ""})
+	}
+
+	fn line(mut self, text: str) {
+		let mut tabs := ""
+		for _ in 0..self.depth {
+			tabs = "{tabs}\t"
+		}
+		self.lines.append("{tabs}{text}")
+	}
+
+	/// Adds helper code once (by `key`).
+	fn helper(mut self, key: str, code: str) {
+		if not self.helper_keys.contains(key) {
+			self.helper_keys.append(key)
+			self.helpers.append(code)
+		}
+	}
+
+	// --- Names ---
+
+	/// Gives every module-scope declaration and structure member its Metal
+	/// name.
+	fn name_module(mut self) {
+		for d in self.c.module.decls.clone() {
+			self.taken[d.name.name] = true
+		}
+		for i in 0..len(self.c.module.decls) {
+			let d := self.c.module.decls[i].clone()
+			if d.name.name == "" {
+				continue
+			}
+			let n := self.fresh_module(d.name.name)
+			self.names[i] = n
+			match d.kind {
+				Struct(members) => {
+					for m in members {
+						if reserved(m.name.name) {
+							self.member_names[m.name.name] = "{ascii(m.name.name)}_m"
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	/// A module-scope name for `want`: itself when allowed and free.
+	fn fresh_module(mut self, want: str) -> str {
+		if not reserved(want) {
+			return want
+		}
+		let base := "{ascii(want)}_"
+		let mut n := base
+		let mut k := 1
+		while n in self.taken {
+			n = "{base}{k}"
+			k += 1
+		}
+		self.taken[n] = true
+		n
+	}
+
+	/// A name in the function being written: not a module name, not
+	/// reserved, not used before in the function.
+	fn fresh_local(mut self, want: str) -> str {
+		let base := if reserved(want) { "{ascii(want)}_" } else { want }
+		let mut n := base
+		let mut k := 1
+		while n in self.taken or n in self.function_taken {
+			n = "{base}_{k}"
+			k += 1
+		}
+		self.function_taken[n] = true
+		n
+	}
+
+	fn member(self, name: str) -> str {
+		self.member_names.get(name) else name
+	}
+
+	// --- Order and uses ---
+
+	/// The functions, callees first (C++ needs a function before its use).
+	fn function_order(self) -> [..]i64 {
+		let n := len(self.c.module.decls)
+		let mut seen: [..]bool = []
+		for _ in 0..n {
+			seen.append(false)
+		}
+		let mut order: [..]i64 = []
+		for i in 0..n {
+			self.visit(i, seen, order)
+		}
+		order
+	}
+
+	fn visit(self, i: i64, seen: mut [..]bool, order: mut [..]i64) {
+		if seen[i] {
+			return
+		}
+		seen[i] = true
+		let body := match self.c.module.decls[i].kind {
+			Function(_, _, _, b) => b
+			_ => return
+		}
+		for x in self.names_in_stmt(body) {
+			match self.c.resolve(x) {
+				Decl(j) => match self.c.module.decls[j].kind {
+					Function(_, _, _, _) => self.visit(j, seen, order)
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+		order.append(i)
+	}
+
+	/// Every expression in statement `s` and below.
+	fn names_in_stmt(self, s: StmtId) -> [..]ExprId {
+		let mut out: [..]ExprId = []
+		let mut stack := [..][s]
+		while len(stack) > 0 {
+			let x := stack.pop()
+			let st := self.c.module.stmt(x)
+			let mut k := len(out)
+			out.append_all(ast.stmt_exprs(st.kind))
+			while k < len(out) {
+				out.append_all(ast.expr_children(self.c.module.expr(out[k]).kind))
+				k += 1
+			}
+			stack.append_all(ast.children(st.kind))
+		}
+		out
+	}
+
+	fn collect_runtime_vars(mut self) {
+		for i in 0..len(self.c.module.decls) {
+			match self.c.module.decls[i].kind {
+				Var(_, _, _) => if self.runtime_offset(self.c.decl_type(i)) >= 0 {
+					self.runtime_vars.append(i)
+				}
+				_ => {}
+			}
+		}
+	}
+
+	/// The offset of the runtime-sized array in store type `t` (itself: 0;
+	/// a structure's last member: its offset), -1 without one.
+	fn runtime_offset(self, t: TypeId) -> i64 {
+		match self.c.type(t) {
+			Array(_, n) => if n == 0 { 0 } else { -1 }
+			Struct(_, members, _, _) => {
+				if len(members) == 0 {
+					return -1
+				}
+				let last := members[len(members) - 1].clone()
+				match self.c.type(last.ty) {
+					Array(_, n) => if n == 0 { last.offset } else { -1 }
+					_ => -1
+				}
+			}
+			_ => -1
+		}
+	}
+
+	/// The element type of the runtime-sized array in `t`.
+	fn runtime_element(self, t: TypeId) -> TypeId {
+		match self.c.type(t) {
+			Array(e, _) => e
+			Struct(_, members, _, _) => match self.c.type(members[len(members) - 1].ty) {
+				Array(e, _) => e
+				_ => t
+			}
+			_ => t
+		}
+	}
+
+	/// The module-scope variables function `f` uses, its callees' included.
+	fn uses_of(mut self, f: i64) {
+		while len(self.fn_vars) < len(self.c.module.decls) {
+			self.fn_vars.append([])
+			self.fn_sizes.append(false)
+		}
+		let body := match self.c.module.decls[f].kind {
+			Function(_, _, _, b) => b
+			_ => return
+		}
+		let mut vars: [..]i64 = []
+		for x in self.names_in_stmt(body) {
+			match self.c.resolve(x) {
+				Decl(j) => match self.c.module.decls[j].kind {
+					Var(_, _, _) => if not vars.contains(j) {
+						vars.append(j)
+					}
+					Function(_, _, _, _) => {
+						for v in self.fn_vars[j].clone() {
+							if not vars.contains(v) {
+								vars.append(v)
+							}
+						}
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+		vars.sort()
+		let mut sizes := false
+		for v in vars {
+			if self.runtime_vars.contains(v) {
+				sizes = true
+			}
+		}
+		self.fn_vars[f] = vars
+		self.fn_sizes[f] = sizes
+	}
+
+	// --- Types ---
+
+	/// The Metal spelling of type `t` (a memory view: what it stores).
+	fn ty(mut self, t: TypeId) -> str {
+		match self.c.type(t) {
+			Scalar(s) => scalar_name(s)
+			Vector(n, s) => "{scalar_name(s)}{n}"
+			Matrix(cols, rows, s) => "metal::{scalar_name(s)}{cols}x{rows}"
+			Array(e, n) => "wgsl_array<{self.ty(e)}, {if n > 0 { n } else { 1 }}>"
+			Struct(name, _, _, _) => self.struct_name(t, name)
+			Atomic(s, width) => if width == 2 { "metal::atomic_ulong" } else if s == Scalar.I32 { "metal::atomic_int" } else { "metal::atomic_uint" }
+			Ptr(space, store, access) => "{space_word(space, access)} {self.ty(store)}*"
+			Ref(_, store, _) => self.ty(store)
+			Sampler(_) => "metal::sampler"
+			Texture(kind, dim, sampled, format, access) => self.texture_type(kind, dim, sampled, format, access)
+			Void => "void"
+			_ => "void"
+		}
+	}
+
+	/// A structure's Metal name; its definition is written on first use
+	/// (its members' structures first).
+	fn struct_name(mut self, t: TypeId, name: str) -> str {
+		let msl := self.struct_msl_name(name)
+		if not self.struct_done.contains(t.number()) {
+			self.struct_done.append(t.number())
+			self.struct_def(t, msl)
+		}
+		msl
+	}
+
+	fn struct_msl_name(self, name: str) -> str {
+		if name.starts_with("__") {
+			return "wgsl_{sanitize(name[2..])}"
+		}
+		for i in 0..len(self.c.module.decls) {
+			let d := self.c.module.decls[i].clone()
+			match d.kind {
+				Struct(_) => if d.name.name == name {
+					return self.names.get(i) else name
+				}
+				_ => {}
+			}
+		}
+		name
+	}
+
+	/// A structure with WGSL's layout: `vec3` members packed, gaps padded.
+	fn struct_def(mut self, t: TypeId, msl: str) {
+		let members, size := match self.c.type(t) {
+			Struct(_, ms, _, sz) => (ms, sz)
+			_ => return
+		}
+		let mut body: [..]str = []
+		let mut cursor := 0
+		let mut pad := 0
+		for m in members {
+			if m.offset > cursor {
+				body.append("\twgsl_array<int8_t, {m.offset - cursor}> wgsl_pad_{pad};")
+				pad += 1
+			}
+			let mty := self.member_type(m.ty)
+			body.append("\t{mty} {self.member(m.name)};")
+			// What the Metal member takes: the type's own size, which an
+			// `@size` may exceed (the rest is padding before the next).
+			cursor = m.offset + self.c.size_of(m.ty)
+		}
+		if size > cursor and not self.ends_runtime(members) {
+			body.append("\twgsl_array<int8_t, {size - cursor}> wgsl_pad_{pad};")
+		}
+		self.structs.append("struct {msl} \{\n{body.join("\n")}\n\};")
+		// The compiler checks the size against WGSL's: a structure that
+		// holds `bool` has no host layout, one with a runtime-sized array
+		// counts one element in Metal.
+		// The abstract result of `frexp` / `modf` of a constant is written
+		// with concrete members: its WGSL size is not theirs.
+		if not self.ends_runtime(members) and not self.holds_bool(t) and not msl.ends_with("_abstract") and not msl.contains("_abstract_") {
+			self.structs.append("static_assert(sizeof({msl}) == {size}, \"WGSL size of {msl}\");")
+		}
+	}
+
+	fn holds_bool(self, t: TypeId) -> bool {
+		match self.c.type(t) {
+			Scalar(s) => s == Scalar.Bool
+			Vector(_, s) => s == Scalar.Bool
+			Array(e, _) => self.holds_bool(e)
+			Struct(_, members, _, _) => {
+				for m in members {
+					if self.holds_bool(m.ty) {
+						return true
+					}
+				}
+				false
+			}
+			_ => false
+		}
+	}
+
+	fn ends_runtime(self, members: [..]types.StructMember) -> bool {
+		if len(members) == 0 {
+			return false
+		}
+		match self.c.type(members[len(members) - 1].ty) {
+			Array(_, n) => n == 0
+			_ => false
+		}
+	}
+
+	/// A member's type: a `vec3` is packed (12 bytes, as in WGSL).
+	fn member_type(mut self, t: TypeId) -> str {
+		match self.c.type(t) {
+			Vector(n, s) => if n == 3 { "metal::packed_{scalar_name(s)}3" } else { self.ty(t) }
+			_ => self.ty(t)
+		}
+	}
+
+	/// The leaf scalar of a scalar, vector or matrix.
+	fn leaf(self, t: TypeId) -> ?Scalar {
+		match self.c.type(self.c.load(t)) {
+			Scalar(s) => s
+			Vector(_, s) => s
+			Matrix(_, _, s) => s
+			Atomic(s, _) => s
+			_ => none
+		}
+	}
+
+	fn same_kind(self, a: TypeId, b: TypeId) -> bool {
+		let ka := match self.c.type(a) {
+			Scalar(_) => 1
+			Vector(n, _) => 10 + n
+			Matrix(cols, rows, _) => 100 + cols * 10 + rows
+			Array(_, _) => 1000
+			_ => 0
+		}
+		let kb := match self.c.type(b) {
+			Scalar(_) => 1
+			Vector(n, _) => 10 + n
+			Matrix(cols, rows, _) => 100 + cols * 10 + rows
+			Array(_, _) => 1000
+			_ => 0
+		}
+		ka == kb and ka != 0
+	}
+
+	/// The concrete type expression `e` is written as, `want` being what
+	/// its place asks for: an abstract number takes `want`'s scalar.
+	fn target(mut self, e: ExprId, want: TypeId) -> TypeId {
+		let t := self.c.load(self.c.type_of(e))
+		if not self.c.is_abstract(t) {
+			return t
+		}
+		if not self.c.is_unknown(want) and not self.c.is_abstract(want) {
+			if self.same_kind(t, want) {
+				return want
+			}
+			if let s := self.leaf(want) {
+				return self.c.with_scalar(t, s)
+			}
+		}
+		self.c.concretize(t)
+	}
+
+	// --- Values ---
+
+	/// Constant value `v` written as type `t`.
+	fn literal(mut self, v: ce.Value, t: TypeId) -> str {
+		match self.c.type(t) {
+			Scalar(s) => scalar_literal(v, s)
+			Vector(_, _) => {
+				let mut ps: [..]str = []
+				let s := self.leaf(t) else Scalar.F32
+				let st := self.c.intern(Type.Scalar(s))
+				for p in ce.parts(v.clone()) {
+					ps.append(self.literal(p, st))
+				}
+				"{self.ty(t)}({ps.join(", ")})"
+			}
+			Matrix(_, rows, s) => {
+				let col := self.c.intern(Type.Vector(rows, s))
+				let mut ps: [..]str = []
+				for p in ce.parts(v.clone()) {
+					ps.append(self.literal(p, col))
+				}
+				"{self.ty(t)}({ps.join(", ")})"
+			}
+			Array(e, _) => {
+				let mut ps: [..]str = []
+				for p in ce.parts(v.clone()) {
+					ps.append(self.literal(p, e))
+				}
+				"{self.ty(t)}\{{ps.join(", ")}\}"
+			}
+			Struct(_, members, _, _) => {
+				let parts := ce.parts(v.clone())
+				let mut ps: [..]str = []
+				for k in 0..len(members) {
+					if k < len(parts) {
+						ps.append(".{self.member(members[k].name)} = {self.literal(parts[k].clone(), members[k].ty)}")
+					}
+				}
+				"{self.ty(t)}\{{ps.join(", ")}\}"
+			}
+			_ => "0"
+		}
+	}
+
+	/// The zero value of type `t`.
+	fn zero(mut self, t: TypeId) -> str {
+		"{self.ty(t)}\{\}"
+	}
+
+	// --- Functions ---
+
+	/// Function `f` as a Metal function: its parameters, then the
+	/// module-scope variables it uses, then the sizes buffer.
+	fn function(mut self, f: i64) {
+		let d := self.c.module.decls[f].clone()
+		let params, body := match d.kind {
+			Function(ps, _, _, b) => (ps, b)
+			_ => return
+		}
+		self.current = f
+		self.function_taken = {}
+		let mut list: [..]str = []
+		for k in 0..len(params) {
+			let n := self.fresh_local(params[k].name.name)
+			self.params["{f}/{k}"] = n
+			list.append("{self.ty(self.c.param_type(f, k))} {n}")
+		}
+		list.append_all(self.hidden_params(f))
+		let result := self.c.result_type(f)
+		let ret := if self.c.is_unknown(result) { "void" } else { self.ty(result) }
+		let name := self.function_name(f)
+		self.line("{ret} {name}({list.join(", ")}) \{")
+		self.depth += 1
+		self.block_body(body)
+		self.depth -= 1
+		self.line("\}")
+		self.line("")
+	}
+
+	/// The Metal name of function `f`; an entry point's WGSL body gets
+	/// `_body` (its Metal entry point takes the name).
+	fn function_name(self, f: i64) -> str {
+		let n := self.names.get(f) else "f"
+		if is_entry(self.c.module.decls[f].attrs) { "{n}_body" } else { n }
+	}
+
+	/// The parameters for the module-scope variables `f` uses: references
+	/// in their address space; handles by value.
+	fn hidden_params(mut self, f: i64) -> [..]str {
+		let mut out: [..]str = []
+		for v in self.fn_vars[f].clone() {
+			out.append(self.var_param(v))
+		}
+		if self.fn_sizes[f] {
+			out.append("constant uint* wgsl_sizes")
+		}
+		out
+	}
+
+	fn var_param(mut self, v: i64) -> str {
+		let n := self.names.get(v) else "v"
+		let t := self.c.decl_type(v)
+		match self.var_space(v) {
+			Private => "thread {self.ty(t)}& {n}"
+			Workgroup => "threadgroup {self.ty(t)}& {n}"
+			Uniform => "constant {self.ty(t)}& {n}"
+			Storage => "{space_word(AddressSpace.Storage, self.var_access(v))} {self.ty(t)}& {n}"
+			_ => "{self.ty(t)} {n}"
+		}
+	}
+
+	/// The arguments for the hidden parameters of `f`.
+	fn hidden_args(self, f: i64) -> [..]str {
+		let mut out: [..]str = []
+		for v in self.fn_vars[f] {
+			out.append(self.names.get(v) else "v")
+		}
+		if self.fn_sizes[f] {
+			out.append("wgsl_sizes")
+		}
+		out
+	}
+
+	fn var_space(mut self, v: i64) -> AddressSpace {
+		let t := self.var_ref(v)
+		match self.c.type(t) {
+			Ref(space, _, _) => space
+			_ => AddressSpace.Handle
+		}
+	}
+
+	fn var_access(mut self, v: i64) -> Access {
+		let t := self.var_ref(v)
+		match self.c.type(t) {
+			Ref(_, _, access) => access
+			_ => Access.Read
+		}
+	}
+
+	/// The type a use of module variable `v` has (a memory view, or a
+	/// handle): found at any expression naming it.
+	fn var_ref(mut self, v: i64) -> TypeId {
+		let d := self.c.module.decls[v].clone()
+		let space := match d.kind {
+			Var(template, _, _) => if len(template) > 0 { self.word(template[0]) } else { "" }
+			_ => ""
+		}
+		let access := match d.kind {
+			Var(template, _, _) => if len(template) > 1 { self.word(template[1]) } else { "" }
+			_ => ""
+		}
+		let store := self.c.decl_type(v)
+		let sp := match space {
+			"private" => AddressSpace.Private
+			"workgroup" => AddressSpace.Workgroup
+			"uniform" => AddressSpace.Uniform
+			"storage" => AddressSpace.Storage
+			_ => return store
+		}
+		let ac := match access {
+			"read_write" => Access.ReadWrite
+			"write" => Access.Write
+			_ => if sp == AddressSpace.Private or sp == AddressSpace.Workgroup { Access.ReadWrite } else { Access.Read }
+		}
+		self.c.intern(Type.Ref(sp, store, ac))
+	}
+
+	fn word(self, e: ExprId) -> str {
+		match self.c.module.expr(e).kind {
+			Name(n, _) => n
+			_ => ""
+		}
+	}
+
+	// --- Statements ---
+
+	/// The statements of block `s` (its braces are the caller's).
+	fn block_body(mut self, s: StmtId) {
+		match self.c.module.stmt(s).kind {
+			Compound(stmts) => {
+				for x in stmts {
+					self.stmt(x)
+				}
+			}
+			_ => self.stmt(s)
+		}
+	}
+
+	fn braced(mut self, s: StmtId) {
+		self.line("\{")
+		self.depth += 1
+		self.block_body(s)
+		self.depth -= 1
+		self.line("\}")
+	}
+
+	fn stmt(mut self, s: StmtId) {
+		let st := self.c.module.stmt(s)
+		match st.kind {
+			Empty => {}
+			ConstAssert(_) => {}
+			Compound(_) => self.braced(s)
+			Local(kind, _, name, _, init) => self.local(s, kind, name.name, init)
+			Assign(target, op, value) => self.assign(target, op, value)
+			Increment(t) => self.step(t, "+")
+			Decrement(t) => self.step(t, "-")
+			Call(call) => {
+				let e := self.expr(call, self.c.unknown_type())
+				self.line("{e};")
+			}
+			Return(value) => {
+				if let e := value {
+					let x := self.expr(e, self.c.result_type(self.current))
+					self.line("return {x};")
+				} else {
+					self.line("return;")
+				}
+			}
+			Discard => self.line("metal::discard_fragment();")
+			Break => self.line("break;")
+			BreakIf(cond) => {
+				let c := self.expr(cond, self.c.unknown_type())
+				self.line("if ({c}) \{ break; \}")
+			}
+			Continue => {
+				if len(self.continuing) > 0 {
+					if let c := self.continuing[len(self.continuing) - 1] {
+						self.braced(c)
+					}
+				}
+				self.line("continue;")
+			}
+			If(branches, otherwise) => self.if_stmt(branches, otherwise)
+			Switch(selector, _, clauses) => self.switch_stmt(selector, clauses)
+			Loop(_, body, continuing) => self.loop_stmt(body, continuing)
+			For(init, cond, update, body) => self.for_stmt(init, cond, update, body)
+			While(cond, body) => {
+				let c := self.expr(cond, self.c.unknown_type())
+				self.continuing.append(none)
+				self.line("while ({c}) \{")
+				self.depth += 1
+				self.block_body(body)
+				self.depth -= 1
+				self.line("\}")
+				let _ := self.continuing.pop()
+			}
+		}
+	}
+
+	/// `var`, `let` (a `const` is written as its value where used).
+	fn local(mut self, s: StmtId, kind: ast.LocalKind, name: str, init: ?ExprId) {
+		if kind == ast.LocalKind.Const {
+			return
+		}
+		let n := self.fresh_local(name)
+		self.locals[s.number()] = n
+		let t := self.c.load(self.c.local_type(s))
+		let value := if let e := init { self.expr(e, t) } else { self.zero(t) }
+		if kind == ast.LocalKind.Let {
+			self.line("{self.ty(t)} const {n} = {value};")
+		} else {
+			self.line("{self.ty(t)} {n} = {value};")
+		}
+	}
+
+	fn assign(mut self, target: ?ExprId, op: ast.AssignOp, value: ExprId) {
+		let t := target else {
+			let v := self.expr(value, self.c.unknown_type())
+			self.line("(void)({v});")
+			return
+		}
+		let store := self.c.load(self.c.type_of(t))
+		let lhs := self.view(t)
+		match op {
+			Plain => {
+				let v := self.expr(value, store)
+				self.line("{lhs} = {v};")
+			}
+			Compound(bop) => {
+				// `a op= b` is `a = a op b`, with WGSL's rules for `op`.
+				let rt := self.c.load(self.c.type_of(value))
+				let rv := self.expr(value, store)
+				let combined := self.operate(bop, lhs, rv, store, rt, store)
+				self.line("{lhs} = {combined};")
+			}
+		}
+	}
+
+	/// `a++`, `a--`.
+	fn step(mut self, target: ExprId, op: str) {
+		let t := self.c.load(self.c.type_of(target))
+		let lhs := self.view(target)
+		let one := if self.leaf(t) == Scalar.U32 { "1u" } else { "1" }
+		let bop := if op == "+" { ast.BinaryOp.Add } else { ast.BinaryOp.Subtract }
+		let combined := self.operate(bop, lhs, one, t, t, t)
+		self.line("{lhs} = {combined};")
+	}
+
+	fn if_stmt(mut self, branches: [..]ast.IfBranch, otherwise: ?StmtId) {
+		for k in 0..len(branches) {
+			let c := self.expr(branches[k].cond, self.c.unknown_type())
+			let head := if k == 0 { "if" } else { "\} else if" }
+			self.line("{head} ({c}) \{")
+			self.depth += 1
+			self.block_body(branches[k].body)
+			self.depth -= 1
+		}
+		if let o := otherwise {
+			self.line("\} else \{")
+			self.depth += 1
+			self.block_body(o)
+			self.depth -= 1
+		}
+		self.line("\}")
+	}
+
+	/// `switch`: WGSL's clauses do not fall through, so each ends in
+	/// `break`.
+	fn switch_stmt(mut self, selector: ExprId, clauses: [..]ast.Clause) {
+		let st := self.c.concretize(self.c.load(self.c.type_of(selector)))
+		let sel := self.expr(selector, st)
+		self.line("switch ({sel}) \{")
+		self.depth += 1
+		for cl in clauses {
+			for x in cl.selectors {
+				if let e := x {
+					let v := self.c.value_of(e) else ce.Value.Int(0)
+					self.line("case {self.literal(v, st)}:")
+				} else {
+					self.line("default:")
+				}
+			}
+			self.line("\{")
+			self.depth += 1
+			self.block_body(cl.body)
+			self.line("break;")
+			self.depth -= 1
+			self.line("\}")
+		}
+		self.depth -= 1
+		self.line("\}")
+	}
+
+	/// `loop { body continuing { c } }`: the continuing block runs at the
+	/// end of the body and before each `continue`.
+	fn loop_stmt(mut self, body: StmtId, continuing: ?StmtId) {
+		self.continuing.append(continuing)
+		self.line("while (true) \{")
+		self.depth += 1
+		self.block_body(body)
+		if let c := continuing {
+			self.braced(c)
+		}
+		self.depth -= 1
+		self.line("\}")
+		let _ := self.continuing.pop()
+	}
+
+	/// `for (init; cond; update) body`: a loop that leaves when `cond` is
+	/// false and whose continuing block is `update`.
+	fn for_stmt(mut self, init: ?StmtId, cond: ?ExprId, update: ?StmtId, body: StmtId) {
+		self.line("\{")
+		self.depth += 1
+		if let i := init {
+			self.stmt(i)
+		}
+		self.continuing.append(update)
+		self.line("while (true) \{")
+		self.depth += 1
+		if let e := cond {
+			let c := self.expr(e, self.c.unknown_type())
+			self.line("if (!({c})) \{ break; \}")
+		}
+		self.braced(body)
+		if let u := update {
+			self.stmt(u)
+		}
+		self.depth -= 1
+		self.line("\}")
+		let _ := self.continuing.pop()
+		self.depth -= 1
+		self.line("\}")
+	}
+
+	// --- Expressions ---
+
+	/// Expression `e` read as a value; `want` is the type its place asks
+	/// for (unknown: none).
+	fn expr(mut self, e: ExprId, want: TypeId) -> str {
+		if let v := self.c.value_of(e) {
+			let t := self.target(e, want)
+			return self.literal(v, t)
+		}
+		self.expr_inner(e, want, false)
+	}
+
+	/// Expression `e` as a memory view: an assignment's target, `&e`'s
+	/// operand (a packed member stays packed).
+	fn view(mut self, e: ExprId) -> str {
+		self.expr_inner(e, self.c.unknown_type(), true)
+	}
+
+	fn expr_inner(mut self, e: ExprId, want: TypeId, raw: bool) -> str {
+		match self.c.module.expr(e).kind {
+			Literal(_, text) => text
+			Name(n, _) => self.name_ref(e, n)
+			Paren(x) => if raw { "({self.view(x)})" } else { "({self.expr(x, want)})" }
+			Unary(op, x) => self.unary(e, op, x, want)
+			Binary(op, l, r) => self.binary(e, op, l, r)
+			Index(b, i) => self.index(b, i, raw)
+			Member(b, name) => self.member_access(b, name, raw)
+			Call(_, _, args) => self.call(e, args)
+		}
+	}
+
+	fn name_ref(mut self, e: ExprId, name: str) -> str {
+		match self.c.resolve(e) {
+			Local(s) => self.locals.get(s) else name
+			Param(f, k) => self.params.get("{f}/{k}") else name
+			Decl(i) => self.names.get(i) else name
+			_ => name
+		}
+	}
+
+	fn unary(mut self, e: ExprId, op: ast.UnaryOp, x: ExprId, want: TypeId) -> str {
+		match op {
+			Address => "(&{self.view(x)})"
+			Indirection => "(*{self.expr(x, self.c.unknown_type())})"
+			Not => "(!{self.expr(x, want)})"
+			Complement => "(~{self.expr(x, want)})"
+			Negate => {
+				let t := self.c.load(self.c.type_of(e))
+				let v := self.expr(x, t)
+				if self.leaf(t) == Scalar.I32 {
+					// -MIN overflows: negate as unsigned.
+					let u := self.unsigned_of(t)
+					"as_type<{self.ty(t)}>({u}(0u) - as_type<{u}>({v}))"
+				} else {
+					"(-{v})"
+				}
+			}
+		}
+	}
+
+	/// The unsigned type of the same shape as signed `t`.
+	fn unsigned_of(mut self, t: TypeId) -> str {
+		let u := self.c.with_scalar(t, Scalar.U32)
+		self.ty(u)
+	}
+
+	fn binary(mut self, e: ExprId, op: ast.BinaryOp, l: ExprId, r: ExprId) -> str {
+		let lt0 := self.c.load(self.c.type_of(l))
+		let rt0 := self.c.load(self.c.type_of(r))
+		let shift := op == ast.BinaryOp.ShiftLeft or op == ast.BinaryOp.ShiftRight
+		// An abstract side takes the other side's scalar; a shift's
+		// amount is a u32.
+		let lt := if self.c.is_abstract(lt0) and not self.c.is_abstract(rt0) and not shift { self.c.with_scalar(lt0, self.leaf(rt0) else Scalar.I32) } else { self.c.concretize(lt0) }
+		let rt := if shift { self.c.with_scalar(rt0, Scalar.U32) } else if self.c.is_abstract(rt0) and not self.c.is_abstract(lt0) { self.c.with_scalar(rt0, self.leaf(lt0) else Scalar.I32) } else { self.c.concretize(rt0) }
+		let a := self.expr(l, lt)
+		let b := self.expr(r, rt)
+		let result := self.c.concretize(self.c.load(self.c.type_of(e)))
+		self.operate(op, a, b, lt, rt, result)
+	}
+
+	/// `a op b` with WGSL's meaning, the operands of types `lt` and `rt`
+	/// and the result of type `result`.
+	fn operate(mut self, op: ast.BinaryOp, a: str, b: str, lt: TypeId, rt: TypeId, result: TypeId) -> str {
+		let s := self.leaf(lt) else Scalar.F32
+		let matrix := self.is_matrix(lt) or self.is_matrix(rt)
+		match op {
+			Add, Subtract, Multiply => {
+				let sym := if op == ast.BinaryOp.Add { "+" } else if op == ast.BinaryOp.Subtract { "-" } else { "*" }
+				if s == Scalar.I32 and not matrix {
+					// Signed overflow wraps in WGSL: compute as unsigned.
+					let ul := self.unsigned_of(lt)
+					let ur := self.unsigned_of(rt)
+					return "as_type<{self.ty(result)}>(as_type<{ul}>({a}) {sym} as_type<{ur}>({b}))"
+				}
+				"({a} {sym} {b})"
+			}
+			Divide, Remainder => {
+				let name := if op == ast.BinaryOp.Divide { "div" } else { "rem" }
+				if s == Scalar.I32 or s == Scalar.U32 {
+					let rty := self.ty(result)
+					self.division_helper(name, rty, s)
+					return "wgsl_{name}({rty}({a}), {rty}({b}))"
+				}
+				if op == ast.BinaryOp.Divide {
+					return "({a} / {b})"
+				}
+				let rty := self.ty(result)
+				"metal::fmod({rty}({a}), {rty}({b}))"
+			}
+			ShiftLeft, ShiftRight => {
+				let sym := if op == ast.BinaryOp.ShiftLeft { "<<" } else { ">>" }
+				// The amount is masked to the bit width (W3C WGSL, "Bit
+				// Expressions"); a signed left shift is done as unsigned.
+				let amount := "({b} & 31u)"
+				if s == Scalar.I32 {
+					let ul := self.unsigned_of(lt)
+					let ua := self.unsigned_of(rt)
+					if op == ast.BinaryOp.ShiftLeft {
+						return "as_type<{self.ty(lt)}>(as_type<{ul}>({a}) << {ua}{amount})"
+					}
+					return "({a} >> {self.ty(self.c.with_scalar(rt, Scalar.I32))}{amount})"
+				}
+				"({a} {sym} {amount})"
+			}
+			And, Or, Xor => {
+				let sym := if op == ast.BinaryOp.And { "&" } else if op == ast.BinaryOp.Or { "|" } else { "^" }
+				if s == Scalar.Bool {
+					return "{self.ty(result)}({a} {sym} {b})"
+				}
+				"({a} {sym} {b})"
+			}
+			LogicalAnd => "({a} && {b})"
+			LogicalOr => "({a} || {b})"
+			Equal => "({a} == {b})"
+			NotEqual => "({a} != {b})"
+			Less => "({a} < {b})"
+			LessEqual => "({a} <= {b})"
+			Greater => "({a} > {b})"
+			GreaterEqual => "({a} >= {b})"
+		}
+	}
+
+	fn is_matrix(self, t: TypeId) -> bool {
+		match self.c.type(t) {
+			Matrix(_, _, _) => true
+			_ => false
+		}
+	}
+
+	/// `wgsl_div` / `wgsl_rem` for integer type `ty`: a zero divisor (and
+	/// MIN / -1) is replaced by 1, which gives WGSL's results: `x / 0` is
+	/// `x`, `x % 0` is 0.
+	fn division_helper(mut self, name: str, ty: str, s: Scalar) {
+		let sym := if name == "div" { "/" } else { "%" }
+		let bad := if s == Scalar.I32 { "(b == {ty}(0)) | ((a == {ty}(-2147483647 - 1)) & (b == {ty}(-1)))" } else { "(b == {ty}(0u))" }
+		let one := if s == Scalar.I32 { "{ty}(1)" } else { "{ty}(1u)" }
+		self.helper("{name}/{ty}", "{ty} wgsl_{name}({ty} a, {ty} b) \{\n\treturn a {sym} metal::select(b, {one}, {bad});\n\}")
+	}
+
+	/// `b[i]`: the index clamped into range unless it is a constant (then
+	/// checking proved it in range).
+	fn index(mut self, b: ExprId, i: ExprId, raw: bool) -> str {
+		let bt := self.c.type_of(b)
+		let pointer := match self.c.type(bt) {
+			Ptr(_, _, _) => true
+			_ => false
+		}
+		let base := if pointer { "(*{self.expr(b, self.c.unknown_type())})" } else if raw or self.is_view(bt) { self.view(b) } else { self.expr(b, self.c.unknown_type()) }
+		let store := match self.c.type(bt) {
+			Ptr(_, s, _) => s
+			Ref(_, s, _) => s
+			_ => bt
+		}
+		let count := match self.c.type(store) {
+			Array(_, n) => n
+			Vector(n, _) => n
+			Matrix(cols, _, _) => cols
+			_ => -1
+		}
+		if count > 0 {
+			if let v := self.c.value_of(i) {
+				let n := match v {
+					Int(x) => x
+					_ => 0
+				}
+				return "{base}[{n}]"
+			}
+			let ie := self.expr(i, self.c.unknown_type())
+			return "{base}[metal::min(uint({ie}), {count - 1}u)]"
+		}
+		let ie := self.expr(i, self.c.unknown_type())
+		if count == 0 {
+			if let len_expr := self.runtime_length(b) {
+				return "{base}[metal::min(uint({ie}), ({len_expr}) - 1u)]"
+			}
+		}
+		"{base}[{ie}]"
+	}
+
+	fn is_view(self, t: TypeId) -> bool {
+		match self.c.type(t) {
+			Ref(_, _, _) => true
+			_ => false
+		}
+	}
+
+	/// The element count of the runtime-sized array that `e` names (a
+	/// storage variable or its last member): from the sizes buffer.
+	fn runtime_length(self, e: ExprId) -> ?str {
+		let v := self.root_var(e) else return none
+		let k := self.runtime_index(v)
+		if k < 0 {
+			return none
+		}
+		let t := self.c.decl_type(v)
+		let offset := self.runtime_offset(t)
+		let stride := self.c.stride_of(self.runtime_element(t))
+		"(wgsl_sizes[{k}] - {offset}u) / {stride}u"
+	}
+
+	fn runtime_index(self, v: i64) -> i64 {
+		for k in 0..len(self.runtime_vars) {
+			if self.runtime_vars[k] == v {
+				return k
+			}
+		}
+		-1
+	}
+
+	/// The module-scope variable a memory view or pointer expression is
+	/// rooted at.
+	fn root_var(self, e: ExprId) -> ?i64 {
+		match self.c.module.expr(e).kind {
+			Name(_, _) => match self.c.resolve(e) {
+				Decl(i) => match self.c.module.decls[i].kind {
+					Var(_, _, _) => i
+					_ => none
+				}
+				_ => none
+			}
+			Paren(x) => self.root_var(x)
+			Unary(_, x) => self.root_var(x)
+			Member(b, _) => self.root_var(b)
+			Index(b, _) => self.root_var(b)
+			_ => none
+		}
+	}
+
+	/// `b.name`: a structure member (a packed `vec3` read as a vector) or a
+	/// swizzle.
+	fn member_access(mut self, b: ExprId, name: str, raw: bool) -> str {
+		let bt := self.c.type_of(b)
+		let pointer := match self.c.type(bt) {
+			Ptr(_, _, _) => true
+			_ => false
+		}
+		let store := match self.c.type(bt) {
+			Ptr(_, s, _) => s
+			Ref(_, s, _) => s
+			_ => bt
+		}
+		match self.c.type(store) {
+			Struct(_, members, _, _) => {
+				let base := if pointer { "(*{self.expr(b, self.c.unknown_type())})" } else if raw or self.is_view(bt) { self.view(b) } else { self.expr(b, self.c.unknown_type()) }
+				let access := "{base}.{self.member(name)}"
+				for m in members {
+					if m.name == name {
+						match self.c.type(m.ty) {
+							Vector(n, _) => if n == 3 and not raw {
+								return "{self.ty(m.ty)}({access})"
+							}
+							_ => {}
+						}
+					}
+				}
+				access
+			}
+			_ => {
+				// A swizzle: read from the vector as a value unless it is
+				// written (a single component of a view stays a view).
+				let base := if pointer { "(*{self.expr(b, self.c.unknown_type())})" } else if raw { self.view(b) } else { self.expr(b, self.c.unknown_type()) }
+				"{base}.{name}"
+			}
+		}
+	}
+
+	// --- Calls ---
+
+	fn call(mut self, e: ExprId, args: [..]ExprId) -> str {
+		match self.c.resolve(e) {
+			Decl(i) => match self.c.module.decls[i].kind {
+				Function(_, _, _, _) => self.user_call(i, args)
+				_ => self.construct(e, args)
+			}
+			Predeclared(p) => if p in self.builtins { self.builtin(e, p, args) } else { self.construct(e, args) }
+			_ => self.construct(e, args)
+		}
+	}
+
+	fn user_call(mut self, f: i64, args: [..]ExprId) -> str {
+		let mut list: [..]str = []
+		for k in 0..len(args) {
+			list.append(self.expr(args[k], self.c.param_type(f, k)))
+		}
+		list.append_all(self.hidden_args(f))
+		"{self.function_name(f)}({list.join(", ")})"
+	}
+
+	/// A value constructor or conversion: `vec3<f32>(...)`, `S(...)`,
+	/// `array(...)`, `i32(x)`.
+	fn construct(mut self, e: ExprId, args: [..]ExprId) -> str {
+		let t := self.c.concretize(self.c.load(self.c.type_of(e)))
+		if len(args) == 0 {
+			return self.zero(t)
+		}
+		match self.c.type(t) {
+			Scalar(s) => self.convert(args[0], s, t)
+			Vector(n, s) => {
+				let st := self.c.intern(Type.Scalar(s))
+				// A vector of another scalar type is a conversion.
+				if len(args) == 1 {
+					let at := self.c.load(self.c.type_of(args[0]))
+					match self.c.type(at) {
+						Vector(_, from) => if from != s and not self.c.is_abstract(at) {
+							return self.convert(args[0], s, t)
+						}
+						_ => {}
+					}
+				}
+				let mut list: [..]str = []
+				for a in args {
+					let at := self.c.load(self.c.type_of(a))
+					let w := match self.c.type(at) {
+						Vector(m, _) => self.c.intern(Type.Vector(m, s))
+						_ => st
+					}
+					list.append(self.expr(a, w))
+				}
+				let _ := n
+				"{self.ty(t)}({list.join(", ")})"
+			}
+			Matrix(_, rows, s) => {
+				let col := self.c.intern(Type.Vector(rows, s))
+				let st := self.c.intern(Type.Scalar(s))
+				let mut list: [..]str = []
+				for a in args {
+					let at := self.c.load(self.c.type_of(a))
+					let w := match self.c.type(at) {
+						Vector(_, _) => col
+						Matrix(_, _, _) => t
+						_ => st
+					}
+					list.append(self.expr(a, w))
+				}
+				"{self.ty(t)}({list.join(", ")})"
+			}
+			Array(el, _) => {
+				let mut list: [..]str = []
+				for a in args {
+					list.append(self.expr(a, el))
+				}
+				"{self.ty(t)}\{{list.join(", ")}\}"
+			}
+			Struct(_, members, _, _) => {
+				let mut list: [..]str = []
+				for k in 0..len(args) {
+					if k < len(members) {
+						list.append(".{self.member(members[k].name)} = {self.expr(args[k], members[k].ty)}")
+					}
+				}
+				"{self.ty(t)}\{{list.join(", ")}\}"
+			}
+			_ => self.zero(t)
+		}
+	}
+
+	/// `T(x)` for scalar `s` (or a vector of it): a float made an integer
+	/// saturates (W3C WGSL, "Conversions"), which C++ leaves undefined.
+	fn convert(mut self, x: ExprId, s: Scalar, t: TypeId) -> str {
+		let from_t := self.c.load(self.c.type_of(x))
+		let v := self.expr(x, self.c.concretize(from_t))
+		let concrete := self.c.concretize(from_t)
+		let from := self.leaf(concrete) else s
+		let to_int := s == Scalar.I32 or s == Scalar.U32
+		let from_float := from == Scalar.F32 or from == Scalar.F16
+		if to_int and from_float {
+			let ft := self.ty(self.c.with_scalar(t, from))
+			let rty := self.ty(t)
+			self.float_to_int_helper(rty, ft, s, from)
+			return "wgsl_ftoi_{sanitize(rty)}({v})"
+		}
+		"{self.ty(t)}({v})"
+	}
+
+	/// The saturating conversion of float type `ft` to integer type `rty`.
+	fn float_to_int_helper(mut self, rty: str, ft: str, s: Scalar, from: Scalar) {
+		let suffix := if from == Scalar.F16 { "h" } else { "f" }
+		// The largest float below the integer range's end, and the ends.
+		let low := if s == Scalar.I32 { if from == Scalar.F16 { "-65504.0" } else { "-2147483648.0" } } else { "0.0" }
+		let high := if s == Scalar.I32 { if from == Scalar.F16 { "65504.0" } else { "2147483520.0" } } else { if from == Scalar.F16 { "65504.0" } else { "4294967040.0" } }
+		// Out of range, the result is that end itself (W3C WGSL, "Floating
+		// Point Conversion": clamped to the values both types hold), not the
+		// integer type's own end: `i32(3e9)` is 2147483520, the largest f32
+		// below 2^31 (found by running it against naga).
+		let min_v := if s == Scalar.I32 { if from == Scalar.F16 { "{rty}(-65504)" } else { "{rty}(-2147483647 - 1)" } } else { "{rty}(0u)" }
+		let max_v := if s == Scalar.I32 { if from == Scalar.F16 { "{rty}(65504)" } else { "{rty}(2147483520)" } } else { if from == Scalar.F16 { "{rty}(65504u)" } else { "{rty}(4294967040u)" } }
+		let code := "{rty} wgsl_ftoi_{sanitize(rty)}({ft} v) \{\n\treturn metal::select({max_v}, metal::select({rty}(v), {min_v}, v < {ft}({low}{suffix})), v <= {ft}({high}{suffix}));\n\}"
+		self.helper("ftoi/{rty}/{ft}", code)
+	}
+
+	/// A builtin function call (W3C WGSL, "Built-in Functions").
+	fn builtin(mut self, e: ExprId, name: str, args: [..]ExprId) -> str {
+		let result := self.c.concretize(self.c.load(self.c.type_of(e)))
+		let rs := self.leaf(result) else Scalar.F32
+		let mut a: [..]str = []
+		let mut at: [..]TypeId = []
+		// A texture builtin's abstract argument is an integer (coordinates,
+		// level, layer, offset, component) or a float (coordinates), as is;
+		// `textureStore`'s value takes the texture's channel type.
+		let texture := name.starts_with("texture")
+		let mut channel := Scalar.F32
+		if name == "textureStore" and len(args) > 0 {
+			match self.c.type(self.c.type_of(args[0])) {
+				Texture(_, _, _, format, _) => channel = if format.ends_with("sint") { Scalar.I32 } else if format.ends_with("uint") { Scalar.U32 } else { Scalar.F32 }
+				_ => {}
+			}
+		}
+		// An atomic builtin's values have the atomic's element type.
+		let mut element := Scalar.I32
+		let atomic := name.starts_with("atomic") and len(args) > 0
+		if atomic {
+			match self.c.type(self.c.type_of(args[0])) {
+				Ptr(_, store, _) => element = self.leaf(store) else Scalar.I32
+				_ => {}
+			}
+		}
+		for k in 0..len(args) {
+			let t0 := self.c.load(self.c.type_of(args[k]))
+			let want := if atomic and k > 0 and self.c.is_abstract(t0) {
+				self.c.with_scalar(t0, element)
+			} else if texture and self.c.is_abstract(t0) {
+				if name == "textureStore" and k == len(args) - 1 { self.c.with_scalar(t0, channel) } else { self.c.with_scalar(t0, self.texture_param_scalar(name, args, k)) }
+			} else if self.c.is_abstract(t0) {
+				let from := self.leaf(t0) else Scalar.AbstractInt
+				let to := bi.arg_scalar(name, k, from, rs)
+				let s := if to == Scalar.AbstractInt { Scalar.I32 } else if to == Scalar.AbstractFloat { Scalar.F32 } else { to }
+				self.c.with_scalar(t0, s)
+			} else { t0 }
+			at.append(self.c.concretize(want))
+			a.append(self.expr(args[k], want))
+		}
+		let rty := self.ty(result)
+		match name {
+			"abs", "acos", "acosh", "asin", "asinh", "atan", "atanh", "ceil", "cos", "cosh", "cross", "determinant", "distance", "exp", "exp2", "floor", "fma", "fract", "length", "log", "log2", "normalize", "pow", "reflect", "refract", "saturate", "sin", "sinh", "smoothstep", "sqrt", "step", "tan", "tanh", "transpose", "trunc", "atan2", "ldexp", "faceForward", "mix" => {
+				let msl := match name {
+					"faceForward" => "faceforward"
+					_ => name
+				}
+				"metal::{msl}({self.same_shape_args(name, a, at, result)})"
+			}
+			"min", "max", "clamp" => "metal::{name}({self.same_shape_args(name, a, at, result)})"
+			"countLeadingZeros" => "metal::clz({a[0]})"
+			"countOneBits" => "metal::popcount({a[0]})"
+			"countTrailingZeros" => "metal::ctz({a[0]})"
+			"reverseBits" => "metal::reverse_bits({a[0]})"
+			"inverseSqrt" => "metal::rsqrt({a[0]})"
+			"round" => "metal::rint({a[0]})"
+			"sign" => if rs == Scalar.I32 {
+				"metal::select(metal::select({rty}(0), {rty}(-1), {a[0]} < {rty}(0)), {rty}(1), {a[0]} > {rty}(0))"
+			} else {
+				"metal::sign({a[0]})"
+			}
+			"degrees" => "({a[0]} * {rty}(57.295779513082323))"
+			"radians" => "({a[0]} * {rty}(0.017453292519943295))"
+			"dot" => if rs == Scalar.I32 or rs == Scalar.U32 {
+				self.int_dot(a[0], a[1], at[0], rty)
+			} else {
+				"metal::dot({a[0]}, {a[1]})"
+			}
+			"select" => "metal::select({a[0]}, {a[1]}, {a[2]})"
+			"all" => if self.is_vector(at[0]) { "metal::all({a[0]})" } else { "({a[0]})" }
+			"any" => if self.is_vector(at[0]) { "metal::any({a[0]})" } else { "({a[0]})" }
+			"extractBits" => "metal::extract_bits({a[0]}, metal::min({a[1]}, 32u), metal::min({a[2]}, 32u - metal::min({a[1]}, 32u)))"
+			"insertBits" => "metal::insert_bits({a[0]}, {a[1]}, metal::min({a[2]}, 32u), metal::min({a[3]}, 32u - metal::min({a[2]}, 32u)))"
+			"firstLeadingBit" => self.first_leading_bit(a[0], result, rs)
+			"firstTrailingBit" => "metal::select({rty}(metal::ctz({a[0]})), {rty}(-1), {a[0]} == {rty}(0))"
+			"frexp", "modf" => self.split_float(name, a[0], at[0], result)
+			"quantizeToF16" => "{rty}({self.ty(self.c.with_scalar(result, Scalar.F16))}({a[0]}))"
+			"pack4x8snorm" => "metal::pack_float_to_snorm4x8({a[0]})"
+			"pack4x8unorm" => "metal::pack_float_to_unorm4x8({a[0]})"
+			"pack2x16snorm" => "metal::pack_float_to_snorm2x16({a[0]})"
+			"pack2x16unorm" => "metal::pack_float_to_unorm2x16({a[0]})"
+			"pack2x16float" => "as_type<uint>(half2({a[0]}))"
+			"unpack4x8snorm" => "metal::unpack_snorm4x8_to_float({a[0]})"
+			"unpack4x8unorm" => "metal::unpack_unorm4x8_to_float({a[0]})"
+			"unpack2x16snorm" => "metal::unpack_snorm2x16_to_float({a[0]})"
+			"unpack2x16unorm" => "metal::unpack_unorm2x16_to_float({a[0]})"
+			"unpack2x16float" => "float2(as_type<half2>({a[0]}))"
+			"pack4xI8" => "as_type<uint>(char4({a[0]}))"
+			"pack4xU8" => "as_type<uint>(uchar4({a[0]}))"
+			"pack4xI8Clamp" => "as_type<uint>(char4(metal::clamp({a[0]}, int4(-128), int4(127))))"
+			"pack4xU8Clamp" => "as_type<uint>(uchar4(metal::min({a[0]}, uint4(255u))))"
+			"unpack4xI8" => "int4(as_type<char4>({a[0]}))"
+			"unpack4xU8" => "uint4(as_type<uchar4>({a[0]}))"
+			"dot4I8Packed" => self.int_dot("int4(as_type<char4>({a[0]}))", "int4(as_type<char4>({a[1]}))", self.c.intern(Type.Vector(4, Scalar.I32)), "int")
+			"dot4U8Packed" => self.int_dot("uint4(as_type<uchar4>({a[0]}))", "uint4(as_type<uchar4>({a[1]}))", self.c.intern(Type.Vector(4, Scalar.U32)), "uint")
+			"bitcast" => "as_type<{rty}>({a[0]})"
+			"arrayLength" => self.array_length(args[0])
+			"workgroupBarrier" => "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup)"
+			"storageBarrier" => "metal::threadgroup_barrier(metal::mem_flags::mem_device)"
+			"textureBarrier" => "metal::threadgroup_barrier(metal::mem_flags::mem_texture)"
+			"workgroupUniformLoad" => {
+				self.helper("workgroupUniformLoad", "template<typename T>\nT wgsl_workgroup_uniform_load(threadgroup T* p) \{\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\tT v = *p;\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\treturn v;\n\}\nint wgsl_workgroup_uniform_load(threadgroup metal::atomic_int* p) \{\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\tint v = metal::atomic_load_explicit(p, metal::memory_order_relaxed);\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\treturn v;\n\}\nuint wgsl_workgroup_uniform_load(threadgroup metal::atomic_uint* p) \{\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\tuint v = metal::atomic_load_explicit(p, metal::memory_order_relaxed);\n\tmetal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\treturn v;\n\}")
+				"wgsl_workgroup_uniform_load({a[0]})"
+			}
+			"dpdx", "dpdxCoarse", "dpdxFine" => "metal::dfdx({a[0]})"
+			"dpdy", "dpdyCoarse", "dpdyFine" => "metal::dfdy({a[0]})"
+			"fwidth", "fwidthCoarse", "fwidthFine" => "metal::fwidth({a[0]})"
+			_ => self.builtin_more(e, name, args, a, at, result)
+		}
+	}
+
+	/// Arguments for a Metal function that wants them all of one shape: a
+	/// scalar beside vectors is spread (`mix(v, w, 0.5)`, `clamp(v, 0, 1)`).
+	fn same_shape_args(mut self, name: str, a: [..]str, at: [..]TypeId, result: TypeId) -> str {
+		let keep := ["length", "distance", "cross", "determinant", "transpose", "normalize", "reflect", "refract", "faceForward", "ldexp"]
+		if keep.contains(name) or not self.is_vector(result) {
+			return a.join(", ")
+		}
+		let mut out: [..]str = []
+		for k in 0..len(a) {
+			if self.is_vector(at[k]) {
+				out.append(a[k])
+			} else {
+				out.append("{self.ty(result)}({a[k]})")
+			}
+		}
+		out.join(", ")
+	}
+
+	fn is_vector(self, t: TypeId) -> bool {
+		match self.c.type(t) {
+			Vector(_, _) => true
+			_ => false
+		}
+	}
+
+	/// `dot` of integer vectors (Metal's is for floats).
+	fn int_dot(mut self, x: str, y: str, t: TypeId, rty: str) -> str {
+		let n := match self.c.type(t) {
+			Vector(w, _) => w
+			_ => 1
+		}
+		let vty := self.ty(t)
+		let names := ["x", "y", "z", "w"]
+		let mut terms: [..]str = []
+		for k in 0..n {
+			terms.append("a.{names[k]} * b.{names[k]}")
+		}
+		self.helper("dot/{vty}", "{rty} wgsl_dot({vty} a, {vty} b) \{\n\treturn {terms.join(" + ")};\n\}")
+		"wgsl_dot({x}, {y})"
+	}
+
+	/// The position of the most significant bit that differs from the sign
+	/// bit (signed) or is set (unsigned); -1 when there is none.
+	fn first_leading_bit(mut self, x: str, result: TypeId, rs: Scalar) -> str {
+		let rty := self.ty(result)
+		if rs == Scalar.I32 {
+			// For a negative value, look at its complement.
+			let u := self.unsigned_of(result)
+			let flipped := "metal::select(as_type<{u}>({x}), as_type<{u}>(~{x}), {x} < {rty}(0))"
+			return "metal::select({rty}(31) - {rty}(metal::clz({flipped})), {rty}(-1), {flipped} == {u}(0u))"
+		}
+		"metal::select({rty}(31u - metal::clz({x})), {rty}(4294967295u), {x} == {rty}(0u))"
+	}
+
+	/// `frexp` and `modf`: Metal returns one part and stores the other.
+	fn split_float(mut self, name: str, x: str, t: TypeId, result: TypeId) -> str {
+		let rty := self.ty(result)
+		let ft := self.ty(t)
+		if name == "frexp" {
+			let et := self.ty(self.c.with_scalar(t, Scalar.I32))
+			self.helper("frexp/{rty}", "{rty} wgsl_frexp_{sanitize(rty)}({ft} x) \{\n\t{et} e;\n\t{ft} f = metal::frexp(x, e);\n\treturn {rty}\{.fract = f, .exp = e\};\n\}")
+			return "wgsl_frexp_{sanitize(rty)}({x})"
+		}
+		self.helper("modf/{rty}", "{rty} wgsl_modf_{sanitize(rty)}({ft} x) \{\n\t{ft} w;\n\t{ft} f = metal::modf(x, w);\n\treturn {rty}\{.fract = f, .whole = w\};\n\}")
+		"wgsl_modf_{sanitize(rty)}({x})"
+	}
+
+	/// `arrayLength(&v)`: the element count of a runtime-sized array, from
+	/// the sizes buffer.
+	fn array_length(mut self, p: ExprId) -> str {
+		if let n := self.runtime_length(p) {
+			return "({n})"
+		}
+		self.fail(self.c.module.expr_start(p), self.c.module.expr_end(p), "`arrayLength` of a pointer parameter is not translated to MSL yet")
+		"0u"
+	}
+
+	// --- Textures, atomics, subgroups ---
+
+	/// A texture type: Metal's `texture2d<float, access::sample>` and the
+	/// others; a storage texture reads and writes the channel type of its
+	/// format.
+	fn texture_type(mut self, kind: types.TextureKind, dim: types.Dim, sampled: TypeId, format: str, access: Access) -> str {
+		let base := match dim {
+			D1 => "texture1d"
+			D2 => "texture2d"
+			D2Array => "texture2d_array"
+			D3 => "texture3d"
+			Cube => "texturecube"
+			CubeArray => "texturecube_array"
+		}
+		match kind {
+			Sampled => "metal::{base}<{self.channel(sampled)}, metal::access::sample>"
+			Multisampled => "metal::texture2d_ms<{self.channel(sampled)}, metal::access::read>"
+			Depth => {
+				let depth := match dim {
+					D2 => "depth2d"
+					D2Array => "depth2d_array"
+					Cube => "depthcube"
+					CubeArray => "depthcube_array"
+					_ => "depth2d"
+				}
+				"metal::{depth}<float, metal::access::sample>"
+			}
+			DepthMultisampled => "metal::depth2d_ms<float, metal::access::read>"
+			Storage => {
+				let a := match access {
+					Read => "read"
+					Write => "write"
+					ReadWrite => "read_write"
+				}
+				"metal::{base}<{format_channel(format)}, metal::access::{a}>"
+			}
+			// An external texture is read as one RGBA plane (the multi-planar
+			// video case and its color conversion are std.gpu's).
+			External => "metal::texture2d<float, metal::access::sample>"
+		}
+	}
+
+	fn channel(self, t: TypeId) -> str {
+		match self.leaf(t) {
+			some(s) => match s {
+				I32 => "int"
+				U32 => "uint"
+				_ => "float"
+			}
+			none => "float"
+		}
+	}
+
+	/// The texture of a texture builtin's call: its index among the
+	/// arguments (`textureGather` may start with the component) and type.
+	fn texture_arg(self, at: [..]TypeId) -> (i64, types.Type) {
+		for k in 0..len(at) {
+			match self.c.type(at[k]) {
+				Texture(kind, dim, sampled, format, access) => return (k, Type.Texture(kind, dim, sampled, format, access))
+				_ => {}
+			}
+		}
+		(-1, Type.Unknown)
+	}
+
+	/// The scalar of argument `k` of texture builtin `name` (W3C WGSL,
+	/// "Texture Built-in Functions"): after the texture and the sampler of
+	/// a sampling builtin come float coordinates, an integer layer for an
+	/// arrayed texture, the builtin's float values (bias, level, gradients,
+	/// depth reference) and an integer offset; everything else is an
+	/// integer (`textureLoad`'s coordinates, levels, `textureGather`'s
+	/// component).
+	fn texture_param_scalar(self, name: str, args: [..]ExprId, k: i64) -> Scalar {
+		let sampling := name.starts_with("textureSample") or name.starts_with("textureGather")
+		if not sampling {
+			return Scalar.I32
+		}
+		let mut tex := -1
+		let mut arrayed := false
+		for i in 0..len(args) {
+			match self.c.type(self.c.type_of(args[i])) {
+				Texture(_, dim, _, _, _) => {
+					tex = i
+					arrayed = dim == types.Dim.D2Array or dim == types.Dim.CubeArray
+				}
+				_ => {}
+			}
+		}
+		if tex < 0 or k <= tex + 1 {
+			return Scalar.I32
+		}
+		let coords := tex + 2
+		if k == coords {
+			return Scalar.F32
+		}
+		let first_value := if arrayed { coords + 2 } else { coords + 1 }
+		if arrayed and k == coords + 1 {
+			return Scalar.I32
+		}
+		let values := match name {
+			"textureSampleGrad" => 2
+			"textureSampleBias", "textureSampleLevel", "textureSampleCompare", "textureSampleCompareLevel", "textureGatherCompare" => 1
+			_ => 0
+		}
+		if k >= first_value and k < first_value + values {
+			return Scalar.F32
+		}
+		Scalar.I32
+	}
+
+	/// The builtins: textures, atomics, subgroups and quads.
+	fn builtin_more(mut self, e: ExprId, name: str, args: [..]ExprId, a: [..]str, at: [..]TypeId, result: TypeId) -> str {
+		if name.starts_with("texture") {
+			return self.texture_builtin(e, name, a, at, result)
+		}
+		if name.starts_with("atomic") {
+			return self.atomic_builtin(name, a, result)
+		}
+		if name.starts_with("subgroup") or name.starts_with("quad") {
+			return self.subgroup_builtin(name, a, at)
+		}
+		let _ := len(args)
+		self.fail(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}` is not translated to MSL")
+		"0"
+	}
+
+	fn texture_builtin(mut self, e: ExprId, name: str, a: [..]str, at: [..]TypeId, result: TypeId) -> str {
+		let k, t := self.texture_arg(at)
+		if k < 0 {
+			self.fail(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}` without a texture")
+			return "0"
+		}
+		let kind, dim := match t {
+			Texture(kd, dm, _, _, _) => (kd, dm)
+			_ => (types.TextureKind.Sampled, types.Dim.D2)
+		}
+		let tex := a[k]
+		let arrayed := dim == types.Dim.D2Array or dim == types.Dim.CubeArray
+		let ms := kind == types.TextureKind.Multisampled or kind == types.TextureKind.DepthMultisampled
+		let storage := kind == types.TextureKind.Storage
+		let depth := kind == types.TextureKind.Depth or kind == types.TextureKind.DepthMultisampled
+		let rest := a[k + 1..].clone()
+		match name {
+			"textureDimensions" => self.dimensions(tex, dim, ms or storage, rest)
+			"textureNumLayers" => "{tex}.get_array_size()"
+			"textureNumLevels" => "{tex}.get_num_mip_levels()"
+			"textureNumSamples" => "{tex}.get_num_samples()"
+			"textureLoad" => self.texture_load(tex, dim, ms, storage, depth, arrayed, rest, result)
+			"textureStore" => self.texture_store(tex, dim, arrayed, rest)
+			"textureSample" => "{tex}.sample({self.sample_args(dim, arrayed, rest, a[k + 1], 2, "", false)})"
+			"textureSampleBias" => "{tex}.sample({self.sample_args(dim, arrayed, rest, a[k + 1], 3, "metal::bias", true)})"
+			"textureSampleLevel" => "{tex}.sample({self.sample_args(dim, arrayed, rest, a[k + 1], 3, "metal::level", true)})"
+			"textureSampleGrad" => {
+				let gradient := match dim {
+					D3 => "metal::gradient3d"
+					Cube, CubeArray => "metal::gradientcube"
+					_ => "metal::gradient2d"
+				}
+				"{tex}.sample({self.grad_args(arrayed, rest, gradient)})"
+			}
+			"textureSampleCompare" => "{tex}.sample_compare({self.sample_args(dim, arrayed, rest, a[k + 1], 3, "", false)})"
+			"textureSampleCompareLevel" => "{tex}.sample_compare({self.compare_level_args(arrayed, rest)})"
+			"textureSampleBaseClampToEdge" => {
+				// The coordinates clamped half a texel inside the edges.
+				let s := rest[0]
+				let c := rest[1]
+				"{tex}.sample({s}, metal::clamp({c}, float2(0.5f) / float2({tex}.get_width(0), {tex}.get_height(0)), float2(1.0f) - float2(0.5f) / float2({tex}.get_width(0), {tex}.get_height(0))), metal::level(0.0f))"
+			}
+			"textureGather" => self.gather(tex, k, a, arrayed, depth, dim == types.Dim.Cube or dim == types.Dim.CubeArray, rest)
+			"textureGatherCompare" => "{tex}.gather_compare({self.sample_args(dim, arrayed, rest, a[k + 1], 3, "", false)})"
+			_ => {
+				self.fail(self.c.module.expr_start(e), self.c.module.expr_end(e), "`{name}` is not translated to MSL")
+				"0"
+			}
+		}
+	}
+
+	/// `textureDimensions(t[, level])`: the level clamped to the levels
+	/// there are.
+	fn dimensions(mut self, tex: str, dim: types.Dim, no_level: bool, rest: [..]str) -> str {
+		// Metal's 1D textures have one level and take none.
+		let l := if no_level or len(rest) == 0 or dim == types.Dim.D1 { "" } else { "metal::min(uint({rest[0]}), {tex}.get_num_mip_levels() - 1u)" }
+		let w := if l == "" { "{tex}.get_width()" } else { "{tex}.get_width({l})" }
+		let h := if l == "" { "{tex}.get_height()" } else { "{tex}.get_height({l})" }
+		let d := if l == "" { "{tex}.get_depth()" } else { "{tex}.get_depth({l})" }
+		match dim {
+			D1 => w
+			D3 => "uint3({w}, {h}, {d})"
+			_ => "uint2({w}, {h})"
+		}
+	}
+
+	/// `textureLoad`: the coordinates (and level, layer, sample) clamped
+	/// into the texture (WebGPU's robust access).
+	fn texture_load(mut self, tex: str, dim: types.Dim, ms: bool, storage: bool, depth: bool, arrayed: bool, rest: [..]str, result: TypeId) -> str {
+		let _ := depth
+		let _ := result.number()
+		let c := rest[0]
+		let mut extra: [..]str = []
+		let mut level := "0u"
+		let mut i := 1
+		let mut layer := ""
+		if arrayed {
+			layer = "metal::min(uint({rest[1]}), {tex}.get_array_size() - 1u)"
+			i = 2
+		}
+		if ms {
+			extra.append("uint({rest[i]})")
+		} else if not storage and i < len(rest) {
+			level = "metal::min(uint({rest[i]}), {tex}.get_num_mip_levels() - 1u)"
+		}
+		let size := match dim {
+			D1 => "{tex}.get_width()"
+			D3 => if storage { "uint3({tex}.get_width(), {tex}.get_height(), {tex}.get_depth())" } else { "uint3({tex}.get_width({level}), {tex}.get_height({level}), {tex}.get_depth({level}))" }
+			_ => if storage or ms { "uint2({tex}.get_width(), {tex}.get_height())" } else { "uint2({tex}.get_width({level}), {tex}.get_height({level}))" }
+		}
+		let cty := match dim {
+			D1 => "uint"
+			D3 => "uint3"
+			_ => "uint2"
+		}
+		let coord := "metal::min({cty}({c}), {size} - {cty}(1u))"
+		let mut list := [..][coord]
+		if layer != "" {
+			list.append(layer)
+		}
+		list.append_all(extra)
+		// Metal's 1D textures have one level and take none.
+		if not ms and not storage and dim != types.Dim.D1 {
+			list.append(level)
+		}
+		"{tex}.read({list.join(", ")})"
+	}
+
+	/// `textureStore(t, coords[, layer], value)`.
+	fn texture_store(mut self, tex: str, dim: types.Dim, arrayed: bool, rest: [..]str) -> str {
+		let cty := match dim {
+			D1 => "uint"
+			D3 => "uint3"
+			_ => "uint2"
+		}
+		let value := rest[len(rest) - 1]
+		if arrayed {
+			return "{tex}.write({value}, {cty}({rest[0]}), uint({rest[1]}))"
+		}
+		"{tex}.write({value}, {cty}({rest[0]}))"
+	}
+
+	/// The arguments of `sample` / `sample_compare` / `gather_compare`:
+	/// sampler, coordinates, layer (as `uint`), then the argument at
+	/// position `fixed` (bias, level, depth reference; wrapped in `wrap`),
+	/// then an offset.
+	fn sample_args(mut self, dim: types.Dim, arrayed: bool, rest: [..]str, sampler: str, fixed: i64, wrap: str, float_level: bool) -> str {
+		let _ := sampler
+		let mut list := [..][rest[0], rest[1]]
+		let mut i := 2
+		if arrayed {
+			list.append("uint({rest[2]})")
+			i = 3
+		}
+		// `fixed` counts from the texture: 2 is "nothing more", 3 one value.
+		if fixed == 3 and i < len(rest) {
+			let v := if float_level { "float({rest[i]})" } else { rest[i] }
+			// Metal's 1D textures have one level: no level option.
+			if not (dim == types.Dim.D1 and wrap == "metal::level") {
+				list.append(if wrap == "" { v } else { "{wrap}({v})" })
+			}
+			i += 1
+		}
+		if i < len(rest) {
+			list.append(rest[i])
+		}
+		list.join(", ")
+	}
+
+	fn grad_args(mut self, arrayed: bool, rest: [..]str, gradient: str) -> str {
+		let mut list := [..][rest[0], rest[1]]
+		let mut i := 2
+		if arrayed {
+			list.append("uint({rest[2]})")
+			i = 3
+		}
+		list.append("{gradient}({rest[i]}, {rest[i + 1]})")
+		i += 2
+		if i < len(rest) {
+			list.append(rest[i])
+		}
+		list.join(", ")
+	}
+
+	fn compare_level_args(mut self, arrayed: bool, rest: [..]str) -> str {
+		let mut list := [..][rest[0], rest[1]]
+		let mut i := 2
+		if arrayed {
+			list.append("uint({rest[2]})")
+			i = 3
+		}
+		list.append(rest[i])
+		list.append("metal::level(0.0f)")
+		i += 1
+		if i < len(rest) {
+			list.append(rest[i])
+		}
+		list.join(", ")
+	}
+
+	/// `textureGather([component,] t, s, coords[, layer][, offset])`.
+	fn gather(mut self, tex: str, k: i64, a: [..]str, arrayed: bool, depth: bool, cube: bool, rest: [..]str) -> str {
+		let mut list := [..][rest[0], rest[1]]
+		let mut i := 2
+		if arrayed {
+			list.append("uint({rest[2]})")
+			i = 3
+		}
+		let offset := if i < len(rest) { rest[i] } else { "int2(0)" }
+		if depth {
+			if i < len(rest) {
+				list.append(offset)
+			}
+			return "{tex}.gather({list.join(", ")})"
+		}
+		// A cube texture's gather has no offset.
+		if not cube {
+			list.append(offset)
+		}
+		let component := if k > 0 { a[0] } else { "0" }
+		let which := match component {
+			"0", "0u", "0i" => "x"
+			"1", "1u", "1i" => "y"
+			"2", "2u", "2i" => "z"
+			_ => "w"
+		}
+		list.append("metal::component::{which}")
+		"{tex}.gather({list.join(", ")})"
+	}
+
+	/// An atomic builtin: Metal's `_explicit` functions with relaxed
+	/// order (W3C WGSL: atomics are relaxed).
+	fn atomic_builtin(mut self, name: str, a: [..]str, result: TypeId) -> str {
+		let order := "metal::memory_order_relaxed"
+		match name {
+			"atomicLoad" => "metal::atomic_load_explicit({a[0]}, {order})"
+			"atomicStore" => "metal::atomic_store_explicit({a[0]}, {a[1]}, {order})"
+			"atomicAdd" => "metal::atomic_fetch_add_explicit({a[0]}, {a[1]}, {order})"
+			"atomicSub" => "metal::atomic_fetch_sub_explicit({a[0]}, {a[1]}, {order})"
+			"atomicMax" => "metal::atomic_fetch_max_explicit({a[0]}, {a[1]}, {order})"
+			"atomicMin" => "metal::atomic_fetch_min_explicit({a[0]}, {a[1]}, {order})"
+			"atomicAnd" => "metal::atomic_fetch_and_explicit({a[0]}, {a[1]}, {order})"
+			"atomicOr" => "metal::atomic_fetch_or_explicit({a[0]}, {a[1]}, {order})"
+			"atomicXor" => "metal::atomic_fetch_xor_explicit({a[0]}, {a[1]}, {order})"
+			"atomicExchange" => "metal::atomic_exchange_explicit({a[0]}, {a[1]}, {order})"
+			"atomicStoreMax" => "metal::atomic_max_explicit({a[0]}, as_type<ulong>({a[1]}), {order})"
+			"atomicStoreMin" => "metal::atomic_min_explicit({a[0]}, as_type<ulong>({a[1]}), {order})"
+			"atomicCompareExchangeWeak" => {
+				let rty := self.ty(result)
+				self.helper("cas/{rty}", "template<typename A, typename T>\n{rty} wgsl_atomic_cas_{sanitize(rty)}(A a, T cmp, T v) \{\n\tT old = cmp;\n\tbool exchanged = metal::atomic_compare_exchange_weak_explicit(a, &old, v, metal::memory_order_relaxed, metal::memory_order_relaxed);\n\treturn {rty}\{.old_value = old, .exchanged = exchanged\};\n\}")
+				"wgsl_atomic_cas_{sanitize(rty)}({a[0]}, {a[1]}, {a[2]})"
+			}
+			_ => "0"
+		}
+	}
+
+	/// Subgroup and quad operations: Metal's SIMD-group and quad-group
+	/// functions.
+	fn subgroup_builtin(mut self, name: str, a: [..]str, at: [..]TypeId) -> str {
+		let _ := len(at)
+		match name {
+			"subgroupAdd" => "metal::simd_sum({a[0]})"
+			"subgroupMul" => "metal::simd_product({a[0]})"
+			"subgroupMax" => "metal::simd_max({a[0]})"
+			"subgroupMin" => "metal::simd_min({a[0]})"
+			"subgroupAnd" => "metal::simd_and({a[0]})"
+			"subgroupOr" => "metal::simd_or({a[0]})"
+			"subgroupXor" => "metal::simd_xor({a[0]})"
+			"subgroupAll" => "metal::simd_all({a[0]})"
+			"subgroupAny" => "metal::simd_any({a[0]})"
+			"subgroupInclusiveAdd" => "metal::simd_prefix_inclusive_sum({a[0]})"
+			"subgroupExclusiveAdd" => "metal::simd_prefix_exclusive_sum({a[0]})"
+			"subgroupInclusiveMul" => "metal::simd_prefix_inclusive_product({a[0]})"
+			"subgroupExclusiveMul" => "metal::simd_prefix_exclusive_product({a[0]})"
+			"subgroupBroadcast" => "metal::simd_broadcast({a[0]}, ushort({a[1]}))"
+			"subgroupBroadcastFirst" => "metal::simd_broadcast_first({a[0]})"
+			"subgroupShuffle" => "metal::simd_shuffle({a[0]}, ushort({a[1]}))"
+			"subgroupShuffleXor" => "metal::simd_shuffle_xor({a[0]}, ushort({a[1]}))"
+			"subgroupShuffleUp" => "metal::simd_shuffle_up({a[0]}, ushort({a[1]}))"
+			"subgroupShuffleDown" => "metal::simd_shuffle_down({a[0]}, ushort({a[1]}))"
+			"subgroupElect" => "metal::simd_is_first()"
+			"subgroupBallot" => {
+				// A 64-bit mask in the first two words.
+				"uint4(as_type<uint2>(static_cast<ulong>(metal::simd_ballot({a[0]}))), 0u, 0u)"
+			}
+			"quadBroadcast" => "metal::quad_broadcast({a[0]}, ushort({a[1]}))"
+			"quadSwapX" => "metal::quad_shuffle_xor({a[0]}, ushort(1u))"
+			"quadSwapY" => "metal::quad_shuffle_xor({a[0]}, ushort(2u))"
+			"quadSwapDiagonal" => "metal::quad_shuffle_xor({a[0]}, ushort(3u))"
+			_ => "0"
+		}
+	}
+
+	// --- Entry points ---
+
+	/// The Metal entry point of WGSL entry point `f`: it receives Metal's
+	/// inputs and the resources in their slots, declares the private and
+	/// workgroup variables, calls the WGSL body and returns Metal's outputs.
+	fn entry_point(mut self, f: i64) {
+		let d := self.c.module.decls[f].clone()
+		let params, result_attrs := match d.kind {
+			Function(ps, _, ra, _) => (ps, ra)
+			_ => return
+		}
+		let stage := stage_of(d.attrs)
+		let name := self.names.get(f) else "entry"
+		self.function_taken = {}
+		let mut io := Io{params: [], attrs: {}, in_members: [], prologue: []}
+		// The WGSL parameters, from Metal's inputs.
+		let mut args: [..]str = []
+		for k in 0..len(params) {
+			args.append(self.input(stage, params[k].attrs, self.c.param_type(f, k), params[k].name.name, io))
+		}
+		let entry := self.entry_info(f, io)
+		args.append_all(self.hidden_args(f))
+		self.private_and_workgroup(f, io)
+		if len(io.in_members) > 0 {
+			self.structs.append("struct {name}_in \{\n{io.in_members.join("\n")}\n\};")
+			io.params.insert(0, "{name}_in wgsl_in [[stage_in]]")
+		}
+		let result := self.c.result_type(f)
+		let has_result := not self.c.is_unknown(result) and not self.c.type_is_void(result)
+		let mut out_members: [..]str = []
+		let mut out_copy: [..]str = []
+		if has_result {
+			self.outputs(stage, result_attrs, result, out_members, out_copy)
+		}
+		if stage == "vertex" and self.point_size {
+			out_members.append("\tfloat wgsl_point_size [[point_size]];")
+			out_copy.append("wgsl_o.wgsl_point_size = 1.0f;")
+		}
+		// A pipeline's sample mask: ANDed into the mask the shader writes
+		// itself, or a result member of its own.
+		if stage == "fragment" and self.sample_mask != 0xFFFFFFFF {
+			let mut written := ""
+			for m in out_members {
+				if m.ends_with(" [[sample_mask]];") {
+					// "\t<type> <name> [[sample_mask]];"
+					written = m.trim().split(" ")[1]
+				}
+			}
+			if written != "" {
+				out_copy.append("wgsl_o.{written} &= {self.sample_mask}u;")
+			} else {
+				out_members.append("\tuint wgsl_sample_mask [[sample_mask]];")
+				out_copy.append("wgsl_o.wgsl_sample_mask = {self.sample_mask}u;")
+			}
+		}
+		let ret := if len(out_members) > 0 { "{name}_out" } else { "void" }
+		if len(out_members) > 0 {
+			self.structs.append("struct {name}_out \{\n{out_members.join("\n")}\n\};")
+		}
+		let keyword := if stage == "compute" { "kernel" } else { stage }
+		self.line("{keyword} {ret} {name}({io.params.join(", ")}) \{")
+		self.depth += 1
+		for p in io.prologue {
+			self.line(p)
+		}
+		let call := "{self.function_name(f)}({args.join(", ")})"
+		if has_result {
+			self.line("{self.ty(result)} const wgsl_r = {call};")
+		} else {
+			self.line("{call};")
+		}
+		// (Without a WGSL result there may still be Metal outputs: the
+		// sample mask.)
+		if len(out_members) > 0 {
+			self.line("{name}_out wgsl_o = \{\};")
+			for line in out_copy {
+				self.line(line)
+			}
+			self.line("return wgsl_o;")
+		}
+		self.depth -= 1
+		self.line("\}")
+		self.line("")
+		self.entries.append(entry)
+	}
+
+	/// What the library says about entry point `f`: its names, stage,
+	/// resources (in order of (group, binding), in flat slots, whose Metal
+	/// parameters go to `io`) and workgroup size.
+	fn entry_info(mut self, f: i64, io: mut Io) -> EntryPoint {
+		let d := self.c.module.decls[f].clone()
+		let stage := stage_of(d.attrs)
+		let name := self.names.get(f) else "entry"
+		let mut entry := EntryPoint{name: d.name.name, msl_name: name, stage: stage, resources: [], sizes_slot: -1, sizes: [], workgroup_size: [0, 0, 0]}
+		self.resources(f, entry, io)
+		if stage == "compute" {
+			entry.workgroup_size = self.workgroup_size(d.attrs)
+		}
+		if stage == "fragment" {
+			let result := self.c.result_type(f)
+			if not self.c.is_unknown(result) and not self.c.type_is_void(result) {
+				let attrs := match d.kind {
+					Function(_, _, result_attrs, _) => result_attrs
+					_ => []
+				}
+				self.color_outputs(attrs, result, entry.outputs)
+			}
+		}
+		entry
+	}
+
+	/// The `@location` outputs of a fragment result of type `t` (a value
+	/// with `attrs`, or a structure of such members), into `out`.
+	fn color_outputs(self, attrs: [..]ast.Attribute, t: TypeId, out: mut [..](i64, str)) {
+		match self.c.type(t) {
+			Struct(_, ms, _, _) => {
+				let decl_members := self.struct_members(t)
+				for k in 0..len(ms) {
+					if k < len(decl_members) {
+						self.color_outputs(decl_members[k].attrs.clone(), ms[k].ty, out)
+					}
+				}
+			}
+			Scalar(sc) => self.color_output(attrs, sc, out)
+			Vector(_, sc) => self.color_output(attrs, sc, out)
+			_ => {}
+		}
+	}
+
+	fn color_output(self, attrs: [..]ast.Attribute, sc: Scalar, out: mut [..](i64, str)) {
+		let l := find_attr(attrs, "location") else { return }
+		// The second source of dual-source blending is no target of its own.
+		if let src := find_attr(attrs, "blend_src") {
+			if self.int_arg(src) != 0 {
+				return
+			}
+		}
+		let kind := match sc {
+			I32 => "sint"
+			U32 => "uint"
+			_ => "float"
+		}
+		out.append((self.int_arg(l), kind))
+	}
+
+	/// The value of one WGSL input (a parameter, or a member of a
+	/// structure parameter) from Metal's inputs.
+	fn input(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId, name: str, io: mut Io) -> str {
+		if let b := find_attr(attrs, "builtin") {
+			let which := if len(b.args) > 0 { self.word(b.args[0]) } else { "" }
+			return self.builtin_input(stage, which, t, io)
+		}
+		if let l := find_attr(attrs, "location") {
+			let loc := self.int_arg(l)
+			// Metal's vertex attributes are 0..30 (WebGPU allows 16).
+			if stage == "vertex" and loc > 30 {
+				self.fail(l.start, l.end, "vertex input location {loc} is beyond Metal's attributes (0..30)")
+			}
+			let m := "wgsl_loc{loc}"
+			let slot := if stage == "vertex" { "[[attribute({loc})]]" } else { "[[user(loc{loc})]]{self.interpolation(attrs)}" }
+			io.in_members.append("\t{self.ty(t)} {m} {slot};")
+			return "wgsl_in.{m}"
+		}
+		match self.c.type(t) {
+			Struct(_, members, _, _) => {
+				let decl_members := self.struct_members(t)
+				let mut parts: [..]str = []
+				for k in 0..len(members) {
+					let mattrs := if k < len(decl_members) { decl_members[k].attrs.clone() } else { [] }
+					let v := self.input(stage, mattrs, members[k].ty, members[k].name, io)
+					parts.append(".{self.member(members[k].name)} = {v}")
+				}
+				"{self.ty(t)}\{{parts.join(", ")}\}"
+			}
+			_ => {
+				let _ := name
+				self.zero(t)
+			}
+		}
+	}
+
+	/// A builtin input: a Metal parameter with its attribute (each
+	/// attribute once), or a value computed from some.
+	fn builtin_input(mut self, stage: str, which: str, t: TypeId, io: mut Io) -> str {
+		match which {
+			"global_invocation_id" => self.attr_param(io, "uint3", "thread_position_in_grid")
+			"local_invocation_id" => self.attr_param(io, "uint3", "thread_position_in_threadgroup")
+			"local_invocation_index" => self.attr_param(io, "uint", "thread_index_in_threadgroup")
+			"workgroup_id" => self.attr_param(io, "uint3", "threadgroup_position_in_grid")
+			"num_workgroups" => self.attr_param(io, "uint3", "threadgroups_per_grid")
+			"subgroup_invocation_id" => self.attr_param(io, "uint", "thread_index_in_simdgroup")
+			"subgroup_size" => self.attr_param(io, "uint", "threads_per_simdgroup")
+			"subgroup_id" => self.attr_param(io, "uint", "simdgroup_index_in_threadgroup")
+			"num_subgroups" => self.attr_param(io, "uint", "simdgroups_per_threadgroup")
+			"global_invocation_index" => {
+				let p := self.attr_param(io, "uint3", "thread_position_in_grid")
+				let n := self.attr_param(io, "uint3", "threads_per_grid")
+				"({p}.x + {p}.y * {n}.x + {p}.z * {n}.x * {n}.y)"
+			}
+			"workgroup_index" => {
+				let p := self.attr_param(io, "uint3", "threadgroup_position_in_grid")
+				let n := self.attr_param(io, "uint3", "threadgroups_per_grid")
+				"({p}.x + {p}.y * {n}.x + {p}.z * {n}.x * {n}.y)"
+			}
+			"vertex_index" => self.attr_param(io, "uint", "vertex_id")
+			"instance_index" => self.attr_param(io, "uint", "instance_id")
+			"position" => self.attr_param(io, "float4", "position")
+			"front_facing" => self.attr_param(io, "bool", "front_facing")
+			"sample_index" => self.attr_param(io, "uint", "sample_id")
+			"sample_mask" => self.attr_param(io, "uint", "sample_mask")
+			_ => {
+				let _ := stage
+				self.zero(t)
+			}
+		}
+	}
+
+	fn attr_param(mut self, io: mut Io, ty: str, attr: str) -> str {
+		if let n := io.attrs.get(attr) {
+			return n
+		}
+		let n := "wgsl_{attr}"
+		io.attrs[attr] = n
+		io.params.append("{ty} {n} [[{attr}]]")
+		n
+	}
+
+	/// Metal's interpolation attribute for a fragment input.
+	fn interpolation(self, attrs: [..]ast.Attribute) -> str {
+		let a := find_attr(attrs, "interpolate") else return ""
+		let kind := if len(a.args) > 0 { self.word(a.args[0]) } else { "" }
+		let sampling := if len(a.args) > 1 { self.word(a.args[1]) } else { "center" }
+		if kind == "flat" {
+			return " [[flat]]"
+		}
+		let persp := if kind == "linear" { "no_perspective" } else { "perspective" }
+		let at := if sampling == "centroid" { "centroid" } else if sampling == "sample" { "sample" } else { "center" }
+		" [[{at}_{persp}]]"
+	}
+
+	fn int_arg(self, a: ast.Attribute) -> i64 {
+		if len(a.args) == 0 {
+			return 0
+		}
+		match self.c.value_of(a.args[0]) {
+			some(v) => match v {
+				Int(n) => n
+				_ => 0
+			}
+			none => 0
+		}
+	}
+
+	/// The members of the structure declaration of type `t`.
+	fn struct_members(self, t: TypeId) -> [..]ast.Member {
+		for i in 0..len(self.c.module.decls) {
+			match self.c.module.decls[i].kind {
+				Struct(members) => if self.c.decl_type(i).number() == t.number() {
+					return members
+				}
+				_ => {}
+			}
+		}
+		[]
+	}
+
+	/// The outputs: members of the Metal result structure and how each
+	/// is copied from the WGSL result `wgsl_r`.
+	fn outputs(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId, members: mut [..]str, copy: mut [..]str) {
+		match self.c.type(t) {
+			Struct(_, ms, _, _) => {
+				let decl_members := self.struct_members(t)
+				for k in 0..len(ms) {
+					let mattrs := if k < len(decl_members) { decl_members[k].attrs.clone() } else { [] }
+					self.output(stage, mattrs, ms[k].ty, "wgsl_r.{self.member(ms[k].name)}", "wgsl_o{k}", members, copy)
+				}
+			}
+			_ => self.output(stage, attrs, t, "wgsl_r", "wgsl_o0", members, copy)
+		}
+	}
+
+	fn output(mut self, stage: str, attrs: [..]ast.Attribute, t: TypeId, from: str, m: str, members: mut [..]str, copy: mut [..]str) {
+		let invariant := if find_attr(attrs, "invariant") != none { " [[invariant]]" } else { "" }
+		if let b := find_attr(attrs, "builtin") {
+			if self.word(b.args[0]) == "clip_distances" {
+				// A C array member with Metal's attribute, copied element
+				// by element.
+				let n := match self.c.type(t) {
+					Array(_, count) => count
+					_ => 1
+				}
+				members.append("\tfloat {m} [[clip_distance]] [{n}];")
+				copy.append("for (uint wgsl_k = 0u; wgsl_k < {n}u; wgsl_k++) \{ wgsl_o.{m}[wgsl_k] = {from}[wgsl_k]; \}")
+				return
+			}
+		}
+		let slot := if let b := find_attr(attrs, "builtin") {
+			match self.word(b.args[0]) {
+				"position" => "[[position]]{invariant}"
+				"frag_depth" => "[[depth(any)]]"
+				"sample_mask" => "[[sample_mask]]"
+				_ => ""
+			}
+		} else if let l := find_attr(attrs, "location") {
+			let loc := self.int_arg(l)
+			if stage == "fragment" {
+				// Metal has 8 color attachments (WebGPU's maxColorAttachments).
+				if loc > 7 {
+					self.fail(l.start, l.end, "fragment output location {loc} is beyond Metal's color attachments (0..7)")
+				}
+				if let src := find_attr(attrs, "blend_src") {
+					"[[color({loc}), index({self.int_arg(src)})]]"
+				} else {
+					"[[color({loc})]]"
+				}
+			} else {
+				"[[user(loc{loc})]]"
+			}
+		} else {
+			""
+		}
+		if slot == "" {
+			return
+		}
+		members.append("\t{self.ty(t)} {m} {slot};")
+		copy.append("wgsl_o.{m} = {from};")
+	}
+
+	/// The entry point's resources in flat slots per kind, ordered by
+	/// (group, binding); then the sizes buffer.
+	fn resources(mut self, f: i64, entry: mut EntryPoint, io: mut Io) {
+		let mut found: [..](i64, i64, i64) = []
+		for v in self.fn_vars[f].clone() {
+			let attrs := self.c.module.decls[v].attrs.clone()
+			let g := find_attr(attrs, "group") else continue
+			let b := find_attr(attrs, "binding") else continue
+			found.append((self.int_arg(g), self.int_arg(b), v))
+		}
+		found.sort()
+		let mut buffers := 0
+		let mut textures := 0
+		let mut samplers := 0
+		for item in found {
+			let g, b, v := item
+			let n := self.names.get(v) else "v"
+			let t := self.c.decl_type(v)
+			match self.c.type(t) {
+				Sampler(comparison) => {
+					entry.resources.append(Resource{group: g, binding: b, kind: "sampler", slot: samplers, access: "read", comparison: comparison})
+					io.params.append("{self.ty(t)} {n} [[sampler({samplers})]]")
+					samplers += 1
+				}
+				Texture(tk, dim, _, format, access) => {
+					let dim_word := match dim {
+						D1 => "1d"
+						D2 => "2d"
+						D2Array => "2d-array"
+						D3 => "3d"
+						Cube => "cube"
+						CubeArray => "cube-array"
+					}
+					let kind_word := match tk {
+						Sampled => "sampled"
+						Multisampled => "multisampled"
+						Depth => "depth"
+						DepthMultisampled => "depth_multisampled"
+						Storage => "storage"
+						External => "external"
+					}
+					let tex_access := if tk == TextureKind.Storage { access_word(access) } else { "read" }
+					entry.resources.append(Resource{group: g, binding: b, kind: "texture", slot: textures, access: tex_access, texture: kind_word, format: format, dim: dim_word})
+					io.params.append("{self.ty(t)} {n} [[texture({textures})]]")
+					textures += 1
+				}
+				_ => {
+					let space := if self.var_space(v) == AddressSpace.Uniform { "uniform" } else { "storage" }
+					let buf_access := if space == "uniform" { "read" } else { access_word(self.var_access(v)) }
+					entry.resources.append(Resource{group: g, binding: b, kind: "buffer", slot: buffers, space: space, access: buf_access, min_size: self.c.size_of(t)})
+					let p := self.var_param(v)
+					io.params.append("{p} [[buffer({buffers})]]")
+					buffers += 1
+				}
+			}
+		}
+		if self.fn_sizes[f] {
+			entry.sizes_slot = buffers
+			for v in self.runtime_vars.clone() {
+				let attrs := self.c.module.decls[v].attrs.clone()
+				let g := if let a := find_attr(attrs, "group") { self.int_arg(a) } else { -1 }
+				let b := if let a := find_attr(attrs, "binding") { self.int_arg(a) } else { -1 }
+				entry.sizes.append((g, b))
+			}
+			io.params.append("constant uint* wgsl_sizes [[buffer({buffers})]]")
+		}
+	}
+
+	/// The private variables (with their initial values) and the workgroup
+	/// variables (zeroed by the first invocation, then a barrier: WGSL
+	/// starts workgroup memory at zero).
+	fn private_and_workgroup(mut self, f: i64, io: mut Io) {
+		let mut workgroup: [..]str = []
+		for v in self.fn_vars[f].clone() {
+			let n := self.names.get(v) else "v"
+			let t := self.c.decl_type(v)
+			match self.var_space(v) {
+				Private => {
+					let init := match self.c.module.decls[v].kind {
+						Var(_, _, i) => i
+						_ => none
+					}
+					let value := if let e := init { self.expr(e, t) } else { self.zero(t) }
+					io.prologue.append("thread {self.ty(t)} {n} = {value};")
+				}
+				Workgroup => {
+					io.prologue.append("threadgroup {self.ty(t)} {n};")
+					workgroup.append(n)
+				}
+				_ => {}
+			}
+		}
+		if len(workgroup) > 0 {
+			let index := self.attr_param(io, "uint", "thread_index_in_threadgroup")
+			io.prologue.append("if ({index} == 0u) \{")
+			// Byte by byte: a variable that holds atomics cannot be
+			// assigned.
+			for n in workgroup {
+				io.prologue.append("\tfor (uint wgsl_k = 0u; wgsl_k < sizeof({n}); wgsl_k++) \{ reinterpret_cast<threadgroup uchar*>(&{n})[wgsl_k] = 0; \}")
+			}
+			io.prologue.append("\}")
+			io.prologue.append("metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);")
+		}
+	}
+
+	/// `@workgroup_size(x, y, z)` (a size left out is 1).
+	fn workgroup_size(self, attrs: [..]ast.Attribute) -> [3]i64 {
+		let mut size: [3]i64 = [1, 1, 1]
+		let a := find_attr(attrs, "workgroup_size") else return size
+		for k in 0..len(a.args) {
+			if k < 3 {
+				match self.c.value_of(a.args[k]) {
+					some(v) => match v {
+						Int(n) => size[k] = n
+						_ => {}
+					}
+					none => {}
+				}
+			}
+		}
+		size
+	}
+}
+
+/// What an entry point's wrapper collects: its parameters, the attribute
+/// each Metal input parameter has (each once), the members of its
+/// `[[stage_in]]` structure, and its first statements.
+struct Io {
+	params: [..]str
+	attrs: map[str]str
+	in_members: [..]str
+	prologue: [..]str
+}
+
+/// The channel type a storage texture of texel format `format` reads and
+/// writes: `int` for `sint` formats, `uint` for `uint` ones, else `float`.
+fn format_channel(format: str) -> str {
+	if format.ends_with("sint") {
+		return "int"
+	}
+	if format.ends_with("uint") {
+		return "uint"
+	}
+	"float"
+}
+
+/// The Metal scalar type.
+fn scalar_name(s: Scalar) -> str {
+	match s {
+		Bool => "bool"
+		I32 => "int"
+		U32 => "uint"
+		F32 => "float"
+		F16 => "half"
+		AbstractInt => "int"
+		AbstractFloat => "float"
+	}
+}
+
+/// The address space word of a pointer: `thread`, `threadgroup`, `device`
+/// (`const device` when read-only), `constant`.
+fn space_word(space: AddressSpace, access: Access) -> str {
+	match space {
+		Function, Private => "thread"
+		Workgroup => "threadgroup"
+		Uniform => "constant"
+		Storage => if access == Access.Read { "const device" } else { "device" }
+		Handle => "thread"
+	}
+}
+
+/// A scalar constant as a Metal literal of scalar type `s`.
+fn scalar_literal(v: ce.Value, s: Scalar) -> str {
+	match v {
+		Bool(b) => if s == Scalar.Bool { "{b}" } else if b { "1" } else { "0" }
+		Int(n) => match s {
+			U32 => "{n}u"
+			F32, AbstractFloat => "{n as f64}f"
+			F16 => "{n as f64}h"
+			Bool => if n != 0 { "true" } else { "false" }
+			// -2147483648 is not a literal in C++: 2147483648 is a long.
+			_ => if n == -2147483648 { "(-2147483647 - 1)" } else { "{n}" }
+		}
+		Float(f) => match s {
+			F16 => "{f}h"
+			I32 => "{f as i64}"
+			U32 => "{f as i64}u"
+			_ => "{f}f"
+		}
+		Composite(_) => "0"
+	}
+}
+
+/// `name` with what is not a letter, digit or `_` made `_`.
+fn sanitize(name: str) -> str {
+	let mut out := ""
+	for b in name.bytes() {
+		let ok := (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+		out = "{out}{if ok { str.from_utf8([b]) else "_" } else { "_" }}"
+	}
+	out
+}
+
+fn is_entry(attrs: [..]ast.Attribute) -> bool {
+	stage_of(attrs) != ""
+}
+
+fn stage_of(attrs: [..]ast.Attribute) -> str {
+	for a in attrs {
+		if a.name == "compute" or a.name == "vertex" or a.name == "fragment" {
+			return a.name
+		}
+	}
+	""
+}
+
+fn find_attr(attrs: [..]ast.Attribute, name: str) -> ?ast.Attribute {
+	for a in attrs {
+		if a.name == name {
+			return a.clone()
+		}
+	}
+	none
+}
+
+/// The start of every library: Metal's standard library and the array
+/// type (a C array cannot be assigned or returned; one `operator[]` per
+/// address space).
+const PRELUDE := `#include <metal_stdlib>
+
+template<typename T, size_t N>
+struct wgsl_array {
+	const constant T& operator[](size_t i) const constant { return elements[i]; }
+	device T& operator[](size_t i) device { return elements[i]; }
+	const device T& operator[](size_t i) const device { return elements[i]; }
+	thread T& operator[](size_t i) thread { return elements[i]; }
+	const thread T& operator[](size_t i) const thread { return elements[i]; }
+	threadgroup T& operator[](size_t i) threadgroup { return elements[i]; }
+	const threadgroup T& operator[](size_t i) const threadgroup { return elements[i]; }
+	T elements[N];
+};
+`
