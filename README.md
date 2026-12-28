@@ -4,8 +4,8 @@ A statically typed, compiled programming language: ownership without
 lifetimes or a garbage collector, and compile-time code instead of macros.
 The compiler is written in Mete.
 
-Version 1.0.0 is in development: the compiler checks a program; it does not
-build one yet.
+Version 1.0.0 is in development: the compiler checks a program and writes its
+object file; it does not link one yet.
 
 ## Building
 
@@ -22,6 +22,8 @@ A `mete` that is already installed builds the compiler:
     build/mete dump bodies FILE
     build/mete dump lowered FILE
     build/mete dump mir FILE
+    build/mete dump khan FILE
+    build/mete dump khan --object OUT.o FILE
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
@@ -38,3 +40,6 @@ It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 | `compiler/mir/` | checked code to blocks of simple statements |
 | `compiler/grad/` | the functions of `@grad` |
 | `compiler/proof/` | the proof that takes needless checks away |
+| `compiler/emit/` | from blocks to the back end's program |
+| `compiler/khan/` | khan, the back end: a program to machine code in an object file |
+| `compiler/objfile/` | the formats of object files |
