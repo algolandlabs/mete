@@ -1,0 +1,605 @@
+// Boxes that need no memory of their own.
+//
+// `mem.Box.new(v)` takes memory and counts its users. Three things save that:
+//
+// - A box that never leaves its function is made in the function's frame. Each
+//   variable that it is copied or moved into is followed, and each function
+//   that it is given to: when all of them only look into it, it stays. As it
+//   has one place in the frame, no box of the same statement may be left from
+//   an earlier turn of a loop.
+// - A new box takes the memory of one of the same type that nothing reads any
+//   more, when a look at its count says that it has no other user.
+// - What is copied out of such a box moves out of it instead: `Node(l, r) =>
+//   Box.new(Node(turn(r), turn(l)))` then neither counts nor takes memory.
+//
+// The last two end the old value earlier than the end of its scope. That could
+// be seen when it runs a destructor, so boxes with one are left alone.
+
+const flow := @import("flow.mete")
+const Bits := flow.Bits
+const facts := @import("../sema/facts.mete")
+const hir := @import("../sema/hir.mete")
+const Program := @import("../sema/program.mete").Program
+const TyId := @import("../sema/types.mete").TyId
+const Code := @import("code.mete").Code
+const holding := @import("holding.mete")
+const mir := @import("mir.mete")
+const Body := mir.Body
+const LocalId := mir.LocalId
+const Mark := mir.Mark
+const Operand := mir.Operand
+const Place := mir.Place
+const Share := mir.Share
+const Stmt := mir.Stmt
+const Value := mir.Value
+const reached := @import("reached.mete")
+
+/// Marks the statements that make a box or read one, once it is known what is
+/// freed where.
+pub fn run(p: Program, code: mut Code) {
+	let looks_only := params_that_stay(p, code)
+	for i in 0..len(code.bodies) {
+		let made := made_in(p, code.bodies[i])
+		let owners := owners_in(p, code.bodies[i])
+		if len(made) == 0 and len(owners) == 0 {
+			continue
+		}
+		let marks := marks_of(p, code, code.bodies[i], looks_only, made, owners)
+		for m in marks {
+			code.bodies[i].blocks[m.at.block].stmts[m.at.stmt].mark = m.mark
+		}
+	}
+}
+
+/// A statement of a block.
+struct Site {
+	block: i64
+	stmt: i64
+}
+
+struct Marked {
+	at: Site
+	mark: Mark
+}
+
+fn marks_of(p: Program, code: Code, body: Body, looks_only: [][..]bool, made: []Site, owners: []LocalId) -> [..]Marked {
+	let mut out: [..]Marked = []
+	let mut others: [..]Site = []
+	let held := holding.held(p, code, body)
+	for at in made {
+		if stays(code, body, looks_only, held, p, at) {
+			out.append(Marked{at: at, mark: Mark.InFrame})
+		} else {
+			others.append(at)
+		}
+	}
+	let sets := count_sets(body)
+	let mut is_used: [..]bool = []
+	is_used.resize(len(others), false)
+	let mut taken: [..]Site = []
+	for owner in owners {
+		let l := looks_into(p, body, owner, sets) else continue
+		for t in l.takes(p, body) {
+			if not taken.contains(t.at) {
+				taken.append(t.at)
+				out.append(Marked{at: t.at, mark: Mark.Takes(owner, t.field)})
+			}
+		}
+		for i, at in others {
+			let to := target(body.blocks[at.block].stmts[at.stmt]) else continue
+			// One is enough for a new box.
+			if is_used[i] or to == owner or body.locals[to as i64].ty != body.locals[owner as i64].ty {
+				continue
+			}
+			if l.is_in(body.blocks[at.block].stmts[at.stmt]) or not l.is_quiet_after(body, at, [], none) {
+				continue
+			}
+			// One that is empty here has nothing to give.
+			if let full := holding.full_at(p, code, body, held, at.block, at.stmt) {
+				if full.has(owner as i64) {
+					is_used[i] = true
+					out.append(Marked{at: at, mark: Mark.Reuses(owner)})
+				}
+			}
+		}
+	}
+	out
+}
+
+// The variable that gets a new value.
+fn target(s: Stmt) -> ?LocalId {
+	match s.kind {
+		Set(l, _) => l
+		_ => none
+	}
+}
+
+// Where a function makes boxes of values whose type is known.
+fn made_in(p: Program, body: Body) -> [..]Site {
+	let mut out: [..]Site = []
+	for b, x in body.blocks {
+		for i, s in x.stmts {
+			match s.kind {
+				Set(_, v) => match v {
+					Boxed(_, ty) => if boxed_type(p, ty) != none {
+						out.append(Site{block: b, stmt: i})
+					}
+					_ => {}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+fn boxed_type(p: Program, t: TyId) -> ?TyId {
+	match p.types.get(t) {
+		Box(inner) => if facts.is_interface(p, inner) { none } else { inner }
+		_ => none
+	}
+}
+
+fn next_of(x: mir.Block) -> [..]i64 {
+	let mut out := flow.next_blocks(x.end)
+	if let u := x.unwind {
+		out.append(u as i64)
+	}
+	out
+}
+
+// --- Boxes that stay ---
+
+// By function and parameter, whether it is a box that the function only looks
+// into, so that a box of the caller's stays there. All are taken to be so until
+// something lets one out: functions that call each other need that.
+fn params_that_stay(p: Program, code: Code) -> [..][..]bool {
+	let mut out: [..][..]bool = []
+	for body in code.bodies {
+		let mut of: [..]bool = []
+		for l in body.params {
+			let local := body.locals[l as i64]
+			of.append(len(body.blocks) > 0 and not body.is_naked and local.origin == hir.Origin.Param and boxed_type(p, local.ty) != none)
+		}
+		out.append(of)
+	}
+	let mut is_less := true
+	while is_less {
+		is_less = false
+		for i, body in code.bodies {
+			for k, l in body.params {
+				if out[i][k] and followed(body, l, out) == none {
+					out[i][k] = false
+					is_less = true
+				}
+			}
+		}
+	}
+	out
+}
+
+fn stays(code: Code, body: Body, looks_only: [][..]bool, held: holding.Held, p: Program, at: Site) -> bool {
+	let to := target(body.blocks[at.block].stmts[at.stmt]) else { return false }
+	if not is_of_frame(body, to) {
+		return false
+	}
+	let all := followed(body, to, looks_only) else { return false }
+	if not comes_back(body, at.block) {
+		return true
+	}
+	let full := holding.full_at(p, code, body, held, at.block, at.stmt) else { return true }
+	for l in all {
+		if full.has(l as i64) {
+			return false
+		}
+	}
+	true
+}
+
+// Whether a block may run again in the same call.
+fn comes_back(body: Body, b: i64) -> bool {
+	let mut seen := Bits.new(len(body.blocks))
+	let mut left := next_of(body.blocks[b])
+	while len(left) > 0 {
+		let x := left.pop()
+		if x == b {
+			return true
+		}
+		if not seen.has(x) {
+			seen.add(x)
+			left.append_all(next_of(body.blocks[x]))
+		}
+	}
+	false
+}
+
+/// What a statement does with a box that is followed.
+enum Use {
+	/// Nothing, or it only uses the value in it.
+	Inside
+	/// Another variable has it as well.
+	Into(l: LocalId)
+	Out
+}
+
+// The variables that the box in one of them may be in, or none when it may
+// leave the function.
+fn followed(body: Body, first: LocalId, looks_only: [][..]bool) -> ?[..]LocalId {
+	let mut has := Bits.new(len(body.locals))
+	has.add(first as i64)
+	let mut out := [..][first]
+	let mut is_new := true
+	while is_new {
+		is_new = false
+		for x in body.blocks {
+			for s in x.stmts {
+				match use_of(body, s, has) {
+					Inside => {}
+					Into(l) => if not has.has(l as i64) {
+						has.add(l as i64)
+						out.append(l)
+						is_new = true
+					}
+					Out => return none
+				}
+			}
+			if not keeps_in(x.end, has, looks_only) {
+				return none
+			}
+		}
+	}
+	out
+}
+
+fn use_of(body: Body, s: Stmt, has: Bits) -> Use {
+	let mut count := 0
+	for r in flow.reads(s) {
+		if has.has(r.local as i64) {
+			count += 1
+		}
+	}
+	if count == 0 {
+		return Use.Inside
+	}
+	// More than one of them would be put somewhere.
+	if count > 1 {
+		return Use.Out
+	}
+	let is_inside := match s.kind {
+		Set(l, v) => match v {
+			Use(_), Move(_) => return if is_of_frame(body, l) { Use.Into(l) } else { Use.Out }
+			Read(of) => is_part(of, has)
+			Take(of) => is_part(of, has)
+			Clone(_) => true
+			_ => false
+		}
+		Store(to, _) => is_part(to, has)
+		Change(_, array, _, _) => is_part(array, has)
+		PutEntry(map, _, _) => is_part(map, has)
+		RemoveEntry(map, _) => is_part(map, has)
+		_ => false
+	}
+	if is_inside { Use.Inside } else { Use.Out }
+}
+
+// Whether a place is in the value of such a box.
+fn is_part(of: Place, has: Bits) -> bool {
+	has.has(of.local as i64) and len(of.steps) > 0
+}
+
+// Whether a variable is only the function's own.
+fn is_of_frame(body: Body, l: LocalId) -> bool {
+	not body.params.contains(l) and body.result != l and not body.locals[l as i64].is_address()
+}
+
+// Whether the end of a block only gives such boxes to functions that look into
+// them, or a part of the value of one to be changed.
+fn keeps_in(e: mir.End, has: Bits, looks_only: [][..]bool) -> bool {
+	let mut count := 0
+	for r in flow.reads_at_end(e) {
+		if has.has(r.local as i64) {
+			count += 1
+		}
+	}
+	if count == 0 {
+		return true
+	}
+	let c := match e {
+		Call(c) => c
+		_ => return false
+	}
+	let id := match c.callee {
+		Fn(id) => id as i64
+		_ => return false
+	}
+	for i, a in c.args {
+		let is_fine := match a {
+			Address(of, _) => is_part(of, has)
+			Value(o) => match o {
+				Local(l, _) => has.has(l as i64) and i < len(looks_only[id]) and looks_only[id][i]
+				Const(_) => false
+			}
+		}
+		if is_fine {
+			count -= 1
+		}
+	}
+	count == 0
+}
+
+// --- Boxes that nothing reads any more ---
+
+// The variables with a box that is theirs to give up.
+fn owners_in(p: Program, body: Body) -> [..]LocalId {
+	let mut out: [..]LocalId = []
+	if len(body.blocks) == 0 or body.is_naked {
+		return out
+	}
+	for i, l in body.locals {
+		let inner := boxed_type(p, l.ty) else continue
+		let is_own := l.share != Share.Read and not l.is_static and not l.is_address() and l.origin != hir.Origin.Param
+		if is_own and body.result != i as LocalId and not facts.may_panic_when_freed(p, inner) {
+			out.append(i as LocalId)
+		}
+	}
+	out
+}
+
+fn count_sets(body: Body) -> [..]u32 {
+	let mut out: [..]u32 = []
+	out.resize(len(body.locals), 0)
+	for x in body.blocks {
+		for s in x.stmts {
+			match s.kind {
+				Set(l, _) => out[l as i64] += 1
+				Change(_, _, _, result) => if let l := result {
+					out[l as i64] += 1
+				}
+				_ => {}
+			}
+		}
+		match x.end {
+			Call(c) => if let l := c.result {
+				out[l as i64] += 1
+			}
+			_ => {}
+		}
+	}
+	out
+}
+
+/// Something of a box that moves out of it.
+struct Take {
+	at: Site
+	field: Place
+}
+
+/// What looks into the box of a variable.
+struct Looks {
+	owner: LocalId
+	/// The owner, and the variables whose values may lead into the box.
+	all: Bits
+	/// By variable, the place in the box that it is a copy of, if it is one.
+	source: [..]?Place
+
+	fn is_in(self, s: Stmt) -> bool {
+		for r in flow.reads(s) {
+			if self.all.has(r.local as i64) {
+				return true
+			}
+		}
+		false
+	}
+
+	fn is_in_end(self, e: mir.End) -> bool {
+		for r in flow.reads_at_end(e) {
+			if self.all.has(r.local as i64) {
+				return true
+			}
+		}
+		false
+	}
+
+	/// The place in the box that a value is copied from: fields of what is in
+	/// the box itself. What an array in it leads to is not only the box's.
+	fn place_of(self, v: Value) -> ?Place {
+		let from := match v {
+			Read(of) => of
+			VariantField(o, variant, i) => part(o, mir.Step.VariantField(variant, i)) else { return none }
+			Field(o, i) => part(o, mir.Step.Field(i)) else { return none }
+			_ => return none
+		}
+		let mut out := self.source[from.local as i64].clone() else { return none }
+		out.steps.append_all(from.steps)
+		for i, s in out.steps {
+			let is_fine := match s {
+				Deref => i == 0
+				Field(_), VariantField(_, _) => i > 0
+				_ => false
+			}
+			if not is_fine {
+				return none
+			}
+		}
+		if len(out.steps) > 0 { out } else { none }
+	}
+
+	/// The fields that are copied out of the box into variables of their own,
+	/// where nothing looks into the box after that but to take another one.
+	fn takes(self, p: Program, body: Body) -> [..]Take {
+		let mut out: [..]Take = []
+		for b, x in body.blocks {
+			for i, s in x.stmts {
+				match s.kind {
+					Set(l, v) => {
+						if not facts.needs_drop(p, body.locals[l as i64].ty) or not is_apart(p, body, l) {
+							continue
+						}
+						if let field := self.place_of(v) {
+							if len(field.steps) > 1 {
+								out.append(Take{at: Site{block: b, stmt: i}, field: field})
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		// One that is no take after all is a read to the others.
+		let mut bad := self.wrong(body, out)
+		while bad >= 0 {
+			out.remove(bad)
+			bad = self.wrong(body, out)
+		}
+		out
+	}
+
+	/// The number of a take that something reads after, or -1.
+	fn wrong(self, body: Body, takes: []Take) -> i64 {
+		for i, t in takes {
+			if not self.is_quiet_after(body, t.at, takes, t.field) {
+				return i
+			}
+		}
+		-1
+	}
+
+	/// Whether nothing that may run after a statement looks into the box, but
+	/// for those of `takes` that take another field than `field`. In a loop a
+	/// statement comes after itself.
+	fn is_quiet_after(self, body: Body, at: Site, takes: []Take, field: ?Place) -> bool {
+		if not self.is_quiet(body, at.block, at.stmt + 1, takes, field) {
+			return false
+		}
+		let mut seen := Bits.new(len(body.blocks))
+		let mut left := next_of(body.blocks[at.block])
+		while len(left) > 0 {
+			let b := left.pop()
+			if seen.has(b) {
+				continue
+			}
+			seen.add(b)
+			if not self.is_quiet(body, b, 0, takes, field) {
+				return false
+			}
+			left.append_all(next_of(body.blocks[b]))
+		}
+		true
+	}
+
+	fn is_quiet(self, body: Body, b: i64, start: i64, takes: []Take, field: ?Place) -> bool {
+		for i in start..len(body.blocks[b].stmts) {
+			if not self.is_in(body.blocks[b].stmts[i]) {
+				continue
+			}
+			let mut is_other := false
+			for t in takes {
+				if t.at.block == b and t.at.stmt == i {
+					if let f := field {
+						is_other = not is_same_part(t.field, f)
+					}
+				}
+			}
+			if not is_other {
+				return false
+			}
+		}
+		not self.is_in_end(body.blocks[b].end)
+	}
+}
+
+fn part(o: Operand, s: mir.Step) -> ?Place {
+	match o {
+		Local(l, _) => Place{local: l, steps: [s]}
+		Const(_) => none
+	}
+}
+
+// Whether one of two places is the other or a part of it.
+fn is_same_part(a: Place, b: Place) -> bool {
+	for i, s in a.steps {
+		if i < len(b.steps) and b.steps[i] != s {
+			return false
+		}
+	}
+	true
+}
+
+// None when something points to the box or its value: no pointer is followed.
+fn looks_into(p: Program, body: Body, owner: LocalId, sets: []u32) -> ?Looks {
+	let mut out := Looks{owner: owner, all: Bits.new(len(body.locals)), source: []}
+	out.source.resize(len(body.locals), none)
+	out.all.add(owner as i64)
+	out.source[owner as i64] = Place{local: owner, steps: []}
+	let mut is_new := true
+	while is_new {
+		is_new = false
+		for x in body.blocks {
+			for s in x.stmts {
+				if not out.is_in(s) {
+					continue
+				}
+				match s.kind {
+					Set(l, v) => {
+						match v {
+							Address(_), Allocator(_, _, _), Interface(_, _), InBox(_), BoxInterface(_, _), Closure(_, _, _) => return none
+							_ => {}
+						}
+						if out.all.has(l as i64) or is_apart(p, body, l) {
+							continue
+						}
+						if body.locals[l as i64].share == Share.Read and sets[l as i64] == 1 {
+							let from := out.place_of(v)
+							out.source[l as i64] = from
+						}
+						out.all.add(l as i64)
+						is_new = true
+					}
+					// It gives numbers, or an address.
+					Asm(_, _, _) => return none
+					_ => {}
+				}
+			}
+			match x.end {
+				Call(c) => if let r := c.result {
+					// It may be a view of what the function was given.
+					if out.is_in_end(x.end) and not out.all.has(r as i64) and not is_apart(p, body, r) {
+						out.all.add(r as i64)
+						is_new = true
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	out
+}
+
+// Whether what a variable has does not lead into the box it was read from: a
+// plain value, or one with a share of its own.
+fn is_apart(p: Program, body: Body, l: LocalId) -> bool {
+	let local := body.locals[l as i64]
+	if facts.needs_drop(p, local.ty) and (local.share == Share.Read or local.is_static) {
+		return false
+	}
+	let mut seen: [..]TyId = []
+	not may_lead(p, local.ty, seen)
+}
+
+// Whether a value may have an address that is not counted.
+fn may_lead(p: Program, t: TyId, seen: mut [..]TyId) -> bool {
+	match p.types.get(t) {
+		Pointer(_), Slice(_, _), Interface(_, _), Guard(_, _), Fn(_), Handle => return true
+		_ => {}
+	}
+	if seen.contains(t) {
+		return false
+	}
+	seen.append(t)
+	for x in reached.parts_of(p, t) {
+		if may_lead(p, x, seen) {
+			return true
+		}
+	}
+	false
+}

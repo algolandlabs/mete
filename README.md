@@ -21,6 +21,7 @@ A `mete` that is already installed builds the compiler:
     build/mete dump consts FILE
     build/mete dump bodies FILE
     build/mete dump lowered FILE
+    build/mete dump mir FILE
 
 It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
 
