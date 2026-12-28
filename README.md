@@ -1,58 +1,217 @@
-# Mete
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/logo/mark-on-dark.svg">
+    <img src="branding/logo/mark-on-light.svg" alt="Mete" width="120">
+  </picture>
+</p>
 
-A statically typed, compiled programming language: ownership without
-lifetimes or a garbage collector, and compile-time code instead of macros.
-The compiler is written in Mete.
+<h1 align="center">mete</h1>
 
-This is a beta of version 1.0.0: the language and the library may still change. The
-compiler builds programs for macOS, Linux and Windows, itself among them, and for iOS
-and Android. The programs for Windows were not tried on a real Windows yet.
+<p align="center">
+A statically typed, compiled programming language:<br>
+ownership without lifetimes or a garbage collector, compile-time code instead of macros.
+</p>
 
-## Installing
+<p align="center">
+<a href="#install">Install</a> ·
+<a href="#a-first-look">A first look</a> ·
+<a href="docs/guide.md">The language on one page</a> ·
+<a href="docs/tutorial">Tutorial</a> ·
+<a href="docs/lang/std">Standard library</a>
+</p>
 
-A release has an archive for each system: macOS and Linux on arm64 and x86-64,
-Windows on x86-64. It is one folder with everything in it, `bin/mete`, `lib` and
-`docs`, and works wherever it is unpacked; no other compiler or linker is needed.
+```mete
+const http := @import("std").http
 
-    scripts/install.sh FOLDER     # the folder with the archives and SHA256SUMS
+fn main() -> ! {
+	let mut app := http.App.new()
+	app.get("/hello/:name", fn(req: http.Request) -> http.Response {
+		let name := req.param("name") else "world"
+		http.Response.text("Hello, {name}!\n")
+	})
+	try http.serve("127.0.0.1:8080", app)
+}
+```
 
-puts it into `~/.mete` and says what to add to the `PATH`. On Windows, unpack the
-`.zip` and put its `bin` in the `PATH`.
+```text
+$ mete run server.mete
+$ curl http://127.0.0.1:8080/hello/Ali
+Hello, Ali!
+```
 
-## Building
+> **This is a beta** (1.0.0-beta.1). The language and the library may still change;
+> [what to know before you use it](#status) is below.
 
-A `mete` that is already installed builds the compiler:
+## Why Mete
 
-    mete build --release compiler/main.mete -o build/mete
+- **Memory is safe without a garbage collector.** Each value has one owner and is freed
+  when the owner ends. The compiler finds use after a move and views that outlive what they
+  look at, and you never write a lifetime. Raw pointers are there for those who need
+  them; `mete audit` lists where a program uses them.
+- **Mistakes are part of the types.** There is no `null` and there are no exceptions: `?T` may
+  be nothing, `E!T` may be an error, and neither can be forgotten.
+- **Checked when it runs, too.** An index out of range or an overflow stops the program
+  in `--release` as well. Checks the compiler can prove needless are left out.
+- **One tool, and nothing else to install.** The compiler, linker, C compiler, tests,
+  formatter, documentation, language server and packages are one program. No LLVM, no Xcode,
+  no Visual Studio.
+- **Quick to build, small to ship.** On an Apple M2 Pro "Hello, world!" builds in 0.14 s, and its
+  release build is one file of about 100 KB.
+- **Builds for other systems from yours.** Linux, Windows, WebAssembly, iOS and Android,
+  with one option and no other toolchain.
+- **A large standard library.** HTTP/1.1, 2 and 3, TLS, JSON, regular expressions, tasks and channels,
+  arrays with `@grad`, GPU, windows, images, sound, PDF, terminal interfaces.
+- **Written in itself.** The compiler is Mete code and builds itself, the same bytes each time.
 
-Then:
+## Install
 
-    build/mete new hello          # a project
-    build/mete run FILE           # builds and starts a program
-    build/mete build --release    # a program to keep
-    build/mete check              # only what is wrong
-    build/mete test               # the tests of a project
-    build/mete doc str.split      # the documentation of a name
-    build/mete fmt                # its files laid out in the one way
-    build/mete --help             # all of the commands
+**macOS and Linux** (arm64, x86-64):
 
-It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says.
+```sh
+curl -fsSL https://raw.githubusercontent.com/algolandlabs/mete/main/scripts/install.sh | sh
+```
 
-To be sure that the compiler comes from this source, with the archive of the earlier
-compiler in FOLDER:
+**Windows** (10 and later, x86-64), in PowerShell:
 
-    scripts/bootstrap.sh FOLDER
+```powershell
+irm https://raw.githubusercontent.com/algolandlabs/mete/main/scripts/install.ps1 | iex
+```
 
-It begins with one binary, an earlier compiler that `bootstrap.toml` names with its
-SHA-256. That one builds the source here, the result builds it again, and so does
-that one: the last two have the same bytes, or the script says that something is
-wrong.
+The script gets the archive for your system from the
+[releases](https://github.com/algolandlabs/mete/releases), checks its SHA-256 and puts it into
+`~/.mete`. By hand it is the same: unpack an archive anywhere and put its `bin` in the
+`PATH`. To take Mete away, remove `~/.mete`.
 
-The archives of a release, for all the systems, made on one:
+```text
+$ mete new hello
+$ cd hello
+$ mete run
+Hello, world!
+```
 
-    build/mete run --release scripts/release.mete -- OUT
+## A first look
 
-## Layout
+**Ownership.** How a function takes a value is in its signature: it reads it, changes it
+(`mut`), or takes it (`own`).
+
+```mete
+struct User {
+	name: str
+	tags: [..]str
+}
+
+// Reads: nothing is copied, and the caller keeps it.
+fn describe(u: User) -> str { "{u.name}: {u.tags.join(", ")}" }
+
+// Changes the caller's value.
+fn tag(u: mut User, t: str) { u.tags.append(t) }
+
+// Takes it: the caller has it no more.
+fn archive(u: own User) -> i64 { len(u.tags) }
+
+fn main() {
+	let mut u := User{name: "Ali", tags: [..]["admin"]}
+	tag(u, "beta")
+	print(describe(u))       // Ali: admin, beta
+	print(archive(u))        // 2
+	// print(u.name)         // error: `u` was moved
+}
+```
+
+**Errors.** `else` gives another value, `try` passes the error up, `match` looks at each.
+
+```mete
+error AgeError {
+	NotANumber
+	TooYoung(age: i64)
+}
+
+fn age(text: str) -> AgeError!i64 {
+	let n := text.parse_int() else return AgeError.NotANumber
+	if n < 18 { return AgeError.TooYoung(n) }
+	n
+}
+
+fn main() {
+	print(age("30") else 0)              // 30
+	match age("12") {
+		ok(n) => print("welcome, {n}")
+		NotANumber => print("a number, please")
+		TooYoung(n) => print("{18 - n} more years")    // 6 more years
+	}
+}
+```
+
+**Tasks.** Any function runs beside the others; channels carry values between them.
+
+```mete
+const task := @import("std").task
+
+fn main() {
+	let results := task.Channel[i64].new(capacity: 4)
+	for n in 1..5 {
+		task.spawn(fn() { results.send(n * n) })
+	}
+	let mut sum := 0
+	for _ in 1..5 {
+		sum += results.recv() else 0
+	}
+	print(sum)       // 30
+}
+```
+
+More: [the guide](docs/guide.md) has the whole language on one page, and there is a page for those
+who come from [Python](docs/from/python.md), [TypeScript](docs/from/typescript.md),
+[Go](docs/from/go.md), [Rust](docs/from/rust.md), [C](docs/from/c.md) or [Zig](docs/from/zig.md).
+
+## The commands
+
+| Command | Does |
+|---|---|
+| `mete new hello` | makes a project |
+| `mete run` | builds and starts it; also one file: `mete run hello.mete` |
+| `mete check` | only looks for mistakes |
+| `mete test`, `mete bench` | runs its tests, measures its benchmarks |
+| `mete build --release` | a fast program to keep |
+| `mete build --target x86_64-unknown-linux-gnu` | the same for [another system](docs/howto/targets.md) |
+| `mete fmt FILE` | lays a file out in the one way |
+| `mete add` | adds a package from Git |
+| `mete doc str.split`, `mete explain E0061` | the documentation of a name, of an error |
+| `mete audit` | looks for known weaknesses: secrets in the code, weak hashes, raw memory |
+| `mete lsp` | the language server, for [Neovim, Helix, Emacs and others](docs/tools/editors.md) |
+
+## Status
+
+| | |
+|---|---|
+| macOS arm64 | what Mete is developed and tested on |
+| macOS x86-64, Linux arm64 and x86-64 | supported, less tested |
+| Windows x86-64 | builds; not tried on a real Windows yet |
+| iOS, Android | programs build; new |
+
+- The language and the library may change before 1.0.0.
+- TLS and the cryptography are Mete's own and had no independent audit. Put a server that is
+  open to the internet behind a proxy that ends TLS.
+- Something is wrong? An [issue](https://github.com/algolandlabs/mete/issues) with a small program
+  that shows it helps most.
+
+## Building the compiler
+
+An installed `mete` builds it:
+
+```sh
+mete build --release compiler/main.mete -o build/mete
+```
+
+It looks for the standard library in `lib/std`, or where `METE_STD_DIR` says. The archives of a
+release, for all the systems, made on one:
+
+```sh
+build/mete run --release scripts/release.mete -- OUT
+```
+
+<details>
+<summary>What is where</summary>
 
 | Path | What it is |
 |------|------------|
@@ -84,10 +243,12 @@ The archives of a release, for all the systems, made on one:
 | `branding/` | the logo and the colours |
 | `scripts/` | the bootstrap, a release, installing; `gen_*` make the tables of `lib/std` |
 
+</details>
+
 ## Licence
 
-Apache License 2.0 with the LLVM Exceptions (`LICENSE`): a program you build with Mete
-is yours, and need not name Mete for the parts of the library in it.
+Copyright 2026 Ali. [Apache License 2.0](LICENSE) with the LLVM Exceptions: a program you build with
+Mete is yours, and need not name Mete for the parts of the library in it.
 
-What others wrote, and its licences: `THIRD-PARTY.md`. A program that has some of those
-parts in it gives their notices along; the table there says which.
+What others wrote, and its licences: [THIRD-PARTY.md](THIRD-PARTY.md). A program that has some of
+those parts in it gives their notices along; the table there says which.

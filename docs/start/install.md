@@ -13,16 +13,26 @@ There is an archive for each system:
 | Linux | arm64, x86-64 |
 | Windows | x86-64 |
 
-On macOS and Linux, with the archives and their `SHA256SUMS` in a folder:
+On macOS and Linux:
 
 ```text
-$ scripts/install.sh FOLDER
+$ curl -fsSL https://raw.githubusercontent.com/algolandlabs/mete/main/scripts/install.sh | sh
 ```
 
-It looks that the archive is whole, puts it into `~/.mete`, and says which
-line your shell needs for the `PATH`. By hand it is the same: unpack the
-archive anywhere and put its `bin` in the `PATH`. On Windows, unpack the
-`.zip` and do that.
+On Windows, in PowerShell:
+
+```text
+> irm https://raw.githubusercontent.com/algolandlabs/mete/main/scripts/install.ps1 | iex
+```
+
+The script gets the archive from the releases on GitHub, looks that it is
+whole and puts it into `~/.mete`. On Windows it changes your `PATH` itself;
+elsewhere it says which line your shell needs. `METE_VERSION` names another
+version.
+
+By hand it is the same: unpack an archive anywhere and put its `bin` in the
+`PATH`. `scripts/install.sh FOLDER` takes the archive and `SHA256SUMS` from a
+folder.
 
 ## From the source {#install.source}
 
@@ -30,8 +40,9 @@ archive anywhere and put its `bin` in the `PATH`. On Windows, unpack the
 $ scripts/bootstrap.sh FOLDER
 ```
 
-begins with one earlier compiler, whose archive is in FOLDER, builds the source with it, and builds it
-again with the result until two builds have the same bytes.
+begins with one earlier compiler, whose archive is in FOLDER, builds the
+source with it, and builds it again with the result until two builds have the
+same bytes.
 
 ## Did it work? {#install.check}
 
