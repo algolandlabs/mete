@@ -1,4 +1,4 @@
-const run = ({ module, memory, thread, top, origin }, tell) => {
+const run = ({ module, memory, thread, top, limit, origin }, tell) => {
 	let ex, thrown = null;
 	const dec = new TextDecoder();
 	const text = (p, n) => dec.decode(new Uint8Array(memory.buffer, p, n).slice());
@@ -15,6 +15,7 @@ WASI	// The module's other imports are functions of the page's thread: a call is
 	try {
 		ex = new WebAssembly.Instance(module, imports).exports;
 		ex.__stack_pointer.value = top;
+		ex.__stack_limit.value = limit;
 		ex.mete_worker_start(thread);
 	} catch (e) {
 		tell(String(e?.message ?? e));
@@ -27,6 +28,7 @@ WASI	// The module's other imports are functions of the page's thread: a call is
 		// A trap: nothing of the module's that ran here goes on.
 		console.error(e);
 		ex.__stack_pointer.value = top;
+		ex.__stack_limit.value = limit;
 		ex.mete_worker_broke();
 	}
 };

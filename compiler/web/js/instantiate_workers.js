@@ -22,11 +22,12 @@
 		const Kind = isNode ? (await import("node:worker_threads")).Worker : Worker;
 		// As large as the page's: an engine stops a worker that calls itself
 		// too deeply before it is full.
-		const STACK = 8 * 1024 * 1024;
+		const STACK = 8 * 1024 * 1024, SPARE = 16 * 1024;
 		const started = [];
 		for (let i = 0; i < workers; i++) {
 			const thread = instance.exports.mete_worker_new();
-			const top = instance.exports.mete_alloc(STACK) + STACK;
+			const limit = instance.exports.mete_alloc(SPARE + STACK) + SPARE;
+			const top = limit + STACK;
 			started.push(new Promise((ready, fail) => {
 				const worker = new Kind(options.worker ?? new URL(WORKER, import.meta.url), { type: "module" });
 				const told = (m) => m === "ready" ? ready() : fail(new Error(m));
@@ -39,7 +40,7 @@
 					worker.onmessage = (e) => told(e.data);
 					worker.onerror = (e) => fail(new Error(`${WORKER}: ${e.message ?? "the worker did not start"}`));
 				}
-				worker.postMessage({ module, memory, thread, top, origin: performance.timeOrigin });
+				worker.postMessage({ module, memory, thread, top, limit, origin: performance.timeOrigin });
 			}));
 		}
 		// (An unreferenced worker alone does not keep Node here.)

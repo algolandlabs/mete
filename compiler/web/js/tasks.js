@@ -16,35 +16,28 @@
 	// `current` is the stack that runs, as the runtime knows it (a task's
 	// record); 0 on a stack that cannot be suspended: one
 	// JavaScript called and waits for.
-	const STACK = 128 * 1024;
-	const STACK_END = 0x4d455445;
-	let stackPointer = null, idle = 0, current = 0;
+	// `__stack_limit` is the lowest address a frame may have: the module panics
+	// before one goes below it, and the panic takes the spare bytes there. The
+	// first stack has none (0): it ends where the memory does.
+	const STACK = 128 * 1024, SPARE = 16 * 1024;
+	let stackPointer = null, stackLimit = null, idle = 0, current = 0;
 	const stackPool = [];
-	const stackTake = () => {
-		const stack = stackPool.pop() ?? ex.mete_alloc(STACK);
-		// Stacks grow down: a mark at the low end shows a stack that
-		// did not fit.
-		new DataView(memory.buffer).setUint32(stack, STACK_END, true);
-		return stack;
-	};
-	const stackGive = (stack) => {
-		if (new DataView(memory.buffer).getUint32(stack, true) !== STACK_END) {
-			throw new Error(`a call that waits used more than its stack (${STACK / 1024} KB)`);
-		}
-		stackPool.push(stack);
-	};
+	const stackTake = () => stackPool.pop() ?? ex.mete_alloc(SPARE + STACK);
+	const stackGive = (stack) => stackPool.push(stack);
 	// Runs `call` as the stack `green` on the shadow stack `stack` until
 	// it returns or is suspended; whoever called is on its own stack
 	// again afterwards.
 	const onStack = (stack, green, call) => {
-		const outer = stackPointer.value, outerFrame = jsFrame, outerGreen = current, outerRunning = running;
-		stackPointer.value = stack + STACK;
+		const outer = stackPointer.value, outerLimit = stackLimit.value, outerFrame = jsFrame, outerGreen = current, outerRunning = running;
+		stackPointer.value = stack + SPARE + STACK;
+		stackLimit.value = stack + SPARE;
 		current = green;
 		running++;
 		try {
 			return call();
 		} finally {
 			stackPointer.value = outer;
+			stackLimit.value = outerLimit;
 			jsFrame = outerFrame;
 			current = outerGreen;
 			// Absolute, not `running--`: a suspension inside went to idle.
@@ -54,6 +47,7 @@
 	// The event loop is back: nothing of the module runs.
 	const toIdle = () => {
 		stackPointer.value = idle;
+		stackLimit.value = 0;
 		current = 0;
 		running = 0;
 	};
@@ -63,7 +57,7 @@
 	let lastSuspended = 0;
 	const suspending = () => {
 		const token = suspendedFree.pop() ?? suspended.length;
-		suspended[token] = { pointer: stackPointer.value, frame: jsFrame, green: current };
+		suspended[token] = { pointer: stackPointer.value, limit: stackLimit.value, frame: jsFrame, green: current };
 		lastSuspended = token;
 		// Nothing of the module runs between this and the suspension;
 		// a first run is put back where its caller was by `onStack`.
@@ -71,10 +65,11 @@
 		return token;
 	};
 	const resumed = (token) => {
-		const { pointer, frame, green } = suspended[token];
+		const { pointer, limit, frame, green } = suspended[token];
 		suspended[token] = null;
 		suspendedFree.push(token);
 		stackPointer.value = pointer;
+		stackLimit.value = limit;
 		jsFrame = frame;
 		current = green;
 		// Only the event loop resumes a stack: this is the one call running.

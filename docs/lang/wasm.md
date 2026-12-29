@@ -180,7 +180,8 @@ No runtime stops a stack for this, so the compiler does: a function that
 may wait returns while its task waits and is called again to go on. It
 keeps what it needs after the wait in memory, so its own loops are slower;
 functions that cannot wait are as they are, and so is a program without
-tasks. A task's stack in memory is 128 KB. `std.par` runs in one piece.
+tasks. A task's stack in memory is 128 KB; one that needs more panics
+([panics](#wasm.panic)). `std.par` runs in one piece.
 
 ```mete
 const std := @import("std")
@@ -869,6 +870,11 @@ fn main() {
 	// print(checked_div(1, 0))         // PANIC: division by zero
 }
 ```
+
+A task whose stack is full panics with `stack overflow in task`; `join` and
+`task.catch` get it like any panic. The first stack, `main`'s or an export's,
+has 8 MB in memory, below everything else: a program that needs more, or more
+than the engine's own stack, is stopped by the engine (a trap).
 
 ## Open {#wasm.open}
 
