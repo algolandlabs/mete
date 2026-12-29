@@ -428,22 +428,36 @@ and shift. The answer for each is one of:
 | `out of time` | the solver gave up (a product of two unknown values often makes it) |
 
 ```text
-fn max
-  a.mete:3:2  contract  `@ensures(@result >= a and @result >= b)`  refuted
-    a → 0
-    b → 1
-    fails: `max(0, 1)`
-fn count
-  found of the loop at line 16: `i >= 0`, `i <= n`
-  a.mete:17:3  overflow  `i += 1`  proven
-  a.mete:19:2  contract  `@ensures(@result == n)`  proven
-fn past
-  a.mete:26:3  overflow  `i += 2`  proven
-  a.mete:28:2  contract  `@ensures(@result <= n)`  not proven
-    the loop at line 25 has no `@invariant`
+a.mete
+  fn max
+    fail 3:2      contract  `@ensures(@result >= a and @result >= b)`
+  fn count
+    found of the loop at line 16: `i >= 0`, `i <= n`
+    ok   17:3     overflow  `i += 1`
+    ok   19:2     contract  `@ensures(@result == n)`
+  fn past
+    ok   26:3     overflow  `i += 2`
+    open 28:2     contract  `@ensures(@result <= n)`
 
-5 conditions in 3 functions: 3 proven, 1 refuted, 1 not proven
+FAIL max (a.mete:3:2)
+    contract  `@ensures(@result >= a and @result >= b)`  refuted: a run fails it
+      a → 0
+      b → 1
+      fails: `max(0, 1)`
+
+OPEN past (a.mete:28:2)
+    contract  `@ensures(@result <= n)`  not proven
+      the loop at line 25 has no `@invariant`
+
+5 conditions in 3 functions: 3 proven, 1 refuted, 1 not proven  in 224.3 ms
 ```
+
+In the list `ok` is `proven`, `fail` is `refuted`, and `open` is one of the
+other two; below it stands why. `--quiet` (`-q`) leaves the list out. On a
+terminal the last line says what the solver is doing. Of a project every
+program is proven, or the one that `--bin NAME` picks, and of a
+[workspace](#build-test.workspace) every member; a function that several
+programs use is asked about once.
 
 A generic function is proven for the types a function of the files uses it
 with; use in a `test` block does not count. In a library where nothing uses
@@ -459,8 +473,6 @@ read of them, that would prove conditions left open.
 
 ```text
 fn le32
-  a.mete:2:3  index  `b[i]`  refuted
-  ...
   suggested: `@requires(i >= 0 and i <= len(b) - 4)`
     proves 4 of the 4 conditions left
     1 of its 2 calls meet it for certain

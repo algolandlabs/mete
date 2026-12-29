@@ -122,9 +122,11 @@ In a project `mete doc` knows the project's own items and its docs folder
 ## prove {#commands.prove}
 
 `mete prove [FILE]` looks at the functions with
-[contracts](#contracts) and says of every check in them (an index, an
-overflow, a division, the contract) `proven`, `refuted` with the values that
-break it, or `not proven` with the reason. `--all` takes every function,
+[contracts](#contracts) and lists every check in them (an index, an
+overflow, a division, the contract): `ok` is proven, `fail` refuted, with the
+values that break it below the list, and `open` not proven, with the reason.
+`--quiet` leaves the list out, `--bin NAME` picks a program of the project.
+`--all` takes every function,
 `--suggest` looks for the `@requires` that is missing. `--timeout MS` limits the
 time of each condition; without it the limit is a count of steps, so that the
 answers are the same on every machine. `--smt` prints the questions as SMT-LIB
