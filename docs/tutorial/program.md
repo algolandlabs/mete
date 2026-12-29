@@ -171,7 +171,8 @@ down from what it prints now:
 ```text
 $ mete test --bless
 $ mete test
-5 passed, 0 failed
+...
+5 passed, 0 failed  in 310.2 ms
 ```
 
 Read what `--bless` wrote before you keep it: from then on it is what is

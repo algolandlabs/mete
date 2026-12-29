@@ -57,6 +57,26 @@ entry = "tests/api.mete"
   a program of another profile is built for it in the same run
   (`build/web/dev/…`). A new build of a
   program replaces the old one; nothing else is kept there.
+- How it goes is said on the standard error, to a pipe or a file too: under
+  each program a line for each part, `ok` or `fail`, with how much there was
+  to do and its time, then how many programs were built, were `unchanged` or
+  failed (a library is `checked`). `check` reads and checks the source, the standard library's too;
+  `compile` makes machine code of the functions that the program can reach;
+  `link` writes the file. After a part that failed comes why.
+- On the standard output is only where each program of a project is, `NAME:
+  FILE`, for scripts; on a terminal, where the lines have said it, it is left
+  out. `--quiet` (`-q`) prints only what is wrong.
+
+  ```text
+  tally  release
+      ok   check      129 files, 30277 lines                  105.0 ms
+      ok   compile    1472 functions                           90.1 ms
+      ok   link       build/app/release/tally, 101.3 KB        4.96 ms
+  site  release, web
+      ok   unchanged  build/web/release/site.wasm, 12.4 KB     0.04 ms
+
+  1 built, 1 unchanged  in 206.3 ms
+  ```
 - `mete run` in a project of one program needs no name; with several it
   asks for `--bin` and lists them.
 - `mete run` builds the program as `mete build` does and starts it; on
@@ -177,9 +197,30 @@ test programs, in parallel, each with a time limit.
   `[[test.programs]]` program.
 - A failing test does not stop the run: a panic, a leak or a time-out
   fails that test only, and the report names it with its place.
-- The report is quiet by default: the failures, then a summary line with
-  counts and the time; `--verbose` lists every test; the slowest are
-  named.
+- Every test has a line, under the file it is in, with `ok` or `fail` and its
+  time; the lines come in the order of the tests, each as soon as those
+  before it have ended. Then the failures with what they said, a summary
+  line with the counts and the time of the whole run, and the slowest tests
+  when they took a second or more.
+- `--verbose` (`-v`) shows what the tests that pass print too; `--quiet`
+  (`-q`) leaves out the lines and keeps the failures and the summary.
+- On a terminal the last line says what is being built or run, and is gone
+  at the end; nothing of it goes to a pipe or a file. Colours are left out
+  there too, and with `NO_COLOR`.
+
+```text
+stats.mete
+    ok   median          0.01 ms
+    fail parse errors    0.02 ms
+tests/cases
+    ok   hello.txt    2.81 ms
+
+FAIL parse errors (stats.mete:74)
+    panic: assert(parse_int("") == ParseError.Empty) failed
+
+2 passed, 1 failed  in 241.5 ms
+only these again: mete test --failed
+```
 
 - Jobs: a pool of worker processes, 4 by
   default (`--jobs N`), takes the tests one by one. A job that crashes

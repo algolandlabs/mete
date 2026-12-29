@@ -7,7 +7,8 @@ $ cd salom
 $ mete run
 Hello, world!
 $ mete test
-2 passed, 0 failed
+...
+2 passed, 0 failed  in 240.5 ms
 ```
 
 `mete new` makes `mete.toml`, `main.mete` and `tests/`. One file alone

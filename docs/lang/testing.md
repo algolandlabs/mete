@@ -169,16 +169,18 @@ values of its sub-expressions, the same way the `?` probe does. No
 that test fails.
 
 ```text
-FAIL median (stats.mete:74)
-  assert(median([3.0, 1.0, 2.0]) == 2.0)
-    median([3.0, 1.0, 2.0]) → 3.0
+stats.mete
+    ok   small primes    0.01 ms
+    ok   primes table    0.01 ms
+    fail median          0.03 ms
+    ok   sqrt            0.02 ms
 
-ok   small primes          0.01 ms
-ok   primes table          0.01 ms
-FAIL median
-ok   sqrt                  0.02 ms
-...
-5 passed, 1 failed
+FAIL median (stats.mete:74)
+    panic: assert(median([3.0, 1.0, 2.0]) == 2.0) failed
+      at stats.mete:75:36
+        median([3.0, 1.0, 2.0]) → 3.0
+
+3 passed, 1 failed  in 240.3 ms
 ```
 
 A failed precondition inside the code under test names the `assert`, its
