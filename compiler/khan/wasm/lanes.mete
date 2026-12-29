@@ -1,0 +1,784 @@
+// The operations on lanes of `ir/lanes.mete`, and those on the vectors of the
+// loop vectorizer, in WebAssembly's `simd128`.
+//
+// The words are NEON's. Most are one instruction here too; `lower/simd128.mete`
+// says which the passes may make, and each of those has its code here.
+//
+// A register of lanes is a `v128`. A vector of 8 bytes is an `f64` in the low
+// IR, a number an `f32` or an integer: `take` puts any of them in the low lanes
+// of a `v128`, and `give` takes the result out of there again. What is made
+// where it is read stays a `v128` in between. The upper half of a vector of 8
+// bytes holds anything: nothing here lets it into the low one.
+//
+// An operation pushes what it reads first, in order; only then it uses its
+// scratch locals. So trees of operations never meet in one.
+
+const wasm := @import("../../objfile/wasm.mete")
+const words := @import("../ir/lanes.mete")
+const low := @import("../ir/low.mete")
+const ops := @import("ops.mete")
+const LType := low.LType
+const Op := low.Op
+
+/// What writes a function (`code.mete`).
+pub interface Writer {
+	/// Instruction `v`, the bits of constant `c`, three operands from `first`.
+	fn at(self, v: u32) -> low.Inst
+	fn bits_of(self, c: u32) -> u128
+	fn three(self, first: u32) -> [..]u32
+	/// Whether `v` is made where it is read, whether its lanes are all the same.
+	fn is_inline(self, v: u32) -> bool
+	fn is_splat(self, v: u32) -> bool
+	/// Value `v` on the stack.
+	fn push(mut self, v: u32)
+	fn op(mut self, b: u8)
+	fn uleb(mut self, v: u64)
+	fn i32_const(mut self, v: i64)
+	fn get(mut self, l: u32)
+	fn set(mut self, l: u32)
+	fn tee(mut self, l: u32)
+	/// Scratch local `k` of type `t`.
+	fn scratch(mut self, t: u8, k: i64) -> u32
+	fn fail(mut self, why: str)
+}
+
+const PREFIX: u8 = 0xFD
+// The instructions, by their numbers after the prefix.
+const LOAD: u64 = 0
+const STORE: u64 = 11
+const CONST: u64 = 12
+const SHUFFLE: u64 = 13
+const SWIZZLE: u64 = 14
+const SPLAT8: u64 = 15
+const NOT: u64 = 77
+const AND: u64 = 78
+const OR: u64 = 80
+const XOR: u64 = 81
+const BITSELECT: u64 = 82
+const DEMOTE: u64 = 94
+const PROMOTE: u64 = 95
+
+/// Whether `i` is an operation this file writes.
+pub fn is_ours(i: low.Inst) -> bool {
+	match i.op {
+		Simd, Simd3, Splat, Lane, Insert, SumLanes => true
+		Load, Store, Select, Call, CallExtern, CallIndirect, Param, Const => false
+		_ => low.is_vector(i.ty)
+	}
+}
+
+// Whether its value is in a `v128` before `give`.
+fn is_raw(i: low.Inst) -> bool {
+	match i.op {
+		Simd => not is_integer(i.c)
+		Simd3 => true
+		_ => low.is_vector(i.ty)
+	}
+}
+
+// Whether the word's result is an `i32` (an `i64`).
+fn is_integer(c: u32) -> bool {
+	match words.form(c) {
+		LaneGp, Signs, AcrossL => true
+		Across => not (words.word(c) in ["fminv", "fmaxv"])
+		_ => false
+	}
+}
+
+/// Whether `i` gives an integer in a float's type, which `bits` of it need not
+/// put there first (`integer`).
+pub fn gives_integer(i: low.Inst) -> bool {
+	i.op == Op.Simd and is_integer(i.c)
+}
+
+/// The value of `i` on the stack, in its own type.
+pub fn value(g: mut Writer, i: low.Inst) {
+	if is_raw(i) {
+		raw(g, i)
+		give(g, i.ty)
+		return
+	}
+	match i.op {
+		Simd => {
+			integer(g, i)
+			let wide := words.form(i.c) == words.Form.LaneGp and words.bytes_of(i.c) == 8
+			from_integer(g, wide, i.ty)
+		}
+		Lane => {
+			take(g, i.a)
+			let t := low.lane_type(g.at(i.a).ty)
+			extract(g, low.bits_of(t) / 8, low.is_float(t), i.c as i64)
+		}
+		SumLanes => {
+			take(g, i.a)
+			sum_long(g, 1, true, false)
+			from_integer(g, false, i.ty)
+		}
+		_ => g.fail("`{low.op_word(i.op)}` of a vector on wasm32")
+	}
+}
+
+/// A load of a vector whose address is on the stack.
+pub fn load(g: mut Writer, offset: u64) {
+	memory(g, LOAD, offset)
+}
+
+/// A store of the vector on the stack at the address below it.
+pub fn store(g: mut Writer, offset: u64) {
+	memory(g, STORE, offset)
+}
+
+// (Lanes lie where the items of an array do: at a multiple of 4 is all that is
+// promised, and that is only a hint.)
+fn memory(g: mut Writer, n: u64, offset: u64) {
+	op(g, n)
+	g.uleb(2)
+	g.uleb(offset)
+}
+
+/// The vector of these bits.
+pub fn constant(g: mut Writer, bits: u128) {
+	op(g, CONST)
+	sixteen(g, bits)
+}
+
+// --- The pieces ------------------------------------------------------------
+
+fn op(g: mut Writer, n: u64) {
+	g.op(PREFIX)
+	g.uleb(n)
+}
+
+fn sixteen(g: mut Writer, bits: u128) {
+	for k in 0..16 {
+		g.op((bits >> (8 * k) as u128) as u8)
+	}
+}
+
+// One of four instructions, by the lanes' bytes.
+fn sized(g: mut Writer, by: [4]u64, bytes: u32) {
+	op(g, by[match bytes {
+		1 => 0
+		2 => 1
+		4 => 2
+		_ => 3
+	}])
+}
+
+fn scratch(g: mut Writer, k: i64) -> u32 {
+	g.scratch(wasm.V128, k)
+}
+
+// The vector on the stack a second time.
+fn twice(g: mut Writer) {
+	let x := scratch(g, 0)
+	g.tee(x)
+	g.get(x)
+}
+
+// `x` in every lane of `bytes` bytes.
+fn all(x: u128, bytes: u32) -> u128 {
+	let w := (bytes * 8) as u128
+	let piece := x & ((1 << w) - 1)
+	let mut out: u128 = 0
+	for k in 0..16 / bytes {
+		out = out | piece << (k as u128 * w)
+	}
+	out
+}
+
+// Value `v` in the low lanes of a `v128`.
+fn take(g: mut Writer, v: u32) {
+	let i := g.at(v)
+	if low.is_vector(i.ty) {
+		g.push(v)
+		return
+	}
+	if i.op == Op.Const {
+		constant(g, g.bits_of(i.a) & ((1 << low.bits_of(i.ty) as u128) - 1))
+		return
+	}
+	if g.is_inline(v) and (i.op == Op.Simd or i.op == Op.Simd3) and is_raw(i) {
+		raw(g, i)
+		return
+	}
+	g.push(v)
+	op(g, SPLAT8 + match i.ty {
+		I64 => 3
+		F32 => 4
+		F64 => 5
+		_ => 2
+	})
+}
+
+// The `v128` on the stack as a value of type `t`: its low lanes.
+fn give(g: mut Writer, t: LType) {
+	if low.is_vector(t) {
+		return
+	}
+	match t {
+		F64 => extract(g, 8, true, 0)
+		F32 => extract(g, 4, true, 0)
+		F16 => extract(g, 2, false, 0)
+		_ => {
+			extract(g, 4, false, 0)
+			if ops.is_wide(t) {
+				g.op(ops.I64_EXTEND_I32_U)
+			}
+		}
+	}
+}
+
+// The integer on the stack (`wide`: an `i64`) as a value of type `t`.
+fn from_integer(g: mut Writer, wide: bool, t: LType) {
+	if t == LType.F64 {
+		if not wide {
+			g.op(ops.I64_EXTEND_I32_U)
+		}
+		g.op(ops.F64_REINTERPRET_I64)
+		return
+	}
+	if ops.is_wide(t) != wide {
+		g.op(if wide { ops.I32_WRAP_I64 } else { ops.I64_EXTEND_I32_U })
+	}
+	if t == LType.F32 {
+		g.op(ops.F32_REINTERPRET_I32)
+	}
+}
+
+// Lane `k` of the vector on the stack (one below 32 bits with zeros above it).
+fn extract(g: mut Writer, bytes: u32, float: bool, k: i64) {
+	op(g, match bytes {
+		1 => 22
+		2 => 25
+		4 => if float { 31 } else { 27 }
+		_ => if float { 33 } else { 29 }
+	})
+	g.op(k as u8)
+}
+
+// Lane `k` of the vector below set to the number on the stack.
+fn replace(g: mut Writer, bytes: u32, float: bool, k: i64) {
+	op(g, match bytes {
+		1 => 23
+		2 => 26
+		4 => if float { 32 } else { 28 }
+		_ => if float { 34 } else { 30 }
+	})
+	g.op(k as u8)
+}
+
+// Integer `v` as wide as a lane of `bytes` bytes takes it.
+fn number(g: mut Writer, v: u32, bytes: u32) {
+	g.push(v)
+	let t := g.at(v).ty
+	if t == LType.F32 {
+		g.op(ops.I32_REINTERPRET_F32)
+	} else if t == LType.F64 {
+		g.op(ops.I64_REINTERPRET_F64)
+	}
+	let wide := t == LType.I64 or t == LType.F64
+	if wide and bytes < 8 {
+		g.op(ops.I32_WRAP_I64)
+	} else if not wide and bytes == 8 {
+		g.op(ops.I64_EXTEND_I32_U)
+	}
+}
+
+// Shuffles the two vectors on the stack: lane `k` of `bytes` bytes is lane
+// `at(k)`, the second's from `16 / bytes`.
+fn shuffle(g: mut Writer, bytes: u32, at: fn(i64) -> i64) {
+	op(g, SHUFFLE)
+	let b := bytes as i64
+	for k in 0..16 {
+		g.op((at(k / b) * b + k % b) as u8)
+	}
+}
+
+// The same of the one vector on the stack.
+fn order(g: mut Writer, bytes: u32, at: fn(i64) -> i64) {
+	twice(g)
+	let n := (16 / bytes) as i64
+	shuffle(g, bytes, fn(k: i64) -> i64 { at(k) % n })
+}
+
+// --- Vectors ---------------------------------------------------------------
+
+// The `v128` that `i` makes.
+fn raw(g: mut Writer, i: low.Inst) {
+	match i.op {
+		Simd => simd(g, i)
+		Simd3 => {
+			let r := g.three(i.a)
+			if words.word(i.b) == "shuffle" {
+				take(g, r[0])
+				take(g, r[1])
+				op(g, SHUFFLE)
+				sixteen(g, g.bits_of(g.at(r[2]).a))
+				return
+			}
+			if words.word(i.b) != "bsl" {
+				g.fail("`{words.show(i.b)}` on wasm32")
+				return
+			}
+			take(g, r[1])
+			take(g, r[2])
+			take(g, r[0])
+			op(g, BITSELECT)
+		}
+		_ => vector(g, i)
+	}
+}
+
+// An operation of the low IR on the vectorizer's vectors.
+fn vector(g: mut Writer, i: low.Inst) {
+	let t := low.lane_type(i.ty)
+	let bytes := low.bits_of(t) / 8
+	let float := low.is_float(t)
+	match i.op {
+		Splat => {
+			let x := g.at(i.a)
+			if x.op == Op.Const {
+				constant(g, all(g.bits_of(x.a), bytes))
+				return
+			}
+			if float { g.push(i.a) } else { number(g, i.a, bytes) }
+			splat(g, bytes, float)
+		}
+		Insert => {
+			take(g, i.a)
+			if float { g.push(i.b) } else { number(g, i.b, bytes) }
+			replace(g, bytes, float, i.c as i64)
+		}
+		Shl, ShrS, ShrU => {
+			// By the same number in every lane.
+			let by := g.at(i.b)
+			let x := if by.op == Op.Splat { g.at(by.a) } else { by }
+			if x.op != Op.Const {
+				g.fail("`{low.op_word(i.op)}` of a vector by no constant on wasm32")
+				return
+			}
+			take(g, i.a)
+			by_number(g, if i.op == Op.Shl { "shl" } else if i.op == Op.ShrS { "sshr" } else { "ushr" }, bytes, (g.bits_of(x.a) & 0xFF) as i64)
+		}
+		_ => {
+			let word := match i.op {
+				Add => "add"
+				Sub => "sub"
+				Mul => "mul"
+				And => "and"
+				Or => "orr"
+				Xor => "eor"
+				AddFuse, AddExact => "fadd"
+				SubFuse, SubExact => "fsub"
+				MulFuse, MulExact => "fmul"
+				DivF => "fdiv"
+				NegF => "fneg"
+				Sqrt => "fsqrt"
+				ToFloatS => "scvtf"
+				ToFloatU => "ucvtf"
+				ToIntSatS => "fcvtzs"
+				ToIntSatU => "fcvtzu"
+				_ => {
+					g.fail("`{low.op_word(i.op)}` of a vector on wasm32")
+					return
+				}
+			}
+			take(g, i.a)
+			if low.takes_b(i.op) {
+				take(g, i.b)
+				two(g, word, bytes, true, 0, 0)
+			} else {
+				one(g, word, bytes, true, 0)
+			}
+		}
+	}
+}
+
+fn splat(g: mut Writer, bytes: u32, float: bool) {
+	op(g, match bytes {
+		1 => 15
+		2 => 16
+		4 => if float { 19 } else { 17 }
+		_ => if float { 20 } else { 18 }
+	})
+}
+
+fn simd(g: mut Writer, i: low.Inst) {
+	let c := i.c
+	let w := words.word(c)
+	let bytes := words.bytes_of(c)
+	let full := words.full(c)
+	let k, j := words.numbers(c)
+	match words.form(c) {
+		DupGp => {
+			let x := g.at(i.a)
+			if x.op == Op.Const {
+				constant(g, all(g.bits_of(x.a), bytes))
+				return
+			}
+			number(g, i.a, bytes)
+			splat(g, bytes, false)
+		}
+		Dup => {
+			take(g, i.a)
+			// (A number taken is in every lane of its size.)
+			if k == 0 and is_scalar(g, i.a, bytes) {
+				return
+			}
+			order(g, bytes, fn(_at: i64) -> i64 { k })
+		}
+		InsGp => {
+			take(g, i.a)
+			number(g, i.b, bytes)
+			replace(g, bytes, false, k)
+		}
+		Ins => {
+			take(g, i.a)
+			if j == 0 and bytes >= 4 and is_scalar(g, i.b, bytes) {
+				g.push(i.b)
+				replace(g, bytes, true, k)
+				return
+			}
+			take(g, i.b)
+			let n := (16 / bytes) as i64
+			shuffle(g, bytes, fn(at: i64) -> i64 { if at == k { n + j } else { at } })
+		}
+		Lane => {
+			take(g, i.a)
+			if k != 0 {
+				order(g, bytes, fn(_at: i64) -> i64 { k })
+			}
+		}
+		Table => {
+			// Past the table's end is 0: the upper half of a short one is that.
+			if full {
+				take(g, i.a)
+			} else {
+				constant(g, 0)
+				take(g, i.a)
+				shuffle(g, 8, fn(at: i64) -> i64 { if at == 0 { 2 } else { 0 } })
+			}
+			take(g, i.b)
+			op(g, SWIZZLE)
+		}
+		ByLane => {
+			take(g, i.a)
+			take(g, i.b)
+			if not (k == 0 and is_scalar(g, i.b, bytes)) {
+				order(g, bytes, fn(_at: i64) -> i64 { k })
+			}
+			two(g, "fmul", bytes, full, 0, 0)
+		}
+		Order, Pick => g.fail("`{words.show(c)}` on wasm32")
+		_ => {
+			take(g, i.a)
+			if words.reads_b(c) {
+				take(g, i.b)
+				if w in ["shl.v", "shr.v", "sar.v"] {
+					by_lanes(g, w, bytes, full, g.is_splat(i.b))
+					return
+				}
+				two(g, w, bytes, full, k, j)
+			} else {
+				one(g, w, bytes, full, k)
+			}
+		}
+	}
+}
+
+// Whether `v` is one number of a float's type and `bytes` bytes, not made as a
+// vector here: `take` puts it in every lane.
+fn is_scalar(g: Writer, v: u32, bytes: u32) -> bool {
+	let i := g.at(v)
+	let made := i.op == Op.Simd or i.op == Op.Simd3 or i.op == Op.Const
+	low.is_float(i.ty) and low.bits_of(i.ty) == bytes * 8 and bytes >= 4 and not made
+}
+
+// The two vectors on the stack made one.
+fn two(g: mut Writer, w: str, bytes: u32, full: bool, k: i64, j: i64) {
+	let wide := bytes == 8
+	// The lanes of a register, and those of the shape.
+	let n := (16 / bytes) as i64
+	let m := if full { n } else { n / 2 }
+	match w {
+		"and" => op(g, AND)
+		"orr" => op(g, OR)
+		"eor" => op(g, XOR)
+		"add" => sized(g, [110, 142, 174, 206], bytes)
+		"sub" => sized(g, [113, 145, 177, 209], bytes)
+		"mul" => if bytes == 1 { mul8(g) } else { sized(g, [0, 149, 181, 213], bytes) }
+		"fadd" => op(g, if wide { 240 } else { 228 })
+		"fsub" => op(g, if wide { 241 } else { 229 })
+		"fmul" => op(g, if wide { 242 } else { 230 })
+		"fdiv" => op(g, if wide { 243 } else { 231 })
+		"fmin" => op(g, if wide { 244 } else { 232 })
+		"fmax" => op(g, if wide { 245 } else { 233 })
+		"fcmeq" => op(g, if wide { 71 } else { 65 })
+		"fcmgt" => op(g, if wide { 74 } else { 68 })
+		"fcmge" => op(g, if wide { 76 } else { 70 })
+		"cmeq" => sized(g, [35, 45, 55, 214], bytes)
+		"cmgt" => sized(g, [39, 49, 59, 217], bytes)
+		"cmge" => sized(g, [43, 53, 63, 219], bytes)
+		"cmhi", "cmhs" => {
+			let more := w == "cmhi"
+			if wide {
+				// No such instruction: the signs turned over first.
+				let y := scratch(g, 0)
+				g.set(y)
+				let sign := all(1 << 63, 8)
+				constant(g, sign)
+				op(g, XOR)
+				g.get(y)
+				constant(g, sign)
+				op(g, XOR)
+				op(g, if more { 217 } else { 219 })
+			} else {
+				sized(g, if more { [40, 50, 60, 0] } else { [44, 54, 64, 0] }, bytes)
+			}
+		}
+		"smin" => sized(g, [118, 150, 182, 0], bytes)
+		"umin" => sized(g, [119, 151, 183, 0], bytes)
+		"smax" => sized(g, [120, 152, 184, 0], bytes)
+		"umax" => sized(g, [121, 153, 185, 0], bytes)
+		"sqadd" => op(g, if bytes == 1 { 111 } else { 143 })
+		"uqadd" => op(g, if bytes == 1 { 112 } else { 144 })
+		"sqsub" => op(g, if bytes == 1 { 114 } else { 146 })
+		"uqsub" => op(g, if bytes == 1 { 115 } else { 147 })
+		"urhadd", "uhadd" => {
+			let up := w == "urhadd"
+			if up and bytes <= 2 {
+				op(g, if bytes == 1 { 123 } else { 155 })
+				return
+			}
+			// Up: `(x | y) - ((x ^ y) >> 1)`; down: `(x & y) + ((x ^ y) >> 1)`.
+			let x := scratch(g, 0)
+			let y := scratch(g, 1)
+			g.set(y)
+			g.tee(x)
+			g.get(y)
+			op(g, if up { OR } else { AND })
+			g.get(x)
+			g.get(y)
+			op(g, XOR)
+			by_number(g, "ushr", bytes, 1)
+			two(g, if up { "sub" } else { "add" }, bytes, full, 0, 0)
+		}
+		"zip1" => shuffle(g, bytes, fn(at: i64) -> i64 { at / 2 + at % 2 * n })
+		"zip2" => shuffle(g, bytes, fn(at: i64) -> i64 { (m / 2 + at / 2) % n + at % 2 * n })
+		"uzp1", "uzp2" => {
+			let odd := if w == "uzp2" { 1 } else { 0 }
+			// (Of short ones the first half of each.)
+			shuffle(g, bytes, fn(at: i64) -> i64 {
+				let p := at % m
+				if p < m / 2 { 2 * p + odd } else { n + 2 * p - m + odd }
+			})
+		}
+		"trn1" => shuffle(g, bytes, fn(at: i64) -> i64 { if at % 2 == 0 { at } else { n + at - 1 } })
+		"trn2" => shuffle(g, bytes, fn(at: i64) -> i64 { if at % 2 == 0 { at + 1 } else { n + at } })
+		"ext" => {
+			let size: i64 = if full { 16 } else { 8 }
+			shuffle(g, 1, fn(at: i64) -> i64 {
+				let p := at % size + k
+				if p < size { p } else { 16 + p - size }
+			})
+		}
+		"xtn2" => shuffle(g, bytes, fn(at: i64) -> i64 { if at < n / 2 { at } else { n + 2 * (at - n / 2) } })
+		"fcvtn2" => {
+			op(g, DEMOTE)
+			shuffle(g, 8, fn(at: i64) -> i64 { 2 * at })
+		}
+		_ => g.fail("`{w}` on wasm32")
+	}
+}
+
+// Products of bytes: the low one of each word cut from the word's, the high one
+// made in its place (`(x >> 8) * (y & 0xFF00)`).
+fn mul8(g: mut Writer) {
+	let x := scratch(g, 0)
+	let y := scratch(g, 1)
+	g.set(y)
+	g.tee(x)
+	g.get(y)
+	op(g, 149)
+	constant(g, all(0x00FF, 2))
+	op(g, AND)
+	g.get(x)
+	by_number(g, "ushr", 2, 8)
+	g.get(y)
+	constant(g, all(0xFF00, 2))
+	op(g, AND)
+	op(g, 149)
+	op(g, OR)
+}
+
+// The vector on the stack shifted by `k`, at most the lanes' width (wasm cuts a
+// count to below it).
+fn by_number(g: mut Writer, w: str, bytes: u32, k: i64) {
+	let width := (bytes * 8) as i64
+	if k >= width and w != "sshr" {
+		constant(g, 0)
+		op(g, AND)
+		return
+	}
+	g.i32_const(if k >= width { width - 1 } else { k })
+	shift(g, w, bytes)
+}
+
+fn shift(g: mut Writer, w: str, bytes: u32) {
+	let from: u64 = match w {
+		"shl", "shl.v" => 0
+		"sshr", "sar.v" => 1
+		_ => 2
+	}
+	sized(g, [107 + from, 139 + from, 171 + from, 203 + from], bytes)
+}
+
+// Each lane of the vector below by a count of its own in the one on the stack,
+// below the lanes' width.
+fn by_lanes(g: mut Writer, w: str, bytes: u32, full: bool, one_count: bool) {
+	let y := scratch(g, 0)
+	g.set(y)
+	if one_count {
+		count(g, y, bytes, 0)
+		shift(g, w, bytes)
+		return
+	}
+	// The whole vector by each count, and that lane of it.
+	let x := scratch(g, 1)
+	g.tee(x)
+	let n := (16 / bytes) as i64
+	for k in 0..if full { n } else { n / 2 } {
+		g.get(x)
+		count(g, y, bytes, k)
+		shift(g, w, bytes)
+		shuffle(g, bytes, fn(at: i64) -> i64 { if at == k { n + at } else { at } })
+	}
+}
+
+// Lane `k` of the counts in local `y`.
+fn count(g: mut Writer, y: u32, bytes: u32, k: i64) {
+	g.get(y)
+	extract(g, bytes, false, k)
+	if bytes == 8 {
+		g.op(ops.I32_WRAP_I64)
+	}
+}
+
+// The vector on the stack made another.
+fn one(g: mut Writer, w: str, bytes: u32, full: bool, k: i64) {
+	let wide := bytes == 8
+	let n := (16 / bytes) as i64
+	match w {
+		"neg" => sized(g, [97, 129, 161, 193], bytes)
+		"abs" => sized(g, [96, 128, 160, 192], bytes)
+		"fabs" => op(g, if wide { 236 } else { 224 })
+		"fneg" => op(g, if wide { 237 } else { 225 })
+		"fsqrt" => op(g, if wide { 239 } else { 227 })
+		"frintm" => op(g, if wide { 117 } else { 104 })
+		"frintp" => op(g, if wide { 116 } else { 103 })
+		"frintz" => op(g, if wide { 122 } else { 105 })
+		"frintn" => op(g, if wide { 148 } else { 106 })
+		"cnt" => op(g, 98)
+		"rev64", "rev32", "rev16" => {
+			let per := (if w == "rev64" { 8 } else if w == "rev32" { 4 } else { 2 }) / bytes as i64
+			order(g, bytes, fn(at: i64) -> i64 { at / per * per + per - 1 - at % per })
+		}
+		"scvtf" => op(g, 250)
+		"ucvtf" => op(g, 251)
+		"fcvtzs" => op(g, 248)
+		"fcvtzu" => op(g, 249)
+		"not" => op(g, NOT)
+		"mov" => {}
+		"shl", "sshr", "ushr" => by_number(g, w, bytes, k)
+		"cmeq0" => {
+			constant(g, 0)
+			sized(g, [35, 45, 55, 214], bytes)
+		}
+		"sshll", "ushll" => {
+			let from: u64 = (if w == "ushll" { 2 } else { 0 }) + (if full { 1 } else { 0 })
+			sized(g, [135 + from, 167 + from, 199 + from, 0], bytes)
+		}
+		"fcvtl" => {
+			if full {
+				order(g, 8, fn(_at: i64) -> i64 { 1 })
+			}
+			op(g, PROMOTE)
+		}
+		"fcvtn" => op(g, DEMOTE)
+		"xtn" => order(g, bytes, fn(at: i64) -> i64 { 2 * at % n })
+		"sqxtn", "sqxtun" => {
+			twice(g)
+			op(g, (if bytes == 1 { 101 } else { 133 }) + (if w == "sqxtun" { 1 } else { 0 }))
+		}
+		"uqxtn" => {
+			// (`narrow` reads its lanes with a sign.)
+			constant(g, all((1 << (bytes * 8) as u128) - 1, bytes * 2))
+			two(g, "umin", bytes * 2, true, 0, 0)
+			one(g, "xtn", bytes, false, 0)
+		}
+		"fminv", "fmaxv" => fold(g, if w == "fminv" { "fmin" } else { "fmax" }, bytes, full)
+		_ => g.fail("`{w}` on wasm32")
+	}
+}
+
+// --- All lanes in one ------------------------------------------------------
+
+/// The integer an operation gives: an `i32`, a lane of 8 bytes an `i64`.
+pub fn integer(g: mut Writer, i: low.Inst) {
+	let c := i.c
+	let w := words.word(c)
+	let bytes := words.bytes_of(c)
+	let full := words.full(c)
+	let k, _ := words.numbers(c)
+	take(g, i.a)
+	match words.form(c) {
+		LaneGp => extract(g, bytes, false, k)
+		Signs => {
+			sized(g, [100, 132, 164, 196], bytes)
+			if not full {
+				g.i32_const((1 << (8 / bytes) as i64) - 1)
+				g.op(ops.I32_AND)
+			}
+		}
+		AcrossL => sum_long(g, bytes, full, w == "saddlv")
+		_ => {
+			fold(g, match w {
+				"addv" => "add"
+				"sminv" => "smin"
+				"smaxv" => "smax"
+				"uminv" => "umin"
+				_ => "umax"
+			}, bytes, full)
+			extract(g, bytes, false, 0)
+		}
+	}
+}
+
+// Half of the lanes upon the other half, until one is left.
+fn fold(g: mut Writer, w: str, bytes: u32, full: bool) {
+	let mut half: i64 = if full { 8 } else { 4 }
+	while half >= bytes as i64 {
+		let x := scratch(g, 0)
+		g.tee(x)
+		g.get(x)
+		g.get(x)
+		shuffle(g, 1, fn(at: i64) -> i64 { (at + half) % 16 })
+		two(g, w, bytes, true, 0, 0)
+		half = half / 2
+	}
+}
+
+// The sum of lanes of 1 or 2 bytes, an `i32`.
+fn sum_long(g: mut Writer, bytes: u32, full: bool, signed: bool) {
+	let from: u64 = if signed { 0 } else { 1 }
+	// Pairs of lanes in one twice as wide; of a short vector each lane alone.
+	if bytes == 1 {
+		op(g, if full { 124 + from } else { 135 + 2 * from })
+		op(g, 126 + from)
+	} else {
+		op(g, if full { 126 + from } else { 167 + 2 * from })
+	}
+	fold(g, "add", 4, true)
+	extract(g, 4, false, 0)
+}

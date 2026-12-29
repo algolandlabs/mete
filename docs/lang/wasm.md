@@ -13,6 +13,10 @@ Both have one thread and a heap that grows the module's linear memory.
 Pointers and `usize` are 32 bits (`@sizeOf(usize)` is 4); everything
 else is as on the desktop.
 
+Both use the vector instructions of WebAssembly (`simd128`): a
+`simd.Vec` is one register, and `--release` runs loops over arrays of
+numbers several items at a time, as on the desktop.
+
 Most of this page needs a WebAssembly build, a JavaScript engine or a
 WASI runtime, so its blocks are only parsed here; what also runs on the
 desktop is checked.
