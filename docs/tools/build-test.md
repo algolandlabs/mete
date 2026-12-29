@@ -483,8 +483,11 @@ are not proven, as in `deflate`, is as fast as before.
   do all members; one `build/`.
 - `[workspace] members = ["a", "b"]` in the root's mete.toml (a
   `[package]` there is optional; list `"."` to include it):
-  `mete build` there builds every member into the root's one `build/`;
-  `mete test` there tests every member.
+  `mete build` there builds every member into the root's one `build/`, with
+  `--bin NAME` the one that has such a program; `mete test` there tests every
+  member, `mete prove` proves them, `mete clean` removes that `build/`. Two
+  members with a program of one name and profile are an error. A member
+  that is built in its own folder has its own `build/`.
 - Dependencies by `path` or by `git` (a URL or a local path) with one of
   `rev`, `tag`, `branch` (none: the default branch), and `dir` for a package
   in a folder of the repository:
