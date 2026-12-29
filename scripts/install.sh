@@ -10,7 +10,7 @@
 # line in the shell's own file. To take it away: remove ~/.mete and that line.
 # For Windows: scripts/install.ps1.
 set -eu
-release=1.0.0-beta.2
+release=1.0.0-beta.3
 
 # All of it is a function: a script that came only in part does nothing.
 main() {

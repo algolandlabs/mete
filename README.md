@@ -40,7 +40,7 @@ $ curl http://127.0.0.1:8080/hello/Ali
 Hello, Ali!
 ```
 
-> **This is a beta** (1.0.0-beta.2). The language and the library may still change;
+> **This is a beta** (1.0.0-beta.3). The language and the library may still change;
 > [what to know before you use it](#status) is below.
 
 ## Why Mete
