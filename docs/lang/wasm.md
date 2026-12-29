@@ -28,7 +28,7 @@ desktop is checked.
 | `target` | `wasm32-unknown-unknown` | `wasm32-wasip1` |
 | `os` | none | wasi |
 | `heap` | auto (grows linear memory) | auto (grows linear memory) |
-| `threads` | green (tasks on one thread) | none |
+| `threads` | green (tasks on one thread) | green (tasks on one thread) |
 | `io` | none | blocking (through WASI) |
 | `panic` | js | trace |
 | `float` | hard | hard |
@@ -114,7 +114,7 @@ fn main() {
 A `wasi` program is an ordinary program with `main`: `os.args()`,
 `os.env()`, `print` (stdout), `io.stderr()`, `std.fs` and the clock work
 through WASI preview 1. What WASI does not offer (sockets, processes,
-threads) is a compile error naming the profile. `wasi` has no tasks.
+threads) is a compile error naming the profile.
 
 Files are the ones the runtime grants (`wasmtime --dir .`); paths are as
 the runtime presents them, and any other path is an error from `fs`.
@@ -159,7 +159,45 @@ const task := @import("std").task
 
 fn main() {
 	// let l := net.listen("0.0.0.0:8080")   // ERROR: `std.net` is not in the `wasi` profile (WASI preview 1 has no sockets)
-	// task.spawn(fn() {})                   // ERROR: `task.spawn` needs threads; the `wasi` profile has none
+	// task.thread(fn() {})                  // ERROR: `task.thread` needs a thread of the system; the `wasi` profile has none
+}
+```
+
+### Tasks {#wasm.wasi.tasks}
+
+Tasks run in a `wasi` program on its one thread, in any runtime:
+`task.spawn`, `join`, channels, `task.select`, `task.scope`,
+`time.sleep`, locks. A started task runs once the one that started it
+waits, and goes on until it waits itself; `main` waits as a task does.
+Nothing takes a running task's turn, and a read of a file or of stdin
+holds them all. When every task waits for another one, that is a panic:
+"waiting for another task, but none can go on".
+
+No runtime stops a stack for this, so the compiler does: a function that
+may wait returns while its task waits and is called again to go on. It
+keeps what it needs after the wait in memory, so its own loops are slower;
+functions that cannot wait are as they are, and so is a program without
+tasks. A task's stack in memory is 128 KB. `std.par` runs in one piece.
+
+```mete
+const std := @import("std")
+const task := std.task
+const time := std.time
+
+fn main() {
+	let squares := task.Channel[i64].new()
+	let _ := task.spawn(fn() {
+		for i in 1..4 {
+			time.sleep(time.Duration.millis(1))
+			squares.send(i * i)
+		}
+		squares.close()
+	})
+	let mut got: [..]i64
+	for n in squares {
+		got.append(n)
+	}
+	print(got)                          // [1, 4, 9]
 }
 ```
 
@@ -736,4 +774,3 @@ fn main() {
 
 - undecided: WASI preview 2 (components, sockets).
 - undecided: WebAssembly threads (`SharedArrayBuffer`) for `std.par`.
-- undecided: tasks in `wasi` (no engine suspends a stack there yet).

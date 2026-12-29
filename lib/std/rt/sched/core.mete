@@ -1,96 +1,249 @@
-// The scheduler of a WASI command: none. The profile has `threads = none`, so
-// nothing starts a task (the profile check refuses `task.spawn`): a wait that
-// needs another task to wake it can never end, and is a panic instead of a
-// hang. The entries task.mete, mutex.mete and channel.mete ask of a scheduler
-// are here, on their paths for no task. A `web` module's is core_web.mete; what
-// both have is ../wasm/sched.mete.
+// The scheduler of a WASI command: green tasks on the one thread. No engine stops
+// a stack under WASI, so the compiler makes the functions that may wait such that
+// they return while the task waits and are called again after (`mete_stack_stop`
+// and `mete_stack_call`, the back end's `lower/stops.mete`). `main` runs on the
+// thread's own stack, which never stops: while it waits it runs the tasks that are
+// ready, and sleeps until the next deadline when none is. A `web` module's
+// scheduler is core_web.mete; what both have is ../wasm/sched.mete and
+// ../wasm/green.mete. (A `web` project's tests are a command, and have this one.)
 
+const counts := @import("../counts.mete")
+const green := @import("../wasm/green.mete")
+const Green := green.Green
+const Timer := green.Timer
 const wasm := @import("../wasm/sched.mete")
+const atomic := @import("std/atomic")
 
-extern fn mete_task_slot_set(t: *any)
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_time_now_ns() -> i64
 extern fn mete_time_sleep_ns(ns: i64)
+extern fn mete_task_slot() -> *any
+extern fn mete_task_slot_set(t: *any)
+extern fn abort() -> never
 
-// What a wait that only another task could end says.
-fn one_thread() -> never {
-	wasm.fail("waiting for another task, but WebAssembly has one thread")
+// The back end's: stops the running stack, up to the call that runs it.
+extern fn mete_stack_stop()
+// Runs `entry(arg)` on the stack that ends at `top` until it returns (0) or stops
+// (1): from its start (`state` 0), or from where it stopped (2).
+extern fn mete_stack_call(entry: extern fn(*any), arg: *any, top: usize, state: i32) -> i32
+
+// A task's stack in memory, and the mark at its low end: stacks grow down, and one
+// that did not fit wrote over it.
+const STACK: usize = 128 * 1024
+const MARK: u32 = 0x4d455445
+
+// The green that runs (0: `main`'s), and `main`'s, made when it is asked for.
+let running := atomic.Atomic[usize].new(0)
+let main_at := atomic.Atomic[usize].new(0)
+// The tasks that are ready, the first and the last; the stacks that are free, each
+// with the next in its first word; the timers, the next to go off first.
+let first := atomic.Atomic[usize].new(0)
+let last := atomic.Atomic[usize].new(0)
+let stacks := atomic.Atomic[usize].new(0)
+let timers := atomic.Atomic[usize].new(0)
+// What goes off, and what runs the first ready task: set by who needs them, so
+// that a program without tasks has no code for them.
+let fire_at := atomic.Atomic[usize].new(0)
+let runner_at := atomic.Atomic[usize].new(0)
+// Tasks that started and are not freed yet.
+let live := atomic.Atomic[i64].new(0)
+
+fn get(of: *atomic.Atomic[usize]) -> usize {
+	counts.load_usize(of, atomic.Order.Relaxed)
 }
 
-/// No green tasks: `task.spawn` starts none.
-extern fn mete_sched_active() -> i32 {
-	0
+fn set(of: *atomic.Atomic[usize], to: usize) {
+	counts.store_usize(of, to, atomic.Order.Relaxed)
+}
+
+fn main_green() -> *Green {
+	if get(&main_at) == 0 {
+		let made := mete_heap_zero(@sizeOf(Green) as usize)
+		if @intFromPtr(made) == 0 {
+			wasm.fail("out of memory")
+		}
+		set(&main_at, @intFromPtr(made))
+	}
+	@ptr(get(&main_at))
+}
+
+/// The green whose stack is running (../wasm/green.mete).
+extern fn mete_green_current() -> *Green {
+	if get(&running) != 0 { @ptr(get(&running)) } else { main_green() }
 }
 
 extern fn mete_on_green() -> i32 {
-	0
+	if get(&running) != 0 { 1 } else { 0 }
 }
 
-/// Never asked (no task is green): a panic, not a task.
-extern fn mete_green_new(entry: extern fn(*any), size: usize, on_free: ?extern fn(*any), g: **any) -> *any {
-	wasm.fail("no green tasks under WASI")
-}
-
-extern fn mete_green_start(g: *any) {
-}
-
-/// The running task's record: the one slot.
-extern fn mete_bind_record(t: *any) {
-	mete_task_slot_set(t)
-}
-
-/// Threads cannot be started: ENOSYS (52); the caller reports it.
-extern fn mete_os_thread_start(entry: extern fn(*any) -> *any, arg: *any) -> i32 {
-	52
-}
-
-extern fn mete_os_thread_stack(bytes: i64) {
-}
-
-extern fn abort() -> never
-
-/// Never reached: no task runs to end.
-extern fn mete_end_task() -> never {
+/// Never: each stack here can wait.
+extern fn mete_cannot_wait() -> never {
 	abort()
 }
 
-// --- Waiting --------------------------------------------------------------------
-
-/// Nothing else can run to wake the waiter.
-extern fn mete_waitq_wait(q: *[2]usize, lock: *u64) {
-	one_thread()
-}
-
-extern fn mete_waitq_wake_all(q: *[2]usize) {
-}
-
-extern fn mete_waitq_wake_one(q: *[2]usize) {
-}
-
-/// A select has no other task to wait for: what is ready now, or, with a
-/// timeout, the time slept and -1 (nothing can change the channels
-/// meanwhile); with none, a panic.
-extern fn mete_channel_select(hs: **any, sends: *u8, n: i64, timeout_ns: i64) -> i64 {
-	let first := wasm.select_ready(hs, sends, n)
-	if first >= 0 or timeout_ns == 0 {
-		return first
+/// Stops the running stack until it is ready. `main`'s runs the others until then.
+extern fn mete_green_stop(g: *Green, end: i32) {
+	if get(&running) == 0 {
+		while g.*.state != green.WAKING {
+			turn()
+		}
+		return
 	}
-	if timeout_ns < 0 {
-		one_thread()
-	}
-	mete_time_sleep_ns(timeout_ns)
-	-1
+	let mine := mete_task_slot()
+	mete_stack_stop()
+	mete_task_slot_set(mine)
 }
 
-/// No select waits, so nothing wakes one.
-extern fn mete_select_wake(s: *any) {
+/// `g` goes on when those that were ready before it stop.
+extern fn mete_green_ready(g: *Green) {
+	if @intFromPtr(g) == get(&main_at) {
+		return
+	}
+	g.*.next = @ptr(0)
+	if get(&last) != 0 {
+		let before: *Green = @ptr(get(&last))
+		before.*.next = g
+	} else {
+		set(&first, @intFromPtr(g))
+	}
+	set(&last, @intFromPtr(g))
 }
 
-/// Sleeping is the system's (`poll_oneoff`).
-extern fn mete_sleep_ns(ns: i64) {
-	if ns > 0 {
-		mete_time_sleep_ns(ns)
+// Something that can wake `main`: the timers that are due, then a task; or the
+// time until the next timer.
+fn turn() {
+	let is_ready := get(&first) != 0
+	if get(&timers) != 0 {
+		let t: *Timer = @ptr(get(&timers))
+		let left := t.*.when - mete_time_now_ns()
+		if left <= 0 {
+			set(&timers, @intFromPtr(t.*.next))
+			let mut at := get(&fire_at)
+			let fire := (&at as *any as *extern fn(*Timer)).*
+			fire(t)
+			return
+		}
+		if not is_ready {
+			mete_time_sleep_ns(left)
+			return
+		}
 	}
+	if not is_ready {
+		wasm.fail("waiting for another task, but none can go on")
+	}
+	let mut at := get(&runner_at)
+	let run := (&at as *any as *extern fn()).*
+	run()
+}
+
+// --- Tasks ----------------------------------------------------------------------
+
+/// Starts a task made with `green_new`: it is ready.
+extern fn mete_green_start(g: *Green) {
+	let mut slot := run_first
+	set(&runner_at, (&slot as *any as *usize).*)
+	counts.store_i64(&live, counts.load_i64(&live, atomic.Order.Relaxed) + 1, atomic.Order.Relaxed)
+	mete_green_ready(g)
+}
+
+// Runs the first ready task until it waits or ends.
+extern fn run_first() {
+	let g: *Green = @ptr(get(&first))
+	set(&first, @intFromPtr(g.*.next))
+	if get(&first) == 0 {
+		set(&last, 0)
+	}
+	let entry := g.*.entry else return
+	let state: i32 = if g.*.began != 0 { 2 } else { 0 }
+	if g.*.began == 0 {
+		g.*.began = 1
+		g.*.stack = stack_new()
+	}
+	let mine := mete_task_slot()
+	set(&running, @intFromPtr(g))
+	let stopped := mete_stack_call(entry, g.*.arg, g.*.stack + STACK, state)
+	set(&running, 0)
+	mete_task_slot_set(mine)
+	let mark: *u32 = @ptr(g.*.stack)
+	if mark.* != MARK {
+		wasm.fail("a task used more than its stack (128 KB)")
+	}
+	if stopped != 0 and g.*.state != green.DONE {
+		return
+	}
+	// It ended: by itself, or by a panic, and then it never goes on.
+	let free_one: *usize = @ptr(g.*.stack)
+	free_one.* = get(&stacks)
+	set(&stacks, g.*.stack)
+	counts.store_i64(&live, counts.load_i64(&live, atomic.Order.Relaxed) - 1, atomic.Order.Relaxed)
+	if let free := g.*.on_free {
+		free(g.*.arg)
+	} else {
+		mete_heap_put(g as *any)
+	}
+}
+
+fn stack_new() -> usize {
+	let mut at := get(&stacks)
+	if at != 0 {
+		let next: *usize = @ptr(at)
+		set(&stacks, next.*)
+	} else {
+		at = @intFromPtr(mete_heap_get(STACK))
+		if at == 0 {
+			wasm.fail("out of memory")
+		}
+	}
+	let mark: *u32 = @ptr(at)
+	mark.* = MARK
+	at
 }
 
 extern fn mete_green_live() -> i64 {
-	0
+	counts.load_i64(&live, atomic.Order.Relaxed)
+}
+
+// --- Time -----------------------------------------------------------------------
+
+/// Puts `t` among the timers, behind those that go off before it.
+extern fn mete_timer_start(t: *Timer, fire: extern fn(*Timer)) {
+	let mut slot := fire
+	set(&fire_at, (&slot as *any as *usize).*)
+	let mut before: *Timer = @ptr(0)
+	let mut at := get(&timers)
+	while at != 0 {
+		let x: *Timer = @ptr(at)
+		if x.*.when > t.*.when {
+			break
+		}
+		before = x
+		at = @intFromPtr(x.*.next)
+	}
+	t.*.next = @ptr(at)
+	if @intFromPtr(before) != 0 {
+		before.*.next = t
+	} else {
+		set(&timers, @intFromPtr(t))
+	}
+}
+
+/// Takes `t` out, when it did not go off.
+extern fn mete_timer_stop(t: *Timer) {
+	let mut before: *Timer = @ptr(0)
+	let mut at := get(&timers)
+	while at != 0 {
+		let x: *Timer = @ptr(at)
+		if at == @intFromPtr(t) {
+			if @intFromPtr(before) != 0 {
+				before.*.next = x.*.next
+			} else {
+				set(&timers, @intFromPtr(x.*.next))
+			}
+			return
+		}
+		before = x
+		at = @intFromPtr(x.*.next)
+	}
 }

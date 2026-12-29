@@ -1,0 +1,357 @@
+// Green tasks on WebAssembly's one thread: what a wait is, for both schedulers. A
+// task runs until it waits; then its stack stops and another goes on. How a stack
+// stops is the scheduler's: the engine suspends it (sched/core_web.mete), or its
+// functions return and are called again (sched/core.mete, `wasi`).
+
+const wasm := @import("sched.mete")
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_time_now_ns() -> i64
+extern fn abort() -> never
+// task.mete's: the slot of the running task's record.
+extern fn mete_task_slot_set(t: *any)
+// channel.mete's, for a select.
+extern fn mete_channel_watch(h: *any, w: *Watch)
+extern fn mete_channel_unwatch(h: *any, w: *Watch)
+
+// --- The scheduler's part -------------------------------------------------------
+
+// The green whose stack is running; null on one that cannot stop.
+extern fn mete_green_current() -> *Green
+// Stops the running stack, `g`'s, until `mete_green_ready(g)`; `end`: for good.
+extern fn mete_green_stop(g: *Green, end: i32)
+// `g` may go on.
+extern fn mete_green_ready(g: *Green)
+// Calls `fire(t)` at `t.when`, unless it is stopped before.
+extern fn mete_timer_start(t: *Timer, fire: extern fn(*Timer))
+extern fn mete_timer_stop(t: *Timer)
+// The panic of a wait on a stack that cannot stop.
+extern fn mete_cannot_wait() -> never
+
+// --- Records --------------------------------------------------------------------
+
+/// A stack that can stop: a task started by `task.spawn` or a scope; in a `web`
+/// module also the stack of an export that gives JavaScript a Promise (made and
+/// freed by the glue around the export's call; the glue knows it by its address
+/// only), in a `wasi` program the one that `main` runs on.
+pub extern struct Green {
+	pub entry: ?extern fn(*any)
+	// The payload behind the record (`green_new`).
+	pub arg: *any
+	// Lets go of the block the record lives in (none: `mete_heap_put`).
+	pub on_free: ?extern fn(*any)
+	// The task's record (`mete_bind_record`).
+	pub record: *any
+	pub state: i32
+	// A wake that came before the park it is for.
+	pub wake: i32
+	// `wasi`'s: the next one that is ready; the stack; whether it ran.
+	pub next: *Green
+	pub stack: usize
+	pub began: i32
+}
+
+const RUNNING: i32 = 0
+// About to park: a wake now is kept in `wake`.
+const PARKING: i32 = 1
+// Stopped until woken.
+const PARKED: i32 = 2
+// Woken, not yet running again.
+pub const WAKING: i32 = 3
+pub const DONE: i32 = 4
+
+/// Where a green's payload starts: its record, 16-aligned up.
+pub fn payload_at() -> usize {
+	(@sizeOf(Green) as usize + 15) & ~(15 as usize)
+}
+
+/// A wait's deadline, or what bounds a `task.select`.
+pub extern struct Timer {
+	pub when: i64
+	pub g: *Green
+	// `task.select`: the wake that wins takes it (null: none).
+	pub gate: *i32
+	// The glue's number, while the timer runs.
+	pub id: u32
+	// `wasi`'s: the next to go off.
+	pub next: *Timer
+}
+
+// Parks the running task `g`, which set PARKING before it let go of what
+// the waker needs: a wake that came since then is taken at once.
+fn to_scheduler(g: *Green) {
+	if g.*.state == DONE {
+		mete_green_stop(g, 1)
+		abort()
+	}
+	if g.*.wake != 0 {
+		g.*.wake = 0
+		g.*.state = RUNNING
+		return
+	}
+	g.*.state = PARKED
+	mete_green_stop(g, 0)
+	g.*.state = RUNNING
+}
+
+// Wakes `g`, once per park: it goes on when the running stack waits or ends.
+fn unpark(g: *Green) {
+	if g.*.state == PARKED {
+		g.*.state = WAKING
+		mete_green_ready(g)
+	} else if g.*.state == PARKING {
+		g.*.wake = 1
+	}
+}
+
+/// A green that will run `entry`, with `payload` bytes behind it.
+pub fn green_new(entry: ?extern fn(*any), payload: usize) -> *Green {
+	let g := mete_heap_zero(payload_at() + payload) as *Green
+	if @intFromPtr(g) == 0 {
+		wasm.fail("out of memory")
+	}
+	g.*.entry = entry
+	g.*.arg = @ptr(@intFromPtr(g) + payload_at())
+	g
+}
+
+// --- What task.mete asks --------------------------------------------------------
+
+/// Tasks are green from the start: `task.spawn` asks.
+extern fn mete_sched_active() -> i32 {
+	1
+}
+
+/// A green task that will run `entry(payload)`, with `size` bytes of
+/// payload behind its record: the payload; the task itself goes to `g`.
+extern fn mete_green_new(entry: extern fn(*any), size: usize, on_free: ?extern fn(*any), g: **any) -> *any {
+	let made := green_new(entry, size)
+	made.*.on_free = on_free
+	g.* = made as *any
+	made.*.arg
+}
+
+/// The record of the running task: one slot, since there is one thread.
+/// Every switch of stacks sets it, as the
+/// desktop's scheduler does when it runs a task.
+extern fn mete_bind_record(t: *any) {
+	let g := mete_green_current()
+	if @intFromPtr(g) != 0 {
+		g.*.record = t
+	}
+	mete_task_slot_set(t)
+}
+
+/// No OS threads (`task.thread`, `task.blocking`: refused by the profile
+/// check; this is what a program that got past it meets): ENOSYS (52).
+extern fn mete_os_thread_start(entry: extern fn(*any) -> *any, arg: *any) -> i32 {
+	52
+}
+
+extern fn mete_os_thread_stack(bytes: i64) {
+}
+
+/// Ends the running task where it is, without returning (a panic that
+/// reached the task's entry): its stack never goes on.
+extern fn mete_end_task() -> never {
+	let g := mete_green_current()
+	if @intFromPtr(g) != 0 {
+		g.*.state = DONE
+		to_scheduler(g)
+	}
+	abort()
+}
+
+// --- Waiting ----------------------------------------------------------------------
+
+// One task waiting in a wait queue (`[head, tail]`, the longest waiter
+// first): in its frame while it waits.
+extern struct Waiter {
+	g: *Green
+	next: *Waiter
+}
+
+/// Waits on `q` until woken (the caller checks its condition again).
+/// `lock` is held on entry and on return; with one thread it is never
+/// fought over, since a task lets go of it before it parks.
+extern fn mete_waitq_wait(q: *[2]usize, lock: *u64) {
+	let g := mete_green_current()
+	if @intFromPtr(g) == 0 {
+		pthread_mutex_unlock(lock)
+		mete_cannot_wait()
+	}
+	let mut w := Waiter{g: g, next: @ptr(0)}
+	// At the end: `mete_waitq_wake_one` wakes the longest waiter.
+	if q.*[1] != 0 {
+		let last: *Waiter = @ptr(q.*[1])
+		last.*.next = &w
+	} else {
+		q.*[0] = @intFromPtr(&w)
+	}
+	q.*[1] = @intFromPtr(&w)
+	g.*.state = PARKING
+	pthread_mutex_unlock(lock)
+	to_scheduler(g)
+	pthread_mutex_lock(lock)
+}
+
+extern fn pthread_mutex_lock(m: *u64) -> i32
+extern fn pthread_mutex_unlock(m: *u64) -> i32
+
+/// Wakes every waiter of `q`.
+extern fn mete_waitq_wake_all(q: *[2]usize) {
+	let mut at := q.*[0]
+	q.*[0] = 0
+	q.*[1] = 0
+	while at != 0 {
+		let w: *Waiter = @ptr(at)
+		// `w` lives in its task's frame: `next` is read before the wake.
+		at = @intFromPtr(w.*.next)
+		unpark(w.*.g)
+	}
+}
+
+/// Wakes the waiter of `q` that has waited longest, if any.
+extern fn mete_waitq_wake_one(q: *[2]usize) {
+	if q.*[0] == 0 {
+		return
+	}
+	let w: *Waiter = @ptr(q.*[0])
+	q.*[0] = @intFromPtr(w.*.next)
+	if q.*[0] == 0 {
+		q.*[1] = 0
+	}
+	unpark(w.*.g)
+}
+
+// --- Time -------------------------------------------------------------------------
+
+// A timer went off: the task of `t` is woken, unless something else woke
+// it first (a `task.select`'s channel took the gate).
+extern fn timer_fire(t: *Timer) {
+	if @intFromPtr(t.*.gate) != 0 and not @intrinsic("atomic_cas_at", t.*.gate, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		return
+	}
+	unpark(t.*.g)
+}
+
+fn timer_add(t: *Timer) {
+	mete_timer_start(t, timer_fire)
+}
+
+/// A task sleeps parked, and the others go on. A function JavaScript waits for
+/// cannot be parked, and holding the page's one thread for the time is no
+/// sleep: it cannot wait.
+extern fn mete_sleep_ns(ns: i64) {
+	if ns <= 0 {
+		return
+	}
+	let g := mete_green_current()
+	if @intFromPtr(g) == 0 {
+		mete_cannot_wait()
+	}
+	let mut t := Timer{when: mete_time_now_ns() + ns, g: g, gate: @ptr(0), id: 0, next: @ptr(0)}
+	g.*.state = PARKING
+	timer_add(&t)
+	to_scheduler(g)
+}
+
+// --- Waiting on several channels: `task.select` -----------------------
+//
+// As on a desktop (core_unix.mete), for green tasks only: a select first
+// puts a watch on every channel, then looks at each; otherwise it parks
+// until a channel it watches changes, or the timeout. `armed` is 1 while
+// it may be woken; whoever takes it to 0 first (a channel, the timer)
+// wakes it, once.
+
+extern struct Select {
+	g: *Green
+	// Atomic.
+	armed: i32
+}
+
+// channel.mete's `Watch`: the same words.
+extern struct Watch {
+	select: *Select
+	next: *Watch
+	sends: i32
+}
+
+/// Wakes the select `s` unless something already did.
+extern fn mete_select_wake(s: *Select) {
+	if @intrinsic("atomic_cas_at", &s.*.armed, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+		unpark(s.*.g)
+	}
+}
+
+/// `task.select(cases, timeout:)`: the index of the first of the `n`
+/// channels in `hs` that is ready; -1 when `timeout_ns` (0: do not wait;
+/// negative: no timeout) passed first.
+extern fn mete_channel_select(hs: **any, sends: *u8, n: i64, timeout_ns: i64) -> i64 {
+	let first := wasm.select_ready(hs, sends, n)
+	if first >= 0 or timeout_ns == 0 {
+		return first
+	}
+	let deadline: i64 = if timeout_ns > 0 { mete_time_now_ns() + timeout_ns } else { 0 }
+	let g := mete_green_current()
+	// (A stack JavaScript waits for.)
+	if @intFromPtr(g) == 0 {
+		mete_cannot_wait()
+	}
+	let mut s := Select{g: g, armed: 0}
+	// The watches: in this frame for a few channels, in a block for many.
+	let mut few: [16]Watch = [Watch{select: &s, next: @ptr(0), sends: 0}; 16]
+	let mut ws: *Watch = &few[0]
+	if n > 16 {
+		ws = mete_heap_zero((n as usize) * (@sizeOf(Watch) as usize)) as *Watch
+		if @intFromPtr(ws) == 0 {
+			wasm.fail("out of memory")
+		}
+	}
+	let mut i: i64 = 0
+	while i < n {
+		let w := ws.offset(i)
+		w.*.select = &s
+		w.*.next = @ptr(0)
+		w.*.sends = sends.offset(i).* as i32
+		mete_channel_watch(hs.offset(i).*, w)
+		i += 1
+	}
+	let mut result: i64 = -1
+	while true {
+		// Parking is announced before arming: a channel that wakes the
+		// task right after finds PARKING and marks it (`unpark`).
+		g.*.state = PARKING
+		@intrinsic("atomic_store_at", &s.armed, 1 as i32, atomic.Order.SeqCst)
+		result = wasm.select_ready(hs, sends, n)
+		let timed_out := result < 0 and deadline != 0 and mete_time_now_ns() >= deadline
+		if result >= 0 or timed_out {
+			if @intrinsic("atomic_cas_at", &s.armed, 1 as i32, 0 as i32, atomic.Order.AcqRel) {
+				g.*.state = RUNNING
+			} else {
+				// A wake is on its way: take it, it finds the task parking.
+				to_scheduler(g)
+			}
+			break
+		}
+		let mut t := Timer{when: deadline, g: g, gate: &s.armed, id: 0, next: @ptr(0)}
+		if deadline != 0 {
+			timer_add(&t)
+		}
+		to_scheduler(g)
+		if deadline != 0 {
+			mete_timer_stop(&t)
+		}
+	}
+	i = 0
+	while i < n {
+		mete_channel_unwatch(hs.offset(i).*, ws.offset(i))
+		i += 1
+	}
+	if n > 16 {
+		mete_heap_put(ws as *any)
+	}
+	result
+}

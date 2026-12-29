@@ -1,0 +1,746 @@
+// Stacks that stop and go on, for wasm32: a task that waits gives the one thread
+// to another, and no engine that runs WASI stops a stack.
+//
+// A stack stops by returning. `STACK_STOP` says so in one word of the memory
+// (`LProgram.stack_state`), and each function on the way up looks at it after the
+// call: it notes in its frame which call it was in, and returns too, up to the
+// `STACK_CALL` that ran the stack. The frames are in the memory, on a stack of
+// the task's own, and stay as they were. To go on, `STACK_CALL` calls the first
+// function again: each jumps to the call that it noted and makes it once more,
+// down to the `STACK_STOP`, which returns this time.
+//
+// So nothing may live over such a call but what is in the frame: every value that
+// is read at the call or after it gets a slot (as `twice.mete` does for `setjmp`),
+// written where the value is made and read where it is used.
+//
+// wasm's code cannot jump into a loop. The way back into one goes through its
+// header: each loop with such a call in it gets a block in front, which asks
+// whether the stack goes on, and jumps to the call, or to the loop inside.
+//
+// Only the functions that may stop are changed: those that call `STACK_STOP`, or
+// one that may. A call by address may be of any function whose address is taken
+// and whose wasm type is the call's. The first functions of the stacks
+// (`ENTRIES`) are called by `STACK_CALL` alone, and count for no other.
+//
+// Input: an optimized program. Output: the same, with the ways out and back;
+// without a `STACK_CALL` in it, with the `STACK_STOP`s taken out.
+
+const doms := @import("../ir/doms.mete")
+const low := @import("../ir/low.mete")
+const types := @import("../ir/types.mete")
+const twice := @import("twice.mete")
+const LType := low.LType
+const Op := low.Op
+
+// The runtime's first functions of a task's stack (rt/task.mete).
+const ENTRIES := ["green_task_thread", "green_scoped_thread"]
+
+// A panic does not wait: its report goes out, then it unwinds. (Its handler, in
+// a profile that has one, does not return.) Else every check would be a call that
+// may stop.
+const NEVER := ["mete_panic", "mete_panic_begin", "mete_panic_index", "mete_panic_str_index", "mete_panic_slice"]
+
+/// Makes the functions of `p` that may stop such; what went wrong.
+pub fn add(p: mut low.LProgram) -> [..]str {
+	let mut stop_at: ?u32 = none
+	let mut call: ?u32 = none
+	for k, e in p.externs {
+		match low.extern_symbol(e) {
+			low.STACK_STOP => stop_at = k as u32
+			low.STACK_CALL => call = k as u32
+			_ => {}
+		}
+	}
+	let stop := stop_at else return []
+	let mut errors: [..]str = []
+	if not calls_extern(p, call) {
+		// No stack is ever run: nothing can stop.
+		for k in 0..len(p.fns) {
+			take_out(p.fns[k], stop)
+		}
+		return errors
+	}
+	p.data.append([0, 0, 0, 0])
+	let state := (len(p.data) - 1) as u32
+	p.data_places[state] = low.DataPlace{writable: true, align: 4}
+	p.stack_state = state
+	let calls := stopping_calls(p, stop)
+	for k in 0..len(p.fns) {
+		if len(calls[k]) > 0 {
+			let why := change(p.fns[k], calls[k][..], stop, state)
+			if why != "" {
+				errors.append("{why} (fn {p.fns[k].name})")
+			}
+		}
+	}
+	errors
+}
+
+fn calls_extern(p: low.LProgram, e: ?u32) -> bool {
+	let e := e else return false
+	for f in p.fns {
+		for v in f.order {
+			let i := f.insts[v as i64]
+			if i.op == Op.CallExtern and i.a == e {
+				return true
+			}
+		}
+	}
+	false
+}
+
+fn take_out(f: mut low.LFunction, stop: u32) {
+	let mut order: [..]u32 = []
+	for b in 0..len(f.blocks) {
+		let first := len(order)
+		for v in f.block_code(b as u32) {
+			let i := f.insts[v as i64]
+			if not (i.op == Op.CallExtern and i.a == stop) {
+				order.append(v)
+			}
+		}
+		f.blocks[b].first = first as u32
+		f.blocks[b].n = (len(order) - first) as u32
+	}
+	f.order = order
+}
+
+// --- Which calls may stop --------------------------------------------------------
+
+// What a function calls: functions, and by address the types of them.
+struct Calls {
+	fns: [..](u32, u32) = []
+	shapes: [..](u32, str) = []
+	stops: [..]u32 = []
+}
+
+// By function, its calls that may stop.
+fn stopping_calls(p: low.LProgram, stop: u32) -> [..][..]u32 {
+	// A call of an extern may be of the program's function with that symbol
+	// (`--dev` does not make it one).
+	let mut by_symbol: map[str]u32 = {}
+	for k, f in p.fns {
+		if f.symbol != "" {
+			by_symbol[f.symbol] = k as u32
+		} else if not f.local {
+			by_symbol[f.name] = k as u32
+		}
+	}
+	let mut extern_fn: [..]?u32 = []
+	for e in p.externs {
+		extern_fn.append(by_symbol.get(low.extern_symbol(e)))
+	}
+	let mut taken: [..]bool = []
+	taken.resize(len(p.fns), false)
+	let mut calls: [..]Calls = []
+	for f in p.fns {
+		let mut c := Calls{}
+		for i in f.insts {
+			if i.op == Op.Symbol {
+				let of := if i.b == 0 { some(i.a) } else { extern_fn[i.a as i64] }
+				if let k := of {
+					taken[k as i64] = true
+				}
+			}
+		}
+		for v in f.order {
+			let i := f.insts[v as i64]
+			match i.op {
+				Call => c.fns.append((v, i.a))
+				CallExtern => if i.a == stop {
+					c.stops.append(v)
+				} else if let k := extern_fn[i.a as i64] {
+					c.fns.append((v, k))
+				}
+				CallIndirect => {
+					let mut params: [..]LType = []
+					for a in f.ref_list(i.b, i.c)[1..] {
+						params.append(f.insts[a as i64].ty)
+					}
+					c.shapes.append((v, shape(params[..], i.ty)))
+				}
+				_ => {}
+			}
+		}
+		calls.append(c)
+	}
+	for r in p.data_relocs {
+		match r.to {
+			Func => taken[r.target as i64] = true
+			Extern => if let k := extern_fn[r.target as i64] {
+				taken[k as i64] = true
+			}
+			_ => {}
+		}
+	}
+	let mut barred: [..]bool = []
+	for k, f in p.fns {
+		let symbol := if f.symbol != "" { f.symbol } else { f.name }
+		barred.append(NEVER.contains(symbol))
+		if is_entry(symbol) {
+			taken[k] = false
+		}
+	}
+	// Until nothing changes: each round a function learns from those it calls.
+	let mut may: [..]bool = []
+	for k, c in calls {
+		may.append(len(c.stops) > 0 and not barred[k])
+	}
+	let mut shapes: map[str]bool = {}
+	let mut changed := true
+	while changed {
+		changed = false
+		for k, f in p.fns {
+			if may[k] and taken[k] {
+				shapes[shape(f.param_types[..], f.result)] = true
+			}
+		}
+		for k, c in calls {
+			if not may[k] and not barred[k] and len(of(c, may[..], shapes)) > 0 {
+				may[k] = true
+				changed = true
+			}
+		}
+	}
+	let mut out: [..][..]u32 = []
+	for k, c in calls {
+		out.append(if may[k] { of(c, may[..], shapes) } else { [] })
+	}
+	out
+}
+
+// A function of the runtime has its own name at the end of its symbol, when that
+// is not exported.
+fn is_entry(symbol: str) -> bool {
+	for e in ENTRIES {
+		if symbol == e or symbol.ends_with(".{e}") {
+			return true
+		}
+	}
+	false
+}
+
+// The calls of `c` that may stop.
+fn of(c: Calls, may: []bool, shapes: map[str]bool) -> [..]u32 {
+	let mut out := c.stops.clone()
+	for x in c.fns {
+		if may[x.1 as i64] {
+			out.append(x.0)
+		}
+	}
+	for x in c.shapes {
+		if x.1 in shapes {
+			out.append(x.0)
+		}
+	}
+	out
+}
+
+// A function's type as wasm's code compares it at a call by address: the kinds of
+// its values.
+fn shape(params: []LType, result: LType) -> str {
+	let mut out := ""
+	for t in params {
+		out = "{out}{kind(t)}"
+	}
+	"{out}>{kind(result)}"
+}
+
+fn kind(t: LType) -> str {
+	match t {
+		None => ""
+		Bool, I8, I16, I32, Ptr, F16 => "i"
+		I64 => "l"
+		I128 => "ll"
+		F32 => "f"
+		F64 => "d"
+		_ => "v"
+	}
+}
+
+// --- A function that may stop -----------------------------------------------------
+
+struct Change {
+	f: low.LFunction
+	stop: u32
+	state: u32
+	// The slot with the number of the call that it stopped in.
+	noted: u32
+	// The code of each block, until it is laid out.
+	codes: [..][..]u32 = []
+	// The block that starts with call `k`, by `k`.
+	back: [..]u32 = []
+
+	// --- Making code ---
+
+	fn block(mut self, name: str, like: u32) -> u32 {
+		let of := self.f.blocks[like as i64].clone()
+		self.f.blocks.append(low.LBlock{name: name, pad: of.pad, cold: of.cold, line: of.line})
+		self.codes.append([])
+		(len(self.f.blocks) - 1) as u32
+	}
+
+	fn add(mut self, b: u32, i: low.Inst) -> u32 {
+		let v := twice.add(self.f, i)
+		self.codes[b as i64].append(v)
+		v
+	}
+
+	fn constant(mut self, ty: LType, n: i64) -> u32 {
+		self.f.consts.append(n as u128)
+		twice.add(self.f, low.Inst{op: Op.Const, ty: ty, a: (len(self.f.consts) - 1) as u32})
+	}
+
+	fn edge(mut self, to: u32, args: []u32) -> u32 {
+		let first := len(self.f.refs) as u32
+		self.f.refs.append_all(args)
+		self.f.edges.append(low.Edge{target: to, args_first: first, args_n: len(args) as u32})
+		(len(self.f.edges) - 1) as u32
+	}
+
+	fn goto(mut self, b: u32, to: u32, args: []u32) {
+		self.f.blocks[b as i64].term = low.LTerm.Goto(self.edge(to, args))
+	}
+
+	// Block `b` ends in the question whether the state is `n`.
+	fn ask(mut self, b: u32, n: i64, then: u32, other: u32) {
+		let at := twice.add(self.f, low.Inst{op: Op.Data, ty: LType.Ptr, a: self.state})
+		let is := self.add(b, low.Inst{op: Op.Load, ty: LType.I32, a: at})
+		let c := self.add(b, low.Inst{op: Op.Eq, ty: LType.Bool, a: is, b: self.constant(LType.I32, n)})
+		self.f.blocks[b as i64].term = low.LTerm.If(c, self.edge(then, []), self.edge(other, []))
+	}
+
+	fn set_state(mut self, b: u32, n: i64) {
+		let at := twice.add(self.f, low.Inst{op: Op.Data, ty: LType.Ptr, a: self.state})
+		let _ := self.add(b, low.Inst{op: Op.Store, ty: LType.None, a: at, b: self.constant(LType.I32, n)})
+	}
+
+	// --- The calls ---
+
+	// Each block's code with the values in their slots, cut before and after each
+	// of `calls`; after one the question whether to return.
+	fn cut(mut self, calls: []u32, slots: map[u32]u32) {
+		let mut is_call: map[u32]bool = {}
+		for v in calls {
+			is_call[v] = true
+		}
+		let nb := len(self.f.blocks)
+		for b in 0..nb {
+			self.codes.append([])
+		}
+		for b in 0..nb {
+			let old := self.f.block_code(b as u32).clone()
+			let term := self.f.blocks[b].term
+			// Where the code goes now: the block, then those cut from it.
+			let mut at := b as u32
+			let mut code: [..]u32 = []
+			let mut k := 0
+			// A landing block starts with its `landing`.
+			while k < len(old) and self.f.insts[old[k] as i64].op == Op.Landing {
+				code.append(old[k])
+				k += 1
+			}
+			for x in self.f.block_params(b as u32).clone() {
+				twice.stored(self.f, slots, x, code)
+			}
+			for x in old[..k] {
+				twice.stored(self.f, slots, x, code)
+			}
+			while k < len(old) {
+				let v := old[k]
+				let stops := v in is_call
+				if stops {
+					let next := self.block("{self.f.blocks[b].name}.call{len(self.back)}", b as u32)
+					self.codes[at as i64] = code
+					self.goto(at, next, [])
+					self.back.append(next)
+					at = next
+					code = []
+				}
+				for j in 0..low.operand_n(self.f, v) {
+					let x := low.operand_at(self.f, v, j)
+					if let s := slots.get(x) {
+						low.set_operand(self.f, v, j, twice.loaded(self.f, s, x, code))
+					}
+				}
+				if stops {
+					self.codes[at as i64] = code
+					at = self.after_call(at, v)
+					code = []
+					twice.stored(self.f, slots, v, code)
+					k += 1
+					continue
+				}
+				code.append(v)
+				// What reads the flags `v` leaves stays right after it.
+				let mut made: [..]u32 = [v]
+				while k + 1 < len(old) and self.f.insts[old[k + 1] as i64].op in [Op.Flag, Op.AsmOut] and self.f.insts[old[k + 1] as i64].a == v {
+					k += 1
+					code.append(old[k])
+					made.append(old[k])
+				}
+				for x in made {
+					twice.stored(self.f, slots, x, code)
+				}
+				k += 1
+			}
+			self.f.blocks[at as i64].term = term
+			twice.at_end(self.f, at as i64, slots, code)
+			self.codes[at as i64] = code
+		}
+	}
+
+	// Call `v` at the end of block `b`, and what follows it: the block for the
+	// code after.
+	fn after_call(mut self, b: u32, v: u32) -> u32 {
+		let name := self.f.blocks[b as i64].name
+		let number := len(self.back) - 1
+		let out := self.block("{name}.stops", b)
+		self.f.blocks[out as i64].cold = true
+		let next := self.block("{name}.after", b)
+		let i := self.f.insts[v as i64]
+		if i.op == Op.CallExtern and i.a == self.stop {
+			// The stack stops here, or it was called to go on from here.
+			let on := self.block("{name}.on", b)
+			self.ask(b, low.STACK_GOES_ON, on, out)
+			self.set_state(on, 0)
+			self.goto(on, next, [])
+			self.set_state(out, low.STACK_STOPS)
+		} else {
+			self.codes[b as i64].append(v)
+			self.ask(b, low.STACK_STOPS, out, next)
+		}
+		let slot := twice.add(self.f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: self.noted})
+		let _ := self.add(out, low.Inst{op: Op.Store, ty: LType.None, a: slot, b: self.constant(LType.I32, number)})
+		let result := self.f.result
+		self.f.blocks[out as i64].term = low.LTerm.Return(if result == LType.None { none } else { some(self.constant(result, 0)) })
+		next
+	}
+
+	// --- The ways back ---
+
+	fn ways_back(mut self) -> str {
+		for e in self.f.edges {
+			if e.target == 0 {
+				return "a loop back to the function's start, in one that may stop"
+			}
+		}
+		// The first block keeps the parameters and asks; its code is another's.
+		let start := self.block("start", 0)
+		self.codes[start as i64] = self.codes[0].clone()
+		self.codes[0] = []
+		self.f.blocks[start as i64].term = self.f.blocks[0].term
+		self.f.blocks[0].term = low.LTerm.Goto(self.edge(start, []))
+
+		let loops := self.loops()
+		for bl in self.f.blocks {
+			for l in loops {
+				if l.has_calls and bl.pad == l.header {
+					return "a loop whose start a panic lands in, in a function that may stop"
+				}
+			}
+		}
+		// The innermost loop around each call, and around each loop.
+		let mut ways: [..][..](i64, u32) = []
+		for _ in 0..len(loops) + 1 {
+			ways.append([])
+		}
+		let none_around := len(loops)
+		let mut fronts: [..]u32 = []
+		for l in loops {
+			fronts.append(if l.has_calls { self.front(l.header) } else { 0 })
+		}
+		for k, b in self.back {
+			// From inside out: in each loop around it the way leads into the
+			// next one inside.
+			let mut to := b
+			for n, l in loops {
+				if l.body[b as i64] {
+					ways[n].append((k, to))
+					to = fronts[n]
+				}
+			}
+			ways[none_around].append((k, to))
+		}
+		for n, l in loops {
+			if l.has_calls {
+				let way := self.way(fronts[n], ways[n][..])
+				let on := self.f.blocks[fronts[n] as i64].term
+				self.ask_before(fronts[n], way, on)
+			}
+		}
+		let way := self.way(0, ways[none_around][..])
+		let on := self.f.blocks[0].term
+		self.ask_before(0, way, on)
+		""
+	}
+
+	// Block `b`, which goes on by `on`, goes to `way` when the stack goes on.
+	fn ask_before(mut self, b: u32, way: u32, on: low.LTerm) {
+		let other := match on {
+			Goto(e) => e
+			_ => panic("khan bug: a block in front that does not go on")
+		}
+		self.ask(b, low.STACK_GOES_ON, way, way)
+		match self.f.blocks[b as i64].term {
+			If(c, then, _) => self.f.blocks[b as i64].term = low.LTerm.If(c, then, other)
+			_ => {}
+		}
+	}
+
+	// A block in front of loop header `h`, which every way to it goes through.
+	fn front(mut self, h: u32) -> u32 {
+		let b := self.block("{self.f.blocks[h as i64].name}.front", h)
+		self.f.blocks[b as i64].pad = low.NO_PAD
+		for e in 0..len(self.f.edges) {
+			if self.f.edges[e].target == h {
+				self.f.edges[e].target = b
+			}
+		}
+		let first := len(self.f.params) as u32
+		let mut params: [..]u32 = []
+		for k, x in self.f.block_params(h).clone() {
+			params.append(twice.add(self.f, low.Inst{op: Op.Param, ty: self.f.insts[x as i64].ty, a: b, b: k as u32}))
+		}
+		self.f.params.append_all(params[..])
+		self.f.blocks[b as i64].params_first = first
+		self.f.blocks[b as i64].params_n = len(params) as u32
+		self.goto(b, h, params[..])
+		b
+	}
+
+	// A block that goes where the noted call says: `ways` by its number.
+	fn way(mut self, like: u32, ways: [](i64, u32)) -> u32 {
+		let b := self.block("{self.f.blocks[like as i64].name}.way", like)
+		self.f.blocks[b as i64].pad = low.NO_PAD
+		self.f.blocks[b as i64].cold = true
+		// An edge to each block, with anything for its parameters: what is read
+		// after the call is in slots.
+		let mut edges: map[u32]u32 = {}
+		for w in ways {
+			if not w.1 in edges {
+				let mut args: [..]u32 = []
+				for x in self.f.block_params(w.1).clone() {
+					args.append(self.constant(self.f.insts[x as i64].ty, 0))
+				}
+				edges[w.1] = self.edge(w.1, args[..])
+			}
+		}
+		let last := edges.get(ways[len(ways) - 1].1) else 0
+		if len(edges) == 1 {
+			self.f.blocks[b as i64].term = low.LTerm.Goto(last)
+			return b
+		}
+		let slot := twice.add(self.f, low.Inst{op: Op.Slot, ty: LType.Ptr, a: self.noted})
+		let number := self.add(b, low.Inst{op: Op.Load, ty: LType.I32, a: slot})
+		let first := len(self.f.cases) as u32
+		let mut n: u32 = 0
+		for w in ways {
+			let e := edges.get(w.1) else last
+			if e != last {
+				self.f.cases.append(low.LCase{value: w.0 as u128, edge: e})
+				n += 1
+			}
+		}
+		self.f.blocks[b as i64].term = low.LTerm.Switch(number, first, n, last)
+		b
+	}
+
+	// The loops, those inside before those around them.
+	fn loops(self) -> [..]Loop {
+		let n := len(self.f.blocks)
+		let mut succ: [..][..]u32 = []
+		let mut before: [..][..]u32 = []
+		before.resize(n, [])
+		for b, bl in self.f.blocks {
+			let mut to: [..]u32 = []
+			for k in 0..self.f.edge_n(bl.term) {
+				to.append(self.f.edges[self.f.edge_at(bl.term, k) as i64].target)
+			}
+			if bl.pad != low.NO_PAD {
+				to.append(bl.pad)
+			}
+			for t in to {
+				before[t as i64].append(b as u32)
+			}
+			succ.append(to)
+		}
+		let idom := doms.of(succ[..], 0)
+		let mut out: [..]Loop = []
+		for h in 0..n {
+			if idom[h] < 0 {
+				continue
+			}
+			let mut body: [..]bool = []
+			let mut work: [..]u32 = []
+			for b in before[h] {
+				if idom[b as i64] >= 0 and dominates(idom[..], h, b as i64) {
+					work.append(b)
+				}
+			}
+			if len(work) == 0 {
+				continue
+			}
+			body.resize(n, false)
+			body[h] = true
+			let mut size := 1
+			while len(work) > 0 {
+				let b := work.pop() as i64
+				if body[b] or idom[b] < 0 {
+					continue
+				}
+				body[b] = true
+				size += 1
+				work.append_all(before[b][..])
+			}
+			let mut has_calls := false
+			for b in self.back {
+				has_calls = has_calls or body[b as i64]
+			}
+			out.append(Loop{header: h as u32, body: body, size: size, has_calls: has_calls})
+		}
+		out.sort_by(fn(x: Loop, y: Loop) -> Order { x.size.cmp(y.size) })
+		out
+	}
+
+	fn lay_out(mut self) {
+		let mut order: [..]u32 = []
+		for b in 0..len(self.f.blocks) {
+			self.f.blocks[b].first = len(order) as u32
+			self.f.blocks[b].n = len(self.codes[b]) as u32
+			order.append_all(self.codes[b][..])
+		}
+		self.f.order = order
+	}
+}
+
+struct Loop {
+	header: u32
+	body: [..]bool
+	size: i64
+	has_calls: bool
+}
+
+fn dominates(idom: []i64, a: i64, b: i64) -> bool {
+	let mut x := b
+	while x != a {
+		if x == 0 or idom[x] < 0 {
+			return false
+		}
+		x = idom[x]
+	}
+	true
+}
+
+fn some(v: u32) -> ?u32 {
+	v
+}
+
+fn change(f: mut low.LFunction, calls: []u32, stop: u32, state: u32) -> str {
+	let slots := in_slots(f, calls)
+	f.slots.append(low.Slot{name: "stopped", ty: types.I32})
+	f.stops = true
+	let mut c := Change{f: f.clone(), stop: stop, state: state, noted: (len(f.slots) - 1) as u32}
+	c.cut(calls, slots)
+	let why := c.ways_back()
+	if why != "" {
+		return why
+	}
+	c.lay_out()
+	f = c.f
+	""
+}
+
+// A slot for each value that is read by one of `calls` or after it, but was made
+// before.
+fn in_slots(f: mut low.LFunction, calls: []u32) -> map[u32]u32 {
+	let words := (len(f.insts) + 63) / 64
+	let nb := len(f.blocks)
+	let mut is_call: map[u32]bool = {}
+	for v in calls {
+		is_call[v] = true
+	}
+	let mut into: [..][..]u64 = []
+	let mut nothing: [..]u64 = []
+	nothing.resize(words, 0)
+	for _ in 0..nb {
+		into.append(nothing.clone())
+	}
+	let mut wanted := nothing.clone()
+	let mut changed := true
+	while changed {
+		changed = false
+		let mut b := nb
+		while b > 0 {
+			b -= 1
+			let bl := f.blocks[b]
+			let mut now := nothing.clone()
+			for k in 0..f.edge_n(bl.term) {
+				let e := f.edge_at(bl.term, k)
+				join(now, into[f.edges[e as i64].target as i64][..])
+				for x in f.edge_args(e) {
+					put(now, x)
+				}
+			}
+			for k in 0..low.term_value_n(bl.term) {
+				put(now, low.term_value_at(bl.term, k))
+			}
+			// A panic may leave the block at any call, and at its end.
+			if bl.pad != low.NO_PAD {
+				join(now, into[bl.pad as i64][..])
+			}
+			let code := f.block_code(b as u32)
+			let mut k := len(code)
+			while k > 0 {
+				k -= 1
+				let v := code[k]
+				drop(now, v)
+				if bl.pad != low.NO_PAD and is_a_call(f.insts[v as i64].op) {
+					join(now, into[bl.pad as i64][..])
+				}
+				for j in 0..low.operand_n(f, v) {
+					put(now, low.operand_at(f, v, j))
+				}
+				if v in is_call {
+					join(wanted, now[..])
+				}
+			}
+			for x in f.block_params(b as u32) {
+				drop(now, x)
+			}
+			if now != into[b] {
+				into[b] = now
+				changed = true
+			}
+		}
+	}
+	let mut slots: map[u32]u32 = {}
+	for v in 0..len(f.insts) {
+		let i := f.insts[v]
+		if wanted[v / 64] >> (v % 64) as u64 & 1 == 0 or low.is_free(i.op) {
+			continue
+		}
+		let wide := low.is_vector(i.ty) or i.ty == LType.I128
+		f.slots.append(low.Slot{name: "over.{v}", ty: if wide { types.U128 } else { types.I64 }})
+		slots[v as u32] = (len(f.slots) - 1) as u32
+	}
+	slots
+}
+
+fn is_a_call(op: Op) -> bool {
+	op == Op.Call or op == Op.CallExtern or op == Op.CallIndirect
+}
+
+fn join(to: mut [..]u64, of: []u64) {
+	for i in 0..len(of) {
+		to[i] |= of[i]
+	}
+}
+
+fn put(to: mut [..]u64, v: u32) {
+	to[v as i64 / 64] |= 1 as u64 << (v % 64) as u64
+}
+
+fn drop(to: mut [..]u64, v: u32) {
+	to[v as i64 / 64] &= ~(1 as u64 << (v % 64) as u64)
+}
