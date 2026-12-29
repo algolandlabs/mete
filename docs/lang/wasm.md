@@ -407,6 +407,18 @@ calc.tally_add(t, "a"); calc.tally_add(t, "a")
 calc.tally_finish(t)                      // Map {"a" => 2n}; `t` is used up
 ```
 
+An export named after the type, whose first parameter is the handle, is a
+method of the handle's class too: `tally_add` is `add` of a `Tally`, and
+an `HttpDoc` has the exports that start with `http_doc_`. The names that
+every handle has (`free`, `release`, `ptr`, `constructor`) and `then` make
+no method.
+
+```js
+const t = calc.tally_new()
+t.add("a"); t.add("a")                    // calc.tally_add(t, "a"), twice
+t.finish()                                // Map {"a" => 2n}; `t` is used up
+```
+
 ## Calling JavaScript {#wasm.imports}
 
 A body-less `extern fn` in a `web` program is a WebAssembly import from
@@ -723,6 +735,5 @@ fn main() {
 ## Open {#wasm.open}
 
 - undecided: WASI preview 2 (components, sockets).
-- undecided: methods on a handle's class (`t.add("a")`).
 - undecided: WebAssembly threads (`SharedArrayBuffer`) for `std.par`.
 - undecided: tasks in `wasi` (no engine suspends a stack there yet).
