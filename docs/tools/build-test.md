@@ -40,7 +40,7 @@ program = "tally"          # the [[bin]] a case runs
 extension = "txt"          # what a case file ends with
 default = "{file}"         # its arguments when its first line names none
 mode = "dev"               # the program's build for its cases (dev, release, fast)
-tmp = "tests/tmp"          # where `{tmp}` folders are made (and removed)
+tmp = "build/tests/tmp"    # where `{tmp}` folders are made (and removed)
 
 [[test.programs]]
 name = "api"               # a program built and run as a test
@@ -230,6 +230,14 @@ only these again: mete test --failed
   over it fails and its job is replaced.
 - A program that a test started ends with the test at the latest.
 
+`mete test` writes in one folder of the project, `build/tests/`: `state`, what
+is remembered between the runs; `programs/`, the programs of the cases and the
+test programs, built anew when something changed; `run/`, the programs of the
+`test` blocks, gone at the end; `tmp/`, the folders of tests, where one that
+failed keeps its own until the next run. A `.gitignore` in it keeps it out of git. A
+workspace that is tested as one has one such folder, in its root. For a file
+outside a project all this is in a temporary folder of the system.
+
 ### Picking tests {#build-test.select}
 
 ```text
@@ -252,9 +260,9 @@ mete test [PATH…] [PATTERN…] [--skip PATTERN]… [--exact] [--regex] [--list
 ### What broke, what changed {#build-test.failed}
 
 - `--failed`: only the tests that failed in the last run (kept in
-  `build/`); when they pass, the next `--failed` runs all.
+  `build/tests/`); when they pass, the next `--failed` runs all.
 - `--changed`: the tests of the files changed since the last run in
-  which every test passed (their hashes are kept in `build/`; no git
+  which every test passed (their hashes are kept in `build/tests/`; no git
   needed; a run narrowed to some tests by a name, a
   kind or `--failed` does not count), and of the modules that import them; a
   changed case runs, a changed program runs its cases.
@@ -285,7 +293,7 @@ reported like the others.
 
 ### Test programs and expected panics {#build-test.programs}
 
-- A `[[test.programs]]` program is built (dev, into `build/test/`) and
+- A `[[test.programs]]` program is built (dev, into `build/tests/`) and
   run from its package's folder (the nearest above its entry with a
   mete.toml: the project's, or its own when it is a package); it passes when it exits with 0 and, when
   `<entry>.stdout` is beside its entry, prints that. (Not `[[test]]`:
