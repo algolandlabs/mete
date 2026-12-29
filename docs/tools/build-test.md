@@ -107,7 +107,7 @@ programs, their C files, `mete build --lib`, tests and WebAssembly.
 |---|---|
 | macOS, Linux on x86-64 and 64-bit Arm, Windows on x86-64 | `--target`, or this machine |
 | iOS and Android on 64-bit Arm | `--target` |
-| `wasm32` | the profiles `wasi` and `web` |
+| `wasm32` | the profiles `wasi`, `wasip2` and `web` |
 
 Programs without an OS (the profile `bare` with a `target`) are checked by
 this version (`mete check`), and not built yet.

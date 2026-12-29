@@ -14,7 +14,7 @@ in each.
 ## The switches {#profiles.switches}
 
 A profile is a set of switches. `bare`, `app` and `server` are built-in
-presets; `web` and `wasi` are the [WebAssembly](#wasm) ones.
+presets; `web`, `wasi` and `wasip2` are the [WebAssembly](#wasm) ones.
 
 | Switch | `bare` | `app` | `server` |
 |---|---|---|---|

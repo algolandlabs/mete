@@ -1,0 +1,609 @@
+// Makes a component, the kind of file that runtimes of WASI 0.2 start, from a
+// linked module that imports WASI's interfaces.
+//
+// A component has the module inside it and says with types what it imports. An
+// import of the module is made from the component's by `canon lower`, which reads
+// lists and results in the module's memory: so the module has to be there first,
+// and its imports before it. A second module, the shim, breaks the circle: its
+// functions call through a table, the program's module imports them, and a third
+// module writes the real ones into the table when these are made.
+//
+//	component imports → shim → the program → lowered imports → the table
+//
+// The component exports `wasi:cli/run`, the program's start.
+
+const wasm := @import("../objfile/wasm.mete")
+const wit := @import("wit.mete")
+const Interface := wit.Interface
+const Shape := wit.Shape
+const Type := wit.Type
+const TypeId := wit.TypeId
+
+const WASI := @embed("wasi.wit")
+
+/// What the module exports for the component: its start, which gives 0, and the
+/// memory for the lists that a call of WASI gives.
+pub const RUN := "mete_wasi_run"
+pub const REALLOC := "cabi_realloc"
+
+const DROP := "[resource-drop]"
+const TABLE := "$imports"
+
+pub error ComponentError {
+	/// The module imports what WASI 0.2 has not.
+	NoImport(module: str, name: str)
+}
+
+// The sections of a component.
+const CORE_MODULE: u8 = 1
+const CORE_INSTANCE: u8 = 2
+const INSTANCE: u8 = 5
+const ALIAS: u8 = 6
+const TYPE: u8 = 7
+const CANON: u8 = 8
+const IMPORT: u8 = 10
+const EXPORT: u8 = 11
+
+// What an index counts: sorts, and those of a module after a zero.
+const SORT_FUNC: u8 = 1
+const SORT_TYPE: u8 = 3
+const SORT_INSTANCE: u8 = 5
+const CORE_FUNC: u8 = 0
+const CORE_TABLE: u8 = 1
+const CORE_MEMORY: u8 = 2
+const CORE_SORT_INSTANCE: u8 = 0x12
+
+// What the program needs of an interface.
+struct Need {
+	functions: [..]str = []
+	/// The types that its instance shows, and of these the ones that something
+	/// outside it names.
+	types: [..]str = []
+	shared: [..]str = []
+
+	fn is_any(self) -> bool {
+		len(self.functions) > 0 or len(self.types) > 0
+	}
+}
+
+struct Writer {
+	wit: wit.Wit
+	needs: [..]Need = []
+	out: [..]u8 = []
+	/// The index of an imported interface's instance, and of a shared type
+	/// ("interface name").
+	instances: map[str]u32 = {}
+	types: map[str]u32 = {}
+	next_type: u32 = 0
+
+	fn place_of(self, name: str) -> ?i64 {
+		for i, x in self.wit.interfaces {
+			if x.name == name {
+				return i
+			}
+		}
+		none
+	}
+
+	fn has_resource(self, i: i64, name: str) -> bool {
+		for d in self.wit.interfaces[i].definitions {
+			if d.name == name {
+				return d.shape == Shape.Resource
+			}
+		}
+		false
+	}
+
+	fn section(mut self, id: u8, items: [][..]u8) {
+		let mut body: [..]u8 = []
+		wasm.push_uleb(body, len(items) as u64)
+		for x in items {
+			body.append_all(x[..])
+		}
+		wasm.push_section(self.out, id, body[..])
+	}
+
+	// One item in a section of its own.
+	fn one(mut self, id: u8, item: own [..]u8) {
+		self.section(id, [item])
+	}
+
+	// --- What is needed ---
+
+	fn need_type(mut self, i: i64, name: str) {
+		if self.needs[i].types.contains(name) {
+			return
+		}
+		self.needs[i].types.append(name)
+		match self.wit.interfaces[i].shape(name) {
+			Resource, Enum(_), Flags(_) => {}
+			Record(fields) => self.need_fields(i, fields[..])
+			Variant(cases) => self.need_fields(i, cases[..])
+			Same(ty) => self.need(i, ty)
+			Use(_) => {
+				let from := self.origin(i, name)
+				self.need_type(from, name)
+				self.share(from, name)
+			}
+		}
+	}
+
+	fn need_fields(mut self, i: i64, fields: []wit.Field) {
+		for f in fields {
+			self.need(i, f.ty)
+		}
+	}
+
+	fn need(mut self, i: i64, ty: TypeId) {
+		if ty == wit.NOTHING {
+			return
+		}
+		match self.wit.types[ty].clone() {
+			Primitive(_) => {}
+			Named(name) => self.need_type(i, name)
+			Borrow(name) => self.need_type(i, name)
+			List(of) => self.need(i, of)
+			Option(of) => self.need(i, of)
+			Result(value, error_) => {
+				self.need(i, value)
+				self.need(i, error_)
+			}
+			Tuple(parts) => {
+				for p in parts {
+					self.need(i, p)
+				}
+			}
+		}
+	}
+
+	fn share(mut self, i: i64, name: str) {
+		if not self.needs[i].shared.contains(name) {
+			self.needs[i].shared.append(name)
+		}
+	}
+
+	// The interface that defines the type `name` of the interface `i`.
+	fn origin(self, i: i64, name: str) -> i64 {
+		match self.wit.interfaces[i].shape(name) {
+			Use(from) => self.origin(from, name)
+			_ => i
+		}
+	}
+
+	// --- The imports ---
+
+	fn import_interface(mut self, i: i64) {
+		let of := self.wit.interfaces[i].clone()
+		let mut t := InstanceType{}
+		for name in self.needs[i].types.clone() {
+			self.show_type(t, i, name)
+		}
+		for f in of.functions {
+			if not self.needs[i].functions.contains(f.name) {
+				continue
+			}
+			let mut item: [..]u8 = [0x40]
+			let mut fields: [..]u8 = []
+			for p in f.params {
+				let ty := self.value(t, i, p.ty)
+				wasm.push_name(fields, p.name)
+				fields.append_all(ty[..])
+			}
+			wasm.push_uleb(item, len(f.params) as u64)
+			item.append_all(fields[..])
+			if f.result == wit.NOTHING {
+				item.append_all([1 as u8, 0])
+			} else {
+				let ty := self.value(t, i, f.result)
+				item.append(0)
+				item.append_all(ty[..])
+			}
+			let at := t.define(item[..])
+			t.show(f.name, [SORT_FUNC], at)
+		}
+		let mut item: [..]u8 = [0x42]
+		wasm.push_uleb(item, t.count as u64)
+		item.append_all(t.items[..])
+		self.one(TYPE, item)
+		let ty := self.next_type
+		self.next_type += 1
+		let mut import_: [..]u8 = [0]
+		wasm.push_name(import_, of.name)
+		import_.append(SORT_INSTANCE)
+		wasm.push_uleb(import_, ty as u64)
+		self.one(IMPORT, import_)
+		let instance := len(self.instances) as u32
+		self.instances[of.name] = instance
+		for name in self.needs[i].shared.clone() {
+			self.one(ALIAS, export_of(SORT_TYPE, instance, name))
+			self.types["{of.name} {name}"] = self.next_type
+			self.next_type += 1
+		}
+	}
+
+	// The type `name` in the instance type `t` of the interface `i`: its index.
+	fn show_type(mut self, t: mut InstanceType, i: i64, name: str) -> u32 {
+		if let at := t.names.get(name) {
+			return at
+		}
+		let mut item: [..]u8 = []
+		match self.wit.interfaces[i].shape(name) {
+			Resource => {
+				// A type of its own, which the instance has.
+				return t.show(name, [SORT_TYPE, 1], none)
+			}
+			Use(_) => {
+				let from := self.wit.interfaces[self.origin(i, name)].name
+				// An alias of a type outside, one level up.
+				t.items.append_all([2 as u8, SORT_TYPE, 2, 1])
+				wasm.push_uleb(t.items, self.types["{from} {name}"] as u64)
+				t.count += 1
+				let at := t.next_type
+				t.next_type += 1
+				return t.show(name, [SORT_TYPE, 0], at)
+			}
+			Same(ty) => {
+				item = self.value(t, i, ty)
+				// A type that was made for it needs no other one.
+				match self.wit.types[ty] {
+					Primitive(_) => {}
+					_ => {
+						let at := wasm.sleb_at(item[..], 0, len(item)) else panic("an index is not a number")
+						return t.show(name, [SORT_TYPE, 0], at.0 as u32)
+					}
+				}
+			}
+			Record(fields) => {
+				item.append(0x72)
+				let mut body: [..]u8 = []
+				for f in fields {
+					let ty := self.value(t, i, f.ty)
+					wasm.push_name(body, f.name)
+					body.append_all(ty[..])
+				}
+				wasm.push_uleb(item, len(fields) as u64)
+				item.append_all(body[..])
+			}
+			Variant(cases) => {
+				item.append(0x71)
+				let mut body: [..]u8 = []
+				for c in cases {
+					let ty := self.maybe(t, i, c.ty)
+					wasm.push_name(body, c.name)
+					body.append_all(ty[..])
+					body.append(0)
+				}
+				wasm.push_uleb(item, len(cases) as u64)
+				item.append_all(body[..])
+			}
+			Enum(names) => push_names(item, 0x6d, names[..])
+			Flags(names) => push_names(item, 0x6e, names[..])
+		}
+		let at := t.define(item[..])
+		t.show(name, [SORT_TYPE, 0], at)
+	}
+
+	// How a value's type is written: a primitive, or the index of a type, which is
+	// defined for it when it has no name.
+	fn value(mut self, t: mut InstanceType, i: i64, ty: TypeId) -> [..]u8 {
+		let mut item: [..]u8 = []
+		match self.wit.types[ty].clone() {
+			Primitive(code) => return [code]
+			Named(name) => {
+				let at := self.show_type(t, i, name)
+				let from := self.origin(i, name)
+				if self.wit.interfaces[from].shape(name) != Shape.Resource {
+					return index_of(at)
+				}
+				item.append(0x69)
+				wasm.push_uleb(item, at as u64)
+			}
+			Borrow(name) => {
+				let at := self.show_type(t, i, name)
+				item.append(0x68)
+				wasm.push_uleb(item, at as u64)
+			}
+			List(of) => {
+				let ty := self.value(t, i, of)
+				item.append(0x70)
+				item.append_all(ty[..])
+			}
+			Option(of) => {
+				let ty := self.value(t, i, of)
+				item.append(0x6b)
+				item.append_all(ty[..])
+			}
+			Result(value, error_) => {
+				let v := self.maybe(t, i, value)
+				let e := self.maybe(t, i, error_)
+				item.append(0x6a)
+				item.append_all(v[..])
+				item.append_all(e[..])
+			}
+			Tuple(parts) => {
+				let mut body: [..]u8 = []
+				for p in parts {
+					body.append_all(self.value(t, i, p)[..])
+				}
+				item.append(0x6f)
+				wasm.push_uleb(item, len(parts) as u64)
+				item.append_all(body[..])
+			}
+		}
+		index_of(t.define(item[..]))
+	}
+
+	fn maybe(mut self, t: mut InstanceType, i: i64, ty: TypeId) -> [..]u8 {
+		if ty == wit.NOTHING {
+			return [0]
+		}
+		let mut out: [..]u8 = [1]
+		out.append_all(self.value(t, i, ty)[..])
+		out
+	}
+}
+
+// The type of an imported instance, while it is written: its declarations, how
+// many, the types it has so far, and those by their names.
+struct InstanceType {
+	items: [..]u8 = []
+	count: u32 = 0
+	next_type: u32 = 0
+	names: map[str]u32 = {}
+
+	fn define(mut self, item: []u8) -> u32 {
+		self.items.append(1)
+		self.items.append_all(item)
+		self.count += 1
+		self.next_type += 1
+		self.next_type - 1
+	}
+
+	// Shows `name`: `what` and the index `of` say what it is. For a type, its index.
+	fn show(mut self, name: str, what: []u8, of: ?u32) -> u32 {
+		self.items.append_all([4 as u8, 0])
+		wasm.push_name(self.items, name)
+		self.items.append_all(what)
+		if let at := of {
+			wasm.push_uleb(self.items, at as u64)
+		}
+		self.count += 1
+		if what[0] != SORT_TYPE {
+			return 0
+		}
+		self.names[name] = self.next_type
+		self.next_type += 1
+		self.next_type - 1
+	}
+}
+
+fn index_of(at: u32) -> [..]u8 {
+	let mut out: [..]u8 = []
+	wasm.push_sleb(out, at as i64)
+	out
+}
+
+fn push_names(item: mut [..]u8, kind: u8, names: []str) {
+	item.append(kind)
+	wasm.push_uleb(item, len(names) as u64)
+	for n in names {
+		wasm.push_name(item, n)
+	}
+}
+
+// An alias of what the instance `of` exports as `name`.
+fn export_of(sort: u8, of: u32, name: str) -> [..]u8 {
+	let mut out: [..]u8 = [sort, 0]
+	wasm.push_uleb(out, of as u64)
+	wasm.push_name(out, name)
+	out
+}
+
+fn core_export_of(sort: u8, of: u32, name: str) -> [..]u8 {
+	let mut out: [..]u8 = [0, sort, 1]
+	wasm.push_uleb(out, of as u64)
+	wasm.push_name(out, name)
+	out
+}
+
+// A thing of a module by its name: what makes an instance, and what one is made of.
+struct Named {
+	name: str
+	sort: u8
+	index: u32
+}
+
+// An instance of the module `of`, or with none one that is just these things.
+fn core_instance(of: ?u32, things: []Named) -> [..]u8 {
+	let mut out: [..]u8 = []
+	if let m := of {
+		out.append(0)
+		wasm.push_uleb(out, m as u64)
+	} else {
+		out.append(1)
+	}
+	wasm.push_uleb(out, len(things) as u64)
+	for x in things {
+		wasm.push_name(out, x.name)
+		out.append(x.sort)
+		wasm.push_uleb(out, x.index as u64)
+	}
+	out
+}
+
+/// The component of the linked module `file`.
+pub fn of(file: []u8) -> ComponentError![..]u8 {
+	let read := wasm.read(file) else panic("the linker wrote a module that it does not read")
+	let mut w := Writer{wit: wit.read(str.from_utf8(WASI) else panic("wasi.wit is not text"))}
+	for _ in w.wit.interfaces {
+		w.needs.append(Need{})
+	}
+	let mut functions: [..]wasm.Import = []
+	let mut drops: [..]wasm.Import = []
+	for x in read.imports {
+		let i := w.place_of(x.module) else return ComponentError.NoImport(x.module, x.name)
+		if let name := x.name.strip_prefix(DROP) {
+			if not w.has_resource(i, name) {
+				return ComponentError.NoImport(x.module, x.name)
+			}
+			w.need_type(i, name)
+			w.share(i, name)
+			drops.append(x)
+			continue
+		}
+		let mut found: ?wit.Function = none
+		for f in w.wit.interfaces[i].functions {
+			if f.name == x.name {
+				found = f.clone()
+			}
+		}
+		let f := found else return ComponentError.NoImport(x.module, x.name)
+		w.needs[i].functions.append(f.name)
+		w.need_fields(i, f.params[..])
+		w.need(i, f.result)
+		functions.append(x)
+	}
+	w.out.append_all([0 as u8, 'a' as u8, 's' as u8, 'm' as u8, 0x0d, 0, 1, 0])
+	for i in 0..len(w.needs) {
+		if w.needs[i].is_any() {
+			w.import_interface(i)
+		}
+	}
+	// The modules: 0 the program's, 1 the shim, 2 what fills its table.
+	wasm.push_section(w.out, CORE_MODULE, file)
+	wasm.push_section(w.out, CORE_MODULE, shim(read, functions[..])[..])
+	wasm.push_section(w.out, CORE_MODULE, filler(read, functions[..])[..])
+
+	// Instance 0: the shim. Its functions, then the drops, are the module's imports.
+	w.one(CORE_INSTANCE, core_instance(1, []))
+	let mut next_func: u32 = 0
+	let mut given: map[str][..]Named = {}
+	let mut modules: [..]str = []
+	let mut aliases: [..][..]u8 = []
+	for x in read.imports {
+		if not modules.contains(x.module) {
+			modules.append(x.module)
+			given[x.module] = []
+		}
+	}
+	for i, x in functions {
+		aliases.append(core_export_of(CORE_FUNC, 0, "{i}"))
+		given[x.module].append(Named{name: x.name, sort: CORE_FUNC, index: next_func})
+		next_func += 1
+	}
+	w.section(ALIAS, aliases[..])
+	let mut canons: [..][..]u8 = []
+	for x in drops {
+		let mut item: [..]u8 = [3]
+		wasm.push_uleb(item, w.types["{x.module} {x.name[len(DROP)..]}"] as u64)
+		canons.append(item)
+		given[x.module].append(Named{name: x.name, sort: CORE_FUNC, index: next_func})
+		next_func += 1
+	}
+	if len(canons) > 0 {
+		w.section(CANON, canons[..])
+	}
+	let mut instances: [..][..]u8 = []
+	let mut arguments: [..]Named = []
+	let mut next_instance: u32 = 1
+	for m in modules {
+		instances.append(core_instance(none, given[m][..]))
+		arguments.append(Named{name: m, sort: CORE_SORT_INSTANCE, index: next_instance})
+		next_instance += 1
+	}
+	let program := next_instance
+	instances.append(core_instance(0, arguments[..]))
+	w.section(CORE_INSTANCE, instances[..])
+
+	// The real imports, in the program's memory.
+	let realloc := next_func
+	let run := next_func + 1
+	next_func += 2
+	aliases = [
+		core_export_of(CORE_MEMORY, program, "memory"),
+		core_export_of(CORE_FUNC, program, REALLOC),
+		core_export_of(CORE_FUNC, program, RUN),
+		core_export_of(CORE_TABLE, 0, TABLE),
+	]
+	for x in functions {
+		aliases.append(export_of(SORT_FUNC, w.instances[x.module], x.name))
+	}
+	w.section(ALIAS, aliases[..])
+	canons = []
+	let mut real: [..]Named = [Named{name: TABLE, sort: CORE_TABLE, index: 0}]
+	for i in 0..len(functions) {
+		let mut item: [..]u8 = [1, 0]
+		wasm.push_uleb(item, i as u64)
+		// Three options: the text is UTF-8, the memory, what allocates in it.
+		item.append_all([3 as u8, 0, 3, 0, 4])
+		wasm.push_uleb(item, realloc as u64)
+		canons.append(item)
+		real.append(Named{name: "{i}", sort: CORE_FUNC, index: next_func})
+		next_func += 1
+	}
+	w.section(CANON, canons[..])
+	w.section(CORE_INSTANCE, [core_instance(none, real[..]), core_instance(2, [Named{name: "", sort: CORE_SORT_INSTANCE, index: program + 1}])])
+
+	// `run: func() -> result`, in an instance of its own.
+	let mut lift: [..]u8 = [0, 0]
+	wasm.push_uleb(lift, run as u64)
+	lift.append(0)
+	let result := w.next_type
+	wasm.push_uleb(lift, (result + 1) as u64)
+	let mut ty: [..]u8 = [0x40, 0, 0]
+	ty.append_all(index_of(result)[..])
+	w.section(TYPE, [[0x6a, 0, 0], ty])
+	w.one(CANON, lift)
+	let mut instance: [..]u8 = [1, 1, 0]
+	wasm.push_name(instance, "run")
+	instance.append(SORT_FUNC)
+	wasm.push_uleb(instance, len(functions) as u64)
+	w.one(INSTANCE, instance)
+	let mut export_: [..]u8 = [0]
+	wasm.push_name(export_, "wasi:cli/run@0.2.0")
+	export_.append(SORT_INSTANCE)
+	wasm.push_uleb(export_, len(w.instances) as u64)
+	export_.append(0)
+	w.one(EXPORT, export_)
+	w.out
+}
+
+fn table_of(functions: []wasm.Import) -> wasm.Limits {
+	wasm.Limits{flags: 1, min: len(functions) as u64, max: len(functions) as u64}
+}
+
+// The module whose functions call the ones in its table.
+fn shim(of: wasm.Module, functions: []wasm.Import) -> [..]u8 {
+	let mut m := wasm.Module{types: of.types.clone()}
+	m.tables.append(wasm.Table{ty: wasm.FUNCREF, limits: table_of(functions)})
+	m.exports.append(wasm.Export{name: TABLE, kind: wasm.EXT_TABLE, index: 0})
+	for i, x in functions {
+		// No locals; the arguments, the place in the table, `call_indirect`.
+		let mut body: [..]u8 = [0]
+		for k in 0..len(of.types[x.index as i64].params) {
+			body.append(0x20)
+			wasm.push_uleb(body, k as u64)
+		}
+		body.append(0x41)
+		wasm.push_sleb(body, i)
+		body.append(0x11)
+		wasm.push_uleb(body, x.index as u64)
+		body.append_all([0 as u8, 0x0b])
+		m.funcs.append(wasm.Func{ty: x.index, body: body})
+		m.exports.append(wasm.Export{name: "{i}", kind: wasm.EXT_FUNC, index: i as u32})
+	}
+	wasm.write(m)
+}
+
+// The module that writes its imports into the shim's table.
+fn filler(of: wasm.Module, functions: []wasm.Import) -> [..]u8 {
+	let mut m := wasm.Module{types: of.types.clone()}
+	let mut all: [..]u32 = []
+	for i, x in functions {
+		m.imports.append(wasm.Import{module: "", name: "{i}", kind: wasm.EXT_FUNC, index: x.index})
+		all.append(i as u32)
+	}
+	m.imports.append(wasm.Import{module: "", name: TABLE, kind: wasm.EXT_TABLE, ty: wasm.FUNCREF, limits: table_of(functions)})
+	m.elems.append(wasm.Elem{flags: 0, offset: [0x41, 0, 0x0b], funcs: all})
+	wasm.write(m)
+}

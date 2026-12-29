@@ -2,19 +2,21 @@
 
 Level: advanced. Read first: [profiles](#profiles), [functions](#functions).
 
-Two [profiles](#profiles) target WebAssembly:
+Three [profiles](#profiles) target WebAssembly:
 
 - `web`, for the browser and Node: no OS, nothing but what JavaScript
   gives the module. The module is its `export fn`s.
 - `wasi`, for WASI runtimes (wasmtime, Node's `node:wasi`, a browser
   shim): an ordinary program with `main`, args, stdout and files.
+- `wasip2`, for WASI 0.2 (wasmtime): the same as a
+  [component](#wasm.wasip2), with the network.
 
-Both have one thread, unless a `web` module asks for
+They have one thread, unless a `web` module asks for
 [workers](#wasm.workers), and a heap that grows the module's linear memory.
 Pointers and `usize` are 32 bits (`@sizeOf(usize)` is 4); everything
 else is as on the desktop.
 
-Both use the vector instructions of WebAssembly (`simd128`): a
+All use the vector instructions of WebAssembly (`simd128`): a
 `simd.Vec` is one register, and `--release` runs loops over arrays of
 numbers several items at a time, as on the desktop.
 
@@ -24,16 +26,16 @@ desktop is checked.
 
 ## The profiles {#wasm.profiles}
 
-|  | `web` | `wasi` |
-|---|---|---|
-| `target` | `wasm32-unknown-unknown` | `wasm32-wasip1` |
-| `os` | none | wasi |
-| `heap` | auto (grows linear memory) | auto (grows linear memory) |
-| `threads` | green (tasks on one thread) | green (tasks on one thread) |
-| `io` | none | blocking (through WASI) |
-| `panic` | js | trace |
-| `float` | hard | hard |
-| `entry` | exports | main |
+|  | `web` | `wasi` | `wasip2` |
+|---|---|---|---|
+| `target` | `wasm32-unknown-unknown` | `wasm32-wasip1` | `wasm32-wasip2` |
+| `os` | none | wasi | wasi |
+| `heap` | auto (grows linear memory) | auto (grows linear memory) | auto (grows linear memory) |
+| `threads` | green (tasks on one thread) | green (tasks on one thread) | green (tasks on one thread) |
+| `io` | none | blocking (through WASI) | event (a waiting task lets others run) |
+| `panic` | js | trace | trace |
+| `float` | hard | hard | hard |
+| `entry` | exports | main | main |
 
 - `panic = js`: a panic unwinds; when it leaves an export, JavaScript
   gets `Error("panic: ... at file:line:col")` ([panics](#wasm.panic)).
@@ -201,6 +203,51 @@ fn main() {
 	print(got)                          // [1, 4, 9]
 }
 ```
+
+### Components: WASI 0.2 {#wasm.wasip2}
+
+`mete build --profile wasip2` makes a component, the form of WASI 0.2
+(preview 2), for the world `wasi:cli/command`. The program is written as for
+`wasi`, and it has the network: `std.net`, `std.tls`, `std.http` and
+`std.quic`, clients and servers.
+
+```mete {.fragment}
+const http := @import("std").http
+
+fn main() -> ! {
+	let mut app := http.App.new()
+	app.get("/", fn(req: http.Request) -> http.Response { http.Response.text("salom") })
+	let server := try http.Server.listen("127.0.0.1:8080", app, http.ServerOptions{})
+	server.run()
+}
+```
+
+```sh
+mete run --profile wasip2 server.mete
+mete build --profile wasip2 server.mete -o server
+wasmtime run -S inherit-network=y,allow-ip-name-lookup=y server.wasm
+```
+
+The runtime decides what a program may do: without these two flags it has no
+network and no names. `mete run` gives them, and the current folder, `/` and the
+environment, as for `wasi`. Node does not run components, so `mete run` and
+`mete test` need wasmtime here.
+
+The compiler writes the component itself: no adapter and no other tool. It
+imports only the interfaces the program uses.
+
+What differs from `wasi`:
+
+- a task that waits for a socket or for stdin lets the others run;
+- names are looked up by the runtime (`std.net.lookup_host`, `connect` by name);
+  other records (`lookup_mx`, `lookup_txt`) are asked of a DNS server, as
+  elsewhere;
+- the exit code is 0 or 1: WASI 0.2 has no other, so a panic is 1 and not 101,
+  and `std.os.exit(3)` is 1.
+
+What WASI 0.2 does not have, and is an error when asked for: Unix sockets,
+broadcast, multicast and several listeners on one port. A listener on `[::]`
+takes IPv6 only, and `set_nodelay` changes nothing.
 
 ## Web modules {#wasm.web}
 
@@ -803,7 +850,8 @@ of every frame run, and `task.catch` stops it. In a `web` module
 called again. An error JavaScript throws inside an import, or inside a
 function it lent, unwinds the module's frames the same way and leaves
 the export as itself. In a `wasi` program a panic nothing catches ends
-it with its report and the exit code 101, after the `defer`s. This uses
+it with its report and the exit code 101 (1 in a
+[component](#wasm.wasip2)), after the `defer`s. This uses
 WebAssembly exception handling in its standard form (current browsers,
 Node and wasmtime).
 
@@ -824,5 +872,6 @@ fn main() {
 
 ## Open {#wasm.open}
 
-- undecided: WASI preview 2 (components, sockets).
-- `wasi` has no threads: `std.par` runs in one piece there.
+- `wasi` and `wasip2` have no threads: `std.par` runs in one piece there.
+- undecided: interfaces of one's own in a component (WIT files): it imports
+  WASI's and exports `wasi:cli/run`.

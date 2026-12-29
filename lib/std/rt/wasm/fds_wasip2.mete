@@ -1,0 +1,191 @@
+// Waiting for a descriptor under WASI 0.2: a task that would wait for a socket or
+// for the standard input stops until WASI's `poll` says that it is ready, and the
+// others go on. The scheduler (../sched/core.mete) calls `look` when no task can go
+// on, and now and then when some can.
+
+const green := @import("green.mete")
+const Green := green.Green
+const Timer := green.Timer
+const counts := @import("../counts.mete")
+const p2 := @import("preview2.mete")
+const atomic := @import("std/atomic")
+const table := @import("table.mete")
+
+extern fn mete_heap_get(size: usize) -> *any
+extern fn mete_heap_put(p: *any)
+extern fn mete_time_now_ns() -> i64
+extern fn mete_green_current() -> *Green
+extern fn mete_timer_stop(t: *Timer)
+extern fn mete_sched_polled(by: i32, look: extern fn(i64))
+
+// A task that waits, in its frame while it does.
+extern struct Waiter {
+	g: *Green
+	fd: i32
+	pollable: i32
+	// 0 not yet, 1 ready, 2 closed.
+	result: i32
+	next: *Waiter
+}
+
+// Those that wait, and how many.
+let waiters := atomic.Atomic[usize].new(0)
+let count := atomic.Atomic[usize].new(0)
+
+fn get(of: *atomic.Atomic[usize]) -> usize {
+	counts.load_usize(of, atomic.Order.Relaxed)
+}
+
+fn set(of: *atomic.Atomic[usize], to: usize) {
+	counts.store_usize(of, to, atomic.Order.Relaxed)
+}
+
+// Takes `w` out of the list, if it is there, and lets its pollable go: the socket
+// may be closed only after.
+fn leave(w: *Waiter) {
+	let mut before: *Waiter = @ptr(0)
+	let mut at := get(&waiters)
+	while at != 0 {
+		let x: *Waiter = @ptr(at)
+		if at == @intFromPtr(w) {
+			if @intFromPtr(before) != 0 {
+				before.*.next = x.*.next
+			} else {
+				set(&waiters, @intFromPtr(x.*.next))
+			}
+			set(&count, get(&count) - 1)
+			mete_sched_polled(-1, look)
+			p2.pollable_drop(w.*.pollable)
+			return
+		}
+		before = x
+		at = @intFromPtr(x.*.next)
+	}
+}
+
+// `w` goes on with `result`.
+fn wake(w: *Waiter, result: i32) {
+	w.*.result = result
+	let g := w.*.g
+	leave(w)
+	green.unpark(g)
+}
+
+// Wakes the tasks whose descriptors are ready, after at most `ns` (-1: whenever one
+// is).
+extern fn look(ns: i64) {
+	let n := get(&count)
+	if n == 0 {
+		return
+	}
+	// The pollables, with the clock's behind them; then the places of the ready
+	// ones, which WASI writes.
+	let word := @sizeOf(i32) as usize
+	let list := mete_heap_get((n + 1) * 2 * word) as *i32
+	if @intFromPtr(list) == 0 {
+		return
+	}
+	let mut asked: usize = 0
+	let mut at := get(&waiters)
+	while at != 0 {
+		let w: *Waiter = @ptr(at)
+		list.offset(asked as i64).* = w.*.pollable
+		asked += 1
+		at = @intFromPtr(w.*.next)
+	}
+	let clock: i32 = if ns >= 0 { p2.subscribe_duration(ns as u64) } else { -1 }
+	if ns >= 0 {
+		list.offset(asked as i64).* = clock
+		asked += 1
+	}
+	let ready := list.offset((n + 1) as i64)
+	p2.into(ready as *any, (n + 1) * word)
+	let mut r: [2]u32 = [0; 2]
+	p2.poll(list, asked, &r[0])
+	p2.into_end()
+	if ns >= 0 {
+		p2.pollable_drop(clock)
+	}
+	// They come in the order of the list: one walk over both.
+	let mut k: i64 = 0
+	let mut i: i32 = 0
+	at = get(&waiters)
+	while at != 0 and k < r[1] as i64 {
+		let w: *Waiter = @ptr(at)
+		// `w` is gone from the list once it is woken.
+		at = @intFromPtr(w.*.next)
+		if ready.offset(k).* == i {
+			k += 1
+			wake(w, 1)
+		}
+		i += 1
+	}
+	mete_heap_put(list as *any)
+}
+
+/// Waits for `fd` in a direction until `deadline` (0: without one): 1 ready, 0 the
+/// deadline came first, 2 closed.
+extern fn mete_wait_fd_until(fd: i32, write: i32, deadline: i64) -> i32 {
+	let pollable := table.subscribe(fd, write != 0)
+	if pollable < 0 {
+		return 1
+	}
+	wait(fd, pollable, deadline)
+}
+
+/// The same for a pollable, which is let go.
+extern fn mete_wait_pollable(p: i32, deadline: i64) -> i32 {
+	wait(-1, p, deadline)
+}
+
+fn wait(fd: i32, pollable: i32, deadline: i64) -> i32 {
+	if p2.pollable_ready(pollable) != 0 {
+		p2.pollable_drop(pollable)
+		return 1
+	}
+	let g := mete_green_current()
+	let mut w := Waiter{g: g, fd: fd, pollable: pollable, result: 0, next: @ptr(get(&waiters))}
+	set(&waiters, @intFromPtr(&w))
+	set(&count, get(&count) + 1)
+	mete_sched_polled(1, look)
+	let mut t := Timer{when: deadline, g: g, gate: @ptr(0), id: 0, next: @ptr(0)}
+	g.*.state = green.PARKING
+	if deadline != 0 {
+		green.timer_add(&t)
+	}
+	green.to_scheduler(g)
+	if deadline != 0 {
+		mete_timer_stop(&t)
+	}
+	leave(&w)
+	w.result
+}
+
+/// Wakes who waits for `fd`, which is about to be closed.
+extern fn mete_fd_forget(fd: i32) {
+	let mut at := get(&waiters)
+	while at != 0 {
+		let w: *Waiter = @ptr(at)
+		at = @intFromPtr(w.*.next)
+		if w.*.fd == fd {
+			wake(w, 2)
+		}
+	}
+}
+
+/// Closes it, after it woke who waits for it.
+extern fn mete_fd_close(fd: i32) {
+	mete_fd_forget(fd)
+	table.close(fd)
+}
+
+extern fn mete_wait_fd(fd: i32, write: i32) {
+	mete_wait_fd_until(fd, write, 0)
+}
+
+/// Before a read of the standard input: files are ready at once.
+extern fn mete_wait_io_ready(fd: i32, write: i32) {
+	if fd == 0 {
+		mete_wait_fd_until(fd, write, 0)
+	}
+}

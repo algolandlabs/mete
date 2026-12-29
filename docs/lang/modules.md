@@ -279,8 +279,8 @@ first of these that exists, for the target being built:
 | `name.mete` | any |
 
 OS names: `macos`, `linux`, `windows`, `freebsd`, `openbsd`, `netbsd`,
-`none` (bare metal), `wasi`, `web` (WebAssembly in a browser,
-`wasm32-unknown-unknown`). Arch names are as in the target triple
+`none` (bare metal), `wasi`, `wasip2` (WASI 0.2; a `name_wasi.mete` serves it
+too), `web` (WebAssembly in a browser, `wasm32-unknown-unknown`). Arch names are as in the target triple
 (`aarch64`, `x86_64`, `thumbv7em`). When none exists, the error names the
 target and the versions there are.
 

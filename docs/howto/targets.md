@@ -5,6 +5,7 @@
 | this machine | | `mete build --release` |
 | WebAssembly in a page | any | `profile = "web"` in the `[[bin]]`, `mete build` |
 | WebAssembly as a command | any | `mete build --profile wasi` |
+| WebAssembly with the network (WASI 0.2) | any | `mete build --profile wasip2` |
 | Windows, x86-64 | any | `mete build --target x86_64-windows-gnu` |
 | a Mac with an Intel processor | an arm64 Mac | `mete build --target x86_64-apple-macos` |
 | Linux, x86-64 | any | `mete build --target x86_64-unknown-linux-gnu` |

@@ -582,7 +582,7 @@ of closures and ownership.
 - A profile (in `mete.toml` `profile = "…"` or `--profile`) picks the
   runtime: `app` (default: OS threads, blocking I/O), `server` (green
   tasks, event loop; `sched` `throughput` or `fair`), `bare` (no OS, no
-  heap, no tasks), `web` and `wasi` (WebAssembly). Custom:
+  heap, no tasks), `web`, `wasi` and `wasip2` (WebAssembly). Custom:
   `[profile.x]` with `base = "bare"` and switches `os heap threads io
   panic float entry target link_script`.
 - A profile never changes what code means; using what it lacks is a
