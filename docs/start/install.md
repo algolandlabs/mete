@@ -29,6 +29,9 @@ The script gets the archive from the releases on GitHub, looks that it is
 whole, puts it into `~/.mete` and that into your `PATH`: open a new terminal,
 and `mete` is there. `METE_VERSION` names another version.
 
+This is done once: from then on [`mete upgrade`](#commands.upgrade) gets the
+newest version, and goes back to an earlier one.
+
 By hand it is the same: unpack an archive anywhere and put its `bin` in the
 `PATH`. `scripts/install.sh FOLDER` takes the archive and `SHA256SUMS` from a
 folder.

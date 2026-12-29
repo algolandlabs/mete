@@ -119,6 +119,25 @@ In a project `mete doc` knows the project's own items and its docs folder
 - `mete clean` removes the project's `build/`; `--packages` removes the
   fetched packages of this computer.
 
+## upgrade {#commands.upgrade}
+
+`mete upgrade` gets the newest Mete from the releases on GitHub and goes over
+to it. The archive is checked against the release's SHA-256, unpacked in
+`~/.mete/versions` and started once; only then does `mete` lead to it, so a
+download that breaks off changes nothing.
+
+| Command | Does |
+|---|---|
+| `mete upgrade` | goes over to the newest version; a final one takes no pre-release |
+| `mete upgrade --check` | says whether there is a newer one, with status 1, and changes nothing |
+| `mete upgrade 1.0.0-beta.2` | goes over to that version, also an earlier one |
+
+Two versions stay, the new one and the one before: `mete upgrade` with its
+number goes back without a download. Nothing looks for a new version unless
+this command is called. A `mete` that is not in `~/.mete`, built from the source or
+put there by a package manager, is not changed. `METE_URL` names another address
+that the files of a release are at. (Packages of a project: `mete update`.)
+
 ## prove {#commands.prove}
 
 `mete prove [FILE]` looks at the functions with
