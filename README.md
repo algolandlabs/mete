@@ -82,9 +82,9 @@ irm https://raw.githubusercontent.com/algolandlabs/mete/main/scripts/install.ps1
 ```
 
 The script gets the archive for your system from the
-[releases](https://github.com/algolandlabs/mete/releases), checks its SHA-256 and puts it into
-`~/.mete`. By hand it is the same: unpack an archive anywhere and put its `bin` in the
-`PATH`. To take Mete away, remove `~/.mete`.
+[releases](https://github.com/algolandlabs/mete/releases), checks its SHA-256, puts it into
+`~/.mete` and that into your `PATH`: open a new terminal, and `mete` is there. By hand it is the same: unpack an archive anywhere and put its `bin` in the
+`PATH`. To take Mete away, remove `~/.mete` and its line in your shell's file.
 
 ```text
 $ mete new hello

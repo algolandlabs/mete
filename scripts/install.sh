@@ -6,7 +6,8 @@
 #
 # METE_VERSION names another version, METE_URL another address the files are at.
 # It goes to ~/.mete/versions/VERSION (METE_HOME names another folder than
-# ~/.mete), and ~/.mete/bin/mete leads to it. To take it away: remove both.
+# ~/.mete), ~/.mete/bin/mete leads to it, and that folder is put in the PATH by a
+# line in the shell's own file. To take it away: remove ~/.mete and that line.
 # For Windows: scripts/install.ps1.
 set -eu
 release=1.0.0-beta.1
@@ -65,8 +66,44 @@ main() {
 	ln -sfn "$to/bin/mete" "$home/bin/mete"
 	"$home/bin/mete" --version
 	case :$PATH: in
-		*":$home/bin:"*) ;;
-		*) echo "Put $home/bin in the PATH:  export PATH=\"$home/bin:\$PATH\"" ;;
+		*":$home/bin:"*) echo "Next: mete new hello" ;;
+		*) add_to_path "$home/bin" ;;
 	esac
+}
+
+# Puts the folder $1 in the PATH of new terminals: a line in the file that the
+# user's shell reads, once.
+add_to_path() {
+	line="export PATH=\"$1:\$PATH\""
+	case ${SHELL##*/} in
+		zsh) rc=${ZDOTDIR:-$HOME}/.zshrc ;;
+		bash)
+			rc=$HOME/.bashrc
+			# A terminal of macOS starts a login shell, which reads only the first
+			# of these: a new one would hide those after it.
+			if [ "$os" = macos ]; then
+				rc=$HOME/.bash_profile
+				for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+					if [ -f "$f" ]; then
+						rc=$f
+						break
+					fi
+				done
+			fi
+			;;
+		fish)
+			rc=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/mete.fish
+			line="set -gx PATH \"$1\" \$PATH"
+			;;
+		*) rc=$HOME/.profile ;;
+	esac
+	if ! grep -qsF "$line" "$rc"; then
+		if ! { mkdir -p "$(dirname "$rc")" && printf '\n# Mete\n%s\n' "$line" >> "$rc"; } 2> /dev/null; then
+			echo "$rc cannot be written. Put this line where your shell reads it:  $line"
+			return
+		fi
+	fi
+	echo "$1 is in the PATH ($rc)."
+	echo "Open a new terminal, then: mete new hello"
 }
 main "$@"

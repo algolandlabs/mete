@@ -26,9 +26,8 @@ On Windows, in PowerShell:
 ```
 
 The script gets the archive from the releases on GitHub, looks that it is
-whole and puts it into `~/.mete`. On Windows it changes your `PATH` itself;
-elsewhere it says which line your shell needs. `METE_VERSION` names another
-version.
+whole, puts it into `~/.mete` and that into your `PATH`: open a new terminal,
+and `mete` is there. `METE_VERSION` names another version.
 
 By hand it is the same: unpack an archive anywhere and put its `bin` in the
 `PATH`. `scripts/install.sh FOLDER` takes the archive and `SHA256SUMS` from a
@@ -56,6 +55,7 @@ $ mete --help
 | `command not found: mete` | the folder `bin` is not in the `PATH` of this shell: open a new one, or add the line |
 | the library is not found | the folder `lib` has to stay beside `bin`; `METE_STD_DIR` names another place for the library |
 
-To take Mete away, remove `~/.mete`.
+To take Mete away, remove `~/.mete`, and its line in the file your shell reads
+(`~/.zshrc`, `~/.bashrc`), which the script named.
 
 Next: [your first program](#first).
