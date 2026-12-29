@@ -6,7 +6,7 @@
 		if (typeof value !== "function") continue;
 		// The glue's own helpers are called as they are: they are not
 		// calls of the program, and have no values of their own.
-		if (name === "mete_alloc" || name === "mete_free" || name === "mete_panic_left" || name.startsWith("mete_web_")) {
+		if (name === "mete_alloc" || name === "mete_free" || name === "mete_panic_left" || name.startsWith("mete_web_") || name.startsWith("mete_worker_")) {
 			ex[name] = value;
 			continue;
 		}

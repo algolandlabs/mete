@@ -9,6 +9,8 @@ export async function load(options = {}) {
 	let memory, ex;
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
+	// The bytes at `p` as a buffer of their own (the memory may be shared).
+	const copy = (p, n) => new Uint8Array(memory.buffer, p, n).slice().buffer;
 	const text = (p, n) => dec.decode(new Uint8Array(memory.buffer, p, n));
 	// A string into the module: its UTF-8 bytes in memory from `mete_alloc`.
 	const strIn = (s) => {
@@ -33,7 +35,7 @@ export async function load(options = {}) {
 	};
 	const arrayOut = (p, Kind) => {
 		const n = count(p);
-		const items = new Kind(memory.buffer.slice(p + 8, p + 8 + n * Kind.BYTES_PER_ELEMENT));
+		const items = new Kind(copy(p + 8, n * Kind.BYTES_PER_ELEMENT));
 		ex.mete_free(p);
 		return items;
 	};
@@ -67,7 +69,9 @@ export async function load(options = {}) {
 	// the export as itself.
 	let thrown = null;
 	let tag = null;
+	const mayCall = () => {};
 	const fromJs = (f) => (...args) => {
+		mayCall();
 		try {
 			return f(...args);
 		} catch (e) {

@@ -36,6 +36,7 @@ What the values mean:
 | | `none` | any allocation is a compile error |
 | `threads` | `os` | `task.spawn` (std.task, std.par) uses OS threads |
 | | `green` | green tasks, plus OS threads for `task.thread` / `task.blocking` |
+| | `workers` | a `web` module's: green tasks, and web workers for std.par ([workers](#wasm.workers)) |
 | | `none` | neither |
 | `io` | `blocking`, `event`, `none` | what `context.io`, `std.fs` and `std.net` work on |
 | `sched` | `throughput` | a woken task runs next on the worker that woke it; a busy task keeps its worker for 10 ms (as in Go) |

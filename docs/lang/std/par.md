@@ -19,5 +19,9 @@ of the items, whatever ran first. An array shorter than `grain` (4096
 items) runs on one processor: with items that each take long, pass a
 small one, `par.map(files, load, grain: 1)`.
 
+`par.both(a, b)` calls two functions, maybe at the same time, and comes back
+when both are done. In a `web` module everything runs in one piece unless
+its profile has [workers](#wasm.workers).
+
 `reduce` needs an `f` for which the grouping does not matter (`+`, `max`),
 and a sum of floats may differ in the last digits from a plain loop's.

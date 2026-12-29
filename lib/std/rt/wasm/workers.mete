@@ -1,0 +1,281 @@
+// The web workers of a module (`threads = "workers"`): the halves of `std.par`'s
+// work run on them (std's par/fork.mete).
+//
+// Who has two halves to do puts one in the list of jobs, does the other, and then
+// takes the first back when no worker took it. So the work is done with any number
+// of workers, none too, and the page's thread, which may not sleep, spins only
+// while a worker is at the end of a piece. A worker takes the oldest job, which is
+// the largest; while it waits for one it sleeps on a word of the memory.
+//
+// A piece runs to its end: a worker's stack cannot stop, so a task cannot wait
+// there, nor start; nor is there a page: JavaScript's functions are not called.
+
+const counts := @import("../counts.mete")
+const sched := @import("sched.mete")
+const threads := @import("threads.mete")
+const Thread := threads.Thread
+const atomic := @import("std/atomic")
+
+extern fn mete_heap_zero(size: usize) -> *any
+extern fn mete_task_slot_ready()
+extern fn mete_task_slot_set(t: *any)
+extern fn mete_task_record_size() -> i64
+extern fn mete_task_record_init(t: *any)
+extern fn mete_task_record_reset(t: *any)
+extern fn mete_context_allocator() -> i64
+extern fn mete_set_allocator(a: i64)
+// Sleeps while the word at `p` is `is`, for `ns` nanoseconds at most (-1: any
+// time); wakes `n` of those who sleep there.
+extern fn mete_wasm_wait(p: *any, is: i32, ns: i64) -> i32
+extern fn mete_wasm_notify(p: *any, n: i32) -> i32
+
+/// One half of the work: in the frame of who waits for it.
+extern struct Job {
+	run: ?extern fn(*any)
+	arg: *any
+	allocator: i64
+	// The list's: the one put in after it, and before it.
+	newer: *Job
+	older: *Job
+	// Atomic.
+	state: i32
+}
+
+const WAITING: i32 = 0
+const TAKEN: i32 = 1
+const DONE: i32 = 2
+
+let jobs_lock := atomic.Atomic[i32].new(0)
+let newest := atomic.Atomic[usize].new(0)
+let oldest := atomic.Atomic[usize].new(0)
+// How many jobs were ever put in: what an idle worker sleeps on.
+let posted := atomic.Atomic[i32].new(0)
+let sleeping := atomic.Atomic[i32].new(0)
+let ready := atomic.Atomic[i32].new(0)
+// A thread trapped in a piece: what it was doing is never done, and jobs may be
+// left whose frames are gone.
+let is_broken := atomic.Atomic[i32].new(0)
+
+/// The workers that take jobs.
+pub fn count() -> i64 {
+	counts.load_i32(&ready, atomic.Order.Relaxed) as i64
+}
+
+/// The page's thread gets its record, once.
+extern fn mete_workers_begin() {
+	if @intFromPtr(threads.this()) != 0 {
+		return
+	}
+	threads.set_this(new_thread())
+}
+
+fn new_thread() -> *Thread {
+	let t := mete_heap_zero(@sizeOf(Thread) as usize) as *Thread
+	if @intFromPtr(t) == 0 {
+		sched.fail("out of memory")
+	}
+	t
+}
+
+// --- The list ---------------------------------------------------------------------
+
+fn newest_job() -> *Job {
+	@ptr(counts.load_usize(&newest, atomic.Order.Relaxed))
+}
+
+fn oldest_job() -> *Job {
+	@ptr(counts.load_usize(&oldest, atomic.Order.Relaxed))
+}
+
+// Takes `j` out of the list, whose lock is held.
+fn unlink(j: *Job) {
+	if @intFromPtr(j.*.newer) != 0 {
+		j.*.newer.*.older = j.*.older
+	} else {
+		counts.store_usize(&newest, @intFromPtr(j.*.older), atomic.Order.Relaxed)
+	}
+	if @intFromPtr(j.*.older) != 0 {
+		j.*.older.*.newer = j.*.newer
+	} else {
+		counts.store_usize(&oldest, @intFromPtr(j.*.newer), atomic.Order.Relaxed)
+	}
+	j.*.state = TAKEN
+}
+
+// The oldest job, now the caller's; null when there is none.
+fn take() -> *Job {
+	if counts.load_usize(&oldest, atomic.Order.Relaxed) == 0 {
+		return @ptr(0)
+	}
+	threads.lock(&jobs_lock)
+	let j := oldest_job()
+	if @intFromPtr(j) != 0 {
+		unlink(j)
+	}
+	threads.unlock(&jobs_lock)
+	j
+}
+
+// Runs a job that was taken from another thread.
+fn run(j: *Job) {
+	mete_set_allocator(j.*.allocator)
+	if let f := j.*.run {
+		f(j.*.arg)
+	}
+	// The last look at `j`: its frame may be gone right after.
+	@intrinsic("atomic_store_at", &j.*.state, DONE, atomic.Order.Release)
+}
+
+// --- What std's par/fork.mete calls ------------------------------------------------
+
+fn broken() -> never {
+	sched.fail("a call trapped in a piece of `std.par` (a worker's error is on the console): load the module again")
+}
+
+/// Puts in the job `j`, `run(arg)`; until `mete_fork_join` the caller is in a piece.
+extern fn mete_fork(j: *Job, f: extern fn(*any), arg: *any) {
+	if counts.load_i32(&is_broken, atomic.Order.Relaxed) != 0 {
+		broken()
+	}
+	mete_task_slot_ready()
+	mete_workers_begin()
+	j.*.run = f
+	j.*.arg = arg
+	j.*.allocator = mete_context_allocator()
+	j.*.newer = @ptr(0)
+	j.*.state = WAITING
+	threads.this().*.pieces += 1
+	threads.lock(&jobs_lock)
+	let last := newest_job()
+	j.*.older = last
+	if @intFromPtr(last) != 0 {
+		last.*.newer = j
+	} else {
+		counts.store_usize(&oldest, @intFromPtr(j), atomic.Order.Relaxed)
+	}
+	counts.store_usize(&newest, @intFromPtr(j), atomic.Order.Relaxed)
+	threads.unlock(&jobs_lock)
+	let _: i32 = @intrinsic("atomic_add_at", &posted as *any as *i32, 1 as i32, atomic.Order.SeqCst)
+	if counts.load_i32(&sleeping, atomic.Order.SeqCst) > 0 {
+		mete_wasm_notify(&posted as *any, 1)
+	}
+}
+
+/// Takes the job `j` back (1), or waits until the worker that has it is done (0);
+/// meanwhile the caller does other jobs, unless it `unwinds`: a panic of one would
+/// be a second panic.
+extern fn mete_fork_join(j: *Job, unwinds: i32) -> i32 {
+	threads.lock(&jobs_lock)
+	let is_back := j.*.state == WAITING
+	if is_back {
+		unlink(j)
+	}
+	threads.unlock(&jobs_lock)
+	if is_back {
+		return 1
+	}
+	let mine := mete_context_allocator()
+	while @intrinsic("atomic_load_at", &j.*.state, atomic.Order.Acquire) != DONE {
+		if counts.load_i32(&is_broken, atomic.Order.Relaxed) != 0 {
+			mete_fork_left()
+			broken()
+		}
+		if unwinds != 0 {
+			continue
+		}
+		let other := take()
+		if @intFromPtr(other) != 0 {
+			run(other)
+			mete_set_allocator(mine)
+		}
+	}
+	0
+}
+
+/// The caller is out of the piece that began with `mete_fork`.
+extern fn mete_fork_left() {
+	let t := threads.this()
+	t.*.pieces -= 1
+	let mut at := counts.load_usize(&after, atomic.Order.Acquire)
+	if t.*.pieces > 0 or at == 0 {
+		return
+	}
+	// (No piece runs now that could set another.)
+	counts.store_usize(&after, 0, atomic.Order.Relaxed)
+	let f := (&at as *any as *extern fn()).*
+	f()
+}
+
+// What the page's thread calls when it is out of its last piece: 0, or a function.
+let after := atomic.Atomic[usize].new(0)
+
+extern fn mete_workers_after(f: extern fn()) {
+	let mut slot := f
+	counts.store_usize(&after, (&slot as *any as *usize).*, atomic.Order.Release)
+}
+
+// --- What a worker's JavaScript calls ------------------------------------------------
+
+/// The page's thread: the record of a new worker, before it starts.
+extern fn mete_worker_new() -> *Thread {
+	mete_workers_begin()
+	mete_task_slot_ready()
+	let t := new_thread()
+	t.*.is_worker = 1
+	// Whatever a worker runs is a piece.
+	t.*.pieces = 1
+	t
+}
+
+/// The worker's own instance: it is the thread `t`, and takes jobs from now on.
+extern fn mete_worker_start(t: *Thread) {
+	threads.set_this(t)
+	counts.add_i32(&ready, 1, atomic.Order.Relaxed)
+}
+
+/// Does jobs, and never returns.
+extern fn mete_worker_run() {
+	let record := mete_heap_zero(mete_task_record_size() as usize)
+	if @intFromPtr(record) == 0 {
+		sched.fail("out of memory")
+	}
+	mete_task_record_init(record)
+	mete_task_slot_set(record)
+	while true {
+		let seen := counts.load_i32(&posted, atomic.Order.SeqCst)
+		let j := take()
+		if @intFromPtr(j) != 0 {
+			run(j)
+			// The temp memory goes with the job, as with a task.
+			mete_task_record_reset(record)
+			mete_task_record_init(record)
+			continue
+		}
+		counts.add_i32(&sleeping, 1, atomic.Order.SeqCst)
+		mete_wasm_wait(&posted as *any, seen, -1)
+		counts.add_i32(&sleeping, -1, atomic.Order.SeqCst)
+	}
+}
+
+/// An error left the module on this thread. A panic goes out of every piece on its
+/// way, so in one it was a trap (the stack was full, say): who waits for the piece
+/// is told, and no other begins.
+extern fn mete_worker_broke() {
+	let t := threads.this()
+	if @intFromPtr(t) == 0 or t.*.pieces == 0 {
+		return
+	}
+	if t.*.is_worker != 0 {
+		counts.add_i32(&ready, -1, atomic.Order.Relaxed)
+	}
+	t.*.pieces = 0
+	counts.store_i32(&is_broken, 1, atomic.Order.SeqCst)
+}
+
+/// A function of JavaScript's is called: not in a piece, on whichever thread.
+extern fn mete_worker_refuse() {
+	if not threads.in_piece() {
+		return
+	}
+	sched.fail("a piece of `std.par` may run in a web worker, where JavaScript's functions cannot be called")
+}

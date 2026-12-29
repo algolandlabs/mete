@@ -8,5 +8,5 @@
 			bytes = await (await fetch(options.path ?? url)).arrayBuffer();
 		}
 	}
-	const { instance } = await WebAssembly.instantiate(bytes, imports);
+	const { module, instance } = await WebAssembly.instantiate(bytes, imports);
 	memory = instance.exports.memory;

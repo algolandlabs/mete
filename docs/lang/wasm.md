@@ -9,7 +9,8 @@ Two [profiles](#profiles) target WebAssembly:
 - `wasi`, for WASI runtimes (wasmtime, Node's `node:wasi`, a browser
   shim): an ordinary program with `main`, args, stdout and files.
 
-Both have one thread and a heap that grows the module's linear memory.
+Both have one thread, unless a `web` module asks for
+[workers](#wasm.workers), and a heap that grows the module's linear memory.
 Pointers and `usize` are 32 bits (`@sizeOf(usize)` is 4); everything
 else is as on the desktop.
 
@@ -742,6 +743,57 @@ button.on("click", fn(e: dom.Event) {
 })
 ```
 
+### Workers: `std.par` on every core {#wasm.workers}
+
+`std.par` and the element-wise operations of large `nd` arrays run on web
+workers in a profile that says so:
+
+```toml
+[profile.parallel]
+base = "web"
+threads = "workers"
+```
+
+```mete {.fragment}
+const par := @import("std").par
+
+export fn energy(xs: []f64) -> f64 {
+	par.sum(par.map(xs, fn(x: f64) -> f64 { x * x }))
+}
+```
+
+The build writes `NAME.worker.js` too. `load()` starts a worker for each
+core but one (`load({ workers: 3 })` says how many; `worker` says where
+the file is) and shares the module's memory with them. `energy` stays an
+ordinary function: the calling thread does pieces as well, and goes on
+when all are done.
+
+A page may share memory only when it is cross-origin isolated, that is,
+when the server sends these with it:
+
+```text
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Without them, or with `workers: 0`, the same module runs everything on one
+thread, with a warning on the console for the first. Node needs nothing.
+
+What a piece may do, on whichever thread it runs:
+
+- allocate, take a `task.Mutex`, use `std.atomic`, call `par` again;
+- panic: the panic goes on in who called `par`, as in one thread;
+- not wait and not start a task (a panic): a piece runs to its end;
+- not call JavaScript's functions (a panic): a worker has no page. Take
+  what is needed before, and give back a result.
+
+A trap in a piece (the stack is full) is the module's end: calls of `par`
+panic from then on, and the page loads the module again.
+
+Tasks (`task.spawn`) stay on the page's one thread. Atomic operations and a
+lock on the heap cost a little everywhere, so the plain `web` profile has
+neither.
+
 ## Panics {#wasm.panic}
 
 A panic unwinds in WebAssembly as on the desktop: the `defer`s and drops
@@ -773,4 +825,4 @@ fn main() {
 ## Open {#wasm.open}
 
 - undecided: WASI preview 2 (components, sockets).
-- undecided: WebAssembly threads (`SharedArrayBuffer`) for `std.par`.
+- `wasi` has no threads: `std.par` runs in one piece there.

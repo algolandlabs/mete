@@ -54,7 +54,7 @@
 		js_text: (p, n) => jsRef(text(p, n)),
 		js_number: (x) => jsRef(x),
 		js_bigint: (x) => jsRef(x),
-		js_bytes: (p, n) => jsRef(new Uint8Array(memory.buffer.slice(p, p + n))),
+		js_bytes: (p, n) => jsRef(new Uint8Array(copy(p, n))),
 		js_object: () => jsRef({}),
 		js_array: (a, c) => jsRef(jsArgs(a, c)),
 		js_function: (box) => jsRef(jsFunction(box)),
