@@ -34,7 +34,13 @@ files.
 | JPEG | yes | yes, `encode_jpeg(img, quality)` |
 | GIF, with its frames | yes | yes |
 | BMP, PPM, PGM | yes | yes |
-| WebP | yes | no |
+| WebP | yes | yes, `encode_webp(img, quality: 75)`, `encode_webp_lossless` |
+
+Of an animated WebP the first frame is read, and none is written.
+`encode_webp_small` gives the smaller of the two ways: for a drawing or a
+screenshot, with few colours, it is often the lossless one. Transparency is kept
+exactly in each. WebP holds at most 16383 pixels a side: over that the encoders give
+no bytes, and `write_file` an error.
 
 An `Image` is `w`, `h`, `ch` channels (1 grey, 2 grey and alpha, 3 RGB, 4
 RGBA) and `px`, bytes row by row from the top left. `rgba` and `set_rgba`
@@ -47,7 +53,7 @@ work whatever the channels are; for speed go over `px`.
 
 | Error | When |
 |---|---|
-| `ImageError.Unsupported(what)` | not a picture of these formats, a name with another ending, a variant that is not read |
+| `ImageError.Unsupported(what)` | not a picture of these formats, a name with another ending, a variant that is not read, a picture too large for WebP |
 | `ImageError.Corrupt(what)` | the file is damaged or cut short |
 | an `io.IoError` | from `read_file`, `write_file` |
 

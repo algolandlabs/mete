@@ -1,0 +1,854 @@
+// A picture as a VP8 key frame (RFC 6386): `VP8 ` of WebP.
+//
+// Input: a picture (RGB, RGBA, gray) and a quality, 0 to 100, that means what
+// libwebp's does. Output: the frame's bytes, no container.
+//
+// Each 16x16 block is guessed from the pixels above and to its left, by the
+// guess whose rest costs the least: in bits, and in what is lost (`score`).
+// The rest goes through a 4x4 cosine transform, is divided by the quantiser
+// and written with chances counted from the picture itself (so the tokens are
+// kept till the end). What is predicted from is what a reader will have, so
+// each block is also read back as it goes.
+
+const im := @import("../image.mete")
+const t := @import("../vp8_tables.mete")
+const bits := @import("bits.mete")
+const classes := @import("classes.mete")
+const dct := @import("dct.mete")
+const guess := @import("guess.mete")
+const planes := @import("planes.mete")
+const math := @import("std/math")
+
+const DC := 0
+const TM := 1
+const VE := 2
+const HE := 3
+
+// The 4x4 modes as a tree: a node's two children, a leaf as minus its mode.
+const TREE := [0, 1, -1, 2, -2, 3, 4, 6, -3, 5, -4, -5, -6, 7, -7, 8, -8, -9]
+
+// The bits after a token of a large value, by its class.
+const CAT1 := [159]
+const CAT2 := [165, 145]
+const CAT3 := [173, 148, 140]
+const CAT4 := [176, 155, 140, 135]
+const CAT5 := [180, 157, 141, 134, 130]
+const CAT6 := [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+// What each kind of block is divided by: DC, then the rest.
+struct Steps {
+	y: [2]i64
+	y2: [2]i64
+	uv: [2]i64
+}
+
+// How many steps of the tables finer colour is than light: it has a quarter
+// of the values, and a sky in bands is seen at once.
+const FINER_DC := 2
+const FINER_AC := 4
+
+// How far up a value rounds, of 256 (DC, the rest), by the kind of block:
+// under a half, as a zero is cheap (libwebp's).
+const ROUND_Y := [96, 110]
+const ROUND_Y2 := [96, 108]
+const ROUND_UV := [110, 115]
+
+struct Frame {
+	p: planes.Planes
+	// The same planes as a reader will have them, before the loop filter.
+	r: planes.Planes
+	// The class each block is of, how calm it is; each class's index and
+	// steps; those of the block at hand.
+	classes: classes.Classes
+	indexes: [..]i64
+	all: [..]Steps
+	steps: Steps
+	// Costs in 1/256 of a bit: of each chance's 0 and 1, of a 4x4 mode after
+	// those above and to the left.
+	costs: [..]i64 = []
+	modes: [..]i64 = []
+	// Tokens: twice the chance's index (or 2000 + a fixed chance), and the bit.
+	tokens: [..]u16 = []
+	// What was seen of each chance: zeros and ones.
+	seen: [..]i64 = []
+	// Whether the blocks above and to the left had anything (4 Y, 2 U, 2 V,
+	// Y2), and their 4x4 modes.
+	top: [..]i64 = []
+	left: [9]i64 = [0; 9]
+	top_modes: [..]i64 = []
+	left_modes: [4]i64 = [0; 4]
+	blocks: [..]Block = []
+}
+
+// What a block was decided to be.
+struct Block {
+	i4: bool = false
+	mode: i64 = 0
+	modes: [16]i64 = [0; 16]
+	uv: i64 = 0
+	empty: bool = false
+}
+
+// A block tried one way: its levels and what it is worth.
+struct Try {
+	levels: [256]i64 = [0; 256]
+	dc: [16]i64 = [0; 16]
+	lost: i64 = 0
+	cost: i64 = 0
+}
+
+fn clip(v: i64, hi: i64) -> i64 {
+	if v < 0 { 0 } else if v > hi { hi } else { v }
+}
+
+// The quantiser's index for a quality (libwebp's curve: a file's size goes
+// about evenly with it).
+//
+// `calm` (-1 to 1) moves it: a loss is seen where little happens, and hidden
+// where much does.
+fn index_of(quality: i64, calm: f64) -> i64 {
+	let c := clip(quality, 100) as f64 / 100.0
+	let line := if c < 0.75 { c * 2.0 / 3.0 } else { 2.0 * c - 1.0 }
+	clip((127.0 * (1.0 - math.pow(line, (1.0 - 0.45 * calm) / 3.0))) as i64, 127)
+}
+
+fn steps_of(q: i64) -> Steps {
+	let ac := t.AC_TABLE[q] * 155 / 100
+	Steps{y: [t.DC_TABLE[q], t.AC_TABLE[q]], y2: [t.DC_TABLE[q] * 2, if ac < 8 { 8 } else { ac }], uv: [t.DC_TABLE[clip(q - FINER_DC, 117)], t.AC_TABLE[clip(q - FINER_AC, 127)]]}
+}
+
+// The cost of a bit whose chance is `p` of 256.
+fn bit_cost(p: i64) -> i64 {
+	(-math.log2(p as f64 / 256.0) * 256.0 + 0.5) as i64
+}
+
+// Each chance's cost of a 0 and a 1.
+fn costs_of(probs: []i64) -> [..]i64 {
+	let mut out: [..]i64
+	for p in probs {
+		out.append(bit_cost(if p < 1 { 1 } else { p }))
+		out.append(bit_cost(if p > 255 { 1 } else { 256 - p }))
+	}
+	out
+}
+
+// The way to a leaf of the modes' tree: node, bit.
+fn path_of(mode: i64) -> [..](i64, bool) {
+	let mut out: [..](i64, bool)
+	let mut want := -mode
+	// (From the leaf up: the node that has it, then the node that has that.)
+	while true {
+		let mut i := 0
+		// (Node 0 and the leaf of mode 0 are both 0: the leaf is first.)
+		while TREE[i] != want {
+			i += 1
+		}
+		out.append((i / 2, i % 2 == 1))
+		if i < 2 {
+			break
+		}
+		want = i / 2
+	}
+	let mut down: [..](i64, bool)
+	for i in 0..len(out) {
+		down.append(out[len(out) - 1 - i])
+	}
+	down
+}
+
+// The cost of each 4x4 mode after those above and to the left.
+fn mode_costs() -> [..]i64 {
+	let mut out: [..]i64
+	let mut paths: [..][..](i64, bool)
+	for m in 0..10 {
+		paths.append(path_of(m))
+	}
+	for k in 0..100 {
+		for m in 0..10 {
+			let mut c := 0
+			for s in paths[m] {
+				let p := t.BMODE_PROBS[k * 9 + s.0] as i64
+				c += bit_cost(if s.1 { 256 - p } else { p })
+			}
+			out.append(c)
+		}
+	}
+	out
+}
+
+/// `img` as a VP8 key frame. (At most 16383 pixels a side.)
+pub fn frame(img: im.Image, quality: i64) -> [..]u8 {
+	let p := planes.of(img)
+	let cs := classes.of(p)
+	let mut indexes: [..]i64
+	let mut all: [..]Steps
+	for i in 0..4 {
+		let q := index_of(quality, cs.calm[i])
+		indexes.append(q)
+		all.append(steps_of(q))
+	}
+	let mut f := Frame{r: planes.like(p), p: p, classes: cs, indexes: indexes, steps: all[0], all: all}
+	let probs: [..]i64 = base_probs()
+	f.costs = costs_of(probs)
+	f.modes = mode_costs()
+	for _ in 0..1056 * 2 {
+		f.seen.append(0)
+	}
+	for _ in 0..f.p.mbw * 9 {
+		f.top.append(0)
+	}
+	for _ in 0..f.p.mbw * 4 {
+		f.top_modes.append(DC)
+	}
+	for y in 0..f.p.mbh {
+		f.left = [0; 9]
+		f.left_modes = [0; 4]
+		for x in 0..f.p.mbw {
+			f.steps = f.all[f.classes.at[y * f.p.mbw + x] as i64]
+			let b := block(f, x, y)
+			f.blocks.append(b)
+		}
+		// The chances so far say better what a token costs than the
+		// standard's do.
+		if y % 4 == 0 {
+			f.costs = costs_of(chosen(f.seen))
+		}
+	}
+	written(f)
+}
+
+fn base_probs() -> [..]i64 {
+	let mut out: [..]i64
+	for p in t.COEFF_PROBS {
+		out.append(p as i64)
+	}
+	out
+}
+
+// Each chance as counted, where that saves more than writing it costs.
+fn chosen(seen: []i64) -> [..]i64 {
+	let mut out := base_probs()
+	for i in 0..1056 {
+		let zeros := seen[i * 2]
+		let ones := seen[i * 2 + 1]
+		if zeros + ones == 0 {
+			continue
+		}
+		let p := clip(zeros * 255 / (zeros + ones), 254) + 1
+		let new := if ones == 0 { 255 } else if p > 255 { 255 } else { p }
+		let u := t.COEFF_UPDATE_PROBS[i] as i64
+		let old := out[i]
+		let kept := zeros * bit_cost(old) + ones * bit_cost(256 - old) + bit_cost(u)
+		let told := zeros * bit_cost(new) + ones * bit_cost(256 - new) + bit_cost(256 - u) + 8 * 256
+		if told < kept {
+			out[i] = new
+		}
+	}
+	out
+}
+
+// --- a block ---
+
+// Lost and bits as one number: a bit is worth 3/128 of the step squared
+// (libwebp's; near what the loss of a finer step says it is).
+fn score(lost: i64, cost: i64, step: i64) -> i64 {
+	lost * 32768 + cost * 3 * step * step
+}
+
+fn block(f: mut Frame, mbx: i64, mby: i64) -> Block {
+	let mut b := Block{}
+	let mut levels: [400]i64 = [0; 400]
+	// Whole, by its best guess of four.
+	let s := f.steps.y[1]
+	let mut best := i64.MAX
+	let mut whole := Try{}
+	let mut kept: [256]u8 = [0; 256]
+	for mode in 0..4 {
+		let mut out: [256]u8 = [0; 256]
+		let tried := whole_try(f, mbx, mby, mode, out)
+		let c := score(tried.lost, tried.cost + whole_mode_cost(mode), s)
+		if c < best {
+			best = c
+			b.mode = mode
+			whole = tried
+			kept = out
+		}
+	}
+	// In sixteen, each by its own: dropped once worse than whole.
+	let mut parts := Try{}
+	b.i4 = parts_try(f, mbx, mby, best, b, parts)
+	let at := mby * 16 * f.r.ys + mbx * 16
+	if b.i4 {
+		for i in 0..256 {
+			levels[i] = parts.levels[i]
+		}
+	} else {
+		for i in 0..256 {
+			levels[i] = whole.levels[i]
+			f.r.y[at + (i >> 4) * f.r.ys + (i & 15)] = kept[i]
+		}
+		for i in 0..16 {
+			levels[384 + i] = whole.dc[i]
+		}
+		for i in 0..4 {
+			f.top_modes[mbx * 4 + i] = b.mode
+			f.left_modes[i] = b.mode
+		}
+	}
+	b.uv = colours(f, mbx, mby, levels)
+	b.empty = tokens_of(f, b, mbx, levels)
+	b
+}
+
+fn whole_mode_cost(mode: i64) -> i64 {
+	// (The flag, then two bits.)
+	212 + if mode == DC { 183 + 167 } else if mode == VE { 183 + 371 } else { 346 + 256 }
+}
+
+// The luma guessed whole by `mode`: into `out` as a reader has it.
+fn whole_try(f: Frame, mbx: i64, mby: i64, mode: i64, out: mut [256]u8) -> Try {
+	let mut r := Try{}
+	let mut g: [256]u8 = [0; 256]
+	guess.square(f.r.y, f.r.ys, mbx, mby, 16, mode, g)
+	let from := mby * 16 * f.p.ys + mbx * 16
+	let mut c: [16]i64 = [0; 16]
+	let mut firsts: [16]i64 = [0; 16]
+	let mut all: [256]i64 = [0; 256]
+	for n in 0..16 {
+		let at := (n >> 2) * 64 + (n & 3) * 4
+		dct.forward(f.p.y, from + (n >> 2) * 4 * f.p.ys + (n & 3) * 4, f.p.ys, g, at, 16, c)
+		firsts[n] = c[0]
+		for i in 1..16 {
+			let l := level(c[t.ZIGZAG[i]], f.steps.y[1], ROUND_Y[1])
+			r.levels[n * 16 + i] = l
+			all[n * 16 + t.ZIGZAG[i]] = l * f.steps.y[1]
+		}
+	}
+	// The sixteen DCs once more.
+	let mut w: [16]i64 = [0; 16]
+	dct.walsh(firsts, w)
+	let mut back: [16]i64 = [0; 16]
+	for i in 0..16 {
+		let k := if i == 0 { 0 } else { 1 }
+		r.dc[i] = level(w[t.ZIGZAG[i]], f.steps.y2[k], ROUND_Y2[k])
+		back[t.ZIGZAG[i]] = r.dc[i] * f.steps.y2[k]
+	}
+	dct.unwalsh(back, firsts)
+	for n in 0..16 {
+		for i in 1..16 {
+			c[i] = all[n * 16 + i]
+		}
+		c[0] = firsts[n]
+		dct.inverse(c, g, (n >> 2) * 64 + (n & 3) * 4, 16, out[..])
+	}
+	r.lost = lost(f.p.y, from, f.p.ys, out, 0, 16, 16)
+	// Bits, with what the neighbours were.
+	r.cost = coeffs_cost(f.costs, r.dc[..], 0, 1, 0, f.top[mbx * 9 + 8] + f.left[8])
+	let mut above: [4]i64 = [0; 4]
+	let mut left: [4]i64 = [0; 4]
+	for i in 0..4 {
+		above[i] = f.top[mbx * 9 + i]
+		left[i] = f.left[i]
+	}
+	for n in 0..16 {
+		r.cost += coeffs_cost(f.costs, r.levels, n * 16, 0, 1, above[n & 3] + left[n >> 2])
+		let any := if last_of(r.levels, n * 16, 1) > 0 { 1 } else { 0 }
+		above[n & 3] = any
+		left[n >> 2] = any
+	}
+	r
+}
+
+// The luma in sixteen parts, in place; false (and the place is to be written
+// again) when it is worth less than `limit`.
+fn parts_try(f: mut Frame, mbx: i64, mby: i64, limit: i64, b: mut Block, r: mut Try) -> bool {
+	let s := f.steps.y[1]
+	let mut sum := score(0, 306, s)
+	let mut above: [4]i64 = [0; 4]
+	let mut left: [4]i64 = [0; 4]
+	let mut above_m: [4]i64 = [0; 4]
+	let mut left_m := f.left_modes
+	for i in 0..4 {
+		above[i] = f.top[mbx * 9 + i]
+		left[i] = f.left[i]
+		above_m[i] = f.top_modes[mbx * 4 + i]
+	}
+	let mut e := guess.Edges{}
+	let mut c: [16]i64 = [0; 16]
+	let mut q: [16]i64 = [0; 16]
+	let mut now: [16]i64 = [0; 16]
+	for n in 0..16 {
+		let col := n & 3
+		let row := n >> 2
+		let at := (mby * 16 + row * 4) * f.p.ys + mbx * 16 + col * 4
+		e.read(f.r.y, f.r.ys, mbx, mby, n, f.p.mbw)
+		let ctx := (above_m[col] * 10 + left_m[row]) * 10
+		// The three guesses nearest, by what a rough look says.
+		let mut near: [3]i64 = [-1, -1, -1]
+		let mut worth: [3]i64 = [i64.MAX; 3]
+		let mut g: [16]u8 = [0; 16]
+		for m in 0..10 {
+			guess.small(e, m, g)
+			let v := dct.rough(f.p.y, at, f.p.ys, g) * 256 + f.modes[ctx + m] * s / 8
+			if v < worth[2] {
+				let mut k := 2
+				while k > 0 and worth[k - 1] > v {
+					worth[k] = worth[k - 1]
+					near[k] = near[k - 1]
+					k -= 1
+				}
+				worth[k] = v
+				near[k] = m
+			}
+		}
+		let mut best := i64.MAX
+		let mut kept: [16]u8 = [0; 16]
+		for m in near {
+			guess.small(e, m, g)
+			dct.forward(f.p.y, at, f.p.ys, g, 0, 4, c)
+			for i in 0..16 {
+				let k := if i == 0 { 0 } else { 1 }
+				let l := level(c[t.ZIGZAG[i]], f.steps.y[k], ROUND_Y[k])
+				now[i] = l
+				q[t.ZIGZAG[i]] = l * f.steps.y[k]
+			}
+			let mut out: [16]u8 = [0; 16]
+			dct.inverse(q, g, 0, 4, out[..])
+			let gone := lost(f.p.y, at, f.p.ys, out, 0, 4, 4)
+			let cost := f.modes[ctx + m] + coeffs_cost(f.costs, now[..], 0, 3, 0, above[col] + left[row])
+			let v := score(gone, cost, s)
+			if v < best {
+				best = v
+				b.modes[n] = m
+				kept = out
+				for i in 0..16 {
+					r.levels[n * 16 + i] = now[i]
+				}
+			}
+		}
+		sum += best
+		if sum >= limit {
+			return false
+		}
+		for i in 0..16 {
+			f.r.y[at + (i >> 2) * f.r.ys + (i & 3)] = kept[i]
+		}
+		let any := if last_of(r.levels, n * 16, 0) >= 0 { 1 } else { 0 }
+		above[col] = any
+		left[row] = any
+		above_m[col] = b.modes[n]
+		left_m[row] = b.modes[n]
+	}
+	for i in 0..4 {
+		f.top_modes[mbx * 4 + i] = above_m[i]
+	}
+	f.left_modes = left_m
+	true
+}
+
+// Both chroma planes by their best guess: its mode; the levels into `levels`
+// from 256.
+fn colours(f: mut Frame, mbx: i64, mby: i64, levels: mut [400]i64) -> i64 {
+	let s := f.steps.uv[1]
+	let from := mby * 8 * f.p.uvs + mbx * 8
+	let mut best := i64.MAX
+	let mut chosen_mode := DC
+	let mut kept: [128]u8 = [0; 128]
+	let mut now: [128]i64 = [0; 128]
+	let mut g: [256]u8 = [0; 256]
+	let mut c: [16]i64 = [0; 16]
+	let mut q: [16]i64 = [0; 16]
+	for mode in 0..4 {
+		let mut gone := 0
+		let mut cost := if mode == DC { 218 } else if mode == VE { 299 + 299 } else if mode == HE { 299 + 218 + 124 } else { 299 + 218 + 464 }
+		let mut out: [128]u8 = [0; 128]
+		for pl in 0..2 {
+			// (Both planes are read through one name: no copy.)
+			let mut one: [256]u8 = [0; 256]
+			if pl == 0 {
+				guess.square(f.r.u, f.r.uvs, mbx, mby, 8, mode, g)
+			} else {
+				guess.square(f.r.v, f.r.uvs, mbx, mby, 8, mode, g)
+			}
+			let mut above: [2]i64 = [f.top[mbx * 9 + 4 + pl * 2], f.top[mbx * 9 + 5 + pl * 2]]
+			let mut left: [2]i64 = [f.left[4 + pl * 2], f.left[5 + pl * 2]]
+			for n in 0..4 {
+				let at := from + (n >> 1) * 4 * f.p.uvs + (n & 1) * 4
+				let ga := (n >> 1) * 32 + (n & 1) * 4
+				if pl == 0 {
+					dct.forward(f.p.u, at, f.p.uvs, g, ga, 8, c)
+				} else {
+					dct.forward(f.p.v, at, f.p.uvs, g, ga, 8, c)
+				}
+				let to := pl * 64 + n * 16
+				for i in 0..16 {
+					let k := if i == 0 { 0 } else { 1 }
+					let l := level(c[t.ZIGZAG[i]], f.steps.uv[k], ROUND_UV[k])
+					now[to + i] = l
+					q[t.ZIGZAG[i]] = l * f.steps.uv[k]
+				}
+				dct.inverse(q, g, ga, 8, one[..])
+				cost += coeffs_cost(f.costs, now, to, 2, 0, above[n & 1] + left[n >> 1])
+				let any := if last_of(now, to, 0) >= 0 { 1 } else { 0 }
+				above[n & 1] = any
+				left[n >> 1] = any
+			}
+			gone += if pl == 0 { lost(f.p.u, from, f.p.uvs, one, 0, 8, 8) } else { lost(f.p.v, from, f.p.uvs, one, 0, 8, 8) }
+			for i in 0..64 {
+				out[pl * 64 + i] = one[i]
+			}
+		}
+		let v := score(gone, cost, s)
+		if v < best {
+			best = v
+			chosen_mode = mode
+			kept = out
+			for i in 0..128 {
+				levels[256 + i] = now[i]
+			}
+		}
+	}
+	for i in 0..64 {
+		f.r.u[from + (i >> 3) * f.r.uvs + (i & 7)] = kept[i]
+		f.r.v[from + (i >> 3) * f.r.uvs + (i & 7)] = kept[64 + i]
+	}
+	chosen_mode
+}
+
+// A value divided by its step, rounded up from `round` of 256 on.
+fn level(c: i64, step: i64, round: i64) -> i64 {
+	let a := if c < 0 { -c } else { c }
+	let l := (a * 256 + round * step) / (step * 256)
+	let top := if l > 2047 { 2047 } else { l }
+	if c < 0 { -top } else { top }
+}
+
+// What is lost: the squares of `n` rows' differences.
+fn lost(a: [..]u8, at: i64, stride: i64, b: []u8, bt: i64, bs: i64, n: i64) -> i64 {
+	let mut sum := 0
+	for y in 0..n {
+		for x in 0..n {
+			let d := a[at + y * stride + x] as i64 - b[bt + y * bs + x] as i64
+			sum += d * d
+		}
+	}
+	sum
+}
+
+// The place of the last level from `first` on that is not 0, or -1.
+fn last_of(levels: []i64, at: i64, first: i64) -> i64 {
+	let mut n := 15
+	while n >= first {
+		if levels[at + n] != 0 {
+			return n
+		}
+		n -= 1
+	}
+	-1
+}
+
+// --- tokens ---
+
+// What a block's sixteen levels cost: of the kind `ty`, from `first` on, with
+// `ctx` of its neighbours having any.
+fn coeffs_cost(costs: []i64, levels: []i64, at: i64, ty: i64, first: i64, ctx: i64) -> i64 {
+	let last := last_of(levels, at, first)
+	let mut p := ((ty * 8 + t.BANDS[first]) * 3 + ctx) * 22
+	if last < 0 {
+		return costs[p]
+	}
+	let mut sum := costs[p + 1]
+	let mut n := first
+	while true {
+		let v := levels[at + n]
+		if v == 0 {
+			sum += costs[p + 2]
+			n += 1
+			p = ((ty * 8 + t.BANDS[n]) * 3) * 22
+			continue
+		}
+		let a := if v < 0 { -v } else { v }
+		sum += costs[p + 3] + 256 + if a == 1 { costs[p + 4] } else { costs[p + 5] + large_cost(costs, p, a) }
+		if n == 15 {
+			return sum
+		}
+		p = ((ty * 8 + t.BANDS[n + 1]) * 3 + if a == 1 { 1 } else { 2 }) * 22
+		if n == last {
+			return sum + costs[p]
+		}
+		sum += costs[p + 1]
+		n += 1
+	}
+	sum
+}
+
+// The rest of a value over 1. (The bits of a class at about one each.)
+fn large_cost(costs: []i64, p: i64, a: i64) -> i64 {
+	if a <= 4 {
+		return costs[p + 6] + if a == 2 { costs[p + 8] } else { costs[p + 9] + costs[p + 10 + if a == 4 { 1 } else { 0 }] }
+	}
+	if a <= 10 {
+		return costs[p + 7] + if a <= 6 { costs[p + 12] + 300 } else { costs[p + 13] + 520 }
+	}
+	let cat := if a < 19 { 0 } else if a < 35 { 1 } else if a < 67 { 2 } else { 3 }
+	costs[p + 7] + costs[p + 16 + (cat >> 1)] + costs[p + 18 + (cat >> 1) * 2 + (cat & 1)] + [700, 850, 1000, 1600][cat]
+}
+
+// A block's levels as tokens; whether there were none.
+fn tokens_of(f: mut Frame, b: Block, mbx: i64, levels: []i64) -> bool {
+	let mut any := false
+	let from := if b.i4 { 0 } else { 1 }
+	for n in 0..24 {
+		any = any or last_of(levels, n * 16, if n < 16 { from } else { 0 }) >= 0
+	}
+	any = any or not b.i4 and last_of(levels, 384, 0) >= 0
+	let tn := mbx * 9
+	if not any {
+		for i in 0..8 {
+			f.top[tn + i] = 0
+			f.left[i] = 0
+		}
+		if not b.i4 {
+			f.top[tn + 8] = 0
+			f.left[8] = 0
+		}
+		return true
+	}
+	if not b.i4 {
+		let h := coeffs(f, levels, 384, 1, 0, f.top[tn + 8] + f.left[8])
+		f.top[tn + 8] = h
+		f.left[8] = h
+	}
+	for n in 0..16 {
+		let h := coeffs(f, levels, n * 16, if b.i4 { 3 } else { 0 }, from, f.top[tn + (n & 3)] + f.left[n >> 2])
+		f.top[tn + (n & 3)] = h
+		f.left[n >> 2] = h
+	}
+	for n in 0..8 {
+		let x := 4 + (n >> 2) * 2 + (n & 1)
+		let y := 4 + (n >> 2) * 2 + ((n >> 1) & 1)
+		let h := coeffs(f, levels, 256 + n * 16, 2, 0, f.top[tn + x] + f.left[y])
+		f.top[tn + x] = h
+		f.left[y] = h
+	}
+	false
+}
+
+// One token's bit, counted.
+fn token(f: mut Frame, p: i64, bit: bool) {
+	let k := p * 2 + if bit { 1 } else { 0 }
+	f.seen[k] += 1
+	f.tokens.append(k as u16)
+}
+
+fn fixed(f: mut Frame, prob: i64, bit: bool) {
+	f.tokens.append(((2000 + prob) * 2 + if bit { 1 } else { 0 }) as u16)
+}
+
+// Sixteen levels as tokens (RFC 6386, 13); 1 when there was any.
+fn coeffs(f: mut Frame, levels: []i64, at: i64, ty: i64, first: i64, ctx: i64) -> i64 {
+	let last := last_of(levels, at, first)
+	let mut p := ((ty * 8 + t.BANDS[first]) * 3 + ctx) * 11
+	if last < 0 {
+		token(f, p, false)
+		return 0
+	}
+	token(f, p, true)
+	let mut n := first
+	while true {
+		let v := levels[at + n]
+		if v == 0 {
+			token(f, p + 1, false)
+			n += 1
+			p = ((ty * 8 + t.BANDS[n]) * 3) * 11
+			continue
+		}
+		let a := if v < 0 { -v } else { v }
+		token(f, p + 1, true)
+		token(f, p + 2, a > 1)
+		if a > 1 {
+			large(f, p, a)
+		}
+		fixed(f, 128, v < 0)
+		if n == 15 {
+			return 1
+		}
+		n += 1
+		p = ((ty * 8 + t.BANDS[n]) * 3 + if a == 1 { 1 } else { 2 }) * 11
+		token(f, p, n <= last)
+		if n > last {
+			return 1
+		}
+	}
+	1
+}
+
+fn large(f: mut Frame, p: i64, a: i64) {
+	token(f, p + 3, a > 4)
+	if a <= 4 {
+		token(f, p + 4, a > 2)
+		if a > 2 {
+			token(f, p + 5, a == 4)
+		}
+		return
+	}
+	token(f, p + 6, a > 10)
+	if a <= 10 {
+		token(f, p + 7, a > 6)
+		if a <= 6 {
+			extra(f, CAT1[..], a - 5)
+		} else {
+			extra(f, CAT2[..], a - 7)
+		}
+		return
+	}
+	let cat := if a < 19 { 0 } else if a < 35 { 1 } else if a < 67 { 2 } else { 3 }
+	token(f, p + 8, cat > 1)
+	token(f, p + 9 + (cat >> 1), cat & 1 == 1)
+	let rest := a - 3 - (8 << cat)
+	match cat {
+		0 => extra(f, CAT3[..], rest)
+		1 => extra(f, CAT4[..], rest)
+		2 => extra(f, CAT5[..], rest)
+		_ => extra(f, CAT6[..], rest)
+	}
+}
+
+fn extra(f: mut Frame, probs: []i64, v: i64) {
+	for i in 0..len(probs) {
+		fixed(f, probs[i], (v >> (len(probs) - 1 - i)) & 1 == 1)
+	}
+}
+
+// --- the bytes ---
+
+// The loop filter's strength: with the step, as libwebp's own default.
+fn filter_of(q: i64) -> i64 {
+	let s := (t.AC_TABLE[q] >> 2) * 300 / 256
+	if s < 2 { 0 } else { clip(s, 63) }
+}
+
+fn written(f: Frame) -> [..]u8 {
+	let probs := chosen(f.seen)
+	let mut h := bits.coder()
+	// Colour space, clamping; the classes' steps and filters, as they are,
+	// and the chances of the classes; the filter (normal, not sharp, no
+	// changes), one part.
+	h.number(0, 2)
+	h.number(15, 4)
+	for i in 0..4 {
+		h.number(1, 1)
+		h.number(f.indexes[i], 7)
+		h.number(0, 1)
+	}
+	for i in 0..4 {
+		h.number(1, 1)
+		h.number(filter_of(f.indexes[i]), 6)
+		h.number(0, 1)
+	}
+	let cp := f.classes.chances()
+	for p in cp {
+		h.number(1, 1)
+		h.number(p, 8)
+	}
+	h.number(0, 1)
+	h.number(filter_of(f.indexes[0]), 6)
+	h.number(0, 3)
+	h.number(0, 1)
+	h.number(0, 2)
+	// The step, the same for each kind.
+	h.number(f.indexes[0], 7)
+	h.number(0, 3)
+	for d in [FINER_DC, FINER_AC] {
+		h.number(1, 1)
+		h.number(d, 4)
+		h.number(1, 1)
+	}
+	h.number(0, 1)
+	for i in 0..1056 {
+		let told := probs[i] != t.COEFF_PROBS[i] as i64
+		h.put(told, t.COEFF_UPDATE_PROBS[i] as i64)
+		if told {
+			h.number(probs[i], 8)
+		}
+	}
+	let mut full := 0
+	for b in f.blocks {
+		full += if b.empty { 0 } else { 1 }
+	}
+	let skip := full < len(f.blocks)
+	let sp := clip(full * 255 / len(f.blocks), 254) + 1
+	h.number(if skip { 1 } else { 0 }, 1)
+	if skip {
+		h.number(if sp > 255 { 255 } else { sp }, 8)
+	}
+	modes(f, h, skip, if sp > 255 { 255 } else { sp })
+	let first := h.done()
+	let mut w := bits.coder()
+	for k in f.tokens {
+		let i := (k >> 1) as i64
+		w.put(k & 1 == 1, if i >= 2000 { i - 2000 } else { probs[i] })
+	}
+	let second := w.done()
+	// The frame's tag, its start code, its size.
+	let tag := (len(first) << 5) | (1 << 4)
+	let mut out: [..]u8 = [(tag & 0xff) as u8, ((tag >> 8) & 0xff) as u8, ((tag >> 16) & 0xff) as u8, 0x9d, 0x01, 0x2a]
+	for v in [f.p.w, f.p.h] {
+		out.append((v & 0xff) as u8)
+		out.append((v >> 8) as u8)
+	}
+	out.append_all(first)
+	out.append_all(second)
+	out
+}
+
+// Every block's modes.
+fn modes(f: Frame, h: mut bits.Coder, skip: bool, sp: i64) {
+	let mut paths: [..][..](i64, bool)
+	for m in 0..10 {
+		paths.append(path_of(m))
+	}
+	let cp := f.classes.chances()
+	let mut top: [..]i64
+	for _ in 0..f.p.mbw * 4 {
+		top.append(DC)
+	}
+	for y in 0..f.p.mbh {
+		let mut left: [4]i64 = [0; 4]
+		for x in 0..f.p.mbw {
+			let b := f.blocks[y * f.p.mbw + x]
+			let c := f.classes.at[y * f.p.mbw + x] as i64
+			h.put(c > 1, cp[0])
+			h.put(c & 1 == 1, cp[1 + (c >> 1)])
+			if skip {
+				h.put(b.empty, sp)
+			}
+			h.put(not b.i4, 145)
+			if b.i4 {
+				for n in 0..16 {
+					let k := (top[x * 4 + (n & 3)] * 10 + left[n >> 2]) * 9
+					for s in paths[b.modes[n]] {
+						h.put(s.1, t.BMODE_PROBS[k + s.0] as i64)
+					}
+					top[x * 4 + (n & 3)] = b.modes[n]
+					left[n >> 2] = b.modes[n]
+				}
+			} else {
+				let far := b.mode == TM or b.mode == HE
+				h.put(far, 156)
+				h.put(if far { b.mode == TM } else { b.mode == VE }, if far { 128 } else { 163 })
+				for i in 0..4 {
+					top[x * 4 + i] = b.mode
+					left[i] = b.mode
+				}
+			}
+			h.put(b.uv != DC, 142)
+			if b.uv != DC {
+				h.put(b.uv != VE, 114)
+				if b.uv != VE {
+					h.put(b.uv == TM, 183)
+				}
+			}
+		}
+	}
+}
