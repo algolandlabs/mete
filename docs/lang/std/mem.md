@@ -31,7 +31,8 @@ fn main() {
 | a value on a boundary of N bytes | `mem.Aligned[T, N]` |
 
 `mem.view` and `mem.uninit_array` trust you: a wrong length, or an item
-that was never written, is not noticed.
+that was never written, is not noticed. The items of `uninit_array` are zero
+bytes until they are written.
 
 There is no `free`, `delete`, `gc.collect()` and no `sizeof` here: values
 free themselves, and the size of a type is `@sizeOf(T)`.
