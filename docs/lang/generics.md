@@ -549,8 +549,8 @@ fn main() {
 ## Reflection {#generics.reflection}
 
 Builtins of this page: `@typeInfo`, `@typeOf`, `@typeName`, `@sizeOf`,
-`@field`, `@compileError`, and for enums `@isVariant`, `@variantPayload`,
-`@variantInit`.
+`@field`, `@fieldDefault`, `@compileError`, and for enums `@isVariant`,
+`@variantPayload`, `@variantInit`.
 
 `@typeInfo(T)` describes a type at compile time. A loop over its fields
 runs at compile time too, so each field can have a different type.
@@ -603,7 +603,7 @@ fn main() {
 |---|---|---|
 | `kind`, `name` | any type | |
 | `is_struct`, `is_enum` | any type | |
-| `fields` | a struct | each with `name` and `type` |
+| `fields` | a struct | each with `name`, `type`, `index` and `has_default` |
 | `bits`, `signed` | a number | `u8`: 8, false |
 | `len` | a fixed array | |
 | `elem` | an array, slice, dynamic array, optional, pointer, `mem.Box` (`kind` "box"), `E!T` | the type inside; for `E!T` the type of its value, whose `kind` is "nothing" for `E!` |
@@ -641,6 +641,31 @@ fn fill[T](n: i64) -> T {
 fn main() {
 	let p := fill[Point](4)
 	print(p.x + p.y)                    // 8
+}
+```
+
+`f.has_default` says whether the struct gives the field a default, and
+`@fieldDefault(T, f.name)` is that value, as a literal that leaves the field
+out has it. Without a default it is a compile error: ask first.
+
+```mete
+struct Server {
+	host: str
+	port: i64 = 8080
+}
+
+fn defaults[T]() -> T {
+	let mut out: T
+	for f in @typeInfo(T).fields {
+		if f.has_default {
+			@field(out, f.name) = @fieldDefault(T, f.name)
+		}
+	}
+	out
+}
+
+fn main() {
+	print(defaults[Server]())           // Server{host: "", port: 8080}
 }
 ```
 

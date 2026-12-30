@@ -471,7 +471,7 @@ const TABLE := build_table(1024)   // runs in the compiler
 - Reflection: `@typeInfo(T)` (`kind`, `name`, `is_struct`, `is_enum`,
   `fields`, `variants`, `bits`, `signed`, `len`, `elem`, `key`, `value`),
   `@typeOf(x)`, `@typeName(T)`, `@sizeOf(T)`, `@field(v, name)` (also a
-  place to assign), `@compileError(msg)`, and for enums `@isVariant`,
+  place to assign), `@fieldDefault(T, name)`, `@compileError(msg)`, and for enums `@isVariant`,
   `@variantPayload`, `@variantInit`. No macros.
 
 ## Interfaces {#guide.interfaces}
@@ -613,7 +613,7 @@ of closures and ownership.
 `@name(...)` is always the compiler's (plain functions like `print` have
 no `@`): `@import` `@embed` `@cImport` (modules, file bytes, C headers);
 `@sizeOf` `@alignOf` `@offsetOf` (layout); `@typeOf` `@typeName`
-`@typeInfo` `@field` `@compileError` `@implements` (compile time);
+`@typeInfo` `@field` `@fieldDefault` `@compileError` `@implements` (compile time);
 `@isVariant` `@variantPayload` `@variantInit` (enums); `@ptr`
 `@intFromPtr` `@bitCast` `@section` `@asm` (raw); `@checks` `@fuse`
 `@inline` `@naked` (attributes); `@caller` (a parameter default only); `@gpu`
