@@ -1,0 +1,286 @@
+// A bad network: what connects to the proxy is passed on to a real server, later,
+// slower, or not at all.
+//
+//     let p := testing.proxy("127.0.0.1:{port}")
+//     let db := connect(p.addr())
+//     p.cut()                         // every connection ends now
+//
+// Each direction of a connection has a task that reads and one that writes, with a
+// queue between them: a piece waits there until it is due, so a delay does not
+// also make the line slow.
+
+const net := @import("std/net")
+const place := @import("tmp.mete").place
+const task := @import("std/task")
+const time := @import("std/time")
+
+const PIECE := 16384
+// The pieces on their way in one direction: 1 MB.
+const QUEUE := 64
+// How often a writer looks whether it may go on, in milliseconds.
+const LOOK := 2
+// Of `cut_after`: nothing is counted.
+const NO_END := -1
+
+struct Pair {
+	client: net.Conn
+	server: net.Conn
+	// 1 after a cut.
+	cuts: task.Atomic[i64]
+
+	// Ends both sides at once, whatever is on its way.
+	fn cut(self) {
+		self.cuts.store(1)
+		self.client.shutdown()
+		self.server.shutdown()
+	}
+}
+
+struct Piece {
+	data: [..]u8
+	// When it may arrive.
+	due: time.Instant
+}
+
+/// The way to a server, with its faults. A clone is the same proxy, for another
+/// task. Each fault lasts until it is taken back.
+pub struct Proxy {
+	/// Where it listens on this machine.
+	pub port: i64
+	target: str
+	listener: net.Listener
+	// The faults; of those that are there or not, 1 and 0.
+	latency: task.Atomic[i64]
+	speed: task.Atomic[i64]
+	held: task.Atomic[i64]
+	gone: task.Atomic[i64]
+	// How many bytes the server may still say.
+	left: task.Atomic[i64]
+	pairs: task.Mutex[map[i64]Pair]
+
+	/// `127.0.0.1:PORT`: what the program under test connects to.
+	pub fn addr(self) -> str {
+		"127.0.0.1:{self.port}"
+	}
+
+	/// How many connections pass through it now.
+	pub fn connections(self) -> i64 {
+		let all := self.pairs.lock()
+		len(all.*)
+	}
+
+	/// What is said from now on arrives `d` later, in both directions; zero ends
+	/// it.
+	pub fn delay(self, d: time.Duration) {
+		self.latency.store(d.as_nanos())
+	}
+
+	/// No more than `bytes` arrive in a second, in each direction of each
+	/// connection; 0 ends it.
+	pub fn rate(self, bytes: i64) {
+		self.speed.store(bytes)
+	}
+
+	/// Nothing arrives any more, and no connection ends: a cable that is out.
+	pub fn hold(self) {
+		self.held.store(1)
+	}
+
+	/// What `hold` kept arrives, and all that follows.
+	pub fn resume(self) {
+		self.held.store(0)
+	}
+
+	/// Ends every connection now. What was on its way is lost.
+	pub fn cut(self) {
+		let all := self.pairs.lock()
+		for _, p in all.* {
+			p.cut()
+		}
+	}
+
+	/// Lets `bytes` more of what the server says pass, then ends the connection
+	/// it says it on: an answer that breaks off in its middle. Once.
+	pub fn cut_after(self, bytes: i64) {
+		self.left.store(bytes)
+	}
+
+	/// The server is gone: every connection ends, and a new one ends as soon as
+	/// it is made.
+	pub fn down(self) {
+		self.gone.store(1)
+		self.cut()
+	}
+
+	/// The server is back.
+	pub fn up(self) {
+		self.gone.store(0)
+	}
+
+	/// Ends the proxy and its connections.
+	pub fn close(self) {
+		self.gone.store(1)
+		self.listener.close()
+		self.cut()
+	}
+
+	fn serve(self, id: i64, client: net.Conn) {
+		if self.gone.load() == 1 {
+			client.close()
+			return
+		}
+		let server := net.connect(self.target) else {
+			client.close()
+			return
+		}
+		client.set_nodelay(true)
+		server.set_nodelay(true)
+		let p := Pair{client: client, server: server, cuts: task.Atomic[i64].new(0)}
+		{
+			let mut all := self.pairs.lock()
+			all[id] = p.clone()
+		}
+		// `down` may have looked at the connections just before.
+		if self.gone.load() == 1 {
+			p.cut()
+		}
+		task.scope(fn(sc: task.Scope) {
+			sc.spawn(fn() { self.pass(p, client, server, false) })
+			sc.spawn(fn() { self.pass(p, server, client, true) })
+		})
+		{
+			let mut all := self.pairs.lock()
+			all.remove(id)
+		}
+		client.close()
+		server.close()
+	}
+
+	// Passes what `from` says on to `to` until it has said all.
+	fn pass(self, p: Pair, from: net.Conn, to: net.Conn, is_answer: bool) {
+		let queue := task.Channel[Piece].new(capacity: QUEUE)
+		task.scope(fn(sc: task.Scope) {
+			sc.spawn(fn() {
+				let mut buf: [PIECE]u8
+				while true {
+					let n := from.read(buf) else {
+						p.cut()
+						break
+					}
+					if n == 0 {
+						break
+					}
+					queue.send(Piece{data: buf[..n].clone(), due: time.Instant.now().add(time.Duration.nanos(self.latency.load()))})
+				}
+				queue.close()
+			})
+			// After a cut the rest is taken and thrown away: the reader may wait
+			// for a place in the queue.
+			for x in queue {
+				if p.cuts.load() == 0 and not self.deliver(p, to, x, is_answer) {
+					p.cut()
+				}
+			}
+			if p.cuts.load() == 0 {
+				// The other direction may have more to say.
+				to.shutdown_write()
+			}
+		})
+	}
+
+	// Whether the connection goes on after the piece.
+	fn deliver(self, p: Pair, to: net.Conn, x: Piece, is_answer: bool) -> bool {
+		while time.Instant.now().as_nanos() < x.due.as_nanos() {
+			let left := x.due.since(time.Instant.now())
+			time.sleep(if left.as_millis() > 20 { time.Duration.millis(20) } else { left })
+			if p.cuts.load() == 1 {
+				return false
+			}
+		}
+		let mut at := 0
+		while at < len(x.data) {
+			while self.held.load() == 1 and p.cuts.load() == 0 {
+				time.sleep(time.Duration.millis(LOOK))
+			}
+			let speed := self.speed.load()
+			let mut n := len(x.data) - at
+			if speed > 0 {
+				// Fifty steps in a second.
+				let step := if speed < 50 { 1 } else { speed / 50 }
+				n = if n < step { n } else { step }
+			}
+			let mut is_last := false
+			if is_answer {
+				let may, ends := self.take(n)
+				n = may
+				is_last = ends
+			}
+			if n > 0 and not is_sent(to, x.data[at..at + n]) {
+				return false
+			}
+			if is_last or p.cuts.load() == 1 {
+				return false
+			}
+			at += n
+			if speed > 0 {
+				time.sleep(time.Duration.nanos(n * 1_000_000_000 / speed))
+			}
+		}
+		true
+	}
+
+	// How many of `n` bytes may pass, and whether `cut_after` ends the
+	// connection behind them.
+	fn take(self, n: i64) -> (i64, bool) {
+		while true {
+			let left := self.left.load()
+			if left == NO_END {
+				return (n, false)
+			}
+			let ends := n >= left
+			if self.left.compare_exchange(left, if ends { NO_END } else { left - n }) {
+				return (if ends { left } else { n }, ends)
+			}
+		}
+		(n, false)
+	}
+}
+
+fn is_sent(to: net.Conn, data: []u8) -> bool {
+	let mut at := 0
+	while at < len(data) {
+		at += to.write(data[at..]) else return false
+	}
+	true
+}
+
+/// A proxy to `target`, `host:port`, which need not listen yet: it is connected
+/// to for each connection. TCP only.
+pub fn proxy(target: str, at: str = @caller()) -> Proxy {
+	let listener := net.listen("127.0.0.1:0") else |e| panic("testing.proxy: cannot listen: {e}{place(at)}")
+	let none_yet: map[i64]Pair = {}
+	let p := Proxy{
+		port: listener.port(),
+		target: target,
+		listener: listener,
+		// The faults; of those that are there or not, 1 and 0.
+		latency: task.Atomic[i64].new(0),
+		speed: task.Atomic[i64].new(0),
+		held: task.Atomic[i64].new(0),
+		gone: task.Atomic[i64].new(0),
+		left: task.Atomic[i64].new(NO_END),
+		pairs: task.Mutex[map[i64]Pair].new(none_yet),
+	}
+	let mine := p.clone()
+	task.spawn(fn() {
+		let mut id := 0
+		while true {
+			let c := listener.accept() else break
+			id += 1
+			let one := mine.clone()
+			let n := id
+			task.spawn(fn() { one.serve(n, c) })
+		}
+	})
+	p
+}

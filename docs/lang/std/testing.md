@@ -9,6 +9,8 @@ them.
 | `testing.tmp()` | an empty folder of the test |
 | `testing.folder(files)`, `folder_of(dir)` | a new folder with these files, or with a copy of a folder |
 | `testing.cmd(program, args)` | a program to run, with its input, environment and time |
+| `testing.cmd(program, args).start()` | the same program beside the test: a server |
+| `testing.proxy(target)` | a network to a server that is slow or breaks when told to |
 | `testing.same(got, want)` | two texts are equal, or the lines that differ are shown |
 | `testing.like(got, pattern)` | the same for a text with parts that change |
 | `testing.snapshot(got, file)` | the text is the one in a file, which `mete test --bless` writes |
@@ -61,7 +63,7 @@ fn main() {
 
 ## Programs {#std-testing.cmd}
 
-`testing.cmd` runs any program to its end and gives a `Ran`. No shell reads the
+`run` runs any program to its end and gives a `Ran`. No shell reads the
 arguments.
 
 ```mete
@@ -107,6 +109,106 @@ FAIL the program is built (build.mete:12)
     stderr:
         [E0021] Error: `+` is not defined for `str`
 ```
+
+## Services {#std-testing.service}
+
+`start` in place of `run` lets the program run beside the test and gives a
+`Service`. It ends with its value, also when the test panics.
+
+```mete
+const testing := @import("std").testing
+
+test "a server says when it is ready" {
+	let mut s := testing.cmd("sh", ["-c", "echo ready at 8080; exec sleep 60"]).start()
+	assert(s.wait_for("ready at") == "ready at 8080")
+	assert(s.is_running())
+	let r := s.stop()
+	assert(r.stdout == "ready at 8080\n")
+}
+
+fn main() {
+	let mut s := testing.cmd("echo", ["done"]).start()
+	print(s.wait().passed().stdout.trim())      // done
+}
+```
+
+| `Service` | What it does |
+|---|---|
+| `wait_for(part)` | waits for a line with `part`, in either output, and gives it; the next call looks after it |
+| `wait_port(port)` | waits until something listens at the port |
+| `stdout()`, `stderr()`, `is_running()`, `id` | how it stands now |
+| `signal(sig)` | sends a signal |
+| `stop()` | asks it to end, kills it after 5 s, and gives the `Ran` |
+| `wait()` | waits until it ends by itself |
+
+Each wait lasts as long as `within` says, 30 s without it, and is then a panic
+with all that the program printed; so is a program that ends while it is waited
+for.
+
+A server that takes the port 0 and prints the one it got is asked with
+`wait_for`. For another there is `testing.free_port()`, a port at which nothing
+listens: in the moment before the server takes it, another program may.
+
+## A bad network {#std-testing.proxy}
+
+`testing.proxy("127.0.0.1:5432")` listens at a port of its own and passes each
+connection on. The program under test connects to `p.addr()`, and the test tells
+the proxy what goes wrong.
+
+```mete
+const std := @import("std")
+const testing := std.testing
+
+// A server that greets, and its address.
+fn server() -> str {
+	let l := std.net.listen("127.0.0.1:0") else |e| panic("{e}")
+	let addr := "127.0.0.1:{l.port()}"
+	std.task.spawn(fn() {
+		for c in l {
+			let _ := c.write("hello".bytes()) else 0
+			c.close()
+		}
+	})
+	addr
+}
+
+fn heard(addr: str) -> i64 {
+	let c := std.net.connect(addr) else return -1
+	let mut buf: [100]u8
+	let n := c.read(buf) else 0
+	c.close()
+	n
+}
+
+test "an answer that breaks off" {
+	let p := testing.proxy(server())
+	p.cut_after(2)
+	assert(heard(p.addr()) == 2)
+	assert(heard(p.addr()) == 5)
+}
+
+fn main() {
+	let p := testing.proxy(server())
+	print(heard(p.addr()))                      // 5
+	p.down()
+	print(heard(p.addr()))                      // 0
+}
+```
+
+| `Proxy` | The network |
+|---|---|
+| `delay(duration)` | everything arrives later, in both directions |
+| `rate(bytes)` | no more than so many bytes a second, in each direction |
+| `hold()`, `resume()` | nothing arrives and nothing ends, until it goes on |
+| `cut()` | every connection ends now; what was on its way is lost |
+| `cut_after(bytes)` | the server's answer ends after so many bytes, once |
+| `down()`, `up()` | the server is gone, and back |
+| `connections()` | how many pass through it |
+| `close()` | the end of the proxy |
+
+A fault lasts until it is taken back: `delay` with zero, `rate(0)`. While the
+server is `down` a new connection is made and ends at once; a port that refuses
+is that of `free_port()`. The proxy passes TCP, TLS inside it too, and no UDP.
 
 ## Texts {#std-testing.same}
 
@@ -183,7 +285,7 @@ A part that is new each time is replaced first:
 | a name in a folder that leads out of it (`../a`, `/a`) | a panic |
 | a program that cannot be started | a panic; one that fails is for the test to judge |
 | a program that is over its time | it is killed; what it had printed is in `Ran` |
-| a program that prints more than 64 MB | it is killed, and `passed` says so |
+| a program that prints more than 16 MB | it is killed, and `passed` says so |
 | a program that leaves another one running | that one is not waited for; `mete test` ends it with the test |
 | a snapshot's file is not there | the same as an empty one; an empty text leaves no file |
 | only a snapshot's file was changed | `mete test --changed` does not run its test: it looks at the code |
