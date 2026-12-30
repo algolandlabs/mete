@@ -291,6 +291,11 @@ generated C binding is one file per target (`c_linux_x86_64.mete`), since
 C types and layouts differ between them. Importing `"name_linux.mete"` by
 its full name is a plain file import.
 
+A [profile](#profiles.manifest) that the project's `mete.toml` makes has versions of files too, and they come first:
+with `[profile.small]`, `mete build --profile small` takes `name_small_<os>_<arch>.mete`, `name_small_<os>.mete`, ... or
+`name_small.mete` before those above. This is for the project's own files, not for its dependencies', and not for the
+built-in profiles.
+
 ```mete {.fragment}
 // platform_unix.mete:    pub const SEP := "/"
 // platform_windows.mete: pub const SEP := "\\"

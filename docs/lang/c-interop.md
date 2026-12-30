@@ -236,6 +236,9 @@ must use C-compatible types: numbers, `bool`, pointers, `extern struct`,
 | `mete build --lib` | `libgeom.so` / `.dylib` / `.dll`, `libgeom.a`, and `geom.h` |
 | `mete build --lib --python` | the same, and `geom.py`, ready to `import geom` |
 
+Of a project they are in `build/PROFILE/MODE/`, with the package's name; with [`[lib]`](#manifest.lib) in
+`mete.toml` a plain `mete build` makes them too. `-o DIR/NAME` names another place.
+
 The header is generated from the `export fn`s and `extern struct`s.
 Other languages (Go, Rust, Swift, Node) use the generated C header.
 

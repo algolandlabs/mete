@@ -38,6 +38,18 @@ entry = "src/page.mete"
 profile = "web"             # its own; else the package's
 ```
 
+## lib {#manifest.lib}
+
+The library for [other languages](#c.export) that `mete build` makes of the project, beside its programs: the files of
+`mete build --lib`, in `build/PROFILE/MODE/`. The table may be empty.
+
+| Key | Means | When not written |
+|---|---|---|
+| `name` | `libNAME.so`, `libNAME.a`, `NAME.h` | the package's `name` |
+| `entry` | the file it begins with | `lib.mete` |
+
+`mete build --lib` makes only the library, also in a project without this table.
+
 ## dependencies {#manifest.dependencies}
 
 ```toml

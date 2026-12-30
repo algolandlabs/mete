@@ -521,9 +521,10 @@ pub const Vec2 := geo.Vec2                 // re-export
 - A package is a folder with `mete.toml`; its root file is `lib.mete`,
   which re-exports its files (`pub const pad := @import("pad.mete")`).
 - `@import("name.mete")` picks `name_<os>_<arch>.mete`, `name_<os>.mete`,
-  `name_bsd.mete`, `name_unix.mete`, then `name.mete` for the target.
+  `name_bsd.mete`, `name_unix.mete`, then `name.mete` for the target; before them
+  `name_<profile>.mete` for a `[profile.x]` of the project.
 - `mete.toml`: `[package]` (`name`, `version`, `entry`, `profile`),
-  `[dependencies]`, `[[bin]]`, `[profile.x]`, `[c]`, `[build]`.
+  `[dependencies]`, `[[bin]]`, `[lib]`, `[profile.x]`, `[c]`, `[build]`.
 
 ## Testing {#guide.testing}
 
