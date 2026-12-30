@@ -12,6 +12,7 @@ them.
 | `testing.cmd(program, args).start()` | the same program beside the test: a server |
 | `testing.proxy(target)` | a network to a server that is slow or breaks when told to |
 | `testing.eventually(is_so)` | waits until something is so |
+| `testing.virtual_time(f)` | hours of waiting in no time |
 | `testing.same(got, want)` | two texts are equal, or the lines that differ are shown |
 | `testing.like(got, pattern)` | the same for a text with parts that change |
 | `testing.snapshot(got, file)` | the text is the one in a file, which `mete test --bless` writes |
@@ -233,6 +234,58 @@ fn main() {
 
 A `sleep` in its place makes the test slow on most days and fail on some.
 
+## Virtual time {#std-testing.virtual}
+
+Timeouts, retries, caches and tickers wait for minutes and hours.
+`testing.virtual_time` runs a function with a clock that stands still while
+anything runs, and that jumps to the next moment somebody waits for when every task
+waits. Nothing is really waited for, and the times are exact.
+
+```mete
+const std := @import("std")
+const testing := std.testing
+const time := std.time
+
+fn fetch(tries: i64) -> i64 {
+	for i in 0..tries {
+		time.sleep(time.Duration.mins(i + 1))       // a longer pause each time
+	}
+	tries
+}
+
+fn main() {
+	testing.virtual_time(fn() {
+		let began := time.Instant.now()
+		assert(fetch(4) == 4)
+		assert(began.elapsed().as_mins() == 1 + 2 + 3 + 4)
+	})
+	print("ten minutes passed")                    // ten minutes passed
+}
+```
+
+Both clocks follow it, `time.Instant.now()` and `time.Time.now()`, and so do
+`sleep`, timers, tickers, and the time limits of channels and `task.select`. After it
+they go on from where they are, and never go back.
+
+It ends with a panic when it cannot go on:
+
+| What happens | The panic |
+|---|---|
+| every task waits, and none for a time | `every task waits, and nothing will wake one` |
+| more than a day would pass: a loop that sleeps without end | `virtual time went past 1d` |
+
+A test that needs longer says so: `within: time.Duration.days(31)`.
+
+What takes real time has its limits here:
+
+- A socket panics: nobody can tell whether something is on its way through the
+  system. An `http.App` is called without one by `http.testing.Client`.
+- The clock stands while a program of `testing.cmd` or `std.os` runs, and while a
+  `task.thread` works. Such a thread cannot sleep; it may wait for a task.
+- In it, and from then on in the same test, tasks are the light ones of the
+  `server` profile, also in `app`.
+- There is none on WebAssembly.
+
 ## Texts {#std-testing.same}
 
 `assert(a == b)` shows both sides whole. For a text of many lines
@@ -327,6 +380,7 @@ A part that is new each time is replaced first:
 | parametrized tests | an array of cases and a loop |
 | mocks | pass an interface or a function: `io.Reader`, `fn() -> time.Time` |
 | what a program logs | `log.Captured` ([log](#std-log.logger)) |
+| a fake clock, `synctest`, `useFakeTimers` | `testing.virtual_time` ([virtual time](#std-testing.virtual)) |
 | `sleep` until something has happened | `testing.eventually` ([waiting](#std-testing.eventually)) |
 | HTTP and WebSocket in a test | the clients of [std.http](#std-http.client), or `http.testing.Client` with no socket |
 | a benchmark | `bench "name" { }` ([benchmarks](#testing.bench)) |
