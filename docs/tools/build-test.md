@@ -275,6 +275,8 @@ reported like the others.
 - `mete test --bless` rewrites the expectations that differ, showing the
   diff first; never in CI (`CI` set, or `--no-bless`). What it wrote counts
   as passed, a wrong output too: read the diff.
+  The same for the files of `testing.snapshot` in `test` blocks
+  ([std.testing](#std-testing.snapshot)).
 
 - The command is the case file's first comment line, `// tally: list
   {file}` for a program `tally` (`<!-- tally: … -->` in Markdown; the second

@@ -313,7 +313,7 @@ time off.
 | parameters of a test | a `for` over a list of tuples |
 | mocks | an interface with a type of the test's own |
 | a skipped test (`#[ignore]`) | `mete test --skip NAME` |
-| snapshots | [case tests](#build-test.cases) with `--bless` |
+| snapshots | `testing.snapshot` ([std.testing](#std-testing.snapshot)), or [case tests](#build-test.cases), with `--bless` |
 
 ## Open {#testing.open}
 

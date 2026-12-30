@@ -11,6 +11,7 @@ them.
 | `testing.cmd(program, args)` | a program to run, with its input, environment and time |
 | `testing.same(got, want)` | two texts are equal, or the lines that differ are shown |
 | `testing.like(got, pattern)` | the same for a text with parts that change |
+| `testing.snapshot(got, file)` | the text is the one in a file, which `mete test --bless` writes |
 
 ## A folder {#std-testing.tmp}
 
@@ -137,6 +138,42 @@ fn main() {
 `difference` and `unlike` give the reason as a text, or none, where `same` and
 `like` panic.
 
+## Snapshots {#std-testing.snapshot}
+
+A long text that a test expects is better kept in a file.
+`testing.snapshot(got, file)` compares with it as `same` does. The file is named
+from the folder of the project, in which its tests run.
+
+```mete
+const testing := @import("std").testing
+
+test "the help" {
+	let r := testing.cmd("tally", ["--help"]).run().passed()
+	testing.snapshot(r.stdout, "tests/help.txt")
+}
+
+fn main() {
+	testing.snapshot("", "tests/not-there.txt")     // nothing expected, nothing given
+}
+```
+
+`mete test --bless` writes the files that differ and shows what changed; read
+it, since a wrong text is written too:
+
+```text
+bless the help:
+    wrote tests/help.txt
+    --- expected
+    +++ got
+    @@ -1,2 +1,3 @@
+     Usage: tally [OPTIONS]
+    +  --json
+       --help
+```
+
+A part that is new each time is replaced first:
+`testing.snapshot(r.stdout.replace(f.path, "<folder>"), "tests/list.txt")`.
+
 ## Edge cases {#std-testing.edges}
 
 | Case | What happens |
@@ -148,6 +185,8 @@ fn main() {
 | a program that is over its time | it is killed; what it had printed is in `Ran` |
 | a program that prints more than 64 MB | it is killed, and `passed` says so |
 | a program that leaves another one running | that one is not waited for; `mete test` ends it with the test |
+| a snapshot's file is not there | the same as an empty one; an empty text leaves no file |
+| only a snapshot's file was changed | `mete test --changed` does not run its test: it looks at the code |
 | the line breaks at the end | compared by `same`, not by `like` |
 | a test that changes the working folder, an environment variable | seen by the other tests in the same program: pass paths instead |
 
