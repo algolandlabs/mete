@@ -11,6 +11,7 @@ them.
 | `testing.cmd(program, args)` | a program to run, with its input, environment and time |
 | `testing.cmd(program, args).start()` | the same program beside the test: a server |
 | `testing.proxy(target)` | a network to a server that is slow or breaks when told to |
+| `testing.eventually(is_so)` | waits until something is so |
 | `testing.same(got, want)` | two texts are equal, or the lines that differ are shown |
 | `testing.like(got, pattern)` | the same for a text with parts that change |
 | `testing.snapshot(got, file)` | the text is the one in a file, which `mete test --bless` writes |
@@ -210,6 +211,28 @@ A fault lasts until it is taken back: `delay` with zero, `rate(0)`. While the
 server is `down` a new connection is made and ends at once; a port that refuses
 is that of `free_port()`. The proxy passes TCP, TLS inside it too, and no UDP.
 
+## Waiting {#std-testing.eventually}
+
+What another task or program does takes its own time. `testing.eventually` asks
+again and again until the answer is `true`, and goes on at once; after 5 s, or
+`within`, it is a panic.
+
+```mete
+const std := @import("std")
+const task := std.task
+const testing := std.testing
+
+fn main() {
+	let done := task.Atomic[i64].new(0)
+	task.spawn(fn() { done.store(1) })
+	testing.eventually(fn() -> bool { done.load() == 1 })
+	testing.eventually(fn() -> bool { true }, within: std.time.Duration.secs(1))
+	print("done")                               // done
+}
+```
+
+A `sleep` in its place makes the test slow on most days and fail on some.
+
 ## Texts {#std-testing.same}
 
 `assert(a == b)` shows both sides whole. For a text of many lines
@@ -304,4 +327,6 @@ A part that is new each time is replaced first:
 | parametrized tests | an array of cases and a loop |
 | mocks | pass an interface or a function: `io.Reader`, `fn() -> time.Time` |
 | what a program logs | `log.Captured` ([log](#std-log.logger)) |
+| `sleep` until something has happened | `testing.eventually` ([waiting](#std-testing.eventually)) |
+| HTTP and WebSocket in a test | the clients of [std.http](#std-http.client), or `http.testing.Client` with no socket |
 | a benchmark | `bench "name" { }` ([benchmarks](#testing.bench)) |
