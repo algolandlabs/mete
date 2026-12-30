@@ -61,13 +61,13 @@ A settings file is read first: `try fs.read_string("app.toml")`
 | `[..]T`, `[N]T` | an array; an array of tables (`[[users]]`) for a `T` that is a struct |
 | `map[str]V` | a table |
 | a struct | a table: each field from the key of its name |
-| `?T` | what `T` takes; `none` when the key is absent |
+| `?T` | what `T` takes |
 | `time.Time`, `time.DateTime`, `time.Date`, `time.TimeOfDay` | a date-time with an offset, without one, a date, a time ([std.time](#std-time)) |
 | `toml.Value` | anything, kept as the tree |
 
-A field that is not optional and has no key is an error; a key that no
-field has is passed over. TOML has no null, so an optional field is
-`none` by its key not being there.
+A field that has no key gets its default: `port: i64 = 8080` is 8080. Without
+a default an optional field is `none` (TOML has no null), and any other is an
+error. A key that no field has is passed over.
 
 ```mete
 const std := @import("std")
@@ -261,7 +261,7 @@ fn main() {
 | a `u64` past an `i64`, written | a panic that names the number: TOML has no such integer; write it as a string |
 | `1` for an `f64` field, `1.0` for an `i64` field | taken as 1.0; `DecodeError.Mismatch`, found "float" |
 | a field that is `none`, written | left out |
-| an optional field whose key is absent, read | `none` |
+| an optional field whose key is absent, read | its default, or `none` |
 | a table inside an array inside a table (`[[a.b]]`) | read |
 | `inf`, `nan` | floats, read and written as those words |
 | a date that is none (`2026-13-01`) | `Error.BadValue`, "not a date" |
@@ -275,7 +275,7 @@ fn main() {
 | `doc["server"]["port"]` | `doc.path("server.port")` |
 | `doc.path("user.0.name")` | `path` is tables only: `doc.get("user")`, `.at(0)`, `.get_str("name")` |
 | `for k, v in doc` | `if let fields := doc.as_table() { for k, v in fields { } }` |
-| a default for a missing key | an optional field and `else`: `config.server.note else "none"` |
+| a default for a missing key | the field's own default: `port: i64 = 8080` |
 | a key named otherwise than the field (`max-size`) | read the tree: `doc.get_i64("max-size")` |
 | a file changed with its comments kept | not in std: change the text |
 | `null` | no such value in TOML: leave the key out |

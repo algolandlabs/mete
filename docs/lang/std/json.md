@@ -43,13 +43,14 @@ A text that comes from a file is read first: `try fs.read_string(path)`
 | an enum without fields | a string that is a variant's name: `"Admin"` | another string, a number |
 | `[..]T`, `[N]T` | an array of what `T` takes (`[N]T`: of `N` items) | an object |
 | `map[str]V` | an object | an array |
-| `?T` | `null`, a missing field, or what `T` takes | |
+| `?T` | `null`, or what `T` takes | |
 | a struct | an object: each field from the key of its name | an array |
 | `json.Value` | anything, kept as the tree | |
 
-A struct's field that is not optional and has no key is an error, **also when
-the field has a default**: `done: bool = false` is not filled in. Make it
-`done: ?bool` and write `item.done else false`. A key that no field has is
+A field that has no key gets its default: `done: bool = false` is `false`.
+Without a default an optional field is `none`, and any other is an error.
+`null` is a value, not a missing key: it makes an optional field `none`, and
+does not fit another, with a default or without. A key that no field has is
 passed over. A tuple and an enum with fields are not
 read: the program does not compile, and the error says which type.
 
@@ -66,6 +67,7 @@ struct Account {
 	role: Role
 	limits: map[str]i64
 	note: ?str
+	active: bool = true
 }
 
 fn main() -> ! {
@@ -73,6 +75,7 @@ fn main() -> ! {
 	print(a.id)                                 // 18446744073709551615
 	print(a.role)                               // Role.Guest
 	print(a.limits)                             // {"mb": 5}
+	print(a.active)                             // true
 
 	print(json.decode[Account]("\{\"id\": \"7\", \"role\": \"Guest\", \"limits\": \{\}\}"))
 	// DecodeError.Mismatch(path: ".id", expected: "u64", found: "string")
@@ -366,7 +369,7 @@ fn main() {
 | `JSON.stringify`, `json.dumps`, `to_string` | `json.stringify(x)`; indented: `json.stringify_pretty(x)` |
 | `doc["a"]["b"]`, `doc.a.b` | `doc.pointer("/a/b")`, or `doc.get("a")` and `get_str("b")` |
 | `#[serde(rename)]`, a tag on a field | the field's name is the key; for another key read the tree |
-| `#[serde(default)]`, a default for a missing field | an optional field and `else`: `user.email else "none"` |
+| `#[serde(default)]`, a default for a missing field | the field's own default: `done: bool = false` |
 | `skip_serializing_if`, leaving `none` out | `to_value`, `delete(key)`, `encode` |
 | an enum with fields, a tuple | not written by `decode`: read the tree and build the value |
 | a date, bytes | a string in the text: `time` and `base64` read it ([std.time](#std-time)) |
