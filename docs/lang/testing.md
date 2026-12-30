@@ -164,7 +164,8 @@ fn main() {
 ### What a failing test prints {#testing.output}
 
 In tests, and in `--dev`, a failed `assert` shows the expression and the
-values of its sub-expressions, the same way the `?` probe does. No
+values in it, the same way the `?` probe does: of variables, fields, items,
+lengths and calls. Of `a and b` it is the side that failed. No
 `assert_eq` family is needed. `?` probes inside a test print only when
 that test fails.
 
