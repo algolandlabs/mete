@@ -65,7 +65,13 @@ fi
 earlier=build/stage0/files
 rm -rf "$earlier"
 mkdir "$earlier"
-tar -xzf "$archive" -C "$earlier" --strip-components 1
+case $file in
+	*.zip)
+		unzip -q "$archive" -d "$earlier"
+		mv "$earlier"/*/* "$earlier"
+		;;
+	*) tar -xzf "$archive" -C "$earlier" --strip-components 1 ;;
+esac
 
 METE_STD_DIR=${METE_STD_DIR:-$PWD/lib/std}
 METE_VENDOR_DIR=${METE_VENDOR_DIR:-$PWD/lib/vendor}
@@ -79,8 +85,7 @@ stage() {
 	mkdir -p "build/stage$1"
 	"$2/mete$exe" build --release compiler/main.mete -o "build/stage$1/mete$exe"
 }
-# The earlier compiler has its tools beside it.
-METE_TOOLS_DIR=$PWD/$earlier/tools stage 1 "$earlier"
+stage 1 "$earlier/bin"
 stage 2 build/stage1
 stage 3 build/stage2
 cmp "build/stage2/mete$exe" "build/stage3/mete$exe" || fail "stage 2 and stage 3 differ"

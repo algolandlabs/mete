@@ -39,12 +39,13 @@ folder.
 ## From the source {#install.source}
 
 ```text
-$ scripts/bootstrap.sh FOLDER
+$ scripts/bootstrap.sh
 ```
 
-begins with one earlier compiler, whose archive is in FOLDER, builds the
-source with it, and builds it again with the result until two builds have the
-same bytes.
+begins with an earlier release, which it gets from GitHub, builds the source
+with it, and builds it again with the result until two builds have the same
+bytes: `build/mete`. `scripts/bootstrap.sh FOLDER` takes the archive of that
+release from a folder.
 
 ## Did it work? {#install.check}
 
