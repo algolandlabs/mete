@@ -297,6 +297,32 @@ fn main() {
 }
 ```
 
+A type with a `fn probe(self) -> str` says itself what is shown of its values, on
+their own and inside others; a failed `assert` asks it too. A type that holds a
+secret hides it so, and its `format` hides it from `print`:
+
+```mete
+struct Token {
+	text: str
+
+	fn probe(self) -> str {
+		"Token(…)"
+	}
+}
+
+struct Session {
+	user: str
+	token: Token
+}
+
+fn main() {
+	let s := Session{user: "ann", token: Token{text: "s3cret"}}
+	s ?                         // in --dev: … → Session{user: "ann", token: Token(…)} (Session)
+}
+```
+
+A field that is named itself, as `s.token.text ?`, is shown.
+
 To pause under a debugger, call the builtin `breakpoint()`; it is a no-op in
 `--release`.
 

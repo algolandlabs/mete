@@ -364,4 +364,5 @@ fn main() {
 - Operators: a method named `add`, `mul`, … gives the struct that
   operator (`a + b` for `Vec2`).
 - A `?` probe on a struct prints, in `--dev`, every field:
-  `ball → Particle{pos: Vec2{…}, vel: Vec2{…}, mass: 1.0} (Particle)`.
+  `ball → Particle{pos: Vec2{…}, vel: Vec2{…}, mass: 1.0} (Particle)`. A type's own
+  [`probe`](variables.md#variables.probe) takes the place of its fields.
