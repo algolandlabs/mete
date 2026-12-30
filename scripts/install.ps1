@@ -14,7 +14,7 @@
 	$ProgressPreference = 'SilentlyContinue'
 	[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-	$release = '1.0.0-beta.3'
+	$release = '1.0.0-beta.4'
 	$version = if ($env:METE_VERSION) { $env:METE_VERSION } else { $release }
 	$url = if ($env:METE_URL) { $env:METE_URL } else { "https://github.com/algolandlabs/mete/releases/download/v$version" }
 	$root = if ($env:METE_HOME) { $env:METE_HOME } else { Join-Path $HOME '.mete' }
